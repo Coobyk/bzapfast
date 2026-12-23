@@ -1,0 +1,83 @@
+//! ZapFast's Blood frontend: a native window over the Rust bridge process.
+
+namespace zapfast_ui
+
+@derive(Eq)
+pub enum Msg {
+    SelectChat(str),
+    ComposerChanged(str),
+    Send,
+    Tick,
+}
+
+fn flush(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = bridge.send(line)
+}
+
+fn drain(mut s: state.State) needs { std.sys.Env, std.sys.Fs } {
+    let all = bridge.read_events()
+    if all is .Some(bytes) {
+        if bytes.len() > s.events_offset {
+            let fresh = bytes.slice(s.events_offset, bytes.len())
+            s.events_offset = bytes.len()
+            state.receive(mut s, fresh.view_of())
+        }
+    }
+    if s.active != s.opened_for && !s.active.is_empty() {
+        let chat = s.active.clone()
+        s.opened_for = chat
+        let line = state.select_chat(mut s, s.opened_for.clone())
+        flush(line)
+    }
+}
+
+fn update(mut s: state.State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    match move msg {
+        Msg.SelectChat(chat) => {
+            let line = state.select_chat(mut s, chat)
+            flush(line)
+        }
+        Msg.ComposerChanged(text) => {
+            s.composer = text
+        }
+        Msg.Send => {
+            let command = state.take_composer_command(mut s)
+            if command is .Some(line) {
+                flush(line)
+            }
+        }
+        Msg.Tick => {
+            drain(mut s)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } {
+            if !bridge.prepare() {
+                std.sys.Stdio.eprintln("zapfast-ui: could not create the bridge folder")
+                return 1
+            }
+            let child = bridge.spawn()
+            let .Some(process) = child else {
+                std.sys.Stdio.eprintln("zapfast-ui: could not start the bridge (set ZAPFAST_BRIDGE)")
+                return 1
+            }
+            let r = ui.app.Runner.open()
+            let s = state.State {}
+            while r.next(mut s, |_s, mut shell| {
+                shell.window(0u8, "ZapFast", 1100.0, 700.0)
+                shell.every("poll", std.time.Duration { ns: 16_000_000 }, Msg.Tick)
+            }, |_id, s, mut v| {
+                view.draw(s, mut v)
+            }, |mut s, move msg, mut cmds| {
+                update(mut s, move msg, mut cmds)
+            }) {
+            }
+            let _ = bridge.send(zapfast_ui.protocol.shutdown())
+            std.sys.IoChild.abort(move process)
+            0
+        }
+    }
+}

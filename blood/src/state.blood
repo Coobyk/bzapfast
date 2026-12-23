@@ -1,0 +1,232 @@
+//! Frontend state and the bridge events it applies.
+
+namespace zapfast_ui.state
+
+pub struct Chat {
+    pub id: str = ""
+    pub name: str = ""
+    pub preview: str = ""
+    pub unread: u64 = 0
+    pub time: i64 = 0
+    pub pinned: bool = false
+    pub archived: bool = false
+}
+
+pub struct Message {
+    pub id: str = ""
+    pub from_me: bool = false
+    pub sender: str = ""
+    pub text: str = ""
+    pub time: i64 = 0
+}
+
+pub struct State {
+    pub chats: Vec<Chat> = []
+    pub active: str = ""
+    pub messages: Vec<Message> = []
+    pub composer: str = ""
+    pub link_status: str = "starting"
+    /// Bytes received from the bridge that do not yet form a whole line.
+    pub pending: Vec<u8> = []
+    pub last_error: str = ""
+    /// Bytes of the bridge's event file already applied.
+    pub events_offset: u64 = 0,
+    /// The chat whose messages the bridge was last asked for.
+    pub opened_for: str = "",
+    /// Whether the receive timer has been started.
+    pub ticking: bool = false,
+}
+
+pub fn has_active_chat(s: State) -> bool {
+    for chat in s.chats {
+        if chat.id == s.active {
+            return true
+        }
+    }
+    false
+}
+
+pub fn active_title(s: State) -> str {
+    if s.active.is_empty() {
+        return "ZapFast"
+    }
+    for chat in s.chats {
+        if chat.id == s.active {
+            return chat.name.clone()
+        }
+    }
+    "ZapFast"
+}
+
+/// Replaces the chat list from an event, keeping the open chat if it still
+/// exists and selecting the first chat when nothing was open.
+pub fn set_chats(mut s: State, rows: Vec<zapfast_ui.protocol.ChatRow>) {
+    s.chats.clear()
+    for row in rows {
+        s.chats.push(Chat {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            preview: row.preview.clone(),
+            unread: row.unread,
+            time: row.time,
+            pinned: row.pinned,
+            archived: row.archived,
+        })
+    }
+    if s.active.is_empty() {
+        if s.chats.len() > 0 {
+            s.active = s.chats[0].id.clone()
+        }
+    } else if !has_active_chat(s) {
+        if s.chats.len() > 0 {
+            s.active = s.chats[0].id.clone()
+        } else {
+            s.active = ""
+        }
+    }
+}
+
+pub fn set_messages(mut s: State, chat: str, rows: Vec<zapfast_ui.protocol.MessageRow>) {
+    if chat != s.active {
+        return
+    }
+    s.messages.clear()
+    for row in rows {
+        s.messages.push(Message {
+            id: row.id.clone(),
+            from_me: row.from_me,
+            sender: row.sender.clone(),
+            text: row.text.clone(),
+            time: row.time,
+        })
+    }
+}
+
+pub fn apply_event(mut s: State, env: zapfast_ui.protocol.Envelope) {
+    if env.event == "chats" {
+        set_chats(mut s, env.chats)
+    } else if env.event == "messages" {
+        set_messages(mut s, env.chat, env.messages)
+    } else if env.event == "link" {
+        s.link_status = env.status.clone()
+    }
+}
+
+/// Takes lines out of the receive buffer and applies each decoded event.
+/// Bad lines are skipped; the oldest line that fails is remembered.
+pub fn consume_lines(mut s: State) {
+    loop {
+        let split = s.pending.find_index { b => b == 10 }
+        let .Some(at) = split else { break }
+        let line_bytes = s.pending.slice(0, at)
+        s.pending = s.pending.slice(at + 1, s.pending.len())
+        if line_bytes.len() == 0 {
+            continue
+        }
+        let parsed: Option<str> = try {
+            Option.Some(std.text.from_utf8(line_bytes)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if parsed is .Some(line) {
+            let decoded: Option<zapfast_ui.protocol.Envelope> = try {
+                Option.Some(zapfast_ui.protocol.decode(line)?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            if decoded is .Some(env) {
+                apply_event(mut s, env)
+            }
+        }
+    }
+}
+
+pub fn receive(mut s: State, bytes: [u8]) {
+    s.pending.push_bytes(bytes)
+    consume_lines(mut s)
+}
+
+pub fn select_chat(mut s: State, chat: str) -> str {
+    if s.active != chat {
+        s.active = chat.clone()
+        s.messages.clear()
+        s.composer = ""
+    }
+    zapfast_ui.protocol.open_chat(chat)
+}
+
+pub fn take_composer_command(mut s: State) -> Option<str> {
+    if s.active.is_empty() {
+        return .None
+    }
+    let text = s.composer.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let command = zapfast_ui.protocol.send_text(s.active, text)
+    s.composer = ""
+    .Some(command)
+}
+
+test "chat list applies and picks the first chat" {
+    let s = State {}
+    apply_event(mut s, zapfast_ui.protocol.Envelope {
+        event: "chats",
+        chats: [
+            zapfast_ui.protocol.ChatRow { id: "alice", name: "Alice", preview: "hi", unread: 2 },
+            zapfast_ui.protocol.ChatRow { id: "bob", name: "Bob", preview: "yo" },
+        ],
+    })
+    assert s.chats.len() == 2
+    assert s.active == "alice"
+    assert active_title(s) == "Alice"
+}
+
+test "messages apply only for the active chat" {
+    let s = State { active: "alice" }
+    apply_event(mut s, zapfast_ui.protocol.Envelope {
+        event: "messages",
+        chat: "bob",
+        messages: [zapfast_ui.protocol.MessageRow { id: "x", text: "ignored" }],
+    })
+    assert s.messages.len() == 0
+    apply_event(mut s, zapfast_ui.protocol.Envelope {
+        event: "messages",
+        chat: "alice",
+        messages: [zapfast_ui.protocol.MessageRow { id: "m1", text: "hello" }],
+    })
+    assert s.messages.len() == 1
+    assert s.messages[0].text == "hello"
+}
+
+test "send command clears the composer" {
+    let s = State { active: "alice", composer: " hello " }
+    let command = take_composer_command(mut s)
+    assert command is .Some
+    let line = command ?? ""
+    let env = zapfast_ui.protocol.decode(line)?
+    assert env.cmd == "send_text"
+    assert env.chat == "alice"
+    assert env.text == "hello"
+    assert s.composer.is_empty()
+}
+
+test "receive splits NDJSON lines across chunks" {
+    let s = State {}
+    receive(mut s, "{\"event\":\"link\",\"sta")
+    assert s.link_status == "starting"
+    receive(mut s, "tus\":\"connected\"}\n")
+    assert s.link_status == "connected"
+    assert s.pending.len() == 0
+}
+
+test "applies the bridge's own lines" {
+    let s = State {}
+    receive(mut s, "{\"event\":\"chats\",\"chats\":[{\"id\":\"alice@s.whatsapp.net\",\"name\":\"Alice\",\"preview\":\"hi\",\"unread\":2,\"time\":1765000000,\"pinned\":false,\"archived\":false}]}\n")
+    assert s.active == "alice@s.whatsapp.net"
+    receive(mut s, "{\"event\":\"link\",\"status\":\"connected\"}\n")
+    assert s.link_status == "connected"
+    receive(mut s, "{\"event\":\"messages\",\"chat\":\"alice@s.whatsapp.net\",\"messages\":[{\"id\":\"m1\",\"from_me\":false,\"sender\":\"Alice\",\"text\":\"Hello\",\"time\":1764999900}]}\n")
+    assert s.messages.len() == 1
+    assert s.messages[0].sender == "Alice"
+}

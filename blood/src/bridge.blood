@@ -1,0 +1,101 @@
+//! The bridge process and the NDJSON files it and the UI share.
+//!
+//! The bridge is a separate process (`zapfast-bridge`). It appends events to
+//! `events.ndjson` and reads commands from `commands.ndjson`; the UI reads the
+//! event file from its last offset and appends commands.
+
+namespace zapfast_ui.bridge
+
+pub fn dir() -> str needs { std.sys.Env } {
+    std.os.env("ZAPFAST_BRIDGE_DIR") ?? "/tmp/zapfast-blood"
+}
+
+pub fn events_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "events.ndjson")
+}
+
+pub fn commands_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "commands.ndjson")
+}
+
+/// Creates the session directory and empties last session's files.
+pub fn prepare() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.make_dir_all(dir())?
+        std.sys.Fs.write(events_path(), Vec.new<u8>())?
+        std.sys.Fs.write(commands_path(), Vec.new<u8>())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// Starts `zapfast-bridge`. `ZAPFAST_BRIDGE` overrides the program and
+/// `ZAPFAST_BRIDGE_ARGS` adds space-separated arguments. The caller keeps the
+/// handle alive for as long as the UI runs.
+pub fn spawn() -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    let program = std.os.env("ZAPFAST_BRIDGE") ?? "zapfast-bridge"
+    let found: Option<str> = try {
+        Option.Some(std.os.env("ZAPFAST_BRIDGE_ARGS")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    let args = if found is .Some(value) { value.split(" ") } else { Vec.new<str>() }
+    let cmd = std.sys.Command {
+        program: program,
+        args: args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    child
+}
+
+/// Appends one command line for the bridge.
+pub fn send(line: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte(10)
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(commands_path(), std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if move opened is .Some(fd) {
+        let ok = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+        return ok
+    }
+    false
+}
+
+/// The whole event file.
+pub fn read_events() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let bytes = try {
+        Option.Some(std.sys.Fs.read(events_path())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    bytes
+}
+
