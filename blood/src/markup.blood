@@ -1,0 +1,1507 @@
+//! WhatsApp message markup, ported from the pure logic of the Rust
+//! `src/markup.rs`.
+//!
+//! `*bold*`, `_italic_`, `~struck~`, `` `mono` ``, fenced blocks, `> `
+//! quotes, `* ` lists, links, phone numbers, email addresses, and named
+//! `@mentions` become [`Span`]s.
+//!
+//! Skipped: everything that needs egui or native dependencies — `layout`,
+//! `paint`, `paint_selectable`, `paint_unselectable`, the egui layout cache,
+//! `fonts_changed`, `Text` (galley, placements, accessible text), and the
+//! emoji/bidi/theme plumbing. `Span` and `parse` are public here so callers
+//! and tests can inspect the styled runs that egui would otherwise lay out.
+
+namespace zapfast_ui.markup
+
+/// WhatsApp mention id and display name.
+pub struct Mention {
+    pub user: str = ""
+    pub name: str = ""
+}
+
+/// One styled run of a message.
+pub struct Span {
+    pub text: str = ""
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub mono: bool = false
+    pub link: Option<str> = .None
+    pub mention: bool = false
+    /// Paints a quoted line's bar and indent.
+    pub quote: bool = false
+}
+
+/// The web addresses in `text`, each once, in reading order, found the way
+/// a bubble underlines them. Mail addresses are left out: they do not open
+/// in a browser.
+pub fn links(text: str) -> Vec<str> {
+    let found = Vec.new<str>()
+    for span in parse(text, []) {
+        if span.link is .Some(link) {
+            if !link.starts_with("mailto:") && !contains_str(found, link) {
+                found.push(link.clone())
+            }
+        }
+    }
+    found
+}
+
+/// Plain text with resolved mentions, used in previews.
+pub fn plain(text: str, mentions: [Mention]) -> str {
+    let out = ""
+    for span in parse(text, mentions) {
+        out.push(span.text)
+    }
+    out
+}
+
+/// Replaces mention ids with names without parsing other markup.
+pub fn name_mentions(text: str, mentions: [Mention]) -> str {
+    if mentions.is_empty() {
+        return text.clone()
+    }
+    plain(text, mentions)
+}
+
+/// Parses one message into styled runs.
+pub fn parse(text: str, mentions: [Mention]) -> Vec<Span> {
+    let spans = Vec.new<Span>()
+    let in_block = false
+    let first = true
+    for line in std.text.split(text, "\n") {
+        if !first {
+            spans.push(Span { text: "\n" })
+        }
+        first = false
+        let trimmed = line.trim_end()
+        // A standalone ``` toggles a block. Inline ``` is handled below.
+        if trimmed.trim() == "```" {
+            in_block = !in_block
+            continue
+        }
+        if in_block {
+            spans.push(Span { text: line.clone(), mono: true })
+            continue
+        }
+        let quote = false
+        let content = line.clone()
+        if content.starts_with("> ") {
+            quote = true
+            content = content[2..].clone()
+            spans.push(Span { text: "▎ ", quote: true })
+        }
+        let indent = content.len() - content.trim_start().len()
+        let body = content[indent..].clone()
+        let bullet_rest: Option<str> = .None
+        for marker in ["* ", "- ", "• ", "◦ "] {
+            if body.starts_with(marker) {
+                bullet_rest = .Some(body[marker.len()..].clone())
+                break
+            }
+        }
+        if bullet_rest is .Some(rest) {
+            let lead = content[0..indent].clone()
+            spans.push(Span { text: "${lead}•  ", quote: quote })
+            content = rest
+        }
+        for span in inline(content) {
+            if span.mono {
+                spans.push(Span {
+                    text: span.text.clone(),
+                    bold: span.bold,
+                    italic: span.italic,
+                    strike: span.strike,
+                    mono: span.mono,
+                    link: span.link.clone(),
+                    mention: span.mention,
+                    quote: quote,
+                })
+            } else {
+                let pieces = link_and_mention(span, mentions, quote)
+                for piece in move pieces {
+                    spans.push(move piece)
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// Inline markers within one line.
+priv fn inline(line: str) -> Vec<Span> {
+    let chars = chars_of(line)
+    let spans = Vec.new<Span>()
+    let run = ""
+    // bold, italic, strike
+    let flags: [bool; 3] = [false, false, false]
+    let literal = in_links(line)
+    let last = last_closers(chars, literal)
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        // WhatsApp inline monospace: ```text```.
+        if is_triple(chars, i) {
+            let close: Option<u64> = .None
+            let at = i + 3
+            while at < chars.len() {
+                if is_triple(chars, at) && at > i + 3 {
+                    close = .Some(at)
+                    break
+                }
+                at += 1
+            }
+            if close is .Some(close_at) {
+                flush_run(mut run, mut spans, flags)
+                spans.push(Span {
+                    text: chars_to_str(chars, i + 3, close_at),
+                    mono: true,
+                })
+                i = close_at + 3
+                continue
+            }
+        }
+        if c == '`' {
+            let close: Option<u64> = .None
+            let at = i + 1
+            while at < chars.len() {
+                if chars[at] == '`' {
+                    close = .Some(at)
+                    break
+                }
+                at += 1
+            }
+            if close is .Some(close_at) {
+                if close_at > i + 1 {
+                    flush_run(mut run, mut spans, flags)
+                    spans.push(Span {
+                        text: chars_to_str(chars, i + 1, close_at),
+                        mono: true,
+                    })
+                    i = close_at + 1
+                    continue
+                }
+            }
+        }
+        if (c == '*' || c == '_' || c == '~') && !literal[i] {
+            let index: u64 = if c == '*' {
+                0
+            } else if c == '_' {
+                1
+            } else {
+                2
+            }
+            if flags[index] {
+                if is_closer(chars, i) {
+                    flush_run(mut run, mut spans, flags)
+                    flags[index] = false
+                    i += 1
+                    continue
+                }
+            } else {
+                if is_opener(chars, i) {
+                    if last[index] is .Some(close_at) && close_at > i {
+                        flush_run(mut run, mut spans, flags)
+                        flags[index] = true
+                        i += 1
+                        continue
+                    }
+                }
+            }
+        }
+        run.push_char(c)
+        i += 1
+    }
+    flush_run(mut run, mut spans, flags)
+    spans
+}
+
+priv fn is_triple(chars: [std.text.Char], at: u64) -> bool {
+    at + 2 < chars.len() && chars[at] == '`' && chars[at + 1] == '`' && chars[at + 2] == '`'
+}
+
+priv fn chars_of(text: str) -> Vec<std.text.Char> {
+    let out = Vec.new<std.text.Char>()
+    for c in text.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn chars_to_str(chars: [std.text.Char], from: u64, to: u64) -> str {
+    let out = ""
+    let i = from
+    while i < to {
+        out.push_char(chars[i])
+        i += 1
+    }
+    out
+}
+
+priv fn flush_run(mut run: str, mut spans: Vec<Span>, flags: [bool; 3]) {
+    if !run.is_empty() {
+        spans.push(Span {
+            text: run.clone(),
+            bold: flags[0],
+            italic: flags[1],
+            strike: flags[2],
+        })
+        run.clear()
+    }
+}
+
+/// Where `*`, `_` and `~` last close in the line, in that order. An opener
+/// has a closer after it exactly when that one lies past it; searching ahead
+/// from every opener took quadratic time on a long line of openers that never
+/// close (#1177). Markers inside a web address (`literal`) close nothing.
+priv fn last_closers(chars: [std.text.Char], literal: [bool]) -> [Option<u64>; 3] {
+    let result: [Option<u64>; 3] = [.None, .None, .None]
+    let markers: [std.text.Char; 3] = ['*', '_', '~']
+    let index: u64 = 0
+    while index < 3 {
+        let j = chars.len()
+        while j > 0 {
+            j -= 1
+            if chars[j] == markers[index] && !literal[j] && is_closer(chars, j) {
+                result[index] = .Some(j)
+                break
+            }
+        }
+        index += 1
+    }
+    result
+}
+
+/// Which characters of `line` belong to a web address, so the markers in
+/// `https://example.com/test~~/token~/` stay part of it (#810). Only words
+/// holding a marker are looked at, each from its first letter or digit and
+/// from its `http`, so a long line stays linear.
+priv fn in_links(line: str) -> Vec<bool> {
+    let literal = Vec.new<bool>()
+    let word_start: Option<u64> = .None
+    for (at, c) in line.char_indices() {
+        if std.text.is_whitespace(c) {
+            if word_start is .Some(start) {
+                mark_word(mut literal, line, start, at)
+                word_start = .None
+            }
+            literal.push(false)
+        } else {
+            if word_start is .None {
+                word_start = .Some(at)
+            }
+        }
+    }
+    if word_start is .Some(start) {
+        mark_word(mut literal, line, start, line.len())
+    }
+    literal
+}
+
+priv fn mark_word(mut literal: Vec<bool>, line: str, start: u64, end: u64) {
+    let word = line[start..end].clone()
+    let count = word.char_count()
+    let k: u64 = 0
+    while k < count {
+        literal.push(false)
+        k += 1
+    }
+    if !word.contains("*") && !word.contains("_") && !word.contains("~") {
+        return
+    }
+    let first = first_ascii_alnum(word)
+    let http = find_ascii_ci(word, "http")
+    let base = literal.len() - count
+    let scan = LinkScan {}
+    let covered: u64 = 0
+    let candidates = Vec.new<u64>()
+    if first is .Some(offset) {
+        candidates.push(offset)
+    }
+    if http is .Some(offset) {
+        candidates.push(offset)
+    }
+    for offset in candidates {
+        if offset < covered {
+            continue
+        }
+        if offset > 0 {
+            let prev_start = std.text.char_start_before(word, offset)
+            let prev = std.text.decode_char(word, prev_start).c
+            if std.text.is_alphanumeric(prev) {
+                continue
+            }
+        }
+        if scan.link_at(word, offset) is .Some(found) {
+            let link_end = found.0
+            let from = base + word[0..offset].char_count()
+            let to = base + word[0..link_end].char_count()
+            let j = from
+            while j < to {
+                literal[j] = true
+                j += 1
+            }
+            covered = link_end
+        }
+    }
+}
+
+priv fn first_ascii_alnum(text: str) -> Option<u64> {
+    for (at, c) in text.char_indices() {
+        if is_ascii_alnum_char(c) {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn find_ascii_ci(text: str, needle: str) -> Option<u64> {
+    if needle.len() > text.len() {
+        return .None
+    }
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if std.text.ascii_lower(text.byte(at + j)) != std.text.ascii_lower(needle.byte(j)) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn starts_with_ascii_ci(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if std.text.ascii_lower(text.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ascii_alnum_char(c: std.text.Char) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_opener(chars: [std.text.Char], i: u64) -> bool {
+    let before_ok = i == 0 || !std.text.is_alphanumeric(chars[i - 1])
+    let after_ok = false
+    if i + 1 < chars.len() {
+        let next = chars[i + 1]
+        after_ok = !std.text.is_whitespace(next) && next != chars[i]
+    }
+    before_ok && after_ok
+}
+
+priv fn is_closer(chars: [std.text.Char], i: u64) -> bool {
+    let before_ok = i > 0 && !std.text.is_whitespace(chars[i - 1]) && chars[i - 1] != chars[i]
+    let after_ok = true
+    if i + 1 < chars.len() {
+        after_ok = !std.text.is_alphanumeric(chars[i + 1])
+    }
+    before_ok && after_ok
+}
+
+/// Splits a plain span around web addresses and mentions.
+priv fn link_and_mention(span: Span, mentions: [Mention], quote: bool) -> Vec<Span> {
+    let out = Vec.new<Span>()
+    let text = span.text.clone()
+    let plain_start: u64 = 0
+    let i: u64 = 0
+    let scan = LinkScan {}
+    // A number's run is probed once. A probe that finds no number in it has
+    // said so for each of its later digits too: they end where it ended, with
+    // fewer digits, or with the same character after them that made it no
+    // number. An oversized number that ends in `@` is not stepped over, since
+    // the mail address in it is looked for from each of its digits.
+    let number_read_until: u64 = 0
+    while i < text.len() {
+        if !text.is_char_boundary(i) {
+            i += 1
+            continue
+        }
+        let prev_alnum = false
+        if i > 0 {
+            let start = std.text.char_start_before(text, i)
+            let prev = std.text.decode_char(text, start).c
+            prev_alnum = std.text.is_alphanumeric(prev)
+        }
+        let at_boundary = i == 0 || !prev_alnum
+        if at_boundary {
+            let byte = text.byte(i)
+            if std.text.is_ascii_digit(byte) || byte == '+' || byte == '(' {
+                // A date is stepped over, wherever in a number's run it starts.
+                if date_end(text, i) is .Some(end) {
+                    i = end
+                    continue
+                }
+                if i >= number_read_until {
+                    let (end, digits, valid) = phone_at(text, i)
+                    if valid {
+                        push_plain(mut out, span, text[plain_start..i].clone(), quote)
+                        out.push(Span {
+                            text: text[i..end].clone(),
+                            link: .Some("tel:${digits}"),
+                            bold: span.bold,
+                            italic: span.italic,
+                            strike: span.strike,
+                            quote: quote,
+                        })
+                        plain_start = end
+                        i = end
+                        continue
+                    }
+                    // A run of brackets and dashes with no number in it is
+                    // stepped over: reading it again from each bracket would
+                    // cost the rest of the line.
+                    if digits.is_empty() {
+                        if end > i + 1 {
+                            i = end
+                        } else {
+                            i = i + 1
+                        }
+                        continue
+                    }
+                    // Don't retry a suffix of an oversized number as a new
+                    // link. Let the email parser inspect the whole token when
+                    // it ends in @.
+                    if digits.len() > 15 {
+                        let before_at = end < text.len() && text.byte(end) == '@'
+                        if !before_at {
+                            i = end
+                            continue
+                        }
+                    }
+                    // Not a number: its run is not probed again.
+                    number_read_until = end
+                    // The brackets and spaces before its digits would each read
+                    // the same number again, and none of them starts a link.
+                    if byte == '(' && end > i {
+                        let digits_at: Option<u64> = .None
+                        let k = i + 1
+                        while k < end {
+                            if std.text.is_ascii_digit(text.byte(k)) {
+                                digits_at = .Some(k - (i + 1))
+                                break
+                            }
+                            k += 1
+                        }
+                        if digits_at is .Some(offset) {
+                            i += 1 + offset
+                            continue
+                        }
+                    }
+                }
+            }
+            if byte == '@' {
+                if mention_at(text, i, mentions) is .Some(found) {
+                    let end = found.0
+                    let name = found.1
+                    push_plain(mut out, span, text[plain_start..i].clone(), quote)
+                    out.push(Span {
+                        text: "@${name}",
+                        mention: true,
+                        quote: quote,
+                    })
+                    plain_start = end
+                    i = end
+                    continue
+                }
+            }
+            // Links start with a letter or digit. Skip punctuation runs.
+            if std.text.is_ascii_alnum(byte) {
+                if scan.link_at(text, i) is .Some(found) {
+                    let end = found.0
+                    let url = found.1
+                    push_plain(mut out, span, text[plain_start..i].clone(), quote)
+                    out.push(Span {
+                        text: text[i..end].clone(),
+                        link: .Some(url),
+                        bold: span.bold,
+                        italic: span.italic,
+                        strike: span.strike,
+                        quote: quote,
+                    })
+                    plain_start = end
+                    i = end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    push_plain(mut out, span, text[plain_start..text.len()].clone(), quote)
+    out
+}
+
+/// Where an ISO date that starts at `at` ends, as `2026-10-01` or
+/// `(2026-10-01)`: the token after it may be a time or a separate phone
+/// number.
+priv fn date_end(text: str, at: u64) -> Option<u64> {
+    let date_at = at
+    if at < text.len() && text.byte(at) == '(' {
+        date_at = at + 1
+    }
+    if date_at + 10 > text.len() {
+        return .None
+    }
+    if text.byte(date_at + 4) != '-' || text.byte(date_at + 7) != '-' {
+        return .None
+    }
+    let k: u64 = 0
+    while k < 4 {
+        if !std.text.is_ascii_digit(text.byte(date_at + k)) {
+            return .None
+        }
+        k += 1
+    }
+    let k: u64 = 0
+    while k < 2 {
+        if !std.text.is_ascii_digit(text.byte(date_at + 5 + k)) {
+            return .None
+        }
+        k += 1
+    }
+    let k: u64 = 0
+    while k < 2 {
+        if !std.text.is_ascii_digit(text.byte(date_at + 8 + k)) {
+            return .None
+        }
+        k += 1
+    }
+    .Some(date_at + 10)
+}
+
+/// Finds a phone candidate with optional spaces, hyphens, and parentheses.
+/// Dots are excluded so formatted tax IDs such as XXX.XXX.XXX-XX stay plain.
+/// The validity flag lets the caller skip an oversized number as one token.
+/// Without digits the end is where the run of brackets, dashes and spaces
+/// from `at` ends, so the caller can step over it instead of reading it
+/// again from each bracket in it.
+priv fn phone_at(text: str, at: u64) -> (u64, str, bool) {
+    if date_end(text, at) is .Some(end) {
+        return (end, "", false)
+    }
+    let end = at
+    let digits = ""
+    let pos = at
+    while pos < text.len() {
+        let decoded = std.text.decode_char(text, pos)
+        let c = decoded.c
+        let is_digit = c >= '0' && c <= '9'
+        if is_digit {
+            digits.push_char(c)
+        } else if c == '+' || c == ' ' || c == '-' || c == '(' || c == ')' {
+            if c == '+' && pos != at {
+                break
+            }
+        } else {
+            break
+        }
+        pos += decoded.len
+        end = pos
+    }
+    let run_end = end
+    while end > at {
+        let last = text.byte(end - 1)
+        if last == ' ' || last == '-' || last == '(' {
+            let start = std.text.char_start_before(text, end)
+            end = start
+        } else {
+            break
+        }
+    }
+    let following_ok = true
+    if end < text.len() {
+        let next = std.text.decode_char(text, end).c
+        if std.text.is_alphanumeric(next) || next == '@' {
+            following_ok = false
+        }
+    }
+    let valid = digits.len() >= 7 && digits.len() <= 15 && following_ok
+    let candidate_end = if digits.is_empty() { run_end } else { end }
+    let candidate_digits = if at < text.len() && text.byte(at) == '+' {
+        "+${digits}"
+    } else {
+        digits.clone()
+    }
+    (candidate_end, candidate_digits, valid)
+}
+
+priv fn push_plain(mut out: Vec<Span>, template: Span, text: str, quote: bool) {
+    if !text.is_empty() {
+        out.push(Span {
+            text: text.clone(),
+            bold: template.bold,
+            italic: template.italic,
+            strike: template.strike,
+            mono: template.mono,
+            link: .None,
+            mention: false,
+            quote: quote,
+        })
+    }
+}
+
+priv fn mention_at(text: str, at: u64, mentions: [Mention]) -> Option<(u64, str)> {
+    if zapfast_ui.mentions.everyone_token_end(text, at) is .Some(end) {
+        for mention in mentions {
+            if mention.user == zapfast_ui.mentions.ALL_USER {
+                return .Some((end, mention.name.clone()))
+            }
+        }
+    }
+    let digits = ""
+    let pos = at + 1
+    while pos < text.len() {
+        let decoded = std.text.decode_char(text, pos)
+        let c = decoded.c
+        if c < '0' || c > '9' {
+            break
+        }
+        digits.push_char(c)
+        pos += decoded.len
+    }
+    if digits.len() < 5 {
+        return .None
+    }
+    for mention in mentions {
+        if mention.user == digits {
+            return .Some((pos, mention.name.clone()))
+        }
+    }
+    .None
+}
+
+/// What [`link_and_mention`] has read of the text so far. Its candidates
+/// come in order, and what one has read holds for those after it, so a long
+/// token is read once rather than again from each of its letters (#1177).
+priv struct LinkScan {
+    tokens: Tokens = Tokens {}
+    /// The last search for `@`, and for `/`: where it started and what it
+    /// found from there on.
+    at_sign: Option<(u64, Option<u64>)> = .None
+    slash: Option<(u64, Option<u64>)> = .None
+    /// Whether the address after a `@` is a host, asked once for the `@`,
+    /// the token's end and the answer.
+    host: Option<(u64, u64, bool)> = .None
+    /// Where the address after a `@` ceases to be a host's characters,
+    /// asked once for the `@`.
+    host_stop: Option<(u64, u64)> = .None
+    /// Whether the name before a port is a host, asked once for the `@`:
+    /// every candidate that runs past the port has the same name.
+    host_name: Option<(u64, u64, bool)> = .None
+    /// Nothing that starts before this position is a host.
+    not_a_host_before: u64 = 0
+}
+
+/// A mail address or a site at `at`, a letter or digit, as a scan from
+    /// `at` alone would read it.
+priv fn LinkScan.link_at(mut scan: LinkScan, text: str, at: u64) -> Option<(u64, str)> {
+        let end = scan.tokens.stripped_end(text, at)
+        let token = text[at..end].clone()
+        if token.len() < 4 {
+            return .None
+        }
+        if starts_with_ascii_ci(token, "http://") || starts_with_ascii_ci(token, "https://") {
+            if token.len() > 8 {
+                return .Some((end, token.clone()))
+            }
+            return .None
+        }
+        if starts_with_ascii_ci(token, "www.") {
+            return .Some((end, "https://${token}"))
+        }
+        if starts_with_ascii_ci(token, "mailto:") {
+            return .Some((end, token.clone()))
+        }
+        // A mail address: its user is what stands before the first `@` of
+        // the token, and cannot contain a `/`.
+        let at_sign = next_byte(text, at, '@', mut scan.at_sign)
+        let slash = next_byte(text, at, '/', mut scan.slash)
+        if at_sign is .Some(at_sign_at) {
+            if at_sign_at < end {
+                let slash_after = true
+                if slash is .Some(slash_at) {
+                    if slash_at <= at_sign_at {
+                        slash_after = false
+                    }
+                }
+                if slash_after && scan.host_is(text, at_sign_at + 1, end) {
+                    return .Some((end, "mailto:${token}"))
+                }
+            }
+        }
+        // A host without its scheme, up to a `/`.
+        if at >= scan.not_a_host_before {
+            let host_end = if slash is .Some(slash_at) && slash_at < end {
+                slash_at
+            } else {
+                end
+            }
+            match host_from(text, at, host_end) {
+                .Ok(_) => {
+                    return .Some((end, "https://${token}"))
+                }
+                .Err(until) => {
+                    if until > scan.not_a_host_before {
+                        scan.not_a_host_before = until
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    /// Whether `text[from..end]` is a host, asked once for each `@`: every
+    /// candidate before the same `@` has the same address after it. Where
+    /// that address ceases to be a host's characters is asked once for the
+    /// `@` too, whatever end each candidate's token has: candidates inside
+    /// one another's brackets end at different places, and one with such a
+    /// character in it is answered without being read. Where that character
+    /// is the colon of a port, the name before it is judged once for the `@`.
+priv fn LinkScan.host_is(mut scan: LinkScan, text: str, from: u64, end: u64) -> bool {
+        if scan.host is .Some(asked) {
+            if asked.0 == from && asked.1 == end {
+                return asked.2
+            }
+        }
+        let stop: u64 = 0
+        let have_stop = false
+        if scan.host_stop is .Some(cached) {
+            if cached.0 == from {
+                stop = cached.1
+                have_stop = true
+            }
+        }
+        if !have_stop {
+            stop = host_stops_at(text, from)
+            scan.host_stop = .Some((from, stop))
+        }
+        let is_host = false
+        if stop < end {
+            // A character that is not a host's ends the address there. The
+            // colon of a port ends only the name, which may still be a host.
+            is_host = text.byte(stop) == ':' && scan.host_name_is(text, from, stop)
+        } else {
+            is_host = host_from(text, from, end) is .Ok(_)
+        }
+        scan.host = .Some((from, end, is_host))
+        is_host
+    }
+
+    /// Whether `text[from..colon]`, a name that ends at its port, is a host,
+    /// asked once for the `@` it follows: every candidate that runs past the
+    /// port has the same name, and reading it again for each of them is what
+    /// the candidates inside one another's brackets used to do.
+priv fn LinkScan.host_name_is(mut scan: LinkScan, text: str, from: u64, colon: u64) -> bool {
+        if scan.host_name is .Some(asked) {
+            if asked.0 == from && asked.1 == colon {
+                return asked.2
+            }
+        }
+        let is_host = host_from(text, from, colon) is .Ok(_)
+        scan.host_name = .Some((from, colon, is_host))
+        is_host
+    }
+
+/// The next `byte` at or after `at`. `last` is where the search before this
+/// one started and what it found, which still holds from there on.
+priv fn next_byte(
+    text: str,
+    at: u64,
+    byte: u8,
+    mut last: Option<(u64, Option<u64>)>,
+) -> Option<u64> {
+    let refresh = false
+    if last is .Some(cached) {
+        if at < cached.0 {
+            refresh = true
+        }
+        if cached.1 is .Some(found) && found < at {
+            refresh = true
+        }
+    } else {
+        refresh = true
+    }
+    if refresh {
+        let found: Option<u64> = .None
+        let i = at
+        while i < text.len() {
+            if text.byte(i) == byte {
+                found = .Some(i)
+                break
+            }
+            i += 1
+        }
+        last = .Some((at, found))
+    }
+    if last is .Some(cached) {
+        return cached.1
+    }
+    .None
+}
+
+/// Whether `text[start..end]` is a host, as [`is_domain`] says of it. When
+/// it is not, the error is a position up to which nothing that starts
+/// earlier is a host either: everything the scan found wrong comes before
+/// it, and is wrong for a host that starts earlier too, so the candidates in
+/// between need not be read (#1177). That holds when `start` is a letter or
+/// a digit.
+priv fn host_from(text: str, start: u64, end: u64) -> Result<(), u64> {
+    if start == end {
+        return .Err(start + 1)
+    }
+    // The name ends at a port, where `is_domain` cuts the host. The colon is
+    // looked for among the name's own characters, not ahead of them: looked
+    // for first, every candidate read to the end of its token before the
+    // first character that is not a host's turned it away (#1177).
+    let at = start
+    while at < end {
+        let byte = text.byte(at)
+        if byte == ':' {
+            break
+        } else if byte == '.' {
+            // The label that ends here may not end with `-`, and the next
+            // one may not be empty or start with one.
+            if at + 1 < end && (text.byte(at + 1) == '.' || text.byte(at + 1) == '-') {
+                return .Err(at + 2)
+            }
+            if at > start && text.byte(at - 1) == '-' {
+                return .Err(at + 1)
+            }
+        } else if byte == '-' && at == start {
+            return .Err(start + 1)
+        } else if !(std.text.is_ascii_alnum(byte) || byte == '-') {
+            return .Err(at + 1)
+        }
+        at += 1
+    }
+    let name = at
+    // `is_domain` cuts a host at its port: the name alone is the same
+    // question, without reading what follows the port.
+    let host = text[start..name].clone()
+    if is_domain(host) {
+        .Ok(())
+    } else if std.text.is_ascii_alnum(text.byte(start)) {
+        .Err(name)
+    } else {
+        .Err(start + 1)
+    }
+}
+
+/// The first character at or after `from` that is not a host's, where an
+/// address that starts there ceases to be a host's characters, or the end
+/// of the text.
+priv fn host_stops_at(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let byte = text.byte(at)
+        if !(std.text.is_ascii_alnum(byte) || byte == '-' || byte == '.') {
+            return at
+        }
+        at += 1
+    }
+    text.len()
+}
+
+/// The token of the last candidate: from where to where it was read, and
+/// where the token starting at each byte of it ends, which differs inside
+/// its brackets.
+priv struct Tokens {
+    from: u64 = 0
+    end: u64 = 0
+    read: bool = false
+    /// `None` while no bracket closes inside the range: then every token in
+    /// it ends where the range does.
+    ends: Option<Vec<u32>> = .None
+    /// Each end a token in the range can have, in order, and the same
+    /// without the punctuation that closes a sentence.
+    stripped: Vec<(u64, u64)> = []
+    closers: Vec<u64> = []
+}
+
+/// Where the token starting at `at` ends, without its closing punctuation.
+priv fn Tokens.stripped_end(mut t: Tokens, text: str, at: u64) -> u64 {
+        if !t.read || at < t.from || at >= t.end {
+            t.read_token(text, at)
+        }
+        let end = t.end
+        if t.ends is .Some(ends) {
+            end = ends[at - t.from].to_u64()
+        }
+        for pair in t.stripped {
+            if pair.0 == end {
+                return pair.1
+            }
+        }
+        end
+    }
+
+    /// Reads the token from `at` to its end, as a scan from `at` alone
+    /// would, and notes where the tokens starting inside it end.
+priv fn Tokens.read_token(mut t: Tokens, text: str, at: u64) {
+        // Brackets opened inside the address belong to it, as in
+        // `https://en.wikipedia.org/wiki/Rust_(programming_language)`; a closing
+        // one without its opener closes the text around it: `(see example.com)`.
+        let parens: u64 = 0
+        let squares: u64 = 0
+        t.closers.clear()
+        let end = text.len()
+        let pos = at
+        while pos < text.len() {
+            let decoded = std.text.decode_char(text, pos)
+            let c = decoded.c
+            if c == '(' || c == ')' {
+                if c == '(' {
+                    parens += 1
+                } else if parens > 0 {
+                    parens -= 1
+                    t.closers.push(pos)
+                } else {
+                    end = pos
+                    break
+                }
+            } else if c == '[' || c == ']' {
+                if c == '[' {
+                    squares += 1
+                } else if squares > 0 {
+                    squares -= 1
+                    t.closers.push(pos)
+                } else {
+                    end = pos
+                    break
+                }
+            } else if std.text.is_whitespace(c)
+                || c == '<'
+                || c == '>'
+                || c == '"'
+                || c == '\''
+                || c == '{'
+                || c == '}'
+            {
+                end = pos
+                break
+            }
+            pos += decoded.len
+        }
+        t.from = at
+        t.end = end
+        t.read = true
+        if t.closers.is_empty() {
+            t.ends = .None
+        } else {
+            // A token starting inside a pair of brackets ends at the bracket
+            // that closes it, each kind of bracket counted as the scan above
+            // counts it.
+            let ends = Vec.new<u32>()
+            let k: u64 = 0
+            while k < end - at {
+                ends.push(end.to_u32())
+                k += 1
+            }
+            let kinds: [(u8, u8); 2] = [('(', ')'), ('[', ']')]
+            for kind in kinds {
+                let enclosing = end
+                let outer = Vec.new<u64>()
+                let position = end
+                while position > at {
+                    position -= 1
+                    let byte = text.byte(position)
+                    if byte == kind.1 {
+                        outer.push(enclosing)
+                        enclosing = position
+                    } else if byte == kind.0 {
+                        if outer.len() > 0 {
+                            enclosing = outer.pop() ?? enclosing
+                        }
+                    }
+                    let index = position - at
+                    let existing = ends[index]
+                    let capped = enclosing.to_u32()
+                    if capped < existing {
+                        ends[index] = capped
+                    }
+                }
+            }
+            t.ends = .Some(ends)
+        }
+        t.stripped.clear()
+        let raws = t.closers.clone()
+        for raw in raws {
+            let stripped = strip_punctuation(text, raw, at)
+            t.stripped.push((raw, stripped))
+        }
+        let last_stripped = strip_punctuation(text, end, at)
+        t.stripped.push((end, last_stripped))
+    }
+
+priv fn strip_punctuation(text: str, raw: u64, at: u64) -> u64 {
+    let stripped = raw
+    while stripped > at {
+        let byte = text.byte(stripped - 1)
+        if byte == '.'
+            || byte == ','
+            || byte == ';'
+            || byte == ':'
+            || byte == '!'
+            || byte == '?'
+            || byte == '*'
+            || byte == '_'
+            || byte == '~'
+        {
+            stripped -= 1
+        } else {
+            break
+        }
+    }
+    stripped
+}
+
+/// Whether a token is a hostname without a scheme.
+priv fn is_domain(host: str) -> bool {
+    let name = host.clone()
+    let colon = find_first_byte(host, ':')
+    if colon is .Some(at) {
+        name = host[0..at].clone()
+    }
+    let labels = std.text.split(name, ".")
+    if labels.len() < 2 {
+        return false
+    }
+    for label in labels {
+        if label.is_empty() {
+            return false
+        }
+    }
+    for label in labels {
+        if label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for c in label.chars() {
+            if !is_ascii_alnum_char(c) && c != '-' {
+                return false
+            }
+        }
+    }
+    let tld_raw = labels[labels.len() - 1].clone()
+    for c in tld_raw.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            return false
+        }
+    }
+    let tld = std.text.ascii_lower_str(tld_raw)
+    if tld.len() <= 1 {
+        return false
+    }
+    if tld.len() == 2 {
+        if tld == "js"
+            || tld == "rs"
+            || tld == "py"
+            || tld == "ts"
+            || tld == "md"
+            || tld == "sh"
+            || tld == "go"
+            || tld == "rb"
+            || tld == "cs"
+            || tld == "cc"
+            || tld == "hs"
+            || tld == "ml"
+            || tld == "so"
+        {
+            return false
+        }
+        return true
+    }
+    known_tld(tld)
+}
+
+priv fn find_first_byte(text: str, target: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub const KNOWN_TLDS: [str; 119] = [
+    "com",
+    "net",
+    "org",
+    "edu",
+    "gov",
+    "mil",
+    "int",
+    "info",
+    "biz",
+    "name",
+    "pro",
+    "app",
+    "dev",
+    "io",
+    "ai",
+    "xyz",
+    "site",
+    "online",
+    "tech",
+    "cloud",
+    "page",
+    "shop",
+    "store",
+    "blog",
+    "news",
+    "berlin",
+    "rocks",
+    "world",
+    "live",
+    "life",
+    "media",
+    "email",
+    "digital",
+    "design",
+    "studio",
+    "agency",
+    "club",
+    "social",
+    "space",
+    "wiki",
+    "zone",
+    "today",
+    "art",
+    "fun",
+    "one",
+    "top",
+    "link",
+    "lol",
+    "eu",
+    "asia",
+    "travel",
+    "museum",
+    "coop",
+    "jobs",
+    "mobi",
+    "tel",
+    "aero",
+    "photos",
+    "pics",
+    "video",
+    "music",
+    "games",
+    "team",
+    "run",
+    "ninja",
+    "guru",
+    "expert",
+    "chat",
+    "codes",
+    "cool",
+    "events",
+    "health",
+    "house",
+    "land",
+    "law",
+    "money",
+    "network",
+    "party",
+    "pub",
+    "rest",
+    "school",
+    "science",
+    "software",
+    "solutions",
+    "systems",
+    "tools",
+    "toys",
+    "works",
+    "academy",
+    "bar",
+    "beer",
+    "bio",
+    "cafe",
+    "camp",
+    "care",
+    "center",
+    "city",
+    "coffee",
+    "company",
+    "fit",
+    "fitness",
+    "gallery",
+    "group",
+    "help",
+    "host",
+    "kitchen",
+    "love",
+    "market",
+    "pizza",
+    "press",
+    "recipes",
+    "review",
+    "sale",
+    "style",
+    "tips",
+    "vision",
+    "watch",
+    "wine",
+    "yoga",
+]
+
+priv fn known_tld(tld: str) -> bool {
+    for known in KNOWN_TLDS {
+        if known == tld {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_str(xs: [str], wanted: str) -> bool {
+    for x in xs {
+        if x == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// Every link the parser found, mail addresses included, as the Rust tests
+/// collect them from `parse`.
+priv fn span_links(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for span in parse(text, []) {
+        if span.link is .Some(link) {
+            out.push(link.clone())
+        }
+    }
+    out
+}
+
+test "inline markers pair up" {
+    let spans = parse("a *bold* and _it_ and ~no~ and `code`", [])
+    assert spans.len() == 8
+    assert spans[0].text == "a "
+    assert spans[1].text == "bold" && spans[1].bold
+    assert spans[2].text == " and "
+    assert spans[3].text == "it" && spans[3].italic
+    assert spans[4].text == " and "
+    assert spans[5].text == "no" && spans[5].strike
+    assert spans[6].text == " and "
+    assert spans[7].text == "code" && spans[7].mono
+}
+
+test "triple backticks mark monospace on a line" {
+    let spans = parse("say ```hello``` now", [])
+    assert spans.len() == 3
+    assert spans[0].text == "say " && !spans[0].mono
+    assert spans[1].text == "hello" && spans[1].mono
+    assert spans[2].text == " now" && !spans[2].mono
+    let only = parse("```hello```", [])
+    assert only.len() == 1
+    assert only[0].text == "hello" && only[0].mono
+    let after = parse("```a```\nb", [])
+    assert after[0].text == "a" && after[0].mono
+    assert after[1].text == "\n"
+    assert after[2].text == "b" && !after[2].mono
+}
+
+test "a fence line opens a block and closes it" {
+    let spans = parse("```\ncode\n```\nafter", [])
+    let saw_code = false
+    let saw_after = false
+    for span in spans {
+        if span.text == "code" && span.mono {
+            saw_code = true
+        }
+        if span.text == "after" && !span.mono {
+            saw_after = true
+        }
+    }
+    assert saw_code && saw_after
+}
+
+test "stray markers stay literal" {
+    assert plain("2 * 3 = 6", []) == "2 * 3 = 6"
+    assert plain("snake_case_name", []) == "snake_case_name"
+    assert plain("*unclosed", []) == "*unclosed"
+    assert plain("* Guestlist", []) == "•  Guestlist"
+}
+
+test "blocks and lists" {
+    let spans = parse("> quoted\n- one\n```\nlet x = 1;\n```", [])
+    assert spans[0].text == "▎ " && spans[0].quote
+    assert spans[1].text == "quoted"
+    let saw_bullet = false
+    let saw_code = false
+    for span in spans {
+        if span.text == "•  " {
+            saw_bullet = true
+        }
+        if span.mono && span.text == "let x = 1;" {
+            saw_code = true
+        }
+    }
+    assert saw_bullet && saw_code
+}
+
+test "greater than without a space stays literal" {
+    for text in [">.<", ">", ">quoted", ">= 3", ">\ttext", "hello\n>.<"] {
+        assert plain(text, []) == text
+        for span in parse(text, []) {
+            assert !span.quote
+        }
+    }
+}
+
+test "a quote requires a greater than and space at line start" {
+    assert plain("> *quoted*\n> >.<\n> ", []) == "▎ quoted\n▎ >.<\n▎ "
+    let spans = parse("> *quoted*\n> >.<\n> ", [])
+    let saw_bold_quote = false
+    let saw_literal = false
+    for span in spans {
+        if span.quote && span.bold && span.text == "quoted" {
+            saw_bold_quote = true
+        }
+        if span.quote && span.text == ">.<" {
+            saw_literal = true
+        }
+    }
+    assert saw_bold_quote && saw_literal
+    for text in ["text > quoted", " > quoted"] {
+        assert plain(text, []) == text
+        for span in parse(text, []) {
+            assert !span.quote
+        }
+    }
+}
+
+test "web links are listed once without mail addresses" {
+    assert links("see https://a.b/c, then spotifast.rocks and https://a.b/c again") ==
+        ["https://a.b/c", "https://spotifast.rocks"]
+    assert links("mail hello@section8berlin.com or nothing").len() == 0
+    assert links("version 0.3.0 of main.rs").len() == 0
+}
+
+test "addresses are found with and without a scheme" {
+    assert span_links("see https://a.b/c?d=1.") == ["https://a.b/c?d=1"]
+    assert span_links("go to spotifast.rocks!") == ["https://spotifast.rocks"]
+    assert span_links("mail hello@section8berlin.com or dm") ==
+        ["mailto:hello@section8berlin.com"]
+    assert span_links("(www.rust-lang.org)") == ["https://www.rust-lang.org"]
+    assert span_links("version 0.3.0 of main.rs and e.g. this").len() == 0
+    assert span_links("abchttp://x").len() == 0
+}
+
+test "addresses keep the brackets they open" {
+    assert span_links("https://example.com/testing(testing)") ==
+        ["https://example.com/testing(testing)"]
+    assert span_links("read https://en.wikipedia.org/wiki/Foo_(bar).") ==
+        ["https://en.wikipedia.org/wiki/Foo_(bar)"]
+    assert span_links("(see https://en.wikipedia.org/wiki/Foo_(bar))") ==
+        ["https://en.wikipedia.org/wiki/Foo_(bar)"]
+    assert span_links("(see https://example.com)") == ["https://example.com"]
+    assert span_links("[https://example.com/a[1]]") == ["https://example.com/a[1]"]
+    assert span_links("example.com/a(b)c, then") == ["https://example.com/a(b)c"]
+    let spans = parse("(see https://example.com)", [])
+    assert spans[spans.len() - 1].text == ")"
+}
+
+test "markers inside addresses stay in them" {
+    let url = "https://example.com/test~~/token~/example"
+    assert span_links("see ${url} now") == [url.clone()]
+    assert plain(url, []) == url
+    assert span_links("example.com/_a/b_ and www.x.org/*c*/d") ==
+        ["https://example.com/_a/b", "https://www.x.org/*c*/d"]
+    let spans = parse("~https://a.com/x~y~ gone~", [])
+    assert spans.len() == 2
+    assert spans[0].text == "https://a.com/x~y" && spans[0].strike
+    assert spans[1].text == " gone~"
+    let second = parse("~x https://a.com/a~/b", [])
+    assert second.len() == 2
+    assert second[0].text == "~x "
+    assert second[1].text == "https://a.com/a~/b"
+}
+
+test "phone numbers become links without linking tax ids" {
+    assert span_links("CPF 000.000.000-00; call 000 0000-0000 or +00 (00) 00000-0000.") ==
+        ["tel:00000000000", "tel:+0000000000000"]
+    assert span_links("Call (212) 555-1212") == ["tel:2125551212"]
+    let spans = parse("Call (212) 555-1212", [])
+    let linked_text = ""
+    for span in spans {
+        if span.link is .Some(_) {
+            linked_text = span.text.clone()
+        }
+    }
+    assert linked_text == "(212) 555-1212"
+    assert span_links("Call +1 (212) 555-1212") == ["tel:+12125551212"]
+    assert span_links("Date 2026-10-01").len() == 0
+    assert span_links("Date (2026-10-01)").len() == 0
+    assert span_links("Date 2026-10-01 12:30").len() == 0
+    assert span_links("Date 2026-10-01 1234567") == ["tel:1234567"]
+    assert span_links("Reference 12345678-90123456").len() == 0
+    assert span_links("1234567@example.com") == ["mailto:1234567@example.com"]
+    assert span_links("1234567890123456@example.com") ==
+        ["mailto:1234567890123456@example.com"]
+    assert span_links("id 000000; long id 0000000000000000").len() == 0
+    assert span_links("abc00000000000").len() == 0
+}
+
+test "mentions become names" {
+    let mentions: [Mention; 1] = [
+        Mention { user: "174057861464188", name: "+49 176 31141665" },
+    ]
+    let spans = parse("20:00 @174057861464188 (no pronouns)", mentions)
+    let found = false
+    for span in spans {
+        if span.mention {
+            assert span.text == "@+49 176 31141665"
+            found = true
+        }
+    }
+    assert found
+    assert plain("hi @174057861464188", mentions) == "hi @+49 176 31141665"
+    assert plain("hi @123", mentions) == "hi @123"
+}
+
+test "everyone is highlighted only with its mention" {
+    let everyone: [Mention; 1] = [Mention { user: "all", name: "all" }]
+    let spans = parse("heading over @all tonight", everyone)
+    let found = false
+    for span in spans {
+        if span.mention {
+            assert span.text == "@all"
+            found = true
+        }
+    }
+    assert found
+    for span in parse("heading over @all tonight", []) {
+        assert !span.mention
+    }
+    for span in parse("mail@all.com and @alligator", everyone) {
+        assert !span.mention
+    }
+    assert plain("ping @all", everyone) == "ping @all"
+}
+
+test "an indented bullet keeps its indent" {
+    let spans = parse("  * item", [])
+    assert spans.len() == 2
+    assert spans[0].text == "  •  "
+    assert spans[1].text == "item"
+}

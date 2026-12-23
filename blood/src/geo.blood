@@ -1,0 +1,746 @@
+//! Reading a location out of the text a reader pastes.
+//!
+//! A computer has no position of its own to offer and ZapFast asks no service
+//! for one, so the location dialog takes the spot as text: a pair of
+//! coordinates, or a link to a spot on a map. Everything here is offline
+//! parsing, and anything it cannot read with confidence it refuses, so the
+//! dialog can keep the send button dark instead of pinning the wrong place.
+
+namespace zapfast_ui.geo
+
+/// A spot on the earth, in degrees.
+@derive(Copy, Eq)
+pub struct Spot {
+    pub latitude: f64 = 0.0
+    pub longitude: f64 = 0.0
+}
+
+pub fn Spot.text(s: Spot) -> str {
+    "${std.text.fmt_f64_fixed(s.latitude, 5)}, ${std.text.fmt_f64_fixed(s.longitude, 5)}"
+}
+
+/// Whether the pair is a real position, so a typo cannot pin the sea.
+priv fn Spot.is_on_earth(s: Spot) -> bool {
+    is_finite(s.latitude)
+        && is_finite(s.longitude)
+        && s.latitude >= -90.0
+        && s.latitude <= 90.0
+        && s.longitude >= -180.0
+        && s.longitude <= 180.0
+}
+
+priv fn is_finite(x: f64) -> bool {
+    x == x && x < std.f64.INFINITY && x > -std.f64.INFINITY
+}
+
+/// Reads the spot in `text`, or `None` when the text is no location.
+pub fn spot(text: str) -> Option<Spot> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if link(trimmed) is .Some(found) {
+        if found.is_on_earth() {
+            return .Some(found)
+        }
+        return .None
+    }
+    if pair(trimmed) is .Some(found) {
+        if found.is_on_earth() {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// The link to open for a spot, the one the location card offers too. The
+/// browser fetches it, never ZapFast, so no map is ever loaded in the app.
+pub fn map_url(s: Spot) -> str {
+    "https://www.openstreetmap.org/?mlat=${s.latitude}&mlon=${s.longitude}#map=16/${s.latitude}/${s.longitude}"
+}
+
+/// Whether `text` is a shortened map link, which names its spot only on the
+/// server it redirects through. Following it would mean asking that server,
+/// and ZapFast never does, so the dialog asks for the full link instead.
+pub fn is_short_link(text: str) -> bool {
+    let .Some(url) = parse_url(text.trim()) else {
+        return false
+    }
+    if url.scheme != "http" && url.scheme != "https" {
+        return false
+    }
+    url.host == "goo.gl"
+        || url.host == "maps.app.goo.gl"
+        || url.host == "app.goo.gl"
+        || url.host == "g.co"
+        || url.host == "g.page"
+}
+
+/// The map service a link belongs to. Only these links are read, so a page
+/// elsewhere that happens to carry `q=12,34` is never taken for a spot.
+@derive(Copy, Eq)
+priv enum Service {
+    Google,
+    Apple,
+    OpenStreetMap,
+}
+
+priv struct Url {
+    scheme: str
+    host: str
+    path: str
+    query: str
+    fragment: str
+}
+
+/// The tiny part of URL splitting these links need: scheme, host, path, query
+/// and fragment. Percent-decoding is not done; map coordinates are plain.
+priv fn parse_url(text: str) -> Option<Url> {
+    let colon = std.text.find_byte_from(text, 0, { b => b == ':' })
+    let .Some(at) = colon else {
+        return .None
+    }
+    if at == 0 {
+        return .None
+    }
+    for i in 0..at {
+        let b = text.byte(i)
+        if i == 0 {
+            if !is_alpha(b) {
+                return .None
+            }
+        } else if !is_scheme_char(b) {
+            return .None
+        }
+    }
+    let scheme = std.text.ascii_lower_str(text[0..at].clone())
+    let after_scheme = at + 1
+    let rest = text[after_scheme..text.len()].clone()
+    if scheme == "geo" {
+        let (before_fragment, fragment) = split_byte_once(rest, '#')
+        let (path, query) = split_byte_once(before_fragment, '?')
+        return .Some(Url {
+            scheme: scheme,
+            host: "",
+            path: path,
+            query: query,
+            fragment: fragment,
+        })
+    }
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    if rest.len() < 2 || rest.byte(0) != '/' || rest.byte(1) != '/' {
+        return .None
+    }
+    let authority_and_tail = rest[2..rest.len()].clone()
+    let authority_end = first_of(authority_and_tail, 0, '/', '?', '#')
+    let end = authority_end ?? authority_and_tail.len()
+    let authority = authority_and_tail[0..end].clone()
+    let tail = authority_and_tail[end..authority_and_tail.len()].clone()
+    let (before_fragment, fragment) = split_byte_once(tail, '#')
+    let (path_raw, query) = split_byte_once(before_fragment, '?')
+    let path = if path_raw.is_empty() { "/" } else { path_raw }
+    let host_part = if std.text.find_byte_from(authority, 0, { b => b == '@' }) is .Some(userinfo) {
+        authority[userinfo + 1..authority.len()].clone()
+    } else {
+        authority
+    }
+    let host = if std.text.find_byte_from(host_part, 0, { b => b == ':' }) is .Some(port) {
+        host_part[0..port].clone()
+    } else {
+        host_part
+    }
+    let host = trim_trailing_dot(std.text.ascii_lower_str(host))
+    if host.is_empty() {
+        return .None
+    }
+    .Some(Url {
+        scheme: scheme,
+        host: host,
+        path: path,
+        query: query,
+        fragment: fragment,
+    })
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+priv fn find_byte(s: str, from: u64, target: u8) -> Option<u64> {
+    std.text.find_byte_from(s, from, { b => b == target })
+}
+
+priv fn first_of(s: str, from: u64, a: u8, b: u8, c: u8) -> Option<u64> {
+    std.text.find_byte_from(s, from, { x => x == a || x == b || x == c })
+}
+
+priv fn split_byte_once(text: str, target: u8) -> (str, str) {
+    if find_byte(text, 0, target) is .Some(at) {
+        return (text[0..at].clone(), text[at + 1..text.len()].clone())
+    }
+    (text.clone(), "")
+}
+
+priv fn trim_trailing_dot(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '.' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(text.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(index) = at else {
+        return .None
+    }
+    .Some((
+        text[0..index].clone(),
+        text[index + sep.len()..text.len()].clone(),
+    ))
+}
+
+priv fn service(url: Url) -> Option<Service> {
+    let host = url.host
+    if host == "maps.apple.com" || host == "maps.apple" {
+        return .Some(.Apple)
+    }
+    if host == "openstreetmap.org"
+        || host == "www.openstreetmap.org"
+        || host == "osm.org"
+        || host == "www.osm.org"
+    {
+        return .Some(.OpenStreetMap)
+    }
+    let maps_host = host.starts_with("maps.")
+    let rest = if maps_host {
+        host[5..host.len()].clone()
+    } else if host.starts_with("www.") {
+        host[4..host.len()].clone()
+    } else {
+        host.clone()
+    }
+    if !rest.starts_with("google.") {
+        return .None
+    }
+    let tld = rest[7..rest.len()].clone()
+    let labels = tld.split(".")
+    let tld_ok = if labels.len() == 1 {
+        letters(labels[0], 2, 3)
+    } else if labels.len() == 2 {
+        (labels[0] == "co" || labels[0] == "com") && letters(labels[1], 2, 2)
+    } else {
+        false
+    }
+    let path_ok = maps_host || url.path == "/maps" || url.path.starts_with("/maps/")
+    if tld_ok && path_ok {
+        .Some(.Google)
+    } else {
+        .None
+    }
+}
+
+priv fn letters(label: str, min: u64, max: u64) -> bool {
+    if label.len() < min || label.len() > max {
+        return false
+    }
+    for i in 0..label.len() {
+        if !is_alpha(label.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads a link to a spot: Google Maps, Apple Maps, OpenStreetMap, and any
+/// `geo:` URI. Google's place markers name the exact spot, so they win over the
+/// viewport around them. Links to other sites are not read.
+priv fn link(text: str) -> Option<Spot> {
+    let .Some(url) = parse_url(text) else {
+        return .None
+    }
+    if url.scheme == "geo" {
+        return geo_uri(url)
+    }
+    if url.scheme != "http" && url.scheme != "https" {
+        return .None
+    }
+    let .Some(kind) = service(url) else {
+        return .None
+    }
+    match kind {
+        .Google => {
+            if marked_place(text) is .Some(found) {
+                return .Some(found)
+            }
+            if viewport(url.path) is .Some(found) {
+                return .Some(found)
+            }
+            query_spot(url, ["q", "ll", "query", "daddr", "destination", "center"])
+        }
+        .Apple => query_spot(url, ["ll", "q", "daddr", "sll", "coordinate"]),
+        .OpenStreetMap => {
+            if query_spot(url, []) is .Some(found) {
+                return .Some(found)
+            }
+            openstreetmap_position(url.fragment)
+        }
+    }
+}
+
+/// Reads a `geo:` URI (RFC 5870): `geo:<lat>,<long>[,<alt>][;params]`. The
+/// `geo:0,0?q=<lat>,<long>(Label)` form Android writes names its spot in the
+/// query instead.
+priv fn geo_uri(url: Url) -> Option<Spot> {
+    let coordinate_parts = url.path.split(";")
+    let coordinates = coordinate_parts[0]
+    let .Some(found) = two(coordinates) else {
+        return .None
+    }
+    let asked: Option<Spot> = if first_query_value(url.query, "q") is .Some(value) {
+        pair(before_open_paren(value))
+    } else {
+        .None
+    }
+    if asked is .Some(other) && found.latitude == 0.0 && found.longitude == 0.0 {
+        return .Some(other)
+    }
+    .Some(found)
+}
+
+priv fn first_query_value(query: str, wanted: str) -> Option<str> {
+    let parts = query.split("&")
+    for part in parts {
+        let (key, value) = query_pair(part)
+        if key == wanted {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn query_pair(part: str) -> (str, str) {
+    if split_once(part, "=") is .Some(kv) {
+        return kv
+    }
+    (part.clone(), "")
+}
+
+priv fn before_open_paren(text: str) -> str {
+    let parts = text.split("(")
+    parts[0].clone()
+}
+
+/// Reads the `!3d<latitude>!4d<longitude>` markers a Google Maps link carries.
+priv fn marked_place(text: str) -> Option<Spot> {
+    let .Some(latitude) = between(text, "!3d", "!") else {
+        return .None
+    }
+    let .Some(longitude) = between(text, "!4d", "!") else {
+        return .None
+    }
+    let .Some(latitude) = number(latitude) else {
+        return .None
+    }
+    let .Some(longitude) = number(longitude) else {
+        return .None
+    }
+    .Some(Spot {
+        latitude: latitude,
+        longitude: longitude,
+    })
+}
+
+/// The text between `start` and the next `end`, or to the end of the text.
+priv fn between(text: str, start: str, end: str) -> Option<str> {
+    let .Some(located) = split_once(text, start) else {
+        return .None
+    }
+    let rest = located.1
+    if split_once(rest, end) is .Some(inner) {
+        return .Some(inner.0)
+    }
+    .Some(rest)
+}
+
+/// Reads `<latitude>/<longitude>` out of an OpenStreetMap `#map=zoom/lat/long`
+/// fragment.
+priv fn openstreetmap_position(fragment: str) -> Option<Spot> {
+    if !fragment.starts_with("map=") {
+        return .None
+    }
+    let rest = fragment[4..fragment.len()]
+    let .Some(parts) = split_once(rest, "/") else {
+        return .None
+    }
+    let chunks = parts.1.split("&")
+    let pieces = chunks[0].split("/")
+    if pieces.len() < 2 {
+        return .None
+    }
+    joined(pieces[0], pieces[1])
+}
+
+/// Reads `<latitude>,<longitude>` out of a Google Maps `/@lat,long,zoom` path.
+priv fn viewport(path: str) -> Option<Spot> {
+    let .Some(found) = split_once(path, "/@") else {
+        return .None
+    }
+    two(found.1)
+}
+
+/// Reads a spot out of a link's query: one of the service's `keys` naming the
+/// coordinates, or OpenStreetMap's `mlat` and `mlon` pair.
+priv fn query_spot(url: Url, keys: [str]) -> Option<Spot> {
+    let latitude: Option<f64> = .None
+    let longitude: Option<f64> = .None
+    let pairs = url.query.split("&")
+    for part in pairs {
+        let (key, value) = query_pair(part)
+        if key == "mlat" {
+            latitude = number(value)
+        } else if key == "mlon" {
+            longitude = number(value)
+        } else if contains_str(keys, key) {
+            if pair(value) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    let .Some(latest) = latitude else {
+        return .None
+    }
+    let .Some(lonest) = longitude else {
+        return .None
+    }
+    .Some(Spot {
+        latitude: latest,
+        longitude: lonest,
+    })
+}
+
+priv fn contains_str(keys: [str], wanted: str) -> bool {
+    for key in keys {
+        if key == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads the first two comma-separated numbers of a chunk, which is how a
+/// link's own `latitude,longitude,zoom` carries them.
+priv fn two(chunk: str) -> Option<Spot> {
+    let parts = chunk.split(",")
+    if parts.len() < 2 {
+        return .None
+    }
+    joined(parts[0], parts[1])
+}
+
+/// Reads two numbers written as coordinates: `-23.55 -46.63`, `-23.55, -46.63`
+/// or `-23,5505,-46,6333`. A comma is the decimal mark in much of the world and
+/// the separator in the rest, so a text with several commas is read only when
+/// one reading alone is possible.
+priv fn pair(text: str) -> Option<Spot> {
+    let tokens = text.split_whitespace()
+    if tokens.len() == 2 {
+        let first = tokens[0]
+        let latitude = if first.ends_with(",") {
+            first[0..first.len() - 1].clone()
+        } else {
+            first.clone()
+        }
+        return joined(latitude, tokens[1])
+    }
+    if tokens.len() == 1 {
+        let single = tokens[0]
+        let readings: u64 = 0
+        let first_reading = Spot {}
+        for i in 0..single.len() {
+            if single.byte(i) == ',' {
+                if joined(single[0..i], single[i + 1..single.len()]) is .Some(candidate) {
+                    if readings == 0 {
+                        first_reading = candidate
+                        readings = 1
+                    } else if candidate != first_reading {
+                        return .None
+                    }
+                }
+            }
+        }
+        if readings == 1 {
+            return .Some(first_reading)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Reads two numbers that are already separate apart from their own spacing.
+priv fn joined(latitude: str, longitude: str) -> Option<Spot> {
+    let .Some(vertical) = number(latitude) else {
+        return .None
+    }
+    let .Some(horizontal) = number(longitude) else {
+        return .None
+    }
+    .Some(Spot {
+        latitude: vertical,
+        longitude: horizontal,
+    })
+}
+
+/// Reads one number, with a dot or a comma as the decimal mark. `1.234,56` is
+/// read the way it is written in much of the world: the dot groups thousands.
+/// A comma after the number is a separator, as in `-23.55, -46.63`.
+priv fn number(token: str) -> Option<f64> {
+    let trimmed = token.trim()
+    if trimmed.ends_with(",") {
+        if parse_number(trimmed[0..trimmed.len() - 1]) is .Some(value) {
+            return .Some(value)
+        }
+    }
+    parse_number(trimmed)
+}
+
+priv fn parse_number(token: str) -> Option<f64> {
+    if token.is_empty() {
+        return .None
+    }
+    let negative = token.starts_with("-")
+    let digits = if token.starts_with("-") || token.starts_with("+") {
+        token[1..token.len()].clone()
+    } else {
+        token.clone()
+    }
+    let has_dot = std.text.count(digits, ".") > 0
+    let has_comma = std.text.count(digits, ",") > 0
+    let normalized = if has_dot && has_comma {
+        digits.replace(".", "").replace(",", ".")
+    } else if has_comma {
+        digits.replace(",", ".")
+    } else {
+        digits.clone()
+    }
+    if normalized.is_empty() || std.text.count(normalized, ".") > 1 {
+        return .None
+    }
+    for i in 0..normalized.len() {
+        let b = normalized.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') {
+            return .None
+        }
+    }
+    let .Some(value) = parse_decimal(normalized) else {
+        return .None
+    }
+    if !is_finite(value) {
+        return .None
+    }
+    .Some(if negative { -value } else { value })
+}
+
+priv fn parse_decimal(text: str) -> Option<f64> {
+    let all_digits: u64 = 0
+    let decimals: u64 = 0
+    let after_point = false
+    let seen_digit = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            after_point = true
+        } else {
+            seen_digit = true
+            let digit = (b - '0').to_u64()
+            if all_digits > (std.u64.MAX - digit) / 10 {
+                return .None
+            }
+            all_digits = all_digits * 10 + digit
+            if after_point {
+                decimals += 1
+            }
+        }
+    }
+    if !seen_digit {
+        return .None
+    }
+    let scale: f64 = 1.0
+    for _ in 0..decimals {
+        scale = scale * 10.0
+        if scale >= std.f64.INFINITY {
+            return .None
+        }
+    }
+    let value = all_digits.to_f64() / scale
+    if is_finite(value) {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+priv fn expect_spot(text: str) -> Spot {
+    let found = spot(text)
+    assert found is .Some(_)
+    found ?? Spot {}
+}
+
+test "coordinates are read with a comma or a space between them" {
+    assert expect_spot("-23.5505, -46.6333").latitude == -23.5505
+    assert expect_spot("-23.5505, -46.6333").longitude == -46.6333
+    assert expect_spot("-23.5505 -46.6333").latitude == -23.5505
+    assert expect_spot("-23.5505 -46.6333").longitude == -46.6333
+    assert expect_spot("51.5074,  -0.1278").latitude == 51.5074
+    assert expect_spot("51.5074,  -0.1278").longitude == -0.1278
+    assert expect_spot(" -23.5505, -46.6333 ").latitude == -23.5505
+    assert expect_spot("52.5200,13.4050").latitude == 52.52
+    assert expect_spot("52.5200,13.4050").longitude == 13.405
+}
+
+test "decimal commas are read when only one reading is possible" {
+    assert expect_spot("-23,5505,-46,6333").latitude == -23.5505
+    assert expect_spot("-23,5505,-46,6333").longitude == -46.6333
+    assert expect_spot("-23,5505 -46,6333").latitude == -23.5505
+    assert expect_spot("-23,5505 -46,6333").longitude == -46.6333
+    assert spot("1.234,5, 8.765,4") is .None
+    assert spot("12,5,7") is .None
+    assert expect_spot("1,2,3,4").latitude == 1.2
+    assert expect_spot("1,2,3,4").longitude == 3.4
+}
+
+test "the pair has to be a position on the earth" {
+    assert spot("91.0, 0.0") is .None
+    assert spot("-91.0, 0.0") is .None
+    assert spot("0.0, 181.0") is .None
+    assert spot("-0.0, -180.0") is .Some(_)
+    assert spot("90.0, 180.0") is .Some(_)
+    assert spot("nan, 12.0") is .None
+    assert spot("inf, 12.0") is .None
+}
+
+test "text that is no pair of numbers is refused" {
+    assert spot("") is .None
+    assert spot("   ") is .None
+    assert spot("somewhere near the office") is .None
+    assert spot("-23.5505") is .None
+    assert spot("12 34 56") is .None
+    assert spot("--23.5505, -46.6333") is .None
+}
+
+test "google maps links are read from the place markers" {
+    let marker = expect_spot(
+        "https://www.google.com/maps/place/Sao+Paulo/data=!4m2!3m1!1s0x0!3d-23.5505!4d-46.6333"
+    )
+    assert marker.latitude == -23.5505
+    assert marker.longitude == -46.6333
+    let viewport = expect_spot("https://www.google.com/maps/@-23.5505,-46.6333,15z")
+    assert viewport.latitude == -23.5505
+    assert viewport.longitude == -46.6333
+    let query = expect_spot("https://maps.google.com/?q=-23.5505,-46.6333")
+    assert query.latitude == -23.5505
+    assert query.longitude == -46.6333
+    let destination = expect_spot(
+        "https://www.google.com/maps/dir/?api=1&destination=-23.5505,-46.6333"
+    )
+    assert destination.latitude == -23.5505
+    assert destination.longitude == -46.6333
+}
+
+test "apple and openstreetmap links are read" {
+    let apple = expect_spot("https://maps.apple.com/?ll=-23.5505,-46.6333&q=Office")
+    assert apple.latitude == -23.5505
+    assert apple.longitude == -46.6333
+    let osm_query = expect_spot(
+        "https://www.openstreetmap.org/?mlat=-23.5505&mlon=-46.6333#map=16/-23.55/-46.63"
+    )
+    assert osm_query.latitude == -23.5505
+    assert osm_query.longitude == -46.6333
+    let osm_fragment = expect_spot("https://www.openstreetmap.org/#map=15/-23.5505/-46.6333")
+    assert osm_fragment.latitude == -23.5505
+    assert osm_fragment.longitude == -46.6333
+    let geo = expect_spot("geo:-23.5505,-46.6333")
+    assert geo.latitude == -23.5505
+    assert geo.longitude == -46.6333
+}
+
+test "geo uris may carry an altitude parameters and a query" {
+    assert expect_spot("geo:-23.5505,-46.6333;u=40").latitude == -23.5505
+    assert expect_spot("geo:-23.5505,-46.6333,760;crs=wgs84;u=40").latitude == -23.5505
+    let asked = expect_spot("geo:0,0?q=-23.5505,-46.6333(Office)")
+    assert asked.latitude == -23.5505
+    assert asked.longitude == -46.6333
+    let origin = expect_spot("geo:0,0")
+    assert origin.latitude == 0.0
+    assert origin.longitude == 0.0
+    assert spot("geo:;u=40") is .None
+}
+
+test "regional google hosts are read only on their maps pages" {
+    let brazil = expect_spot("https://www.google.com.br/maps/@-23.5505,-46.6333,15z")
+    assert brazil.latitude == -23.5505
+    assert brazil.longitude == -46.6333
+    let uk = expect_spot("https://maps.google.co.uk/?q=51.5074,-0.1278")
+    assert uk.latitude == 51.5074
+    assert uk.longitude == -0.1278
+    assert spot("https://www.google.com/search?q=-23.5505,-46.6333") is .None
+    assert spot("https://google.example.net/maps?q=1,2") is .None
+}
+
+test "links to other sites are refused" {
+    assert spot("https://example.com/?q=12,34") is .None
+    assert spot("https://example.com/@12,34,15z") is .None
+    assert spot("https://example.com/?mlat=12&mlon=34") is .None
+    assert spot("https://example.com/#map=15/12/34") is .None
+    assert spot("ftp://www.openstreetmap.org/?mlat=12&mlon=34") is .None
+}
+
+test "short links are recognised and not read" {
+    assert is_short_link("https://maps.app.goo.gl/AbCdEf123")
+    assert is_short_link("https://goo.gl/maps/AbCdEf123")
+    assert is_short_link("https://g.co/kgs/AbCdEf")
+    assert spot("https://maps.app.goo.gl/AbCdEf123") is .None
+    assert spot("https://goo.gl/maps/AbCdEf123") is .None
+    assert spot("https://g.co/kgs/AbCdEf") is .None
+    assert !is_short_link("https://www.google.com/maps/@-23.5505,-46.6333,15z")
+    assert !is_short_link("-23.5505, -46.6333")
+}
+
+test "a link without a spot in it is refused" {
+    assert spot("https://www.google.com/maps/place/Sao+Paulo") is .None
+    assert spot("https://example.com/") is .None
+    assert spot("https://www.openstreetmap.org/way/123") is .None
+}
+
+test "the map link round trips through the reader" {
+    let here = Spot {
+        latitude: -23.5505,
+        longitude: -46.6333,
+    }
+    assert expect_spot(map_url(here)) == here
+    assert here.text() == "-23.55050, -46.63330"
+}
+
+test "one number carries a sign and one decimal mark" {
+    assert number("  -12.5 ") == .Some(-12.5)
+    assert number("+12.5") == .Some(12.5)
+    assert number("-12,5") == .Some(-12.5)
+    assert number("-12.5,") == .Some(-12.5)
+    assert number("12,") == .Some(12.0)
+    assert number("12.5.5") is .None
+    assert number("1.234,5") == .Some(1234.5)
+    assert number("1.234") == .Some(1.234)
+    assert number("-") is .None
+    assert number("") is .None
+    assert number("1e3") is .None
+}

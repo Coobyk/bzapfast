@@ -1,0 +1,185 @@
+//! Per-chat composer drafts, so unsent text survives a restart.
+//!
+//! Ported from `src/archive/drafts.rs`: per-chat draft records, the rule
+//! that a blank composer is not a draft, and the merge rule used when a chat
+//! moves from a privacy id to its phone number (in `src/archive.rs`). The
+//! SQLite storage is not ported here; the bridge serves the stored rows.
+
+namespace zapfast_ui.drafts
+
+pub struct Draft {
+    pub chat: str = ""
+    pub text: str = ""
+    pub updated_at: i64 = 0
+}
+
+pub struct Drafts {
+    pub rows: Vec<Draft> = []
+}
+
+pub fn new() -> Drafts {
+    Drafts {}
+}
+
+/// Every stored draft as (chat, text), in insertion order.
+pub fn drafts(d: Drafts) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in d.rows {
+        out.push((row.chat.clone(), row.text.clone()))
+    }
+    out
+}
+
+/// The record for a chat, copied out so callers can mutate the set.
+fn find(d: Drafts, chat: str) -> Option<Draft> {
+    for row in d.rows {
+        if row.chat == chat {
+            return .Some(Draft {
+                chat: row.chat.clone(),
+                text: row.text.clone(),
+                updated_at: row.updated_at,
+            })
+        }
+    }
+    .None
+}
+
+/// The text stored for a chat, if it has a draft.
+pub fn draft_text(d: Drafts, chat: str) -> Option<str> {
+    let row = find(d, chat)
+    if row is .Some(r) {
+        return .Some(r.text.clone())
+    }
+    .None
+}
+
+/// Stores a draft for a chat. An empty or blank text clears the row
+/// instead, because a blank composer is not a draft.
+pub fn set_draft(mut d: Drafts, chat: str, text: str, at: i64) {
+    if text.trim().is_empty() {
+        clear_draft(mut d, chat)
+        return
+    }
+    let index = d.rows.find_index { row => row.chat == chat }
+    if index is .Some(i) {
+        d.rows[i].text = text.clone()
+        d.rows[i].updated_at = at
+    } else {
+        d.rows.push(Draft {
+            chat: chat.clone(),
+            text: text.clone(),
+            updated_at: at,
+        })
+    }
+}
+
+/// Drops the draft for a chat, for example once its text is sent or the
+/// chat is removed.
+pub fn clear_draft(mut d: Drafts, chat: str) {
+    let kept: Vec<Draft> = []
+    for row in d.rows {
+        if row.chat != chat {
+            kept.push(row.clone())
+        }
+    }
+    d.rows = kept
+}
+
+/// Moves a chat's draft to another chat id (privacy id to phone number).
+/// When both have a draft the newer one wins; a tie keeps the destination,
+/// matching `updated_at >` in the archive's upsert.
+pub fn merge_chat(mut d: Drafts, from_chat: str, to_chat: str) {
+    if from_chat == to_chat {
+        return
+    }
+    let source = find(d, from_chat)
+    if source is .Some(row) {
+        let target = d.rows.find_index { r => r.chat == to_chat }
+        if target is .Some(i) {
+            if row.updated_at > d.rows[i].updated_at {
+                d.rows[i].text = row.text.clone()
+                d.rows[i].updated_at = row.updated_at
+            }
+        } else {
+            d.rows.push(Draft {
+                chat: to_chat.clone(),
+                text: row.text.clone(),
+                updated_at: row.updated_at,
+            })
+        }
+        clear_draft(mut d, from_chat)
+    }
+}
+
+test "drafts round trip, replace and clear" {
+    let d = Drafts {}
+    set_draft(mut d, "1@s.whatsapp.net", "unsent", 10)
+    set_draft(mut d, "2@s.whatsapp.net", "other", 11)
+    set_draft(mut d, "1@s.whatsapp.net", "unsent again", 12)
+    assert d.rows.len() == 2
+    assert drafts(d) == [
+        ("1@s.whatsapp.net", "unsent again"),
+        ("2@s.whatsapp.net", "other"),
+    ]
+    assert draft_text(d, "1@s.whatsapp.net") is .Some("unsent again")
+    assert draft_text(d, "missing") is .None
+
+    clear_draft(mut d, "2@s.whatsapp.net")
+    assert d.rows.len() == 1
+    assert draft_text(d, "2@s.whatsapp.net") is .None
+}
+
+test "a blank composer is not a draft" {
+    let d = Drafts {}
+    set_draft(mut d, "1@s.whatsapp.net", "unsent", 10)
+    set_draft(mut d, "1@s.whatsapp.net", "   ", 11)
+    assert d.rows.len() == 0
+    set_draft(mut d, "1@s.whatsapp.net", "", 12)
+    assert d.rows.len() == 0
+    assert drafts(d).len() == 0
+}
+
+test "changing a draft to blank clears it" {
+    let d = Drafts {}
+    set_draft(mut d, "1@s.whatsapp.net", "unsent", 10)
+    set_draft(mut d, "1@s.whatsapp.net", "\t\n", 11)
+    assert draft_text(d, "1@s.whatsapp.net") is .None
+}
+
+test "merge moves a draft when the destination has none" {
+    let d = Drafts {}
+    set_draft(mut d, "9@lid", "unsent", 100)
+    merge_chat(mut d, "9@lid", "1@s.whatsapp.net")
+    assert drafts(d) == [("1@s.whatsapp.net", "unsent")]
+    assert draft_text(d, "9@lid") is .None
+}
+
+test "merge keeps the newer draft and a tie keeps the destination" {
+    let d = Drafts {}
+    set_draft(mut d, "1@s.whatsapp.net", "phone older", 10)
+    set_draft(mut d, "9@lid", "lid newer", 20)
+    merge_chat(mut d, "9@lid", "1@s.whatsapp.net")
+    assert drafts(d) == [("1@s.whatsapp.net", "lid newer")]
+    assert draft_text(d, "9@lid") is .None
+
+    let e = Drafts {}
+    set_draft(mut e, "1@s.whatsapp.net", "phone newer", 30)
+    set_draft(mut e, "9@lid", "lid older", 20)
+    merge_chat(mut e, "9@lid", "1@s.whatsapp.net")
+    assert drafts(e) == [("1@s.whatsapp.net", "phone newer")]
+    assert draft_text(e, "9@lid") is .None
+
+    let t = Drafts {}
+    set_draft(mut t, "1@s.whatsapp.net", "phone", 10)
+    set_draft(mut t, "9@lid", "lid", 10)
+    merge_chat(mut t, "9@lid", "1@s.whatsapp.net")
+    assert drafts(t) == [("1@s.whatsapp.net", "phone")]
+    assert draft_text(t, "9@lid") is .None
+}
+
+test "merge to itself changes nothing" {
+    let d = Drafts {}
+    set_draft(mut d, "1@s.whatsapp.net", "unsent", 10)
+    merge_chat(mut d, "1@s.whatsapp.net", "1@s.whatsapp.net")
+    assert drafts(d) == [("1@s.whatsapp.net", "unsent")]
+}

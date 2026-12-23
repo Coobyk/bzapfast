@@ -1,0 +1,430 @@
+//! Account privacy: last seen, online, profile photo, About, groups,
+//! read receipts, and calls. This is the pure logic of the Rust module: the
+//! setting descriptors, the offered choices, and the in-memory snapshot with
+//! its writes in flight. Wire names stand in for the protocol types, and
+//! network/backend calls stay in Rust.
+//!
+//! "My contacts except…" is shown when the account holds it, but not offered:
+//! the people it excludes are edited on the phone.
+
+namespace zapfast_ui.privacy
+
+/// Account privacy category shown in Settings.
+@derive(Copy, Eq, Hash)
+pub enum PrivacyKind {
+    LastSeen,
+    Online,
+    Profile,
+    About,
+    GroupAdd,
+    ReadReceipts,
+    CallAdd,
+}
+
+/// Every category, in the phone's order.
+pub const ALL: [PrivacyKind; 7] = [
+    PrivacyKind.LastSeen,
+    PrivacyKind.Online,
+    PrivacyKind.Profile,
+    PrivacyKind.About,
+    PrivacyKind.GroupAdd,
+    PrivacyKind.ReadReceipts,
+    PrivacyKind.CallAdd,
+]
+
+pub fn PrivacyKind.label(kind: PrivacyKind) -> str {
+    match kind {
+        PrivacyKind.LastSeen => "Last seen",
+        PrivacyKind.Online => "Online",
+        PrivacyKind.Profile => "Profile photo",
+        PrivacyKind.About => "About",
+        PrivacyKind.GroupAdd => "Groups",
+        PrivacyKind.ReadReceipts => "Read receipts",
+        PrivacyKind.CallAdd => "Calls",
+    }
+}
+
+pub fn PrivacyKind.hint(kind: PrivacyKind) -> str {
+    match kind {
+        // The label and the choices say the rest.
+        PrivacyKind.LastSeen | PrivacyKind.Online | PrivacyKind.Profile | PrivacyKind.About | PrivacyKind.CallAdd => "",
+        PrivacyKind.GroupAdd => "Who can add you to groups.",
+        PrivacyKind.ReadReceipts => "For your whole account. Groups always send them.",
+    }
+}
+
+/// The values offered in the picker, which are the ones the phone offers.
+/// The account can hold others (an Except list, or an older "Nobody" for
+/// groups); those are shown but not offered.
+pub fn PrivacyKind.choices(kind: PrivacyKind) -> Vec<PrivacyChoice> {
+    match kind {
+        PrivacyKind.LastSeen | PrivacyKind.Profile | PrivacyKind.About => [
+            PrivacyChoice.Everyone,
+            PrivacyChoice.Contacts,
+            PrivacyChoice.Nobody,
+        ],
+        PrivacyKind.GroupAdd => [PrivacyChoice.Everyone, PrivacyChoice.Contacts],
+        PrivacyKind.Online => [PrivacyChoice.Everyone, PrivacyChoice.SameAsLastSeen],
+        PrivacyKind.ReadReceipts => [PrivacyChoice.Everyone, PrivacyChoice.Nobody],
+        PrivacyKind.CallAdd => [PrivacyChoice.Everyone, PrivacyChoice.Known],
+    }
+}
+
+/// A stable name for widget ids.
+pub fn PrivacyKind.wire_name(kind: PrivacyKind) -> str {
+    match kind {
+        PrivacyKind.LastSeen => "last",
+        PrivacyKind.Online => "online",
+        PrivacyKind.Profile => "profile",
+        PrivacyKind.About => "status",
+        PrivacyKind.GroupAdd => "groupadd",
+        PrivacyKind.ReadReceipts => "readreceipts",
+        PrivacyKind.CallAdd => "calladd",
+    }
+}
+
+pub fn PrivacyKind.from_wire(category: str) -> Option<PrivacyKind> {
+    if category == "last" {
+        .Some(PrivacyKind.LastSeen)
+    } else if category == "online" {
+        .Some(PrivacyKind.Online)
+    } else if category == "profile" {
+        .Some(PrivacyKind.Profile)
+    } else if category == "status" {
+        .Some(PrivacyKind.About)
+    } else if category == "groupadd" {
+        .Some(PrivacyKind.GroupAdd)
+    } else if category == "readreceipts" {
+        .Some(PrivacyKind.ReadReceipts)
+    } else if category == "calladd" {
+        .Some(PrivacyKind.CallAdd)
+    } else {
+        .None
+    }
+}
+
+pub fn PrivacyKind.to_wire(kind: PrivacyKind) -> str {
+    kind.wire_name()
+}
+
+/// One account privacy value. Not every value is valid for every category.
+@derive(Copy, Eq, Hash)
+pub enum PrivacyChoice {
+    Everyone,
+    Contacts,
+    /// My contacts except a list the phone edits.
+    Except,
+    Nobody,
+    SameAsLastSeen,
+    /// Calls: only known callers ring.
+    Known,
+}
+
+pub fn PrivacyChoice.label(choice: PrivacyChoice) -> str {
+    match choice {
+        PrivacyChoice.Everyone => "Everyone",
+        PrivacyChoice.Contacts => "My contacts",
+        PrivacyChoice.Except => "My contacts except…",
+        PrivacyChoice.Nobody => "Nobody",
+        PrivacyChoice.SameAsLastSeen => "Same as last seen",
+        PrivacyChoice.Known => "Silence unknown callers",
+    }
+}
+
+pub fn PrivacyChoice.from_wire(value: str) -> Option<PrivacyChoice> {
+    if value == "all" {
+        .Some(PrivacyChoice.Everyone)
+    } else if value == "contacts" {
+        .Some(PrivacyChoice.Contacts)
+    } else if value == "contact_blacklist" {
+        .Some(PrivacyChoice.Except)
+    } else if value == "none" {
+        .Some(PrivacyChoice.Nobody)
+    } else if value == "match_last_seen" {
+        .Some(PrivacyChoice.SameAsLastSeen)
+    } else if value == "known" {
+        .Some(PrivacyChoice.Known)
+    } else {
+        .None
+    }
+}
+
+pub fn PrivacyChoice.to_wire(choice: PrivacyChoice) -> str {
+    match choice {
+        PrivacyChoice.Everyone => "all",
+        PrivacyChoice.Contacts => "contacts",
+        PrivacyChoice.Except => "contact_blacklist",
+        PrivacyChoice.Nobody => "none",
+        PrivacyChoice.SameAsLastSeen => "match_last_seen",
+        PrivacyChoice.Known => "known",
+    }
+}
+
+/// Whether the phone accepts `choice` as a value for `kind`. This is the
+/// protocol's rule (`PrivacyCategory::is_valid_value`): a category also
+/// accepts some values its picker does not offer, like an Except list.
+pub fn valid_value(kind: PrivacyKind, choice: PrivacyChoice) -> bool {
+    match kind {
+        PrivacyKind.LastSeen | PrivacyKind.Profile | PrivacyKind.About => {
+            choice == PrivacyChoice.Everyone
+                || choice == PrivacyChoice.Contacts
+                || choice == PrivacyChoice.Except
+                || choice == PrivacyChoice.Nobody
+        }
+        PrivacyKind.Online => {
+            choice == PrivacyChoice.Everyone || choice == PrivacyChoice.SameAsLastSeen
+        }
+        PrivacyKind.GroupAdd => {
+            choice == PrivacyChoice.Everyone
+                || choice == PrivacyChoice.Contacts
+                || choice == PrivacyChoice.Except
+                || choice == PrivacyChoice.Nobody
+        }
+        PrivacyKind.ReadReceipts => {
+            choice == PrivacyChoice.Everyone || choice == PrivacyChoice.Nobody
+        }
+        PrivacyKind.CallAdd => {
+            choice == PrivacyChoice.Everyone || choice == PrivacyChoice.Known
+        }
+    }
+}
+
+/// Whether the picker offers `choice` for `kind`.
+fn offered(kind: PrivacyKind, choice: PrivacyChoice) -> bool {
+    kind.choices().contains(choice)
+}
+
+/// One category/value pair as the phone reports it.
+@derive(Eq)
+pub struct WireSetting {
+    pub category: str = ""
+    pub value: str = ""
+}
+
+/// The account's privacy as the phone last reported it, with the writes still
+/// in flight applied on top.
+@derive(Default)
+pub struct Snapshot {
+    values: Map<PrivacyKind, PrivacyChoice> = Map.new(),
+    /// The confirmed value behind each write in flight, restored if it fails.
+    revert: Map<PrivacyKind, PrivacyChoice> = Map.new(),
+    /// The last fetch failed; the values shown may be stale.
+    pub fetch_failed: bool = false,
+    /// A fetch has succeeded since linking.
+    pub loaded: bool = false,
+}
+
+pub fn Snapshot.get(s: Snapshot, kind: PrivacyKind) -> Option<PrivacyChoice> {
+    s.values.lookup(kind)
+}
+
+pub fn Snapshot.pending(s: Snapshot, kind: PrivacyKind) -> bool {
+    s.revert.contains(kind)
+}
+
+/// Whether the rows can be edited: the phone's values are loaded and the
+/// last fetch did not fail.
+pub fn Snapshot.editable(s: Snapshot) -> bool {
+    s.loaded && !s.fetch_failed
+}
+
+/// Takes a fetched snapshot. A failed fetch keeps what was shown and
+/// marks it stale. A write still in flight keeps its value, and the
+/// fetched one becomes what a failure restores.
+pub fn Snapshot.apply_fetch(mut s: Snapshot, values: Vec<(PrivacyKind, PrivacyChoice)>, failed: bool) {
+    s.fetch_failed = failed
+    if failed {
+        return
+    }
+    let fresh = Map.new()
+    for entry in values {
+        fresh.insert(entry.0, entry.1)
+    }
+    let pending_kinds: Vec<PrivacyKind> = []
+    for kind in s.revert.keys_view() {
+        pending_kinds.push(kind)
+    }
+    for kind in pending_kinds {
+        if fresh.lookup(kind) is .Some(fetched) {
+            s.revert.insert(kind, fetched)
+        }
+        if s.values.lookup(kind) is .Some(optimistic) {
+            fresh.insert(kind, optimistic)
+        }
+    }
+    s.values = fresh
+    s.loaded = true
+}
+
+/// Shows `choice` at once and remembers what to restore. Returns false
+/// when nothing should be written: the category is unknown, already
+/// holds the value, or has a write in flight.
+pub fn Snapshot.begin_set(mut s: Snapshot, kind: PrivacyKind, choice: PrivacyChoice) -> bool {
+    let .Some(current) = s.get(kind) else {
+        return false
+    }
+    if current == choice || s.pending(kind) || !offered(kind, choice) {
+        return false
+    }
+    s.revert.insert(kind, current)
+    s.values.insert(kind, choice)
+    true
+}
+
+/// The phone confirmed a write. Returns false for a confirmation nothing
+/// here was waiting for, such as one from before an unlink.
+pub fn Snapshot.finish_set(mut s: Snapshot, kind: PrivacyKind) -> bool {
+    s.revert.remove(kind).is_some()
+}
+
+/// The phone refused a write: the confirmed value comes back.
+pub fn Snapshot.fail_set(mut s: Snapshot, kind: PrivacyKind) {
+    if s.revert.remove(kind) is .Some(confirmed) {
+        s.values.insert(kind, confirmed)
+    }
+}
+
+/// Sample values for the demo Settings page.
+pub fn Snapshot.demo() -> Snapshot {
+    let snapshot = Snapshot {}
+    snapshot.apply_fetch(
+        [
+            (PrivacyKind.LastSeen, PrivacyChoice.Except),
+            (PrivacyKind.Online, PrivacyChoice.SameAsLastSeen),
+            (PrivacyKind.Profile, PrivacyChoice.Contacts),
+            (PrivacyKind.About, PrivacyChoice.Everyone),
+            (PrivacyKind.GroupAdd, PrivacyChoice.Contacts),
+            (PrivacyKind.ReadReceipts, PrivacyChoice.Everyone),
+            (PrivacyKind.CallAdd, PrivacyChoice.Everyone),
+        ],
+        false,
+    )
+    snapshot
+}
+
+/// The categories and values the phone reported that ZapFast shows. A value
+/// the library does not consider valid for its category is left out.
+pub fn values_from_response(settings: Vec<WireSetting>) -> Vec<(PrivacyKind, PrivacyChoice)> {
+    let out: Vec<(PrivacyKind, PrivacyChoice)> = []
+    for setting in settings {
+        let kind = PrivacyKind.from_wire(setting.category)
+        let choice = PrivacyChoice.from_wire(setting.value)
+        if kind is .Some(k) && choice is .Some(c) {
+            if valid_value(k, c) {
+                out.push((k, c))
+            }
+        }
+    }
+    out
+}
+
+/// The wire form of a write, for a value the picker offers.
+pub fn wire_set(kind: PrivacyKind, choice: PrivacyChoice) -> Option<(str, str)> {
+    if !offered(kind, choice) {
+        return .None
+    }
+    let value = choice.to_wire()
+    let category = kind.to_wire()
+    if !valid_value(kind, choice) {
+        return .None
+    }
+    .Some((category, value))
+}
+
+const ALL_CHOICES: [PrivacyChoice; 6] = [
+    PrivacyChoice.Everyone,
+    PrivacyChoice.Contacts,
+    PrivacyChoice.Except,
+    PrivacyChoice.Nobody,
+    PrivacyChoice.SameAsLastSeen,
+    PrivacyChoice.Known,
+]
+
+test "only offered values are written" {
+    for kind in ALL {
+        for choice in ALL_CHOICES {
+            assert wire_set(kind, choice).is_some() == kind.choices().contains(choice)
+        }
+    }
+    // An Except list is edited on the phone, never written from here.
+    for kind in ALL {
+        assert wire_set(kind, PrivacyChoice.Except).is_none()
+    }
+    assert wire_set(PrivacyKind.GroupAdd, PrivacyChoice.Nobody).is_none()
+    assert wire_set(PrivacyKind.Online, PrivacyChoice.Nobody).is_none()
+    assert wire_set(PrivacyKind.ReadReceipts, PrivacyChoice.Contacts).is_none()
+}
+
+test "every offered value is one the library accepts" {
+    for kind in ALL {
+        for choice in kind.choices() {
+            assert valid_value(kind, choice)
+        }
+    }
+}
+
+test "fetch maps phone categories and skips the rest" {
+    let settings: Vec<WireSetting> = [
+        WireSetting { category: "last", value: "contact_blacklist" },
+        WireSetting { category: "online", value: "match_last_seen" },
+        WireSetting { category: "readreceipts", value: "none" },
+        WireSetting { category: "groupadd", value: "none" },
+        WireSetting { category: "defensemode", value: "off" },
+        WireSetting { category: "messages", value: "contacts" },
+        // Not a value this category takes.
+        WireSetting { category: "online", value: "none" },
+    ]
+    assert values_from_response(settings) == [
+        (PrivacyKind.LastSeen, PrivacyChoice.Except),
+        (PrivacyKind.Online, PrivacyChoice.SameAsLastSeen),
+        (PrivacyKind.ReadReceipts, PrivacyChoice.Nobody),
+        (PrivacyKind.GroupAdd, PrivacyChoice.Nobody),
+    ]
+}
+
+test "a failed write restores the confirmed value" {
+    let snapshot = Snapshot.demo()
+    assert snapshot.begin_set(PrivacyKind.Profile, PrivacyChoice.Nobody)
+    assert snapshot.get(PrivacyKind.Profile) is .Some(PrivacyChoice.Nobody)
+    assert !snapshot.begin_set(PrivacyKind.Profile, PrivacyChoice.Everyone)
+    snapshot.fail_set(PrivacyKind.Profile)
+    assert snapshot.get(PrivacyKind.Profile) is .Some(PrivacyChoice.Contacts)
+    assert !snapshot.pending(PrivacyKind.Profile)
+}
+
+test "a fetch during a write keeps it pending" {
+    let snapshot = Snapshot.demo()
+    assert snapshot.begin_set(PrivacyKind.Profile, PrivacyChoice.Nobody)
+    snapshot.apply_fetch(
+        [
+            (PrivacyKind.Profile, PrivacyChoice.Everyone),
+            (PrivacyKind.About, PrivacyChoice.Nobody),
+        ],
+        false,
+    )
+    assert snapshot.pending(PrivacyKind.Profile)
+    assert snapshot.get(PrivacyKind.Profile) is .Some(PrivacyChoice.Nobody)
+    assert snapshot.get(PrivacyKind.About) is .Some(PrivacyChoice.Nobody)
+    // A refusal now restores what the fetch reported.
+    snapshot.fail_set(PrivacyKind.Profile)
+    assert snapshot.get(PrivacyKind.Profile) is .Some(PrivacyChoice.Everyone)
+}
+
+test "a failed fetch keeps the values but stops editing" {
+    let snapshot = Snapshot.demo()
+    assert snapshot.editable()
+    snapshot.apply_fetch([], true)
+    assert !snapshot.editable()
+    assert snapshot.get(PrivacyKind.Profile) is .Some(PrivacyChoice.Contacts)
+    snapshot.apply_fetch([(PrivacyKind.Profile, PrivacyChoice.Nobody)], false)
+    assert snapshot.editable()
+    assert snapshot.get(PrivacyKind.LastSeen) is .None
+}
+
+test "nothing is written for an unknown or unchanged category" {
+    let empty = Snapshot {}
+    assert !empty.begin_set(PrivacyKind.Profile, PrivacyChoice.Nobody)
+    let snapshot = Snapshot.demo()
+    assert !snapshot.begin_set(PrivacyKind.Profile, PrivacyChoice.Contacts)
+    assert !snapshot.finish_set(PrivacyKind.Profile)
+}

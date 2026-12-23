@@ -1,0 +1,302 @@
+//! Pure local chat labels: a name, a colour, and the chats that wear them.
+//!
+//! The Rust archive keeps these in SQLite (`local_labels` and
+//! `local_chat_labels`). This module ports the in-memory rules only: the
+//! record shapes, name and colour cleaning, creation order, the ceiling,
+//! case-insensitive uniqueness, and chat assignment. Storage, transactions
+//! and SQLite queries stay in `src/archive/labels.rs`.
+
+namespace zapfast_ui.labels
+
+/// Most labels kept, so the chip row and the chat menu stay short.
+pub const LABEL_LIMIT: u64 = 20
+/// Longest label name kept, in characters.
+pub const NAME_LIMIT: u64 = 32
+/// Colour used when the given one is not a hex colour.
+pub const DEFAULT_COLOR: str = "#3b82f6"
+
+pub struct Label {
+    pub id: str = ""
+    pub name: str = ""
+    pub color_hex: str = ""
+    pub created_at: i64 = 0
+}
+
+pub struct ChatLabel {
+    pub chat: str = ""
+    pub label: str = ""
+}
+
+/// Labels and their chat assignments, in creation order.
+pub struct Labels {
+    pub entries: Vec<Label> = []
+    pub assignments: Vec<ChatLabel> = []
+}
+
+/// Labels in the order they were created.
+pub fn Labels.labels(l: Labels) -> Vec<Label> {
+    l.entries.clone()
+}
+
+/// Creates a label, unless the ceiling is reached or the name is taken.
+///
+/// `created_at` is passed in so the caller owns the clock, and the id is
+/// derived from it, which keeps labels stable across restarts.
+pub fn Labels.create_label(
+    mut l: Labels,
+    name: str,
+    color_hex: str,
+    created_at: i64,
+) -> Option<Label> {
+    let cleaned = clean_name(name)
+    if cleaned.is_empty() || l.entries.len() >= LABEL_LIMIT {
+        return .None
+    }
+    for entry in l.entries {
+        if std.text.eq_ignore_ascii_case(entry.name, cleaned) {
+            return .None
+        }
+    }
+    let label = Label {
+        id: l.label_id(created_at),
+        name: cleaned.clone(),
+        color_hex: clean_color(color_hex),
+        created_at,
+    }
+    l.entries.push(label.clone())
+    .Some(label)
+}
+
+/// Renames and recolours a label. Returns false when the name is taken.
+pub fn Labels.update_label(mut l: Labels, id: str, name: str, color_hex: str) -> bool {
+    let cleaned = clean_name(name)
+    if cleaned.is_empty() {
+        return false
+    }
+    for entry in l.entries {
+        if entry.id != id && std.text.eq_ignore_ascii_case(entry.name, cleaned) {
+            return false
+        }
+    }
+    let color = clean_color(color_hex)
+    for entry in mut l.entries {
+        if entry.id == id {
+            entry.name = cleaned.clone()
+            entry.color_hex = color.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Deletes a label and takes it off every chat that wore it.
+pub fn Labels.delete_label(mut l: Labels, id: str) -> bool {
+    l.assignments.retain { item => item.label != id }
+    let before = l.entries.len()
+    l.entries.retain { item => item.id != id }
+    l.entries.len() < before
+}
+
+/// Replaces the labels of one chat; a shorter list unassigns the rest.
+///
+/// Ids of labels that no longer exist are skipped, so a menu drawn just
+/// before a delete cannot bring a label back onto a chat.
+pub fn Labels.set_chat_labels(mut l: Labels, chat: str, labels: Vec<str>) {
+    l.assignments.retain { item => item.chat != chat }
+    for label in labels {
+        let exists = false
+        for entry in l.entries {
+            if entry.id == label {
+                exists = true
+            }
+        }
+        if !exists {
+            continue
+        }
+        let assigned = false
+        for item in l.assignments {
+            if item.chat == chat && item.label == label {
+                assigned = true
+            }
+        }
+        if !assigned {
+            l.assignments.push(ChatLabel { chat: chat.clone(), label: label.clone() })
+        }
+    }
+}
+
+/// The label ids a chat wears, in creation order.
+pub fn Labels.chat_labels(l: Labels, chat: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in l.entries {
+        for item in l.assignments {
+            if item.chat == chat && item.label == entry.id {
+                out.push(entry.id.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// An id that is free, derived from the creation time.
+priv fn Labels.label_id(l: Labels, created_at: i64) -> str {
+    for suffix in 0..1000 {
+        let id = if suffix == 0 {
+            "label-${created_at}"
+        } else {
+            "label-${created_at}-${suffix}"
+        }
+        let taken = false
+        for entry in l.entries {
+            if entry.id == id {
+                taken = true
+            }
+        }
+        if !taken {
+            return id
+        }
+    }
+    "label-${created_at}-${l.entries.len()}"
+}
+
+/// Trims a label name and caps its length.
+pub fn clean_name(name: str) -> str {
+    let trimmed = name.trim()
+    let out = ""
+    let count: u64 = 0
+    for c in trimmed.chars() {
+        if count >= NAME_LIMIT {
+            break
+        }
+        out.push_scalar(c)
+        count += 1
+    }
+    out
+}
+
+/// Normalises `#rgb`, `#rrggbb`, `rgb` and `rrggbb` to `#rrggbb`.
+///
+/// Anything else falls back to [`DEFAULT_COLOR`], so a stray paste cannot make
+/// a label invisible.
+pub fn clean_color(color: str) -> str {
+    let trimmed = color.trim()
+    let raw = if trimmed.starts_with("#") {
+        trimmed[1..].clone()
+    } else {
+        trimmed.clone()
+    }
+    if raw.len() != 3 && raw.len() != 6 {
+        return DEFAULT_COLOR
+    }
+    let bytes = std.bytes.of_str(raw)
+    for b in bytes {
+        if !std.text.is_ascii_hexdigit(b) {
+            return DEFAULT_COLOR
+        }
+    }
+    let out = "#"
+    for b in bytes {
+        let lower = std.text.ascii_lower(b)
+        if raw.len() == 3 {
+            out.push_byte(lower)
+            out.push_byte(lower)
+        } else {
+            out.push_byte(lower)
+        }
+    }
+    out
+}
+
+test "colours normalise or fall back" {
+    assert clean_color("#abc") == "#aabbcc"
+    assert clean_color("AABBCC") == "#aabbcc"
+    assert clean_color("  #FF8800  ") == "#ff8800"
+    assert clean_color("") == DEFAULT_COLOR
+    assert clean_color("not a colour") == DEFAULT_COLOR
+    assert clean_color("#12345") == DEFAULT_COLOR
+}
+
+test "names trim and cap at 32 characters" {
+    assert clean_name("  Novos Clientes  ") == "Novos Clientes"
+    assert clean_name("   ") == ""
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert clean_name(long).char_count() == 32
+    let unicode = "éééééééééééééééééééééééééééééééééé"
+    assert clean_name(unicode).char_count() == 32
+}
+
+test "labels are created in order and names are unique" {
+    let store = Labels {}
+    let first = store.create_label("Novos Clientes", "#FF8800", 10) ?? Label {}
+    assert first.name == "Novos Clientes"
+    assert first.color_hex == "#ff8800"
+    assert first.created_at == 10
+    assert first.id == "label-10"
+    let second = store.create_label("Pagamento Pendente", "3b82f6", 20) ?? Label {}
+    assert second.color_hex == "#3b82f6"
+    assert store.create_label("novos clientes", "#000000", 30) is .None
+    assert store.create_label("   ", "#000000", 40) is .None
+    assert store.labels().len() == 2
+    assert store.labels()[0].name == "Novos Clientes"
+    assert store.labels()[1].name == "Pagamento Pendente"
+}
+
+test "same-second labels get distinct ids and keep their order" {
+    let store = Labels {}
+    let zeta = store.create_label("Zeta", "#111111", 7) ?? Label {}
+    let alpha = store.create_label("Alpha", "#111111", 7) ?? Label {}
+    let mid = store.create_label("Mid", "#111111", 7) ?? Label {}
+    assert zeta.id == "label-7"
+    assert alpha.id == "label-7-1"
+    assert mid.id == "label-7-2"
+    let names = store.labels()
+    assert names[0].name == "Zeta"
+    assert names[1].name == "Alpha"
+    assert names[2].name == "Mid"
+}
+
+test "the ceiling is twenty labels" {
+    let store = Labels {}
+    for index in 0..LABEL_LIMIT {
+        let created = store.create_label("Label ${index}", "#101010", index.to_i64())
+        assert created is .Some
+    }
+    assert store.create_label("One too many", "#101010", 99) is .None
+    assert store.labels().len() == LABEL_LIMIT
+}
+
+test "update renames, recolours and refuses duplicate names" {
+    let store = Labels {}
+    let work = store.create_label("Trabalho", "#111111", 1) ?? Label {}
+    let _money = store.create_label("Dinheiro", "#222222", 2) ?? Label {}
+    assert store.update_label(work.id, "Dinheiro", "#333333") == false
+    assert store.update_label(work.id, "   ", "#333333") == false
+    assert store.update_label("label-missing", "Other", "#333333") == false
+    assert store.update_label(work.id, "  Trabalho Novo  ", "#ABC") == true
+    let updated = store.labels()[0]
+    assert updated.name == "Trabalho Novo"
+    assert updated.color_hex == "#aabbcc"
+}
+
+test "a chat can wear several labels and deleting one takes it off" {
+    let store = Labels {}
+    let work = store.create_label("Trabalho", "#111111", 1) ?? Label {}
+    let money = store.create_label("Dinheiro", "#222222", 2) ?? Label {}
+    store.set_chat_labels("1@s.whatsapp.net", [work.id.clone(), money.id.clone()])
+    store.set_chat_labels("2@s.whatsapp.net", [money.id.clone()])
+    assert store.chat_labels("1@s.whatsapp.net") == [work.id.clone(), money.id.clone()]
+    assert store.chat_labels("2@s.whatsapp.net") == [money.id.clone()]
+    store.set_chat_labels("1@s.whatsapp.net", [work.id.clone()])
+    assert store.chat_labels("1@s.whatsapp.net") == [work.id.clone()]
+    assert store.delete_label(money.id)
+    assert store.chat_labels("2@s.whatsapp.net").len() == 0
+    assert store.labels().len() == 1
+}
+
+test "a deleted label cannot be put back on a chat" {
+    let store = Labels {}
+    store.set_chat_labels("1@s.whatsapp.net", ["label-gone"])
+    assert store.chat_labels("1@s.whatsapp.net").len() == 0
+    assert store.assignments.len() == 0
+}

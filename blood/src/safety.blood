@@ -1,0 +1,958 @@
+//! Validation at the boundary between message content and desktop handlers.
+//! Ported from the Rust `src/safety.rs`; only the pure classification and
+//! checks live here, while the desktop handlers stay in Rust.
+
+namespace zapfast_ui.safety
+
+/// Invisible formatting characters that can make a name read as something
+/// else: the bidirectional controls (U+202E shows `invoice<U+202E>fdp.scr` as
+/// `invoicercs.pdf`) and the zero-width ones that hide inside it. The joiners
+/// U+200C and U+200D stay, since scripts and emoji sequences need them.
+pub fn disguises(c: u32) -> bool {
+    c == 0x00AD
+        || c == 0x061C
+        || c == 0x180E
+        || c == 0x200B
+        || c == 0x200E
+        || c == 0x200F
+        || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2064)
+        || (c >= 0x2066 && c <= 0x206F)
+        || c == 0xFEFF
+        || (c >= 0xFFF9 && c <= 0xFFFB)
+}
+
+priv fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+/// A sender's file name with every control or disguising character replaced
+/// by `_`, so the name shown is the name saved.
+pub fn plain_file_name(name: str) -> str {
+    let out: str = ""
+    for c in name.chars() {
+        if is_control(c) || disguises(c) {
+            out.push_scalar('_')
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Whether `value` holds a character no URL handed to the desktop should.
+priv fn hides_anything(value: str) -> bool {
+    if value.contains("\\") {
+        return true
+    }
+    for c in value.chars() {
+        if is_control(c) || disguises(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// The parsed pieces of an absolute URL, as far as the safety checks need.
+priv struct ParsedUrl {
+    scheme: str = ""
+    host: str = ""
+    authority: bool = false
+    port: u64 = 0
+    path: str = ""
+    query: str = ""
+    fragment: str = ""
+    has_query: bool = false
+    has_fragment: bool = false
+}
+
+priv fn find_byte(s: str, start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_last_byte(s: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c >= 'A' && c <= 'Z' {
+            out.push_scalar(c + 32)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if i == 0 {
+            if !is_ascii_alpha_byte(b) {
+                return false
+            }
+        } else {
+            if !(is_ascii_alpha_byte(b) || is_ascii_digit_byte(b) || b == '+' || b == '-' || b == '.') {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_url_trim_byte(b: u8) -> bool {
+    b <= 0x20
+}
+
+priv fn trim_url(input: str) -> str {
+    let start: u64 = 0
+    let end: u64 = input.len()
+    while start < end && is_url_trim_byte(input.byte(start)) {
+        start += 1
+    }
+    while end > start && is_url_trim_byte(input.byte(end - 1)) {
+        end -= 1
+    }
+    let out: str = input[start..end].clone()
+    out
+}
+
+priv fn skip_special_slashes(rest: str) -> str {
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '\\' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let out: str = rest[i..].clone()
+    out
+}
+
+priv fn split_authority(tail: str, special: bool) -> (str, str) {
+    let i: u64 = 0
+    while i < tail.len() {
+        let b = tail.byte(i)
+        if b == '/' || b == '?' || b == '#' || (special && b == '\\') {
+            let auth: str = tail[0..i].clone()
+            let remainder: str = tail[i..].clone()
+            return (auth, remainder)
+        }
+        i += 1
+    }
+    let all: str = tail[0..tail.len()].clone()
+    let empty: str = ""
+    (all, empty)
+}
+
+priv fn parse_port_digits(part: str) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for c in part.chars() {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 65535 {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+priv fn parse_host_port(authority: str) -> Option<(str, u64)> {
+    let at = find_last_byte(authority, '@')
+    let hostport: str = ""
+    if at is .Some(a) {
+        hostport = authority[a + 1..]
+    } else {
+        hostport = authority[0..authority.len()]
+    }
+    if hostport.starts_with("[") {
+        let close = find_byte(hostport, 0, ']')
+        let .Some(c) = close else { return .None }
+        let host_part: str = hostport[0..c + 1]
+        let host = ascii_lowercase(host_part)
+        if c + 1 < hostport.len() && hostport.byte(c + 1) == ':' {
+            let port_part: str = hostport[c + 2..]
+            let port = parse_port_digits(port_part)
+            let .Some(p) = port else { return .None }
+            return .Some((host, p))
+        }
+        return .Some((host, 0))
+    }
+    let colon = find_last_byte(hostport, ':')
+    if colon is .Some(ci) {
+        let host_part: str = hostport[0..ci]
+        let port_part: str = hostport[ci + 1..]
+        if port_part.is_empty() {
+            return .Some((ascii_lowercase(host_part), 0))
+        }
+        let port = parse_port_digits(port_part)
+        let .Some(p) = port else { return .None }
+        return .Some((ascii_lowercase(host_part), p))
+    }
+    .Some((ascii_lowercase(hostport), 0))
+}
+
+priv fn parse_url(input: str) -> Option<ParsedUrl> {
+    let s = trim_url(input)
+    if s.is_empty() {
+        return .None
+    }
+    let colon_pos = find_byte(s, 0, ':')
+    let .Some(colon) = colon_pos else { return .None }
+    let scheme_part: str = s[0..colon].clone()
+    if !valid_scheme(scheme_part) {
+        return .None
+    }
+    let scheme = ascii_lowercase(scheme_part)
+    let rest: str = s[colon + 1..].clone()
+    let special = scheme == "http" || scheme == "https"
+    let host: str = ""
+    let port: u64 = 0
+    let authority: bool = false
+    let path: str = ""
+    let query: str = ""
+    let fragment: str = ""
+    let has_query: bool = false
+    let has_fragment: bool = false
+    let remainder: str = ""
+    if special {
+        let tail = skip_special_slashes(rest)
+        if tail.is_empty() {
+            return .None
+        }
+        let split = split_authority(tail, true)
+        if split.0.is_empty() {
+            return .None
+        }
+        let hp = parse_host_port(split.0)
+        let .Some(parsed_hp) = hp else { return .None }
+        host = parsed_hp.0
+        port = parsed_hp.1
+        authority = true
+        remainder = split.1
+    } else if rest.starts_with("//") {
+        let tail: str = rest[2..]
+        let split = split_authority(tail, false)
+        let hp = parse_host_port(split.0)
+        let .Some(parsed_hp) = hp else { return .None }
+        host = parsed_hp.0
+        port = parsed_hp.1
+        authority = true
+        remainder = split.1
+    } else {
+        authority = false
+        remainder = rest
+    }
+    let qpos = find_byte(remainder, 0, '?')
+    let hpos = find_byte(remainder, 0, '#')
+    let path_end: u64 = remainder.len()
+    if qpos is .Some(q) {
+        if hpos is .None || q < (hpos ?? 0) {
+            path_end = q
+        }
+    }
+    if hpos is .Some(h) {
+        if h < path_end {
+            path_end = h
+        }
+    }
+    let path_raw: str = remainder[0..path_end].clone()
+    if qpos is .Some(q) {
+        if hpos is .None || q < (hpos ?? 0) {
+            has_query = true
+            let q_end = hpos ?? remainder.len()
+            query = remainder[q + 1..q_end].clone()
+        }
+    }
+    if hpos is .Some(h) {
+        has_fragment = true
+        fragment = remainder[h + 1..].clone()
+    }
+    if special {
+        if path_raw.is_empty() {
+            path = "/"
+        } else {
+            path = path_raw
+        }
+        if scheme == "http" && port == 80 {
+            port = 0
+        }
+        if scheme == "https" && port == 443 {
+            port = 0
+        }
+    } else {
+        path = path_raw
+    }
+    .Some(ParsedUrl {
+        scheme: scheme,
+        host: host,
+        authority: authority,
+        port: port,
+        path: path,
+        query: query,
+        fragment: fragment,
+        has_query: has_query,
+        has_fragment: has_fragment,
+    })
+}
+
+priv fn url_string(u: ParsedUrl) -> str {
+    let out: str = ""
+    out.push(u.scheme)
+    if u.authority {
+        out.push("://")
+        out.push(u.host)
+        if u.port > 0 {
+            out.push(":")
+            out.push_u64(u.port)
+        }
+        out.push(u.path)
+    } else {
+        out.push(":")
+        out.push(u.path)
+    }
+    if u.has_query {
+        out.push("?")
+        out.push(u.query)
+    }
+    if u.has_fragment {
+        out.push("#")
+        out.push(u.fragment)
+    }
+    out
+}
+
+/// Preview metadata may supply a bare host, but never a desktop URI scheme.
+pub fn preview_url(value: str) -> Option<str> {
+    if hides_anything(value) {
+        return .None
+    }
+    let trimmed = value.trim()
+    let parsed = parse_url(trimmed)
+    let result = if parsed is .Some(_) { parsed } else { parse_url("https://${trimmed}") }
+    if result is .Some(url) {
+        if (url.scheme == "http" || url.scheme == "https") && !url.host.is_empty() {
+            return .Some(url_string(url))
+        }
+    }
+    .None
+}
+
+/// The first web address in `text`, without the punctuation around it.
+pub fn first_link(text: str) -> Option<str> {
+    let len = text.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && is_space_byte(text.byte(i)) {
+            i += 1
+        }
+        if i >= len {
+            break
+        }
+        let start = i
+        while i < len && !is_space_byte(text.byte(i)) {
+            i += 1
+        }
+        let raw: str = text[start..i].clone()
+        let at: u64 = 0
+        while at < raw.len() {
+            let b = raw.byte(at)
+            if b == '(' || b == '[' || b == '<' || b == '"' || b == '\'' {
+                at += 1
+            } else {
+                break
+            }
+        }
+        let token: str = raw[at..].clone()
+        if token.starts_with("http://") || token.starts_with("https://") {
+            return .Some(trim_link_end(token))
+        }
+    }
+    .None
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C
+}
+
+priv fn count_byte(s: str, target: u8) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn trim_link_end(token: str) -> str {
+    let link: str = token.clone()
+    loop {
+        let trimmed: str = link.clone()
+        while trimmed.len() > 0 {
+            let last = trimmed.byte(trimmed.len() - 1)
+            if last == '.' || last == ',' || last == '?' || last == '!' || last == ';' || last == ':' || last == '>' || last == '"' || last == '\'' {
+                let next: str = trimmed[0..trimmed.len() - 1].clone()
+                trimmed = next
+            } else {
+                break
+            }
+        }
+        let n = trimmed.len()
+        if n > 0 {
+            let last = trimmed.byte(n - 1)
+            let remove = false
+            if last == ')' && count_byte(trimmed, ')') > count_byte(trimmed, '(') {
+                remove = true
+            }
+            if last == ']' && count_byte(trimmed, ']') > count_byte(trimmed, '[') {
+                remove = true
+            }
+            if remove {
+                let next: str = trimmed[0..n - 1].clone()
+                trimmed = next
+            }
+        }
+        if trimmed.len() == link.len() {
+            return trimmed
+        }
+        link = trimmed
+    }
+}
+
+/// Check again at the action boundary, including previews already in archives.
+pub fn external_url(value: str) -> Option<str> {
+    if hides_anything(value) {
+        return .None
+    }
+    let parsed = parse_url(value)
+    let .Some(url) = parsed else { return .None }
+    let scheme = url.scheme.clone()
+    if scheme == "http" || scheme == "https" {
+        if !url.host.is_empty() {
+            return .Some(url_string(url))
+        }
+    } else if scheme == "mailto" {
+        if !url.path.is_empty() {
+            return .Some(url_string(url))
+        }
+    }
+    .None
+}
+
+priv fn file_extension(path: str) -> Option<str> {
+    let name_start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            name_start = i + 1
+        }
+        i += 1
+    }
+    let name: str = path[name_start..].clone()
+    let dot = find_last_byte(name, '.')
+    let .Some(idx) = dot else { return .None }
+    if idx == 0 {
+        return .None
+    }
+    let ext: str = name[idx + 1..].clone()
+    .Some(ext)
+}
+
+/// Image formats decoded by ZapFast's in-process preview.
+pub fn can_preview_image(path: str) -> bool {
+    let ext = file_extension(path)
+    let .Some(extension) = ext else { return false }
+    let lower = ascii_lowercase(extension)
+    lower == "jpg" || lower == "jpeg" || lower == "png" || lower == "gif" || lower == "webp"
+}
+
+/// Only common document/media formats go to their desktop application.
+/// Unknown files, scripts, installers and application bundles can be revealed
+/// in their folder instead. Sender-provided MIME types cannot grant permission.
+pub fn can_open_attachment(path: str) -> bool {
+    let ext = file_extension(path)
+    let .Some(extension) = ext else { return false }
+    let lower = ascii_lowercase(extension)
+    lower == "jpg"
+        || lower == "jpeg"
+        || lower == "png"
+        || lower == "gif"
+        || lower == "webp"
+        || lower == "bmp"
+        || lower == "tif"
+        || lower == "tiff"
+        || lower == "heic"
+        || lower == "heif"
+        || lower == "avif"
+        || lower == "mp4"
+        || lower == "m4v"
+        || lower == "mov"
+        || lower == "webm"
+        || lower == "mkv"
+        || lower == "3gp"
+        || lower == "mp3"
+        || lower == "m4a"
+        || lower == "aac"
+        || lower == "ogg"
+        || lower == "opus"
+        || lower == "wav"
+        || lower == "flac"
+        || lower == "pdf"
+        || lower == "txt"
+        || lower == "log"
+        || lower == "csv"
+        || lower == "docx"
+        || lower == "xlsx"
+        || lower == "pptx"
+        || lower == "odt"
+        || lower == "ods"
+        || lower == "odp"
+        || lower == "rtf"
+}
+
+priv fn path_segments(path: str) -> Vec<str> {
+    let segments = Vec.new<str>()
+    let pieces = path.split("/")
+    for piece in pieces {
+        if !piece.is_empty() {
+            segments.push(piece.clone())
+        }
+    }
+    segments
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+priv fn percent_decode(value: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '%' && i + 2 < value.len() {
+            let hi = hex_digit(value.byte(i + 1))
+            let lo = hex_digit(value.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                bytes.push_byte(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        if b == '+' {
+            bytes.push_byte(32)
+            i += 1
+            continue
+        }
+        bytes.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn query_pairs(query: str) -> Vec<(str, str)> {
+    let pairs = Vec.new<(str, str)>()
+    if query.is_empty() {
+        return pairs
+    }
+    let pieces = query.split("&")
+    for piece in pieces {
+        let eq = find_byte(piece, 0, '=')
+        let key_raw: str = ""
+        let val_raw: str = ""
+        if eq is .Some(ci) {
+            key_raw = piece[0..ci].clone()
+            val_raw = piece[ci + 1..].clone()
+        } else {
+            key_raw = piece.clone()
+            val_raw = ""
+        }
+        let key = percent_decode(key_raw)
+        let val = percent_decode(val_raw)
+        pairs.push((key, val))
+    }
+    pairs
+}
+
+priv fn is_valid_group_invite_code(code: str) -> bool {
+    let n = code.len()
+    if n < 10 || n > 40 {
+        return false
+    }
+    for c in code.chars() {
+        if !is_ascii_alphanumeric(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn http_group_invite_code(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = ascii_lowercase(trimmed)
+    let url_to_parse = if lower.starts_with("chat.whatsapp.com/") || lower.starts_with("www.chat.whatsapp.com/") {
+        "https://${trimmed}"
+    } else {
+        trimmed.clone()
+    }
+    let parsed = parse_url(url_to_parse)
+    let .Some(url) = parsed else { return .None }
+    if url.scheme != "http" && url.scheme != "https" {
+        return .None
+    }
+    if !eq_ignore_ascii_case(url.host, "chat.whatsapp.com") && !eq_ignore_ascii_case(url.host, "www.chat.whatsapp.com") {
+        return .None
+    }
+    let segments = path_segments(url.path)
+    if segments.is_empty() {
+        return .None
+    }
+    let first = segments[0].clone()
+    let code: str = ""
+    let next_index: u64 = 0
+    if first == "invite" {
+        if segments.len() < 2 {
+            return .None
+        }
+        code = segments[1].clone()
+        next_index = 2
+    } else {
+        code = first.clone()
+        next_index = 1
+    }
+    if segments.len() != next_index {
+        return .None
+    }
+    if is_valid_group_invite_code(code) {
+        .Some(code)
+    } else {
+        .None
+    }
+}
+
+/// The code of a WhatsApp group invite link such as
+/// `https://chat.whatsapp.com/AbCd123` or `whatsapp://chat/?code=AbCd123`,
+/// which ZapFast opens itself.
+pub fn group_invite_code(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = parse_url(trimmed)
+    if parsed is .Some(url) {
+        if url.scheme == "whatsapp" || url.scheme == "whatsapp-send" {
+            if eq_ignore_ascii_case(url.host, "chat") {
+                let pairs = query_pairs(url.query)
+                for pair in pairs {
+                    if pair.0 == "code" {
+                        if is_valid_group_invite_code(pair.1) {
+                            return .Some(pair.1.clone())
+                        }
+                        let code = http_group_invite_code(pair.1)
+                        if code is .Some(found) {
+                            return .Some(found)
+                        }
+                    }
+                }
+            } else if eq_ignore_ascii_case(url.host, "invite") {
+                let segments = path_segments(url.path)
+                if segments.len() == 1 {
+                    let code = segments[0].clone()
+                    if is_valid_group_invite_code(code) {
+                        return .Some(code)
+                    }
+                }
+            }
+            return .None
+        }
+    }
+    http_group_invite_code(trimmed)
+}
+
+/// A WhatsApp call link such as `https://call.whatsapp.com/voice/AbCd123`:
+/// its token, and whether it is a video call's (`/video/`) rather than a
+/// voice call's (`/voice/`, or `/audio/` as whatsapp-rust writes it).
+/// ZapFast joins these itself.
+pub fn call_link(value: str) -> Option<(str, bool)> {
+    let trimmed = value.trim()
+    let parsed = parse_url(trimmed)
+    let .Some(url) = parsed else { return .None }
+    if url.scheme != "http" && url.scheme != "https" {
+        return .None
+    }
+    if !eq_ignore_ascii_case(url.host, "call.whatsapp.com") {
+        return .None
+    }
+    let segments = path_segments(url.path)
+    if segments.is_empty() {
+        return .None
+    }
+    let video: bool = false
+    if segments[0] == "voice" || segments[0] == "audio" {
+        video = false
+    } else if segments[0] == "video" {
+        video = true
+    } else {
+        return .None
+    }
+    if segments.len() < 2 {
+        return .None
+    }
+    if segments.len() != 2 {
+        return .None
+    }
+    let token = segments[1].clone()
+    let n = token.len()
+    if n < 8 || n > 64 {
+        return .None
+    }
+    for c in token.chars() {
+        if !(is_ascii_alphanumeric(c) || c == '-' || c == '_') {
+            return .None
+        }
+    }
+    .Some((token, video))
+}
+
+test "file names cannot hide their extension" {
+    let rlo = std.text.from_scalar(0x202E)
+    assert plain_file_name("invoice${rlo}fdp.scr") == "invoice_fdp.scr"
+    let lri = std.text.from_scalar(0x2066)
+    let rlm = std.text.from_scalar(0x200F)
+    let bom = std.text.from_scalar(0xFEFF)
+    let zwsp = std.text.from_scalar(0x200B)
+    let attacked = "a${lri}b${rlm}c${bom}${zwsp}.pdf"
+    assert plain_file_name(attacked) == "a_b_c__.pdf"
+    assert plain_file_name("tab\there.txt") == "tab_here.txt"
+    let zwnj = std.text.from_scalar(0x200C)
+    let joined = "a${zwnj}b.pdf"
+    let expected = joined.clone()
+    assert plain_file_name(joined) == expected
+    let evil = "https://example.com/${rlo}fdp.exe"
+    assert external_url(evil).is_none()
+    let hidden = "example.com/${lri}x"
+    assert preview_url(hidden).is_none()
+}
+
+test "first_link trims punctuation" {
+    assert first_link("see https://ex.com/a, ok?") == .Some("https://ex.com/a")
+    assert first_link("(https://ex.com/a)") == .Some("https://ex.com/a")
+    let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    assert first_link(wiki) == .Some(wiki.clone())
+    let wrapped = "(see https://en.wikipedia.org/wiki/Rust_(programming_language))"
+    assert first_link(wrapped) == .Some(wiki.clone())
+    let dotted = "(https://en.wikipedia.org/wiki/Rust_(programming_language))."
+    assert first_link(dotted) == .Some(wiki.clone())
+    assert first_link("https://ex.com/a). Next") == .Some("https://ex.com/a")
+    assert first_link("no link here").is_none()
+}
+
+test "call links are recognised and nothing else" {
+    let token = "AbCdEf1234567890"
+    assert call_link("https://call.whatsapp.com/voice/${token}") == .Some((token.clone(), false))
+    assert call_link("https://call.whatsapp.com/audio/${token}?utm=1") == .Some((token.clone(), false))
+    assert call_link("https://CALL.whatsapp.com/video/${token}/") == .Some((token.clone(), true))
+    let rejects = Vec.new<str>()
+    rejects.push("https://call.whatsapp.com/")
+    rejects.push("https://call.whatsapp.com/voice/")
+    rejects.push("https://call.whatsapp.com/voice/short")
+    rejects.push("https://call.whatsapp.com/screen/AbCdEf1234567890")
+    rejects.push("https://call.whatsapp.com.evil.example/voice/AbCdEf1234567890")
+    rejects.push("https://call.whatsapp.com/voice/AbCdEf1234567890/extra")
+    rejects.push("https://call.whatsapp.com/voice/AbCd%20Ef1234567890")
+    rejects.push("https://chat.whatsapp.com/AbCdEf1234567890")
+    rejects.push("whatsapp://call.whatsapp.com/voice/AbCdEf1234567890")
+    for link in rejects {
+        assert call_link(link).is_none()
+    }
+}
+
+test "group invite links are recognised and nothing else" {
+    let code = "AbCdEf1234567890XyZ"
+    let links = Vec.new<str>()
+    links.push("https://chat.whatsapp.com/${code}")
+    links.push("https://www.chat.whatsapp.com/${code}")
+    links.push("https://chat.whatsapp.com/invite/${code}")
+    links.push("http://CHAT.whatsapp.com/${code}/")
+    links.push("https://chat.whatsapp.com/${code}?utm=1")
+    links.push("chat.whatsapp.com/${code}")
+    links.push("www.chat.whatsapp.com/${code}")
+    links.push("whatsapp://chat/?code=${code}")
+    links.push("whatsapp://chat/?code=https%3A%2F%2Fchat.whatsapp.com%2F${code}")
+    links.push("whatsapp://chat/?code=https://chat.whatsapp.com/${code}")
+    links.push("whatsapp://chat?code=${code}")
+    links.push("whatsapp-send://chat?code=${code}")
+    links.push("whatsapp://invite/${code}")
+    for link in links {
+        let found = group_invite_code(link)
+        assert found is .Some(value) && value == code
+    }
+    let rejects = Vec.new<str>()
+    rejects.push("https://chat.whatsapp.com/")
+    rejects.push("https://chat.whatsapp.com/short")
+    rejects.push("https://evil.example/AbCdEf1234567890XyZ")
+    rejects.push("https://chat.whatsapp.com.evil.example/AbCdEf1234567890XyZ")
+    rejects.push("https://chat.whatsapp.com/AbCdEf1234567890XyZ/extra")
+    rejects.push("https://chat.whatsapp.com/AbCd-Ef1234567890XyZ")
+    rejects.push("whatsapp://chat.whatsapp.com/AbCdEf1234567890XyZ")
+    rejects.push("whatsapp://chat/?code=https://evil.example/AbCdEf1234567890XyZ")
+    rejects.push("whatsapp://chat/?code=https%3A%2F%2Fevil.example%2FAbCdEf1234567890XyZ")
+    for link in rejects {
+        assert group_invite_code(link).is_none()
+    }
+}
+
+test "previews and actions reject desktop handlers" {
+    let rejects = Vec.new<str>()
+    rejects.push("file:///tmp/example")
+    rejects.push("ms-appinstaller://example")
+    rejects.push("javascript:alert(1)")
+    rejects.push("data:text/html,example")
+    rejects.push("shell:AppsFolder")
+    rejects.push("https:\\example.com")
+    rejects.push("https://example.com\n")
+    rejects.push("mailto:test@example.com")
+    for value in rejects {
+        assert preview_url(value).is_none()
+        if !value.starts_with("mailto:") {
+            assert external_url(value).is_none()
+        }
+    }
+    assert preview_url("example.com/page") == .Some("https://example.com/page")
+    assert preview_url("HTTPS://example.com") == .Some("https://example.com/")
+    assert external_url("mailto:test@example.com") == .Some("mailto:test@example.com")
+}
+
+test "only supported raster images open in the native preview" {
+    let good = Vec.new<str>()
+    good.push("photo.JPG")
+    good.push("photo.jpeg")
+    good.push("photo.png")
+    good.push("photo.webp")
+    good.push("photo.gif")
+    for name in good {
+        assert can_preview_image(name)
+    }
+    let bad = Vec.new<str>()
+    bad.push("photo.bmp")
+    bad.push("photo.heic")
+    bad.push("photo.avif")
+    bad.push("photo.jpg.exe")
+    bad.push("photo")
+    for name in bad {
+        assert !can_preview_image(name)
+    }
+}
+
+test "only recognized document and media extensions can launch" {
+    let good = Vec.new<str>()
+    good.push("photo.JPG")
+    good.push("document.pdf")
+    good.push("voice.ogg")
+    good.push("sheet.xlsx")
+    for name in good {
+        assert can_open_attachment(name)
+    }
+    let bad = Vec.new<str>()
+    bad.push("invoice.pdf.exe")
+    bad.push("setup.msi")
+    bad.push("script.ps1")
+    bad.push("script.js")
+    bad.push("script.bat")
+    bad.push("script.cmd")
+    bad.push("script.vbs")
+    bad.push("screen.scr")
+    bad.push("link.lnk")
+    bad.push("link.url")
+    bad.push("app.desktop")
+    bad.push("app.AppImage")
+    bad.push("app.app")
+    bad.push("script.command")
+    bad.push("no-extension")
+    bad.push("macro.docm")
+    bad.push("file.pdf ")
+    bad.push("file.pdf:payload.exe")
+    bad.push("file.unknown")
+    for name in bad {
+        assert !can_open_attachment(name)
+    }
+}

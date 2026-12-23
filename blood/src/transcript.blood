@@ -1,0 +1,339 @@
+//! WhatsApp-style text for selections across messages:
+//! `[22:41, 8/18/2026] Ada: message`.
+//!
+//! Ported from the Rust `src/transcript.rs`: the copied-transcript shaping
+//! (emoji placeholder restoration and per-message headers) lives here. The
+//! egui plugin that hooks the frame's copy commands stays in Rust.
+
+namespace zapfast_ui.transcript
+
+/// The glyph laid out in each emoji's place, matching fastframe-emoji's
+/// placeholder (U+2B1B, a full square drawn transparent).
+pub const PLACEHOLDER: u32 = 0x2B1B
+
+/// One drawn message body with its copy header and emoji placeholders.
+pub struct Row {
+    pub header: str = ""
+    pub body: str = ""
+    pub placements: Vec<str> = []
+    /// Non-text message description:
+    /// "[photo]", "[video]", "[document: notes.pdf]", and so on.
+    pub marker: Option<str> = .None
+    /// Preformatted reactions, such as " (❤️ Roberta)".
+    pub reactions: str = ""
+    /// Preformatted reply context:
+    /// `(replying to Roberta: "…")`.
+    pub quote: Option<str> = .None
+}
+
+/// Formats one transcript line from its available parts.
+pub fn Row.line(r: Row, body: str) -> str {
+    let line = r.header.clone()
+    if r.quote is .Some(quote) {
+        line.push(quote.clone())
+        line.push_char(std.text.Char(' '))
+    }
+    if r.marker is .Some(marker) {
+        line.push(marker.clone())
+        if !body.is_empty() {
+            line.push_char(std.text.Char(' '))
+        }
+    }
+    line.push(body.clone())
+    line.push(r.reactions.clone())
+    line
+}
+
+/// Returns the body from `start` with emoji placeholders restored.
+fn Row.restored(r: Row, start: u64, segment: str) -> str {
+    if r.placements.is_empty() {
+        return segment.clone()
+    }
+    let next: u64 = 0
+    let prefix: view str = r.body[0..start]
+    for c in prefix.chars() {
+        if c == PLACEHOLDER {
+            next += 1
+        }
+    }
+    let out = std.text.with_capacity(segment.len())
+    for character in segment.chars() {
+        if character == PLACEHOLDER {
+            if next < r.placements.len() {
+                out.push(r.placements[next].clone())
+            } else {
+                out.push_scalar(character)
+            }
+            next += 1
+        } else {
+            out.push_scalar(character)
+        }
+    }
+    out
+}
+
+/// Restores emoji and adds headers for multi-message selections. Returns
+/// `None` for unrelated or unchanged copied text.
+pub fn refine(copied: str, rows: Vec<Row>) -> Option<str> {
+    let annotated = annotate(copied, rows.clone())
+    if annotated is .Some(text) {
+        return .Some(text)
+    }
+    // Single-message selections only need emoji restored.
+    if !has_placeholder(copied) {
+        return .None
+    }
+    for row in rows {
+        let at: Option<u64> = try {
+            .Some(row.body.find(copied)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if at is .Some(start) {
+            let restored = row.restored(start, copied.clone())
+            return .Some(restored)
+        }
+    }
+    .None
+}
+
+/// Adds a header per message when copied text spans multiple rows.
+///
+/// Matches egui's copied tail, complete middle bodies, and final head.
+pub fn annotate(copied: str, rows: Vec<Row>) -> Option<str> {
+    let start: u64 = 0
+    while start < rows.len() {
+        let tail = rows.slice(start, rows.len())
+        let walked = walk(copied, tail)
+        if walked is .Some(lines) {
+            if lines.len() >= 2 {
+                return .Some(join_lines(lines))
+            }
+        }
+        start += 1
+    }
+    .None
+}
+
+/// Parses a copied tail followed by later rows into annotated lines.
+fn walk(copied: str, rows: Vec<Row>) -> Option<Vec<str>> {
+    if rows.is_empty() {
+        return .None
+    }
+    let row = rows[0].clone()
+    let cut: u64 = 0
+    while cut < row.body.len() {
+        if !std.text.is_char_boundary(row.body, cut) {
+            cut += 1
+            continue
+        }
+        let part: str = row.body[cut..].clone()
+        let rest = strip_prefix(copied, part.clone())
+        if rest is .Some(remaining) {
+            let restored = row.restored(cut, part)
+            let line = row.line(restored)
+            if remaining.is_empty() {
+                let lines: Vec<str> = [line]
+                return .Some(lines)
+            }
+            let tail = follow(remaining, rows.slice(1, rows.len()))
+            if tail is .Some(tail_lines) {
+                let lines: Vec<str> = [line]
+                for tail_line in tail_lines {
+                    lines.push(tail_line.clone())
+                }
+                return .Some(lines)
+            }
+        }
+        cut += 1
+    }
+    .None
+}
+
+/// Parses complete middle bodies and the final partial body after a separator.
+/// Non-text rows crossed by the selection contribute their message kind.
+fn follow(copied: str, rows: Vec<Row>) -> Option<Vec<str>> {
+    let remaining = strip_newline_separator(copied)
+    if remaining is .None {
+        return .None
+    }
+    let remaining = remaining ?? ""
+    if remaining.is_empty() {
+        return .None
+    }
+    let passed: Vec<str> = []
+    let skipped: u64 = 0
+    while skipped < rows.len() {
+        let row = rows[skipped].clone()
+        if row.body.is_empty() {
+            if row.marker is .Some(_) {
+                passed.push(row.line(""))
+            }
+            skipped += 1
+            continue
+        }
+        // The remaining text is the final body's prefix.
+        if row.body.starts_with(remaining) {
+            let restored = row.restored(0, remaining.clone())
+            passed.push(row.line(restored))
+            return .Some(passed)
+        }
+        // This complete body is followed by more copied text.
+        let rest = strip_prefix(remaining, row.body.clone())
+        if rest is .Some(remaining_rest) {
+            let tail = follow(remaining_rest, rows.slice(skipped + 1, rows.len()))
+            if tail is .Some(tail_lines) {
+                let restored = row.restored(0, row.body.clone())
+                passed.push(row.line(restored))
+                for tail_line in tail_lines {
+                    passed.push(tail_line.clone())
+                }
+                return .Some(passed)
+            }
+        }
+        skipped += 1
+    }
+    .None
+}
+
+/// Strips the separator egui puts between selected bubbles: a blank line,
+/// else a single newline.
+priv fn strip_newline_separator(copied: str) -> Option<str> {
+    let doubled = strip_prefix(copied, "\n\n")
+    if doubled is .Some(rest) {
+        return .Some(rest)
+    }
+    strip_prefix(copied, "\n")
+}
+
+priv fn strip_prefix(text: str, prefix: str) -> Option<str> {
+    if !text.starts_with(prefix) {
+        return .None
+    }
+    let rest: str = text[prefix.len()..].clone()
+    .Some(rest)
+}
+
+priv fn has_placeholder(text: str) -> bool {
+    for character in text.chars() {
+        if character == PLACEHOLDER {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for line in lines {
+        if !first {
+            out.push_char(std.text.Char('\n'))
+        }
+        out.push(line.clone())
+        first = false
+    }
+    out
+}
+
+test "a span of messages gets a header each" {
+    let copied = "crazy good\nHello from France!\nSee you soon\nSure"
+    assert annotate(copied, rows()) == .Some(
+        "[22:41, 8/18/2026] Carmine: crazy good\n[18:21, 8/30/2026] Ada: Hello from France!\nSee you soon\n[18:27, 8/30/2026] Carmine: Sure"
+    )
+    // egui may insert a blank line between bubbles.
+    let gapped = "good\n\nHello from France!\nSee you soon"
+    assert annotate(gapped, rows()) == .Some(
+        "[22:41, 8/18/2026] Carmine: good\n[18:21, 8/30/2026] Ada: Hello from France!\nSee you soon"
+    )
+}
+
+test "within one message nothing changes" {
+    assert annotate("analyzer is crazy", rows()) == .None
+    assert annotate("the analyzer is crazy good", rows()) == .None
+    assert annotate("something else entirely", rows()) == .None
+    assert annotate("", rows()) == .None
+    let none: Vec<Row> = []
+    assert annotate("anything", none) == .None
+}
+
+test "emoji come back out of their placeholders" {
+    let placeholder = std.text.from_scalar(PLACEHOLDER)
+    let only: Vec<Row> = [Row {
+        header: "[9:00, 1/2/2026] Ada: ",
+        body: "well ${placeholder} done ${placeholder}",
+        placements: ["🎂", "🎈"],
+    }]
+    // Single-message copy: restore emoji without a header.
+    assert refine("${placeholder} done ${placeholder}", only.clone()) == .Some("🎂 done 🎈")
+    assert refine("done ${placeholder}", only.clone()) == .Some("done 🎈")
+    assert refine("well", only.clone()) == .None
+    // Multi-message copy: restore emoji and add headers.
+    let both: Vec<Row> = only.clone()
+    both.push(Row {
+        header: "[9:01, 1/2/2026] Ada: ",
+        body: "and again",
+    })
+    assert refine("done ${placeholder}\nand again", both) ==
+        .Some("[9:00, 1/2/2026] Ada: done 🎈\n[9:01, 1/2/2026] Ada: and again")
+}
+
+test "a swept over picture is named and an unknown stays silent" {
+    let code = "[9:00, 1/2/2026] Ada: "
+    let with_gap: Vec<Row> = [
+        row(code, "before the picture"),
+        Row { header: "[9:01, 1/2/2026] Ada: ", marker: .Some("[photo]") },
+        row("[9:02, 1/2/2026] Ada: ", "after the picture"),
+    ]
+    let copied = "the picture\n\nafter the picture"
+    assert annotate(copied, with_gap) == .Some(
+        "[9:00, 1/2/2026] Ada: the picture\n[9:01, 1/2/2026] Ada: [photo]\n[9:02, 1/2/2026] Ada: after the picture"
+    )
+    let silent: Vec<Row> = [
+        row(code, "before the picture"),
+        row("[9:01, 1/2/2026] Ada: ", ""),
+        row("[9:02, 1/2/2026] Ada: ", "after the picture"),
+    ]
+    assert annotate(copied, silent) == .Some(
+        "[9:00, 1/2/2026] Ada: the picture\n[9:02, 1/2/2026] Ada: after the picture"
+    )
+}
+
+test "reactions quotes and kinds ride along" {
+    let first: Vec<Row> = [
+        Row {
+            header: "[9:00, 1/2/2026] Ada: ",
+            body: "look at this",
+            marker: .Some("[photo]"),
+            reactions: " (❤️ You)",
+        },
+        Row {
+            header: "[9:05, 1/2/2026] You: ",
+            body: "lovely",
+            quote: .Some("(replying to Ada: \"look at this\")"),
+        },
+    ]
+    let copied = "at this\nlovely"
+    assert annotate(copied, first) == .Some(
+        "[9:00, 1/2/2026] Ada: [photo] at this (❤️ You)\n[9:05, 1/2/2026] You: (replying to Ada: \"look at this\") lovely"
+    )
+}
+
+fn row(header: str, body: str) -> Row {
+    let placements = Vec.new<str>()
+    for character in body.chars() {
+        if character == PLACEHOLDER {
+            placements.push("🎉")
+        }
+    }
+    Row { header: header.clone(), body: body.clone(), placements: placements }
+}
+
+fn rows() -> Vec<Row> {
+    let list: Vec<Row> = [
+        row("[22:41, 8/18/2026] Carmine: ", "the analyzer is crazy good"),
+        row("[18:21, 8/30/2026] Ada: ", "Hello from France!\nSee you soon"),
+        row("[18:27, 8/30/2026] Carmine: ", "Sure I'll take a look"),
+    ]
+    list
+}

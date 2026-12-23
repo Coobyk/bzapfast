@@ -1,0 +1,1972 @@
+//! The pure call state machine, ported from `src/calls.rs`.
+//!
+//! The protocol stanzas, the VOIP engine, the audio devices, the camera and
+//! the video pipeline stay in Rust (`whatsapp-rust` owns them). This module
+//! keeps only the state the interface draws and the rules that move it on:
+//! call phases and their predicates, the transitions signaling and the media
+//! plane drive, the outcomes a call ends with, how long a finished call says
+//! farewell and how long a call may stay placing, and the group call roster.
+//!
+//! Timestamps are monotonic milliseconds supplied by the caller, so the state
+//! machine has no clock of its own and every rule is testable.
+
+namespace zapfast_ui.call_state
+
+/// How long a call may ring here with no word of how it ended. WhatsApp
+/// stops ringing an unanswered call well within this, so a call still ringing
+/// past it lost its ending.
+pub const RING_LIMIT_MS: u64 = 120_000
+
+/// How long a finished call's outcome stays on screen before the surface goes
+/// away, about what WhatsApp's own clients show ("Call ended"). A call the
+/// reader hung up or declined here goes at once instead.
+pub const CALL_FAREWELL_MS: u64 = 1_500
+
+/// How long a call may stay placing with no word from its worker before the
+/// screen gives up on it.
+pub const PLACING_TIMEOUT_MS: u64 = 60_000
+
+/// Whether group calls are on. The switch stays, kept compiling and tested
+/// both ways; the Rust test override (`override_group_calls`) is test-only
+/// thread-local state and is not ported.
+pub const GROUP_CALLS_ENABLED: bool = true
+
+/// What the window says when a call link is clicked while group calls are off.
+pub const CALL_LINKS_OFF: str = "ZapFast can't join group calls yet: open the link on your phone."
+
+/// What the window says when the call service refused a group call we started
+/// with 427.
+pub const GROUP_CALLS_NOT_ENABLED: str = "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to call it, and answer here."
+
+/// Whether group calls are on (see [`GROUP_CALLS_ENABLED`]).
+pub fn group_calls_enabled() -> bool {
+    GROUP_CALLS_ENABLED
+}
+
+// ---------------------------------------------------------------------------
+// Phases, directions and outcomes
+// ---------------------------------------------------------------------------
+
+/// Where a call is in its life.
+///
+/// Every value except [`CallPhase.Placing`] and the terminal ones comes from
+/// the backend: the offer that was sent or received, the peer's `<preaccept>`
+/// and `<accept>`, and the media plane reporting itself live. Nothing past
+/// placing is inferred from the button that started the call.
+@derive(Copy, Eq)
+pub enum CallPhase {
+    /// The call button was pressed and our offer has not gone out yet. Local
+    /// only: the window draws it the moment the button is pressed.
+    Placing,
+    /// Our offer went out and nobody has answered.
+    Dialing,
+    /// The peer's device is ringing: its `<preaccept>` arrived.
+    Ringing,
+    /// Someone else's offer is ringing and waits for the user.
+    Incoming,
+    /// The peer answered and the media plane is coming up.
+    Connecting,
+    /// We answered a ringing call and the media plane is coming up.
+    Accepted,
+    /// Media is up. The duration runs from this point, not the button press.
+    Active,
+    /// The call is over. [`CallUpdate.outcome`] says how.
+    Ended,
+    /// The call never came up. [`CallUpdate.outcome`] says why.
+    Failed,
+}
+
+/// Whether the call is still doing something; the UI keeps its surface for
+/// these.
+pub fn CallPhase.is_live(p: CallPhase) -> bool {
+    match p {
+        .Placing => true,
+        .Dialing => true,
+        .Ringing => true,
+        .Incoming => true,
+        .Connecting => true,
+        .Accepted => true,
+        .Active => true,
+        _ => false,
+    }
+}
+
+/// Whether the microphone, camera and device pickers apply.
+pub fn CallPhase.is_connected(p: CallPhase) -> bool {
+    match p {
+        .Connecting => true,
+        .Accepted => true,
+        .Active => true,
+        _ => false,
+    }
+}
+
+/// Whether the two sides are talking, or are about to: the phases the peer
+/// is on the line for.
+pub fn CallPhase.is_answered(p: CallPhase) -> bool {
+    match p {
+        .Connecting => true,
+        .Accepted => true,
+        .Active => true,
+        _ => false,
+    }
+}
+
+/// Which side placed the call.
+@derive(Copy, Eq)
+pub enum CallDirection {
+    Outgoing,
+    Incoming,
+}
+
+/// How a call turned out, matching `model::CallStatus`.
+@derive(Copy, Eq)
+pub enum CallOutcome {
+    /// The two sides talked, so the call's length is real.
+    Answered,
+    /// Another of this account's devices took it.
+    AnsweredElsewhere,
+    /// An incoming call nobody picked up.
+    Missed,
+    /// Refused, by either side.
+    Declined,
+    /// Another of this account's devices refused it.
+    DeclinedElsewhere,
+    /// The other phone was on another call.
+    Busy,
+    /// It never came up, for no reason above.
+    Failed,
+    /// Outgoing, and nobody answered.
+    NoAnswer,
+    /// The line went while the call was up.
+    ConnectionLost,
+}
+
+/// Whether the call is one to notice: missed, refused, or never up.
+pub fn CallOutcome.is_bad(o: CallOutcome) -> bool {
+    o != .Answered && o != .AnsweredElsewhere
+}
+
+/// Why the peer's audio is not becoming sound, as the library names it.
+@derive(Copy, Eq)
+pub enum SilenceReason {
+    NoDecoder,
+    AuthenticationFailing,
+    UnexpectedPayloadType,
+    CodecRejectingFrames,
+    CodecFlapping,
+    Unknown,
+}
+
+/// What the engine reports about the peer's audio when it is not arriving.
+@derive(Copy, Eq)
+pub enum PeerAudio {
+    /// Audio is arriving and none of it is becoming sound.
+    Silent(SilenceReason),
+    /// No audio is arriving at all.
+    Stalled,
+}
+
+// ---------------------------------------------------------------------------
+// One snapshot of a call
+// ---------------------------------------------------------------------------
+
+/// One person on a group call's roster.
+@derive(Eq)
+pub struct Participant {
+    pub id: str = ""
+    /// Whether the call service counts them as in the call, rather than only
+    /// asked to it.
+    pub joined: bool = false
+    /// Whether their camera's picture is arriving.
+    pub video: bool = false
+}
+
+/// The people on a group call besides us, as the call's roster names them.
+@derive(Eq)
+pub struct GroupCall {
+    /// Who rang us: the person who started the call, or who added us to one
+    /// already running.
+    pub caller: Option<str> = .None
+    /// Everyone else on the roster, in the order the service lists them.
+    pub participants: Vec<Participant> = []
+    /// Whether we joined through a call link, which belongs to no chat.
+    pub link: bool = false
+}
+
+/// The people the call service counts as in the call.
+pub fn GroupCall.joined(g: GroupCall) -> Vec<Participant> {
+    let out: Vec<Participant> = []
+    for person in g.participants {
+        if person.joined {
+            out.push(person.clone())
+        }
+    }
+    out
+}
+
+/// One snapshot of the live call, or of the call that just ended.
+///
+/// Devices, lost devices and the camera/mute flags are driven by the audio
+/// and video layers, which are not ported; the fields here are the ones the
+/// state machine owns.
+@derive(Eq)
+pub struct CallUpdate {
+    pub generation: u64 = 0
+    pub chat: str = ""
+    pub direction: CallDirection = .Outgoing
+    pub video: bool = false
+    pub phase: CallPhase = .Placing
+    /// Set when the call became active, on the caller's monotonic clock.
+    pub started: Option<i64> = .None
+    pub remote_video: bool = false
+    /// Whether the peer asked to turn a voice call into a video call.
+    pub video_requested: bool = false
+    pub outcome: Option<CallOutcome> = .None
+    pub peer_audio: Option<PeerAudio> = .None
+    pub group: Option<GroupCall> = .None
+}
+
+/// The snapshot of a call whose button was just pressed: ours, not yet
+/// offered. The window draws it at once.
+pub fn CallUpdate.placing(generation: u64, chat: str, video: bool) -> CallUpdate {
+    CallUpdate {
+        generation: generation,
+        chat: chat.clone(),
+        direction: .Outgoing,
+        video: video,
+        phase: .Placing,
+    }
+}
+
+/// The same call, failed before its offer went out.
+pub fn CallUpdate.not_placed(move u: CallUpdate) -> CallUpdate {
+    u.phase = .Failed
+    u.outcome = .Some(.Failed)
+    u
+}
+
+// ---------------------------------------------------------------------------
+// Group call roster
+// ---------------------------------------------------------------------------
+
+/// The id a roster entry is drawn under: the phone number when the roster
+/// carries it, otherwise the privacy id.
+///
+/// Addresses are strings here (`user@server`, or `user:device@server`), since
+/// Blood sees only what the worker hands over.
+fn non_ad(address: str) -> str {
+    let at = address.find("@") ?? address.len()
+    let user = address[0..at]
+    let colon = user.find(":") ?? user.len()
+    "${user[0..colon]}${address[at..address.len()]}"
+}
+
+fn address_user(address: str) -> str {
+    let at = address.find("@") ?? address.len()
+    let head = address[0..at]
+    let colon = head.find(":") ?? head.len()
+    "${head[0..colon]}"
+}
+
+/// One person as the call service's roster names them.
+@derive(Eq)
+pub struct RosterPerson {
+    pub jid: str = ""
+    /// The phone number, when the roster carries it beside the privacy id.
+    pub pn: Option<str> = .None
+    pub joined: bool = false
+}
+
+/// One roster snapshot, as the call service numbers them.
+pub struct RosterUpdate {
+    pub transaction: u32 = 0
+    pub participants: Vec<RosterPerson> = []
+}
+
+fn participant_id(person: RosterPerson) -> str {
+    let pn = person.pn.clone()
+    if pn is .Some(number) {
+        non_ad(number)
+    } else {
+        non_ad(person.jid)
+    }
+}
+
+/// Whether two roster records are the same person: the service names one
+/// person by phone number in one snapshot and by privacy id in another, or by
+/// both at once.
+fn same_person(first: RosterPerson, second: RosterPerson) -> bool {
+    let first_ids: Vec<str> = [non_ad(first.jid)]
+    if first.pn is .Some(pn) {
+        first_ids.push(non_ad(pn))
+    }
+    let second_jid = non_ad(second.jid)
+    let second_pn: Option<str> = .None
+    if second.pn is .Some(pn) {
+        second_pn = .Some(non_ad(pn))
+    }
+    for id in first_ids {
+        if id == second_jid {
+            return true
+        }
+        if second_pn is .Some(other) {
+            if id == other {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn same_roster(a: Vec<RosterPerson>, b: Vec<RosterPerson>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn vec_has_str(items: Vec<str>, wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// What a group call's own signaling says about who is on it.
+///
+/// Kept in roster terms and translated for the window in [`GroupRoster.view`];
+/// the worker files each id under the app's own chat ids.
+pub struct GroupRoster {
+    /// Who rang us: the offer's sender, or the member who added us to a
+    /// running call.
+    pub caller: Option<str> = .None
+    /// The transaction of the newest snapshot applied. A snapshot is the whole
+    /// roster, and the call service numbers them, so a late one never replaces
+    /// a newer one.
+    transaction: Option<u32> = .None
+    pub participants: Vec<RosterPerson> = []
+    /// The members whose pictures are arriving, by their roster address.
+    video: Vec<str> = []
+    /// Whether we joined through a call link.
+    pub link: bool = false
+    /// Us (our privacy id and phone number), on a call we started: the roster
+    /// lists our own entry as on the call from the start, which is not
+    /// anyone answering.
+    own: Vec<str> = []
+    /// The people the service has reported as on the call, one record per
+    /// person, so someone who leaves before the end is still counted.
+    seen: Vec<RosterPerson> = []
+}
+
+/// The roster an offer rang with: `None` unless the offer is a group call's.
+///
+/// A group offer names its group (`named_group`), carries the call's roster,
+/// or both; a call among several people with no group behind it carries the
+/// roster alone.
+pub fn group_roster_of_offer(
+    caller: str,
+    named_group: bool,
+    offer_roster: Option<RosterUpdate>,
+) -> Option<GroupRoster> {
+    if offer_roster is .None && !named_group {
+        return .None
+    }
+    let roster = GroupRoster { caller: .Some(caller.clone()) }
+    if offer_roster is .Some(update) {
+        let seeded = roster
+        seeded.apply(update)
+        return .Some(seeded)
+    }
+    .Some(roster)
+}
+
+/// Whether an offer is a group call's, which rings under its group rather
+/// than its sender.
+pub fn offer_is_group(caller: str, named_group: bool, offer_roster: Option<RosterUpdate>) -> bool {
+    if group_roster_of_offer(caller, named_group, offer_roster) is .Some(_) {
+        true
+    } else {
+        false
+    }
+}
+
+/// The group an offer belongs to, when it names one.
+pub fn offer_group(named_group: Option<str>, roster_group: Option<str>) -> Option<str> {
+    if named_group is .Some(group) {
+        return .Some(group.clone())
+    }
+    if roster_group is .Some(group) {
+        return .Some(group.clone())
+    }
+    .None
+}
+
+/// Whether `person` is one of our own entries.
+fn GroupRoster.is_own(r: GroupRoster, person: RosterPerson) -> bool {
+    for own in r.own {
+        let ours = address_user(own)
+        if address_user(person.jid) == ours {
+            return true
+        }
+        if person.pn is .Some(pn) {
+            if address_user(pn) == ours {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether anyone but us is on the call: what answers a group call we started.
+pub fn GroupRoster.others_joined(r: GroupRoster) -> bool {
+    for person in r.participants {
+        if person.joined && !r.is_own(person) {
+            return true
+        }
+    }
+    false
+}
+
+/// Notes everyone a newer snapshot puts on the call. A snapshot is the whole
+/// roster, so a member who has left is in none that follows: they are
+/// remembered here, where the call's history entry is what needs them, while
+/// `participants` stays the newest word on who is on the call now.
+pub fn GroupRoster.note_joined(mut r: GroupRoster, participants: Vec<RosterPerson>) {
+    for person in participants {
+        if !person.joined {
+            continue
+        }
+        let known_already = false
+        for known in r.seen {
+            if same_person(known, person) {
+                known_already = true
+            }
+        }
+        if !known_already {
+            r.seen.push(person.clone())
+        }
+    }
+}
+
+/// Takes a newer snapshot of the roster; an older one is ignored. Returns
+/// whether it changed.
+pub fn GroupRoster.apply(mut r: GroupRoster, update: RosterUpdate) -> bool {
+    if r.transaction is .Some(applied) {
+        if update.transaction < applied {
+            return false
+        }
+    }
+    r.transaction = .Some(update.transaction)
+    r.note_joined(update.participants.clone())
+    if same_roster(r.participants, update.participants) {
+        return false
+    }
+    r.participants = update.participants.clone()
+    // A member who left sends no picture; one who comes back says so with a
+    // new first frame.
+    let kept: Vec<str> = []
+    for known in r.video {
+        let still_here = false
+        for person in r.participants {
+            if person.joined && non_ad(person.jid) == known {
+                still_here = true
+            }
+        }
+        if still_here {
+            kept.push(known.clone())
+        }
+    }
+    r.video = kept
+    true
+}
+
+/// The roster entry a media sender or a signaling source belongs to: the same
+/// user, whatever the device, by privacy id or by phone number.
+pub fn GroupRoster.member(r: GroupRoster, sender: str) -> Option<RosterPerson> {
+    let target = non_ad(sender)
+    for person in r.participants {
+        if non_ad(person.jid) == target {
+            return .Some(person.clone())
+        }
+        if person.pn is .Some(pn) {
+            if non_ad(pn) == target {
+                return .Some(person.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Notes a picture from `sender`: the id its tile is drawn under, and whether
+/// it is the first since their video began. `None` for a sender the roster
+/// does not name, who has no tile.
+pub fn GroupRoster.picture_from(mut r: GroupRoster, sender: str) -> Option<(str, bool)> {
+    let found = r.member(sender)
+    if found is .Some(person) {
+        let jid = non_ad(person.jid)
+        let first = !vec_has_str(r.video, jid)
+        if first {
+            r.video.push(jid)
+        }
+        return .Some((participant_id(person), first))
+    }
+    .None
+}
+
+/// Notes that `source` stopped sending video. Returns whether that changed
+/// anything.
+pub fn GroupRoster.video_stopped(mut r: GroupRoster, source: str) -> bool {
+    let found = r.member(source)
+    if found is .Some(person) {
+        let jid = non_ad(person.jid)
+        let kept: Vec<str> = []
+        let changed = false
+        for known in r.video {
+            if known == jid {
+                changed = true
+            } else {
+                kept.push(known.clone())
+            }
+        }
+        r.video = kept
+        return changed
+    }
+    false
+}
+
+/// Everyone the service reported as on the call over every roster snapshot.
+pub fn GroupRoster.people(r: GroupRoster) -> Vec<str> {
+    let out: Vec<str> = []
+    for person in r.seen {
+        out.push(participant_id(person))
+    }
+    out
+}
+
+/// The roster as the window draws it.
+pub fn GroupRoster.view(r: GroupRoster) -> GroupCall {
+    let people: Vec<Participant> = []
+    for person in r.participants {
+        let jid = non_ad(person.jid)
+        people.push(Participant {
+            id: participant_id(person),
+            joined: person.joined,
+            video: vec_has_str(r.video, jid),
+        })
+    }
+    GroupCall {
+        caller: r.caller.clone(),
+        participants: people,
+        link: r.link,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A live call
+// ---------------------------------------------------------------------------
+
+/// A live call: its signaling identity and the state the UI renders.
+///
+/// The signaling, media engine, audio devices, camera and video pipeline are
+/// not here; the fields below are the state they drive.
+pub struct Call {
+    pub generation: u64 = 0
+    pub call_id: str = ""
+    pub chat: str = ""
+    pub direction: CallDirection = .Outgoing
+    pub video: bool = false
+    pub phase: CallPhase = .Placing
+    pub started: Option<i64> = .None
+    pub outcome: Option<CallOutcome> = .None
+    pub peer_audio: Option<PeerAudio> = .None
+    /// Whether there is an offer to answer: an incoming call nobody has
+    /// picked up yet.
+    pub has_incoming: bool = false,
+    /// The media plane has reported itself live. Kept apart from the phase
+    /// because the relay is allocated as soon as our offer is acked, long
+    /// before anyone answers.
+    media_ready: bool = false,
+    pub remote_video: bool = false,
+    /// Whether the peer asked for video and waits for an answer.
+    pub video_requested: bool = false,
+    /// When the call was placed or began to ring, Unix seconds: the time its
+    /// entry in the chat carries.
+    pub began: i64 = 0,
+    /// When the call was placed or began to ring, on the monotonic clock: how
+    /// long a ring has lasted is measured from it.
+    pub rang: i64 = 0,
+    /// The roster of a group call; `None` for a one-to-one call.
+    pub group: Option<GroupRoster> = .None,
+    /// A call link is still being joined, or a group call started, on a task
+    /// of its own.
+    pub join_pending: bool = false,
+    /// Whether the library handed over a live call handle.
+    pub has_handle: bool = false,
+}
+
+/// Places an outgoing call whose offer has gone out.
+pub fn dialing(
+    generation: u64,
+    call_id: str,
+    chat: str,
+    video: bool,
+    now_ms: i64,
+) -> Call {
+    Call {
+        generation: generation,
+        call_id: call_id.clone(),
+        chat: chat.clone(),
+        direction: .Outgoing,
+        video: video,
+        phase: .Dialing,
+        rang: now_ms,
+    }
+}
+
+/// Records an incoming offer so the UI can ask the user.
+pub fn ringing(
+    generation: u64,
+    call_id: str,
+    chat: str,
+    video: bool,
+    group: Option<GroupRoster>,
+    now_ms: i64,
+) -> Call {
+    Call {
+        generation: generation,
+        call_id: call_id.clone(),
+        chat: chat.clone(),
+        direction: .Incoming,
+        video: video,
+        phase: .Incoming,
+        has_incoming: true,
+        rang: now_ms,
+        group: group.clone(),
+    }
+}
+
+/// A group call we started, while the call service's answer is on its way.
+pub fn group_dialing(
+    generation: u64,
+    chat: str,
+    video: bool,
+    own: Vec<str>,
+    now_ms: i64,
+) -> Call {
+    Call {
+        generation: generation,
+        chat: chat.clone(),
+        direction: .Outgoing,
+        video: video,
+        phase: .Dialing,
+        rang: now_ms,
+        group: .Some(GroupRoster { own: own.clone(), ..GroupRoster {} }),
+        join_pending: true,
+    }
+}
+
+/// A call link whose join is still with the call service.
+pub fn link_joining(generation: u64, video: bool, now_ms: i64) -> Call {
+    Call {
+        generation: generation,
+        direction: .Outgoing,
+        video: video,
+        phase: .Connecting,
+        rang: now_ms,
+        group: .Some(GroupRoster { link: true, ..GroupRoster {} }),
+        join_pending: true,
+    }
+}
+
+pub fn Call.call_id(c: Call) -> str {
+    c.call_id.clone()
+}
+
+pub fn Call.chat(c: Call) -> str {
+    c.chat.clone()
+}
+
+pub fn Call.phase(c: Call) -> CallPhase {
+    c.phase
+}
+
+pub fn Call.is_video(c: Call) -> bool {
+    c.video
+}
+
+pub fn Call.answerable(c: Call) -> bool {
+    c.has_incoming
+}
+
+pub fn Call.is_group(c: Call) -> bool {
+    c.group is .Some(_)
+}
+
+pub fn Call.began(c: Call) -> i64 {
+    c.began
+}
+
+pub fn Call.carried_video(c: Call) -> bool {
+    c.video
+}
+
+pub fn Call.generation(c: Call) -> u64 {
+    c.generation
+}
+
+/// Everyone the call service reported as on a group call, over every roster,
+/// each person once. `None` for a one-to-one call.
+pub fn Call.group_people(c: Call) -> Option<Vec<str>> {
+    if c.group is .Some(roster) {
+        return .Some(roster.people())
+    }
+    .None
+}
+
+/// The snapshot the UI renders.
+pub fn Call.update(c: Call) -> CallUpdate {
+    let group: Option<GroupCall> = .None
+    if c.group is .Some(roster) {
+        group = .Some(roster.view())
+    }
+    CallUpdate {
+        generation: c.generation,
+        chat: c.chat.clone(),
+        direction: c.direction.clone(),
+        video: c.video,
+        phase: c.phase.clone(),
+        started: c.started.clone(),
+        remote_video: c.remote_video,
+        video_requested: c.video_requested,
+        outcome: c.outcome.clone(),
+        peer_audio: c.peer_audio.clone(),
+        group: group,
+    }
+}
+
+/// Releases the local state a call owns. Safe to call twice.
+///
+/// Audio streams, camera pipelines and abort handles are the worker's, not
+/// ported here.
+pub fn cleanup(mut c: Call) {
+    c.join_pending = false
+    c.has_handle = false
+    c.has_incoming = false
+}
+
+// ---------------------------------------------------------------------------
+// Signaling transitions
+// ---------------------------------------------------------------------------
+
+/// One signaling stanza relevant to the state machine.
+pub enum CallAction {
+    /// The peer's device is ringing.
+    PreAccept,
+    /// The peer answered.
+    Accept,
+    /// The peer or call service refused, with a reason.
+    Reject(Option<str>),
+    /// The call ended, with a reason.
+    Terminate(Option<str>),
+    /// A newer group roster: someone joined, left, or was asked in.
+    GroupUpdate(RosterUpdate),
+}
+
+/// One member's answer speaks for that member alone in a group call.
+pub fn CallAction.is_group_member_answer(a: CallAction) -> bool {
+    match a {
+        .Reject(_) => true,
+        .PreAccept => true,
+        .Accept => true,
+        _ => false,
+    }
+}
+
+/// Applies one signaling stanza, when it belongs to this call.
+///
+/// The Rust stanza type carries `call_id`; here it is passed alongside the
+/// action, and a stanza for another call is ignored the same way.
+pub fn Call.signaling(
+    mut c: Call,
+    call_id: str,
+    action: CallAction,
+    now_ms: i64,
+) -> Option<CallUpdate> {
+    if call_id != c.call_id {
+        return .None
+    }
+    // A call that is already over keeps the answer it recorded. A peer that
+    // rejects and then sends the terminate that follows it would otherwise
+    // have the rejection read as a call nobody answered.
+    if c.phase == .Ended || c.phase == .Failed {
+        return .None
+    }
+    let group: Option<GroupRoster> = c.group.clone()
+    if group is .Some(roster) {
+        if action is .GroupUpdate(update) {
+            let next = roster
+            if !next.apply(update) {
+                return .None
+            }
+            c.group = .Some(next)
+            let answered = someone_answered(mut c, now_ms)
+            if answered is .Some(u) {
+                return .Some(u)
+            }
+            return .Some(c.update())
+        }
+        // One invited member's answer speaks for that member alone; the call
+        // goes on for everyone else, and the roster says who is on it.
+        if action.is_group_member_answer() {
+            return .None
+        }
+    }
+    if action is .PreAccept {
+        if c.phase == .Dialing {
+            c.phase = .Ringing
+            return .Some(c.update())
+        }
+        return .None
+    }
+    if action is .Accept {
+        if c.phase == .Dialing || c.phase == .Ringing {
+            c.phase = .Connecting
+            let active = became_active(mut c, now_ms)
+            if active is .Some(u) {
+                return .Some(u)
+            }
+            return .Some(c.update())
+        }
+        return .None
+    }
+    if action is .Reject(reason) {
+        c.phase = .Failed
+        c.outcome = .Some(rejection_outcome(reason.clone()))
+        cleanup(mut c)
+        return .Some(c.update())
+    }
+    if action is .Terminate(reason) {
+        // Only a call that really reached Active was answered.
+        let connected = c.started is .Some(_)
+        if connected {
+            c.phase = .Ended
+        } else {
+            c.phase = .Failed
+        }
+        c.outcome = .Some(termination_outcome(reason.clone(), connected))
+        cleanup(mut c)
+        return .Some(c.update())
+    }
+    .None
+}
+
+/// Moves a group call we started on once anyone but us is on it: their
+/// joining is the answer, as the peer's `<accept>` is on a 1:1 call.
+pub fn someone_answered(mut c: Call, now_ms: i64) -> Option<CallUpdate> {
+    let group: Option<GroupRoster> = c.group.clone()
+    if group is .Some(roster) {
+        if c.direction != .Outgoing || roster.link {
+            return .None
+        }
+        if c.phase != .Dialing && c.phase != .Ringing {
+            return .None
+        }
+        if !roster.others_joined() {
+            return .None
+        }
+        c.phase = .Connecting
+        let active = became_active(mut c, now_ms)
+        if active is .Some(u) {
+            return .Some(u)
+        }
+        return .Some(c.update())
+    }
+    .None
+}
+
+/// How a `<reject>`'s reason reads as an outcome. The peer refusing for a
+/// reason we do not know is still a refusal.
+pub fn rejection_outcome(reason: Option<str>) -> CallOutcome {
+    if reason is .Some(text) {
+        if text == "busy" {
+            return .Busy
+        }
+        if text == "enc" {
+            return .Failed
+        }
+    }
+    .Declined
+}
+
+/// How a `<terminate>`'s reason reads as an outcome, given whether the call
+/// had been up.
+///
+/// Reasons about the call's own progress are read against whether it had
+/// been up, because the timer is what happened here: a call that was up has
+/// an answer to record whatever arrives. The `*_elsewhere` reasons are facts
+/// about the account's other devices and stand either way.
+pub fn termination_outcome(reason: Option<str>, connected: bool) -> CallOutcome {
+    if reason is .Some(text) {
+        if text == "accepted_elsewhere" {
+            return .AnsweredElsewhere
+        }
+        if text == "rejected_elsewhere" {
+            return .DeclinedElsewhere
+        }
+        if text == "timeout" {
+            if connected {
+                return .ConnectionLost
+            }
+            return .NoAnswer
+        }
+        if text == "group_call_ended" {
+            if connected {
+                return .Answered
+            }
+            return .NoAnswer
+        }
+    }
+    if connected {
+        .Answered
+    } else {
+        .NoAnswer
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media-plane transitions
+// ---------------------------------------------------------------------------
+
+/// One media-plane event relevant to the state machine.
+pub enum CallEvent {
+    /// The committed roster of a group call.
+    GroupUpdated(RosterUpdate),
+    /// The relay has a media path.
+    RelayAllocated,
+    RelayAllocateFailed(u32),
+    RelayAllocateTimedOut,
+    RelayReconnectTimedOut,
+    MediaSetupFailed(str),
+    /// The media plane closed while the call was up.
+    Closed,
+    /// The audio path settled after a codec switch.
+    AudioCodecSwitched,
+    /// No audio is arriving from the peer.
+    AudioReceptionStalled,
+    /// Audio is arriving but does not become sound.
+    AudioSilent(SilenceReason),
+    /// The peer stopped sending video.
+    PeerVideoStopped,
+    /// The peer asked to upgrade a voice call to video.
+    PeerVideoUpgradeRequested,
+    /// The peer's picture arrived.
+    RemoteVideoStarted,
+}
+
+/// Applies one media-plane event.
+pub fn Call.media(mut c: Call, event: CallEvent, now_ms: i64) -> Option<CallUpdate> {
+    if event is .GroupUpdated(update) {
+        let group: Option<GroupRoster> = c.group.clone()
+        if group is .Some(roster) {
+            let next = roster
+            if !next.apply(update) {
+                return .None
+            }
+            c.group = .Some(next)
+            let answered = someone_answered(mut c, now_ms)
+            if answered is .Some(u) {
+                return .Some(u)
+            }
+            return .Some(c.update())
+        }
+        return .None
+    }
+    if event is .RelayAllocated {
+        c.media_ready = true
+        return became_active(mut c, now_ms)
+    }
+    if event is .RelayAllocateFailed(code) {
+        return fail_call(mut c, "The relay refused the call (${code})")
+    }
+    if event is .RelayAllocateTimedOut {
+        return fail_call(mut c, "The relay did not answer")
+    }
+    if event is .RelayReconnectTimedOut {
+        return fail_call(mut c, "The relay connection dropped")
+    }
+    if event is .MediaSetupFailed(reason) {
+        return fail_call(mut c, reason.clone())
+    }
+    if event is .Closed {
+        return ended_by(mut c, .ConnectionLost)
+    }
+    if event is .AudioCodecSwitched {
+        // The decode path moved, so whatever silence was reported is over.
+        if c.peer_audio is .Some(_) {
+            c.peer_audio = .None
+            return .Some(c.update())
+        }
+        return .None
+    }
+    if event is .AudioReceptionStalled {
+        let already = c.peer_audio is .Some(PeerAudio.Stalled)
+        if already {
+            return .None
+        }
+        c.peer_audio = .Some(PeerAudio.Stalled)
+        return .Some(c.update())
+    }
+    if event is .AudioSilent(reason) {
+        let same = c.peer_audio is .Some(PeerAudio.Silent(current)) && current == reason
+        if same {
+            return .None
+        }
+        c.peer_audio = .Some(PeerAudio.Silent(reason.clone()))
+        return .Some(c.update())
+    }
+    if event is .PeerVideoStopped {
+        // A group's call never turns into a video call, so the request is not
+        // a thing to withdraw there; only the picture stops.
+        let changed = remote_video_stopped(mut c)
+        let withdrawn = false
+        if c.video_requested {
+            c.video_requested = false
+            withdrawn = true
+        }
+        if changed || withdrawn {
+            return .Some(c.update())
+        }
+        return .None
+    }
+    if event is .PeerVideoUpgradeRequested {
+        if !c.video && !c.video_requested {
+            c.video_requested = true
+            return .Some(c.update())
+        }
+        return .None
+    }
+    if event is .RemoteVideoStarted {
+        if c.remote_video {
+            return .None
+        }
+        c.remote_video = true
+        return .Some(c.update())
+    }
+    .None
+}
+
+/// Notes that the peer's picture arrived. Returns whether that changed
+/// anything.
+pub fn saw_remote_video(mut c: Call) -> bool {
+    if c.remote_video {
+        return false
+    }
+    c.remote_video = true
+    true
+}
+
+/// Notes that the peer's picture stopped. Returns whether that changed
+/// anything.
+pub fn remote_video_stopped(mut c: Call) -> bool {
+    if !c.remote_video {
+        return false
+    }
+    c.remote_video = false
+    true
+}
+
+/// Moves to Active once both halves are in place: the peer answered and the
+/// media plane is up.
+///
+/// Either half alone is not a call. The relay is allocated as soon as our
+/// offer is acked, so `RelayAllocated` on its own would show a connected call
+/// while the other phone is still ringing.
+pub fn became_active(mut c: Call, now_ms: i64) -> Option<CallUpdate> {
+    if c.phase != .Connecting && c.phase != .Accepted {
+        return .None
+    }
+    if !c.media_ready {
+        return .None
+    }
+    c.phase = .Active
+    // The timer starts here, when there is really a call, never at the
+    // button press.
+    c.started = .Some(now_ms)
+    .Some(c.update())
+}
+
+/// Ends the call because its media went away, telling a call that was up from
+/// one that never came up: the phase says which, and the outcome names the
+/// cause either way.
+pub fn ended_by(mut c: Call, outcome: CallOutcome) -> Option<CallUpdate> {
+    if c.phase == .Ended || c.phase == .Failed {
+        return .None
+    }
+    if c.started is .Some(_) {
+        c.phase = .Ended
+    } else {
+        c.phase = .Failed
+    }
+    c.outcome = .Some(outcome.clone())
+    cleanup(mut c)
+    .Some(c.update())
+}
+
+fn fail_call(mut c: Call, reason: str) -> Option<CallUpdate> {
+    if c.phase == .Ended || c.phase == .Failed {
+        return .None
+    }
+    let _ = reason
+    c.phase = .Failed
+    c.outcome = .Some(.Failed)
+    cleanup(mut c)
+    .Some(c.update())
+}
+
+/// The media task is gone; whatever the phase was, the call is over.
+pub fn Call.media_ended(mut c: Call) -> Option<CallUpdate> {
+    if c.phase == .Ended || c.phase == .Failed {
+        return .None
+    }
+    let outcome = if c.started is .Some(_) {
+        CallOutcome.Answered
+    } else {
+        CallOutcome.NoAnswer
+    }
+    ended_by(mut c, outcome)
+}
+
+/// Ends the call when the user hangs up or declines it. Safe to call once
+/// the call is already over.
+///
+/// The real `<terminate>`/`<reject>` and the media release belong to the
+/// worker; only the outcome rules are kept here.
+pub fn Call.hangup(mut c: Call) -> CallUpdate {
+    // Only a call that was really up counts as answered. `is_connected` also
+    // covers the window between the peer's answer and the media plane coming
+    // up, and a hangup in that window would be recorded as an answered call
+    // of zero seconds.
+    let connected = c.started is .Some(_)
+    let was_live = c.phase.is_live()
+    cleanup(mut c)
+    if was_live {
+        c.phase = .Ended
+        // We ended it, so this is not the peer's answer to record. What it
+        // was before the hangup is: a call that was up was answered, one
+        // still ringing never was.
+        if connected {
+            c.outcome = .Some(.Answered)
+        } else if c.direction == .Incoming {
+            c.outcome = .Some(.Missed)
+        } else {
+            c.outcome = .Some(.NoAnswer)
+        }
+    }
+    c.update()
+}
+
+/// Applies the call service's answer to a group call we started: the call is
+/// out, with the roster it rang, or it was refused.
+///
+/// `CallHandle` is the library's; here its call id and roster snapshot arrive
+/// as data.
+pub enum GroupStartedResult {
+    Started(str, Option<RosterUpdate>),
+    Refused(GroupRefusal),
+}
+
+pub fn Call.group_started(
+    mut c: Call,
+    result: GroupStartedResult,
+    now_ms: i64,
+) -> Option<CallUpdate> {
+    c.join_pending = false
+    if !c.phase.is_live() {
+        return .None
+    }
+    match result {
+        .Started(call_id, snapshot) => {
+            c.call_id = call_id.clone()
+            if snapshot is .Some(update) {
+                let group = c.group.clone()
+                if group is .Some(roster) {
+                    let next = roster
+                    next.apply(update)
+                    c.group = .Some(next)
+                }
+            }
+            c.has_handle = true
+            let answered = someone_answered(mut c, now_ms)
+            if answered is .Some(u) {
+                return .Some(u)
+            }
+            .Some(c.update())
+        }
+        .Refused(refusal) => fail_call(mut c, "the group call was refused: ${refusal.detail}"),
+    }
+}
+
+/// Why a group call we started did not go out.
+pub struct GroupRefusal {
+    /// WhatsApp has not turned on group calls from linked devices for this
+    /// account: the call service refuses such an offer with 427.
+    pub not_enabled: bool = false,
+    /// The library's own words, for the log and the generic failure.
+    pub detail: str = ""
+}
+
+/// Reads a failed group offer from the call service's error text and the
+/// account's `enable_web_group_calling` gate, when known.
+///
+/// whatsapp-rust reports a 427 as a call-service response error rather than
+/// the code itself, so such an error reads as the 427 when the account's gate
+/// is off, or when the library names the code.
+pub fn group_refusal_of(message: str, gate: Option<bool>) -> GroupRefusal {
+    let gate_off = false
+    if gate is .Some(enabled) {
+        if !enabled {
+            gate_off = true
+        }
+    }
+    GroupRefusal {
+        not_enabled: message.contains("error 427") || gate_off,
+        detail: message.clone(),
+    }
+}
+
+/// Applies the answer of a call link's join: the call is in and its media
+/// coming up, or it could not get in.
+pub enum LinkJoinResult {
+    Joined(str, Option<RosterUpdate>),
+    Failed(str),
+}
+
+pub fn Call.link_joined(
+    mut c: Call,
+    result: LinkJoinResult,
+    now_ms: i64,
+) -> Option<CallUpdate> {
+    c.join_pending = false
+    if !c.phase.is_live() {
+        return .None
+    }
+    match result {
+        .Joined(call_id, snapshot) => {
+            c.call_id = call_id.clone()
+            if snapshot is .Some(update) {
+                let group = c.group.clone()
+                if group is .Some(roster) {
+                    let next = roster
+                    next.apply(update)
+                    c.group = .Some(next)
+                }
+            }
+            c.has_handle = true
+            c.phase = .Accepted
+            let active = became_active(mut c, now_ms)
+            if active is .Some(u) {
+                return .Some(u)
+            }
+            .Some(c.update())
+        }
+        .Failed(error) => fail_call(mut c, "the call link could not be joined: ${error}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ring expiry and resolution elsewhere
+// ---------------------------------------------------------------------------
+
+/// Whether a call ringing here has rung longer than [`RING_LIMIT_MS`]: the
+/// stanza that ended it never arrived, and it is over all the same.
+pub fn Call.ring_lapsed(c: Call, now_ms: i64) -> bool {
+    if c.phase != .Incoming {
+        return false
+    }
+    let elapsed = if now_ms > c.rang { now_ms - c.rang } else { 0 }
+    elapsed > RING_LIMIT_MS.to_i64()
+}
+
+/// Ends a call whose ring lapsed as a missed call. Left alone, it would hold
+/// the account's one call slot for good.
+pub fn Call.lapse_ring(mut c: Call) -> Option<CallUpdate> {
+    if c.phase != .Incoming {
+        return .None
+    }
+    c.phase = .Failed
+    c.outcome = .Some(.Missed)
+    cleanup(mut c)
+    .Some(c.update())
+}
+
+/// The call was resolved on another of the account's devices (`elsewhere`
+/// says how), or the caller gave up (`None`).
+pub fn Call.resolved_elsewhere(mut c: Call, elsewhere: Option<CallOutcome>) -> Option<CallUpdate> {
+    if !c.phase.is_live() {
+        return .None
+    }
+    let ringing = c.phase == .Incoming
+    // Only a call that reached Active really connected here.
+    let live = c.started is .Some(_)
+    if live {
+        c.phase = .Ended
+    } else {
+        c.phase = .Failed
+    }
+    if live {
+        c.outcome = .Some(.AnsweredElsewhere)
+    } else if elsewhere is .Some(outcome) {
+        c.outcome = .Some(outcome)
+    } else if ringing {
+        c.outcome = .Some(.Missed)
+    } else {
+        c.outcome = .Some(.NoAnswer)
+    }
+    cleanup(mut c)
+    .Some(c.update())
+}
+
+// ---------------------------------------------------------------------------
+// The window's call surface and farewell timing
+// ---------------------------------------------------------------------------
+
+/// The window's side of one call across all accounts: the snapshot it draws
+/// and how long a finished call's outcome lingers.
+///
+/// Notifications, tones, frames and the full-screen handoff stay in the
+/// window; this keeps the generation checks and the farewell timers.
+pub struct CallSurface {
+    pub call: Option<CallUpdate> = .None
+    /// When the finished call's outcome leaves the screen.
+    pub until_ms: Option<i64> = .None
+    pub hidden: bool = false
+    /// When the call button was pressed, while the call is placing.
+    pub placed_at_ms: Option<i64> = .None
+    /// The generation the reader hung up or declined here, whose later
+    /// updates are not drawn.
+    pub dismissed_generation: Option<u64> = .None
+}
+
+/// Applies one call state from the backend.
+pub fn CallSurface.handle_update(mut s: CallSurface, update: CallUpdate, now_ms: i64) {
+    // The call the reader hung up or declined here already left the screen.
+    if s.dismissed_generation == .Some(update.generation) {
+        return
+    }
+    let current_call = s.call.clone()
+    if current_call is .Some(current) {
+        // An older call's update is stale, except that an incoming call takes
+        // the place of one that is only being placed.
+        if current.generation > update.generation && current.phase != .Placing {
+            return
+        }
+        // The end of a call other than the one on screen is not drawn over
+        // the live one.
+        if !update.phase.is_live() && current.generation != update.generation && current.phase.is_live() {
+            return
+        }
+    }
+    if update.phase != .Placing {
+        s.placed_at_ms = .None
+    }
+    let was_live = false
+    if current_call is .Some(current) {
+        if current.phase.is_live() {
+            was_live = true
+        }
+    }
+    let finished = !update.phase.is_live()
+    s.call = .Some(update.clone())
+    if finished {
+        if !was_live && s.until_ms is .None {
+            // Nothing was drawn for this call, so there is nothing to take
+            // down or say farewell to.
+            s.call = .None
+            return
+        }
+        s.until_ms = .Some(now_ms + CALL_FAREWELL_MS.to_i64())
+    } else {
+        s.until_ms = .None
+    }
+}
+
+/// Takes down the call the reader hung up or declined here at once: they know
+/// how it ended, so there is no farewell to wait through.
+pub fn CallSurface.dismiss(mut s: CallSurface) {
+    if s.call is .Some(call) {
+        s.dismissed_generation = .Some(call.generation)
+        s.call = .None
+    }
+    s.until_ms = .None
+    s.placed_at_ms = .None
+}
+
+/// Per-frame upkeep: the farewell's end and a placing call that never heard
+/// back. Returns whether anything changed.
+pub fn CallSurface.tick(mut s: CallSurface, now_ms: i64) -> bool {
+    let changed = false
+    if s.until_ms is .Some(until) {
+        if now_ms >= until {
+            s.until_ms = .None
+            s.call = .None
+            changed = true
+        }
+    }
+    if s.placed_at_ms is .Some(placed) {
+        if now_ms - placed >= PLACING_TIMEOUT_MS.to_i64() {
+            let current = s.call.clone()
+            if current is .Some(call) {
+                if call.phase == .Placing {
+                    let failed = CallUpdate.not_placed(move call)
+                    s.call = .Some(failed)
+                    s.until_ms = .Some(now_ms + CALL_FAREWELL_MS.to_i64())
+                    s.placed_at_ms = .None
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn incoming(now_ms: i64) -> Call {
+    ringing(1, "CALL", "chat", false, .None, now_ms)
+}
+
+fn dialing_at(now_ms: i64) -> Call {
+    dialing(1, "CALL", "chat", false, now_ms)
+}
+
+fn roster(transaction: u32, people: Vec<RosterPerson>) -> RosterUpdate {
+    RosterUpdate { transaction: transaction, participants: people.clone() }
+}
+
+fn person(jid: str, joined: bool) -> RosterPerson {
+    RosterPerson { jid: jid.clone(), joined: joined }
+}
+
+test "phase predicates say how far a call has got" {
+    assert CallPhase.Placing.is_live()
+    assert CallPhase.Dialing.is_live()
+    assert CallPhase.Active.is_live()
+    assert !CallPhase.Ended.is_live()
+    assert !CallPhase.Failed.is_live()
+
+    assert CallPhase.Connecting.is_connected()
+    assert CallPhase.Accepted.is_connected()
+    assert CallPhase.Active.is_connected()
+    assert !CallPhase.Dialing.is_connected()
+
+    assert CallPhase.Connecting.is_answered()
+    assert CallPhase.Accepted.is_answered()
+    assert CallPhase.Active.is_answered()
+    assert !CallPhase.Ringing.is_answered()
+}
+
+test "outcomes know which are bad" {
+    assert !CallOutcome.Answered.is_bad()
+    assert !CallOutcome.AnsweredElsewhere.is_bad()
+    assert CallOutcome.Missed.is_bad()
+    assert CallOutcome.Declined.is_bad()
+    assert CallOutcome.NoAnswer.is_bad()
+}
+
+test "a placing call that was not placed fails at once" {
+    let update = CallUpdate.placing(7, "chat", true)
+    assert update.phase == .Placing
+    assert update.generation == 7
+    assert update.video
+    let failed = CallUpdate.not_placed(move update)
+    assert failed.phase == .Failed
+    assert failed.outcome == .Some(.Failed)
+}
+
+test "ringing is told from dialing and dialing shows no duration" {
+    let c = dialing_at(1000)
+    assert c.phase.is_live()
+    assert !c.phase.is_connected()
+    assert c.started is .None
+
+    let ringing_update = c.signaling("CALL", .PreAccept, 1100)
+    assert ringing_update is .Some
+    assert c.phase == .Ringing
+    assert c.started is .None
+
+    // A second preaccept says nothing new.
+    assert c.signaling("CALL", .PreAccept, 1200) is .None
+}
+
+test "a relay alone never makes a call active" {
+    // The allocation lands as soon as our offer is acked, while the peer's
+    // phone is still ringing.
+    let c = dialing_at(1000)
+    assert c.signaling("CALL", .PreAccept, 1100) is .Some
+    let update = c.media(.RelayAllocated, 1200)
+    assert update is .None
+    assert c.phase == .Ringing
+    assert c.started is .None
+}
+
+test "the answer and the media plane together make a call active" {
+    // Peer answers before the relay is up.
+    let c = dialing_at(1000)
+    let connecting = c.signaling("CALL", .Accept, 1100)
+    assert connecting is .Some
+    assert c.phase == .Connecting
+    assert c.started is .None
+    let active = c.media(.RelayAllocated, 1200)
+    assert active is .Some
+    assert c.phase == .Active
+    assert c.started == .Some(1200)
+
+    // Relay comes up first, then the peer answers.
+    let d = dialing_at(1000)
+    assert d.media(.RelayAllocated, 1100) is .None
+    let accepted = d.signaling("CALL", .Accept, 1200)
+    assert accepted is .Some
+    assert d.phase == .Active
+    assert d.started == .Some(1200)
+}
+
+test "a stanza for another call is left alone" {
+    let c = dialing_at(1000)
+    assert c.signaling("someone-elses-call", .Accept, 1100) is .None
+    assert c.phase == .Dialing
+}
+
+test "a rejection says which kind it was and releases the call" {
+    let cases: Vec<(Option<str>, CallOutcome)> = [
+        (.Some("busy"), .Busy),
+        (.Some("enc"), .Failed),
+        (.None, .Declined),
+    ]
+    for (reason, expected) in cases {
+        let c = dialing_at(1000)
+        assert c.media(.RelayAllocated, 1100) is .None
+        let update = c.signaling("CALL", .Reject(reason.clone()), 1200)
+        assert update is .Some
+        assert c.phase == .Failed
+        assert c.outcome == .Some(expected)
+        assert !c.has_handle
+        assert c.started is .None
+    }
+}
+
+test "a peer who never answered reads as no answer and a lost line as connection lost" {
+    let c = dialing_at(1000)
+    assert c.signaling("CALL", .PreAccept, 1100) is .Some
+    let update = c.signaling("CALL", .Terminate(.Some("timeout")), 1200)
+    assert update is .Some
+    assert c.phase == .Failed
+    assert c.outcome == .Some(.NoAnswer)
+
+    // A call that was up and lost its media is a different thing.
+    let d = dialing_at(1000)
+    assert d.media(.RelayAllocated, 1100) is .None
+    assert d.signaling("CALL", .Accept, 1200) is .Some
+    let gone = d.media(.Closed, 1300)
+    assert gone is .Some
+    assert d.phase == .Ended
+    assert d.outcome == .Some(.ConnectionLost)
+}
+
+test "a call that had been up ends as answered with its timer running" {
+    let c = dialing_at(1000)
+    assert c.media(.RelayAllocated, 1100) is .None
+    assert c.signaling("CALL", .Accept, 1200) is .Some
+    let started = c.started ?? 0
+    let update = c.signaling("CALL", .Terminate(.None), 5000)
+    assert update is .Some
+    assert c.phase == .Ended
+    assert c.outcome == .Some(.Answered)
+    assert c.started == .Some(started)
+}
+
+test "a terminate after a rejection keeps the refusal" {
+    let c = dialing_at(1000)
+    assert c.media(.RelayAllocated, 1100) is .None
+    assert c.signaling("CALL", .Reject(.None), 1200) is .Some
+    assert c.outcome == .Some(.Declined)
+
+    // The terminate a rejecting peer sends next must not relabel the call.
+    assert c.signaling("CALL", .Terminate(.Some("timeout")), 1300) is .None
+    assert c.outcome == .Some(.Declined)
+    let update = c.hangup()
+    assert update.phase == .Failed
+    assert c.outcome == .Some(.Declined)
+
+    // The media plane failing under a call that is already over says nothing.
+    assert c.media(.RelayAllocateFailed(1), 1400) is .None
+    assert c.media_ended() is .None
+}
+
+test "a ring that outlives any offer ends as a missed call" {
+    let c = incoming(1000)
+    assert !c.ring_lapsed(1000 + RING_LIMIT_MS.to_i64())
+    assert c.ring_lapsed(1000 + RING_LIMIT_MS.to_i64() + 1000)
+
+    let update = c.lapse_ring()
+    assert update is .Some
+    assert c.phase == .Failed
+    assert c.outcome == .Some(.Missed)
+    assert c.lapse_ring() is .None
+
+    // Only a call ringing here lapses.
+    let placed = dialing_at(1000)
+    assert !placed.ring_lapsed(1000 + RING_LIMIT_MS.to_i64() * 10)
+}
+
+test "a call resolved elsewhere reads as the right kind of ending" {
+    // An outgoing call answered on another device.
+    let c = dialing_at(1000)
+    let update = c.resolved_elsewhere(.None)
+    assert update is .Some
+    assert c.phase == .Failed
+    assert c.outcome == .Some(.NoAnswer)
+
+    // A ringing incoming call resolved elsewhere: never picked up here.
+    let ringing_here = incoming(1000)
+    let update = ringing_here.resolved_elsewhere(.None)
+    assert update is .Some
+    assert ringing_here.phase == .Failed
+    assert ringing_here.outcome == .Some(.Missed)
+
+    // The phone took it, or turned it down, while it rang here.
+    let took = incoming(1000)
+    assert took.resolved_elsewhere(.Some(.AnsweredElsewhere)) is .Some
+    assert took.outcome == .Some(.AnsweredElsewhere)
+    let declined = incoming(1000)
+    assert declined.resolved_elsewhere(.Some(.DeclinedElsewhere)) is .Some
+    assert declined.outcome == .Some(.DeclinedElsewhere)
+
+    // A call that was up and then resolved elsewhere was answered, just not
+    // here.
+    let live = dialing_at(1000)
+    assert live.media(.RelayAllocated, 1100) is .None
+    assert live.signaling("CALL", .Accept, 1200) is .Some
+    assert live.resolved_elsewhere(.None) is .Some
+    assert live.phase == .Ended
+    assert live.outcome == .Some(.AnsweredElsewhere)
+    assert live.started is .Some(_)
+}
+
+test "resolved elsewhere before active is not answered elsewhere" {
+    let c = dialing_at(1000)
+    assert c.signaling("CALL", .Accept, 1100) is .Some
+    assert c.phase == .Connecting
+    assert c.resolved_elsewhere(.None) is .Some
+    assert c.phase == .Failed
+    assert c.outcome == .Some(.NoAnswer)
+    assert c.started is .None
+}
+
+test "a terminate before active is not an answered call" {
+    let c = dialing_at(1000)
+    assert c.signaling("CALL", .Accept, 1100) is .Some
+    assert c.phase == .Connecting
+    assert c.started is .None
+    assert c.signaling("CALL", .Terminate(.None), 1200) is .Some
+    assert c.phase == .Failed
+    assert c.outcome == .Some(.NoAnswer)
+}
+
+test "media that disappears before active is not an answered call" {
+    let c = dialing_at(1000)
+    assert c.signaling("CALL", .Accept, 1100) is .Some
+    assert c.phase == .Connecting
+    let update = c.media(.Closed, 1200)
+    assert update is .Some
+    assert c.phase == .Failed
+    assert c.outcome == .Some(.ConnectionLost)
+    assert c.started is .None
+}
+
+test "hangup records the right outcome for each phase" {
+    // Hung up while still dialing: nobody answered.
+    let c = dialing_at(1000)
+    let update = c.hangup()
+    assert update.phase == .Ended
+    assert c.outcome == .Some(.NoAnswer)
+
+    // Declined while ringing: missed.
+    let r = incoming(1000)
+    let update = r.hangup()
+    assert update.phase == .Ended
+    assert r.outcome == .Some(.Missed)
+
+    // Hung up after it was up: answered.
+    let a = dialing_at(1000)
+    assert a.media(.RelayAllocated, 1100) is .None
+    assert a.signaling("CALL", .Accept, 1200) is .Some
+    let update = a.hangup()
+    assert update.phase == .Ended
+    assert a.outcome == .Some(.Answered)
+}
+
+test "the group roster follows the newest snapshot" {
+    let caller = "200000000000001@lid"
+    let group = group_roster_of_offer(caller, true, .Some(roster(1, [person("200000000000001@lid", true)])))
+    assert group is .Some
+    let r = group ?? GroupRoster {}
+    assert r.others_joined()
+
+    // A newer snapshot replaces the roster.
+    assert r.apply(roster(3, [
+        person("200000000000001@lid", true),
+        person("200000000000002@lid", true),
+    ]))
+    assert r.participants.len() == 2
+    // The same roster again changes nothing.
+    assert !r.apply(roster(3, [
+        person("200000000000001@lid", true),
+        person("200000000000002@lid", true),
+    ]))
+    // An older snapshot is not applied.
+    assert !r.apply(roster(2, [person("200000000000001@lid", true)]))
+    assert r.participants.len() == 2
+
+    // Someone left.
+    assert r.apply(roster(4, [person("200000000000002@lid", true)]))
+    assert r.participants.len() == 1
+    assert r.people().len() == 2
+
+    // The view draws the current roster.
+    let view = r.view()
+    assert view.participants.len() == 1
+    assert view.participants[0].id == "200000000000002@lid"
+    assert view.participants[0].joined
+}
+
+test "one member's refusal is not the end of a group call" {
+    let c = group_dialing(1, "group@g.us", false, ["100@lid"], 1000)
+    // The call service answers the offer; the call now has its id.
+    assert c.group_started(.Started("CALL".clone(), .None), 1050) is .Some
+    // Someone joins: that answers the group call, and the relay then brings
+    // the media up.
+    assert c.media(.GroupUpdated(roster(1, [
+        person("100@lid", true),
+        person("200@lid", true),
+    ])), 1100) is .Some
+    assert c.phase == .Connecting
+    assert c.media(.RelayAllocated, 1200) is .Some
+    assert c.phase == .Active
+
+    assert c.signaling("CALL", .Reject(.Some("busy")), 1300) is .None
+    assert c.phase == .Active
+    assert c.signaling("CALL", .PreAccept, 1300) is .None
+    assert c.phase == .Active
+    assert c.signaling("CALL", .Accept, 1300) is .None
+    assert c.phase == .Active
+
+    let ended = c.signaling("CALL", .Terminate(.Some("group_call_ended")), 1400)
+    assert ended is .Some
+    assert c.phase == .Ended
+    assert c.outcome == .Some(.Answered)
+}
+
+test "a group call goes active once someone else joins" {
+    let c = group_dialing(1, "group@g.us", false, ["100@lid"], 1000)
+    assert c.phase == .Dialing
+    assert c.is_group()
+    assert c.join_pending
+    // Our own entry in the roster is not someone answering.
+    assert c.group_started(.Started("CALL".clone(), .Some(roster(1, [
+        person("100@lid", true),
+    ]))), 1100) is .Some
+    assert c.phase == .Dialing
+    assert !c.join_pending
+
+    // The media plane coming up is not the answer either.
+    assert c.media(.RelayAllocated, 1200) is .None
+    assert c.phase == .Dialing
+
+    // Someone else joining is.
+    let ready = c.media(.GroupUpdated(roster(2, [
+        person("100@lid", true),
+        person("200@lid", true),
+    ])), 1300)
+    assert ready is .Some
+    assert c.phase == .Active
+    assert c.started == .Some(1300)
+}
+
+test "a call link reads as accepted and then active" {
+    let c = link_joining(1, false, 1000)
+    assert c.phase == .Connecting
+    assert c.is_group()
+    let joined = c.link_joined(.Joined("CALL".clone(), .None), 1100)
+    assert joined is .Some
+    assert c.phase == .Accepted
+    assert c.started is .None
+    let active = c.media(.RelayAllocated, 1200)
+    assert active is .Some
+    assert c.phase == .Active
+}
+
+test "a group offer is recognized by its group or its roster" {
+    assert offer_is_group("c", true, .None)
+    assert offer_is_group("c", false, .Some(roster(1, [])))
+    assert !offer_is_group("c", false, .None)
+    assert offer_group(.Some("g"), .None) == .Some("g")
+    assert offer_group(.None, .Some("r")) == .Some("r")
+    assert offer_group(.None, .None) is .None
+}
+
+test "a group member's picture begins once and stops when they leave" {
+    let r = GroupRoster {
+        participants: [person("200@lid", true)],
+        ..GroupRoster {}
+    }
+    assert r.picture_from("200@lid") is .Some(("200@lid", true))
+    assert r.picture_from("200@lid") is .Some(("200@lid", false))
+    assert r.video_stopped("200@lid")
+    assert !r.video_stopped("200@lid")
+    assert r.picture_from("999@lid") is .None
+    // Leaving drops the picture.
+    assert r.picture_from("200@lid") is .Some
+    assert r.apply(roster(2, []))
+    assert !r.video_stopped("200@lid")
+}
+
+test "group peers are matched across privacy id and phone number" {
+    let alice = RosterPerson {
+        jid: "200@lid",
+        pn: .Some("4915@s.whatsapp.net"),
+        joined: true,
+    }
+    let same = RosterPerson {
+        jid: "4915@s.whatsapp.net",
+        pn: .None,
+        joined: true,
+    }
+    assert same_person(alice, same)
+    let r = GroupRoster {
+        participants: [alice],
+        ..GroupRoster {}
+    }
+    assert r.member("4915@s.whatsapp.net") is .Some
+    let view = r.view()
+    assert view.participants[0].id == "4915@s.whatsapp.net"
+}
+
+test "the peer's audio reports only changes" {
+    let c = dialing_at(1000)
+    assert c.media(.RelayAllocated, 1100) is .None
+    assert c.signaling("CALL", .Accept, 1200) is .Some
+
+    assert c.media(.AudioSilent(.NoDecoder), 1300) is .Some
+    assert c.peer_audio == .Some(.Silent(.NoDecoder))
+    assert c.media(.AudioSilent(.NoDecoder), 1400) is .None
+    assert c.media(.AudioSilent(.CodecFlapping), 1500) is .Some
+    // A codec switch clears the silence.
+    assert c.media(.AudioCodecSwitched, 1600) is .Some
+    assert c.peer_audio is .None
+    assert c.media(.AudioReceptionStalled, 1700) is .Some
+    assert c.media(.AudioReceptionStalled, 1800) is .None
+}
+
+test "a peer's video request and its withdrawal" {
+    let c = dialing_at(1000)
+    assert c.media(.RelayAllocated, 1100) is .None
+    assert c.signaling("CALL", .Accept, 1200) is .Some
+    assert c.media(.PeerVideoUpgradeRequested, 1300) is .Some
+    assert c.video_requested
+    assert c.update().video_requested
+    assert c.media(.PeerVideoUpgradeRequested, 1300) is .None
+    assert c.media(.RemoteVideoStarted, 1400) is .Some
+    assert c.remote_video
+    assert c.media(.RemoteVideoStarted, 1400) is .None
+    assert c.media(.PeerVideoStopped, 1500) is .Some
+    assert !c.remote_video
+    assert !c.video_requested
+    assert c.media(.PeerVideoStopped, 1500) is .None
+}
+
+test "a finished call lingers for the farewell and then goes" {
+    let now = 10_000
+    let s = CallSurface {}
+    let update = CallUpdate.placing(1, "chat", false)
+    s.handle_update(update, now)
+    assert s.call is .Some
+    assert s.until_ms is .None
+
+    // A call that goes straight to Ended while it was live lingers.
+    let live = dialing_at(now)
+    s.handle_update(live.update(), now)
+    let ended = Call {
+        phase: .Ended,
+        outcome: .Some(.Answered),
+        ..live
+    }
+    s.handle_update(ended.update(), now + 100)
+    assert s.until_ms == .Some(now + 100 + CALL_FAREWELL_MS.to_i64())
+    assert !s.tick(now + 100 + CALL_FAREWELL_MS.to_i64() - 1)
+    assert s.call is .Some
+    assert s.tick(now + 100 + CALL_FAREWELL_MS.to_i64())
+    assert s.call is .None
+    assert s.until_ms is .None
+}
+
+test "an ending with nothing on screen is not shown" {
+    let now = 10_000
+    let s = CallSurface {}
+    let live = dialing_at(now)
+    let failed = Call {
+        phase: .Failed,
+        outcome: .Some(.Failed),
+        ..live
+    }
+    s.handle_update(failed.update(), now)
+    assert s.call is .None
+    assert s.until_ms is .None
+}
+
+test "hanging up here dismisses at once without a farewell" {
+    let now = 10_000
+    let s = CallSurface {}
+    let c = dialing_at(now)
+    s.handle_update(c.update(), now)
+    assert s.call is .Some
+    s.dismiss()
+    assert s.call is .None
+    assert s.until_ms is .None
+    assert s.dismissed_generation == .Some(1)
+    // Later updates for the dismissed call are ignored.
+    let ended = Call {
+        phase: .Ended,
+        outcome: .Some(.NoAnswer),
+        ..c
+    }
+    s.handle_update(ended.update(), now + 100)
+    assert s.call is .None
+}
+
+test "a placing call that never heard back fails after its timeout" {
+    let now = 10_000
+    let s = CallSurface {}
+    let c = dialing_at(now)
+    let placing = CallUpdate.placing(1, "chat", false)
+    s.handle_update(placing, now)
+    s.placed_at_ms = .Some(now)
+    assert !s.tick(now + PLACING_TIMEOUT_MS.to_i64() - 1)
+    assert s.call is .Some
+    assert s.tick(now + PLACING_TIMEOUT_MS.to_i64())
+    assert s.call is .Some
+    let current = s.call ?? placing
+    assert current.phase == .Failed
+    assert current.outcome == .Some(.Failed)
+    assert s.until_ms == .Some(now + PLACING_TIMEOUT_MS.to_i64() + CALL_FAREWELL_MS.to_i64())
+    let _ = c
+}

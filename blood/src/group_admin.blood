@@ -1,0 +1,506 @@
+//! Running a group from its info panel: permissions, member changes and
+//! invite-link validation.
+//!
+//! This is the pure part of ZapFast's group administration rules. Protocol
+//! calls, archiving, localization and the dialog itself stay with the rest of
+//! the application.
+
+namespace zapfast_ui.group_admin
+
+/// A group's permissions and admins, as its metadata says.
+pub struct GroupSettings {
+    pub announce: bool = false
+    pub members_add: bool = false
+    pub approval: bool = false
+    pub members_share_link: bool = false
+    pub admins: Vec<str> = []
+    pub super_admins: Vec<str> = []
+}
+
+/// The fields of a chat that the group rules read.
+pub struct Chat {
+    pub id: str = ""
+    pub left: bool = false
+    pub admin: bool = false
+    pub info_locked: Option<bool> = .None
+    pub group_settings: Option<GroupSettings> = .None
+}
+
+/// Whether this chat is a WhatsApp group.
+pub fn Chat.is_group(chat: Chat) -> bool {
+    chat.id.ends_with("@g.us")
+}
+
+/// Whether we may add people to the group: admins always, other members
+/// only while the group lets every member add.
+pub fn Chat.can_add_members(chat: Chat) -> bool {
+    if !chat.is_group() || chat.left {
+        return false
+    }
+    if chat.admin {
+        return true
+    }
+    if chat.group_settings is .Some(settings) {
+        return settings.members_add
+    }
+    false
+}
+
+/// Whether the group's invite link is shown: to admins, and to every member
+/// while the group lets members share it.
+pub fn Chat.can_share_invite_link(chat: Chat) -> bool {
+    if !chat.is_group() || chat.left {
+        return false
+    }
+    if chat.admin {
+        return true
+    }
+    if chat.group_settings is .Some(settings) {
+        return settings.members_share_link
+    }
+    false
+}
+
+/// Whether we run the group: its permissions, resetting its link, and what
+/// its members may be made. Only admins do.
+pub fn Chat.can_manage_group(chat: Chat) -> bool {
+    chat.is_group() && !chat.left && chat.admin
+}
+
+/// One of WhatsApp's "Group permissions".
+@derive(Copy, Eq)
+pub enum Permission {
+    /// Edit group settings: the name, photo, description and timer.
+    EditInfo,
+    /// Send new messages.
+    SendMessages,
+    /// Add other members.
+    AddMembers,
+    /// Approve new members before they join.
+    ApproveMembers,
+}
+
+/// The switches in the order WhatsApp lists them.
+pub const Permission.ALL: [Permission; 4] = [
+    .EditInfo,
+    .SendMessages,
+    .AddMembers,
+    .ApproveMembers,
+]
+
+/// A short name for the log.
+pub fn Permission.kind(permission: Permission) -> str {
+    match permission {
+        .EditInfo => "edit info",
+        .SendMessages => "send messages",
+        .AddMembers => "add members",
+        .ApproveMembers => "approve members",
+    }
+}
+
+/// Whether the switch is on for `chat`: members may (or, for approval,
+/// admins approve). `None` until the metadata has said.
+pub fn Permission.value(permission: Permission, chat: Chat) -> Option<bool> {
+    match permission {
+        .EditInfo => {
+            if chat.info_locked is .Some(locked) {
+                .Some(!locked)
+            } else {
+                .None
+            }
+        }
+        .SendMessages => {
+            if chat.group_settings is .Some(settings) {
+                .Some(!settings.announce)
+            } else {
+                .None
+            }
+        }
+        .AddMembers => {
+            if chat.group_settings is .Some(settings) {
+                .Some(settings.members_add)
+            } else {
+                .None
+            }
+        }
+        .ApproveMembers => {
+            if chat.group_settings is .Some(settings) {
+                .Some(settings.approval)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// The switch's label.
+pub fn Permission.label(permission: Permission) -> str {
+    match permission {
+        .EditInfo => "Edit group settings",
+        .SendMessages => "Send new messages",
+        .AddMembers => "Add other members",
+        .ApproveMembers => "Approve new members",
+    }
+}
+
+/// The line under the label.
+pub fn Permission.description(permission: Permission) -> str {
+    match permission {
+        .EditInfo => "Change the group's name, photo, description and disappearing messages.",
+        .SendMessages => "Write in the group.",
+        .AddMembers => "Add people to the group.",
+        .ApproveMembers => "When turned on, admins must approve anyone who wants to join.",
+    }
+}
+
+/// What a member may be made.
+@derive(Copy, Eq)
+pub enum MemberChange {
+    Promote,
+    Demote,
+    Remove,
+}
+
+pub fn MemberChange.kind(change: MemberChange) -> str {
+    match change {
+        .Promote => "promote",
+        .Demote => "demote",
+        .Remove => "remove",
+    }
+}
+
+/// What the member list needs of a group to offer its menu, taken once per
+/// frame rather than borrowed from the chat.
+pub struct Roles {
+    pub manage: bool = false
+    pub admins: Vec<str> = []
+    pub creators: Vec<str> = []
+}
+
+pub fn Roles.of(chat: Chat) -> Roles {
+    if chat.group_settings is .Some(settings) {
+        return Roles {
+            manage: chat.can_manage_group(),
+            admins: settings.admins.clone(),
+            creators: settings.super_admins.clone(),
+        }
+    }
+    Roles { manage: chat.can_manage_group() }
+}
+
+pub fn Roles.is_admin(roles: Roles, member: str) -> bool {
+    for admin in roles.admins {
+        if admin == member {
+            return true
+        }
+    }
+    false
+}
+
+fn lists_any(ids: [str], member: str) -> bool {
+    for id in ids {
+        if id == member {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Roles.changes(roles: Roles, member: str, ours: [str]) -> Vec<MemberChange> {
+    if !roles.manage || lists_any(ours, member) || lists_any(roles.creators, member) {
+        return []
+    }
+    let role = if roles.is_admin(member) {
+        MemberChange.Demote
+    } else {
+        MemberChange.Promote
+    }
+    [role, MemberChange.Remove]
+}
+
+/// The changes the member menu offers for `member`: none for ourselves, for
+/// the creator, or unless we run the group. `ours` holds every id we may be
+/// listed under.
+pub fn member_changes(chat: Chat, member: str, ours: [str]) -> Vec<MemberChange> {
+    Roles.of(chat).changes(member, ours)
+}
+
+/// A group's invite link, `https://chat.whatsapp.com/<code>`. Anyone holding
+/// it can join, so it is never written to the log.
+@derive(Eq)
+pub struct InviteLink {
+    priv link: str
+}
+
+/// The link WhatsApp answered with. Only its own links are taken.
+pub fn InviteLink.new(link: str) -> Option<InviteLink> {
+    let prefix = "https://chat.whatsapp.com/"
+    let prefix_len = 26u64
+    if !link.starts_with(prefix) || link.len() <= prefix_len {
+        return .None
+    }
+    for index in prefix_len..link.len() {
+        if !is_ascii_alphanumeric(link.byte(index)) {
+            return .None
+        }
+    }
+    .Some(InviteLink { link: link.clone() })
+}
+
+pub fn InviteLink.as_str(link: InviteLink) -> str {
+    link.link.clone()
+}
+
+fn is_ascii_alphanumeric(byte: u8) -> bool {
+    (byte >= 48u8 && byte <= 57u8)
+        || (byte >= 65u8 && byte <= 90u8)
+        || (byte >= 97u8 && byte <= 122u8)
+}
+
+/// The info panel's link row: asked for, known, or refused.
+@derive(Eq)
+pub enum LinkState {
+    Loading,
+    Known(InviteLink),
+    Failed(Failure),
+}
+
+/// Why a change to a group did not happen, in the window's terms.
+@derive(Copy, Eq)
+pub enum Failure {
+    /// There is no link to WhatsApp.
+    Offline,
+    /// WhatsApp did not answer in time.
+    Timeout,
+    /// We may not make it (no longer an admin, a locked setting).
+    Refused,
+    RateLimited,
+    /// Anything else.
+    Failed,
+}
+
+pub fn Failure.kind(failure: Failure) -> str {
+    match failure {
+        .Offline => "offline",
+        .Timeout => "timeout",
+        .Refused => "refused",
+        .RateLimited => "rate limited",
+        .Failed => "failed",
+    }
+}
+
+/// The failure an IQ error code stands for.
+pub fn Failure.from_code(code: u16) -> Failure {
+    match code {
+        401 | 403 => .Refused,
+        429 => .RateLimited,
+        408 | 504 => .Timeout,
+        _ => .Failed,
+    }
+}
+
+/// What the toast says about a change that did not happen.
+pub fn Failure.message(failure: Failure) -> str {
+    match failure {
+        .Offline => "Connect to WhatsApp to change the group.",
+        .Timeout => "WhatsApp did not answer in time. Try again.",
+        .Refused => "Only group admins can do that.",
+        .RateLimited => "Too many changes at once. Try again later.",
+        .Failed => "Could not change the group. Try again.",
+    }
+}
+
+/// What the link row says when the link could not be had.
+pub fn Failure.link_message(failure: Failure) -> str {
+    match failure {
+        .Offline => "Connect to WhatsApp to see the invite link.",
+        .Refused => "Only group admins can see the invite link.",
+        _ => "Could not get the invite link.",
+    }
+}
+
+/// Why WhatsApp would not add one person, from its per-person error code.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// Their privacy settings let only some people add them (403).
+    Privacy,
+    /// They left the group recently and cannot be added back yet (408).
+    RecentlyLeft,
+    /// The group has no more room (500).
+    Full,
+    /// Anything else, such as a number not on WhatsApp.
+    Other,
+}
+
+pub fn Refusal.from_code(code: str) -> Refusal {
+    match code {
+        "403" => .Privacy,
+        "408" => .RecentlyLeft,
+        "500" => .Full,
+        _ => .Other,
+    }
+}
+
+fn names_for(refused: [(str, Refusal)], reason: Refusal) -> Vec<str> {
+    let names: Vec<str> = []
+    for (name, why) in refused {
+        if why == reason {
+            names.push(name.clone())
+        }
+    }
+    names
+}
+
+/// The toasts that tell who could not be added, one per reason, given each
+/// person's name.
+pub fn refused_messages(refused: [(str, Refusal)]) -> Vec<str> {
+    let said: Vec<str> = []
+    for reason in [
+        Refusal.Privacy,
+        Refusal.RecentlyLeft,
+        Refusal.Full,
+        Refusal.Other,
+    ] {
+        let names = names_for(refused, reason)
+        if names.is_empty() {
+            continue
+        }
+        let template = match reason {
+            .Privacy => "{names} could not be added to the group. Their privacy settings may not allow it. You can send them the invite link.",
+            .RecentlyLeft => "{names} left the group recently and cannot be added back yet.",
+            .Full => "The group is full. {names} could not be added.",
+            .Other => "{names} could not be added to the group.",
+        }
+        said.push(template.replace("{names}", std.text.join(names, ", ")))
+    }
+    said
+}
+
+/// What the toast says once a member change is accepted.
+pub fn changed_message(change: MemberChange, name: str) -> str {
+    let template = match change {
+        .Promote => "{name} is now a group admin.",
+        .Demote => "{name} is no longer a group admin.",
+        .Remove => "{name} was removed from the group.",
+    }
+    template.replace("{name}", name)
+}
+
+fn group(admin: bool) -> Chat {
+    Chat {
+        id: "120363000000000001@g.us",
+        admin: admin,
+        info_locked: .Some(true),
+        group_settings: .None,
+    }
+}
+
+test "nothing is offered before the metadata says" {
+    let chat = group(false)
+    assert !chat.can_add_members()
+    assert !chat.can_share_invite_link()
+    assert !chat.can_manage_group()
+    assert Permission.SendMessages.value(chat) is .None
+    let edit = Permission.EditInfo.value(chat)
+    assert edit is .Some(false)
+}
+
+test "members add and share only when the group lets them" {
+    let chat = group(false)
+    chat.group_settings = .Some(GroupSettings {})
+    assert !chat.can_add_members()
+    assert !chat.can_share_invite_link()
+    assert !chat.can_manage_group()
+
+    chat.group_settings = .Some(GroupSettings {
+        members_add: true,
+        members_share_link: true,
+    })
+    assert chat.can_add_members()
+    assert chat.can_share_invite_link()
+    assert !chat.can_manage_group()
+
+    chat.left = true
+    assert !chat.can_add_members()
+    assert !chat.can_share_invite_link()
+}
+
+test "admins run the group whatever it allows members" {
+    let chat = group(true)
+    chat.group_settings = .Some(GroupSettings {})
+    assert chat.can_add_members()
+    assert chat.can_share_invite_link()
+    assert chat.can_manage_group()
+
+    let direct = Chat { id: "1@s.whatsapp.net" }
+    assert !direct.can_manage_group()
+}
+
+test "the member menu spares us and the creator" {
+    let chat = group(true)
+    chat.group_settings = .Some(GroupSettings {
+        admins: ["1@s.whatsapp.net", "me@s.whatsapp.net"],
+        super_admins: ["9@s.whatsapp.net"],
+    })
+    let ours: Vec<str> = ["me@s.whatsapp.net"]
+
+    let admin = member_changes(chat, "1@s.whatsapp.net", ours.view_of())
+    let expected_admin: Vec<MemberChange> = [.Demote, .Remove]
+    assert admin == expected_admin
+
+    let member = member_changes(chat, "2@s.whatsapp.net", ours.view_of())
+    let expected_member: Vec<MemberChange> = [.Promote, .Remove]
+    assert member == expected_member
+
+    assert member_changes(chat, "me@s.whatsapp.net", ours.view_of()).is_empty()
+    assert member_changes(chat, "9@s.whatsapp.net", ours.view_of()).is_empty()
+    chat.admin = false
+    assert member_changes(chat, "2@s.whatsapp.net", ours.view_of()).is_empty()
+}
+
+test "the permission switches read what members may do" {
+    let chat = group(true)
+    chat.info_locked = .Some(false)
+    chat.group_settings = .Some(GroupSettings {
+        announce: true,
+        members_add: true,
+        approval: true,
+    })
+    assert Permission.EditInfo.value(chat) is .Some(true)
+    assert Permission.SendMessages.value(chat) is .Some(false)
+    assert Permission.AddMembers.value(chat) is .Some(true)
+    assert Permission.ApproveMembers.value(chat) is .Some(true)
+}
+
+test "an invite link is whatsapps own" {
+    let link = InviteLink.new("https://chat.whatsapp.com/AbC123") ?? InviteLink { link: "" }
+    assert link.as_str() == "https://chat.whatsapp.com/AbC123"
+    assert InviteLink.new("https://example.com/AbC123") is .None
+    assert InviteLink.new("https://chat.whatsapp.com/") is .None
+    assert InviteLink.new("https://chat.whatsapp.com/a/../b") is .None
+    assert InviteLink.new("https://chat.whatsapp.com/AbC123\n") is .None
+
+    let state = LinkState.Known(link)
+    assert state is .Known
+}
+
+test "refusals are told by name one toast per reason" {
+    let refused: Vec<(str, Refusal)> = [
+        ("Ada", .Privacy),
+        ("Grace", .Privacy),
+        ("Tom", .RecentlyLeft),
+    ]
+    let said = refused_messages(refused.view_of())
+    let expected: Vec<str> = [
+        "Ada, Grace could not be added to the group. Their privacy settings may not allow it. You can send them the invite link.",
+        "Tom left the group recently and cannot be added back yet.",
+    ]
+    assert said == expected
+    let none: Vec<(str, Refusal)> = []
+    assert refused_messages(none.view_of()).is_empty()
+    assert Refusal.from_code("403") == .Privacy
+    assert Refusal.from_code("409") == .Other
+    assert Failure.from_code(403) == .Refused
+    assert Failure.from_code(429) == .RateLimited
+    assert Failure.from_code(500) == .Failed
+}

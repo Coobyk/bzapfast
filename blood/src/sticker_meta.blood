@@ -1,0 +1,647 @@
+//! Emoji and pack metadata inside WebP sticker files.
+//!
+//! WhatsApp stickers carry a small EXIF chunk whose single TIFF entry (tag
+//! 0x5741) holds JSON such as `{"sticker-pack-id": "…", "emojis": ["😂"]}`.
+//! WhatsApp reads those emojis to suggest stickers, and ZapFast reads them to
+//! search stickers by emoji. Writing the same chunk keeps the association when
+//! a sticker made or imported here is sent.
+
+namespace zapfast_ui.sticker_meta
+
+/// The TIFF tag WhatsApp stores its sticker JSON under.
+priv const STICKER_TAG: u16 = 0x5741
+
+/// The JSON WhatsApp keeps in a sticker's EXIF chunk.
+@derive(Eq, Default)
+pub struct StickerInfo {
+    pub pack_id: str = ""
+    pub pack_name: str = ""
+    pub publisher: str = ""
+    pub emojis: Vec<str> = []
+}
+
+/// One RIFF chunk: its four-byte id and payload range in the file.
+@derive(Copy)
+priv struct Chunk {
+    id: [u8; 4],
+    start: u64,
+    end: u64,
+}
+
+/// A byte range inside the sticker file.
+@derive(Copy)
+priv struct Span {
+    start: u64,
+    end: u64,
+}
+
+/// Splits a WebP file into its chunks, or `None` when it is not one.
+pub fn chunks(bytes: [u8]) -> Option<Vec<Chunk>> {
+    if bytes.len() < 12 {
+        return .None
+    }
+    if !std.bytes.starts_with(bytes, b"RIFF") {
+        return .None
+    }
+    if !std.bytes.eq(bytes[8..12], b"WEBP") {
+        return .None
+    }
+    let out: Vec<Chunk> = []
+    let pos: u64 = 12
+    while pos + 8 <= bytes.len() {
+        let id: [u8; 4] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]
+        let size = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let start = pos + 8
+        if size > bytes.len() - start {
+            return .None
+        }
+        let end = start + size
+        out.push(Chunk { id: id, start: start, end: end })
+        // Chunks are padded to an even size.
+        pos = end + (size & 1)
+    }
+    .Some(out)
+}
+
+/// Reads WhatsApp's sticker JSON from a WebP file, if it has any.
+pub fn read(bytes: [u8]) -> Option<StickerInfo> {
+    let list = chunks(bytes)?
+    let found: Option<Chunk> = .None
+    for chunk in list {
+        if std.bytes.eq(chunk.id, b"EXIF") {
+            found = .Some(chunk)
+            break
+        }
+    }
+    let .Some(exif_chunk) = found else { return .None }
+    let exif = bytes[exif_chunk.start..exif_chunk.end]
+    if tiff_entry(exif, STICKER_TAG) is .Some(entry) {
+        if json_object(exif[entry.start..entry.end]) is .Some(info) {
+            return .Some(info)
+        }
+    }
+    // Some tools write the JSON without a TIFF wrapper, or point at it
+    // wrongly; take the object from the whole chunk then.
+    json_object(exif)
+}
+
+/// The JSON object inside `bytes`, from its first brace to its last.
+priv fn json_object(bytes: [u8]) -> Option<StickerInfo> {
+    let start = std.bytes.find_byte(bytes, 0, bytes.len(), '{')
+    if start >= bytes.len() {
+        return .None
+    }
+    let .Some(end) = std.bytes.rfind_byte(bytes, '}') else { return .None }
+    if end < start {
+        return .None
+    }
+    let decoded: Option<StickerInfo> = try {
+        Option.Some(decode_info(bytes[start..end + 1])?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    decoded
+}
+
+priv fn decode_info(obj: [u8]) -> StickerInfo fails { std.json.Bad } {
+    let root = std.json.Cursor.new(obj)
+    let pack_field = root.get_field("sticker-pack-id")?
+    let pack_id = if pack_field is .Some(field) { field.as_str()? } else { "" }
+    let name_field = root.get_field("sticker-pack-name")?
+    let pack_name = if name_field is .Some(field) { field.as_str()? } else { "" }
+    let publisher_field = root.get_field("sticker-pack-publisher")?
+    let publisher = if publisher_field is .Some(field) { field.as_str()? } else { "" }
+    let emojis: Vec<str> = []
+    let emoji_field = root.get_field("emojis")?
+    if emoji_field is .Some(arr) {
+        let elems = arr
+        while (elems.next_elem()?) is .Some(elem) {
+            emojis.push(elem.as_str()?)
+        }
+    }
+    StickerInfo { pack_id: pack_id, pack_name: pack_name, publisher: publisher, emojis: emojis }
+}
+
+/// The emojis a sticker file is associated with.
+pub fn emojis(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if read(bytes) is .Some(info) {
+        for emoji in info.emojis {
+            let trimmed = emoji.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Reads a little- or big-endian 16-bit value at `at`, when it fits.
+priv fn u16_at(data: [u8], at: u64, little: bool) -> Option<u16> {
+    if at > data.len() || data.len() - at < 2 {
+        return .None
+    }
+    if little {
+        .Some(std.bytes.load_u16_le(data, at))
+    } else {
+        .Some(std.bytes.load_u16_be(data, at))
+    }
+}
+
+/// Reads a little- or big-endian 32-bit value at `at`, when it fits.
+priv fn u32_at(data: [u8], at: u64, little: bool) -> Option<u32> {
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    if little {
+        .Some(std.bytes.load_u32_le(data, at))
+    } else {
+        .Some(std.bytes.load_u32_be(data, at))
+    }
+}
+
+/// The range of one entry in a little- or big-endian TIFF block.
+priv fn tiff_entry(tiff: [u8], tag: u16) -> Option<Span> {
+    if tiff.len() < 2 {
+        return .None
+    }
+    let little = if tiff[0] == 'I' && tiff[1] == 'I' {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' {
+        false
+    } else {
+        return .None
+    }
+    let ifd = u32_at(tiff, 4, little)?.to_u64()
+    let count = u16_at(tiff, ifd, little)?.to_u64()
+    let index: u64 = 0
+    while index < count {
+        let entry = ifd + 2 + index * 12
+        let found = u16_at(tiff, entry, little)?
+        if found == tag {
+            let length = u32_at(tiff, entry + 4, little)?.to_u64()
+            if length <= 4 {
+                let start = entry + 8
+                if start > tiff.len() || length > tiff.len() - start {
+                    return .None
+                }
+                return .Some(Span { start: start, end: start + length })
+            }
+            let offset = u32_at(tiff, entry + 8, little)?.to_u64()
+            if offset > tiff.len() || length > tiff.len() - offset {
+                return .None
+            }
+            return .Some(Span { start: offset, end: offset + length })
+        }
+        index += 1
+    }
+    .None
+}
+
+/// A little-endian TIFF block with the sticker JSON as its only entry, laid
+/// out the way WhatsApp's own stickers are.
+priv fn tiff_block(json: [u8]) -> Vec<u8> {
+    let tiff: Vec<u8> = Vec.with_capacity(22 + json.len())
+    tiff.push_bytes(b"II*\0")
+    tiff.push_u32_le(8)
+    tiff.push_u16_le(1)
+    tiff.push_u16_le(STICKER_TAG)
+    // Type 7 is UNDEFINED: raw bytes.
+    tiff.push_u16_le(7)
+    tiff.push_u32_le(json.len().to_u32())
+    // WhatsApp's own stickers put the JSON right after the entry, at 22,
+    // without the next-directory pointer.
+    tiff.push_u32_le(22)
+    tiff.push_bytes(json)
+    tiff
+}
+
+/// The canvas size and alpha flag of a simple (VP8 or VP8L) WebP bitstream.
+priv fn simple_canvas(bytes: [u8], chunk: Chunk) -> Option<(u32, u32, bool)> {
+    let data = bytes[chunk.start..chunk.end]
+    if std.bytes.eq(chunk.id, b"VP8 ") {
+        // A key frame: 3-byte tag, start code, then 14-bit sizes.
+        if data.len() < 10 {
+            return .None
+        }
+        if !std.bytes.eq(data[3..6], b"\x9d\x01\x2a") {
+            return .None
+        }
+        let width = std.bytes.load_u16_le(data, 6) & 0x3fff
+        let height = std.bytes.load_u16_le(data, 8) & 0x3fff
+        .Some((width.to_u32(), height.to_u32(), false))
+    } else if std.bytes.eq(chunk.id, b"VP8L") {
+        if data.len() < 5 {
+            return .None
+        }
+        if data[0] != 0x2f {
+            return .None
+        }
+        let bits = std.bytes.load_u32_le(data, 1)
+        let width = (bits & 0x3fff) + 1
+        let height = ((bits >> 14) & 0x3fff) + 1
+        let alpha = ((bits >> 28) & 1) == 1
+        .Some((width, height, alpha))
+    } else {
+        .None
+    }
+}
+
+priv fn push_chunk(mut out: Vec<u8>, id: [u8; 4], data: [u8]) {
+    out.push_bytes(id)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    if data.len() & 1 == 1 {
+        out.push(0)
+    }
+}
+
+/// Escapes `s` as a JSON string onto `out`.
+priv fn json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for c in s.chars() {
+        if c == '"' {
+            out.push_bytes(b"\\\"")
+        } else if c == '\\' {
+            out.push_bytes(b"\\\\")
+        } else if c == '\n' {
+            out.push_bytes(b"\\n")
+        } else if c == '\r' {
+            out.push_bytes(b"\\r")
+        } else if c == '\t' {
+            out.push_bytes(b"\\t")
+        } else if c == '\x08' {
+            out.push_bytes(b"\\b")
+        } else if c == '\x0c' {
+            out.push_bytes(b"\\f")
+        } else if c < 0x20 {
+            out.push_bytes(b"\\u00")
+            out.push_byte(hex_digit(((c >> 4) & 0xf).to_u8()))
+            out.push_byte(hex_digit((c & 0xf).to_u8()))
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        '0' + n
+    } else {
+        'a' - 10 + n
+    }
+}
+
+/// Encodes `info` the way `serde_json` did: compact JSON, omitting empty
+/// fields in struct order.
+priv fn encode(info: StickerInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let need = false
+    if !info.pack_id.is_empty() {
+        if need {
+            out.push_byte(',')
+        }
+        out.push_str("\"sticker-pack-id\":")
+        json_string(mut out, info.pack_id)
+        need = true
+    }
+    if !info.pack_name.is_empty() {
+        if need {
+            out.push_byte(',')
+        }
+        out.push_str("\"sticker-pack-name\":")
+        json_string(mut out, info.pack_name)
+        need = true
+    }
+    if !info.publisher.is_empty() {
+        if need {
+            out.push_byte(',')
+        }
+        out.push_str("\"sticker-pack-publisher\":")
+        json_string(mut out, info.publisher)
+        need = true
+    }
+    if !info.emojis.is_empty() {
+        if need {
+            out.push_byte(',')
+        }
+        out.push_str("\"emojis\":[")
+        let more = false
+        for emoji in info.emojis {
+            if more {
+                out.push_byte(',')
+            }
+            json_string(mut out, emoji)
+            more = true
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// Returns the WebP with `info` as its sticker metadata, replacing any EXIF
+/// chunk it had. A simple WebP becomes an extended one, since only that
+/// layout carries metadata. `None` when the bytes are not a WebP it can read.
+pub fn write(bytes: [u8], info: StickerInfo) -> Option<Vec<u8>> {
+    let list = chunks(bytes)?
+    let json = encode(info)
+    let exif = tiff_block(json)
+    let body: Vec<u8> = Vec.with_capacity(bytes.len() + exif.len() + 32)
+    let found: Option<Chunk> = .None
+    for chunk in list {
+        if std.bytes.eq(chunk.id, b"VP8X") {
+            found = .Some(chunk)
+            break
+        }
+    }
+    if found is .Some(header) {
+        let size = header.end - header.start
+        let header_data = std.bytes.Bytes.with_capacity(size)
+        for i in 0..size {
+            header_data.push_byte(bytes[header.start + i])
+        }
+        if header_data.len() == 0 {
+            return .None
+        }
+        // Bit 3 of the flags says an EXIF chunk follows.
+        let flags = header_data.byte(0) | 0x08
+        header_data.set(0, flags)
+        push_chunk(mut body, b"VP8X", header_data.view_of())
+        for chunk in list {
+            if !std.bytes.eq(chunk.id, b"VP8X") && !std.bytes.eq(chunk.id, b"EXIF") {
+                push_chunk(mut body, chunk.id, bytes[chunk.start..chunk.end])
+            }
+        }
+    } else {
+        if list.is_empty() {
+            return .None
+        }
+        let image = list[0]
+        let (width, height, alpha) = simple_canvas(bytes, image)?
+        let header: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        header[0] = 0x08
+        if alpha {
+            header[0] = 0x18
+        }
+        let w = width - 1
+        header[4] = (w & 0xff).to_u8()
+        header[5] = ((w >> 8) & 0xff).to_u8()
+        header[6] = ((w >> 16) & 0xff).to_u8()
+        let h = height - 1
+        header[7] = (h & 0xff).to_u8()
+        header[8] = ((h >> 8) & 0xff).to_u8()
+        header[9] = ((h >> 16) & 0xff).to_u8()
+        push_chunk(mut body, b"VP8X", header)
+        push_chunk(mut body, image.id, bytes[image.start..image.end])
+    }
+    push_chunk(mut body, b"EXIF", exif)
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 12)
+    out.push_bytes(b"RIFF")
+    out.push_u32_le((body.len() + 4).to_u32())
+    out.push_bytes(b"WEBP")
+    out.push_bytes(body)
+    .Some(out)
+}
+
+priv fn emoji_scalar(c: u32) -> bool {
+    (c >= 0x1f000 && c <= 0x1faff)
+        || (c >= 0x1f1e6 && c <= 0x1f1ff)
+        || (c >= 0x2600 && c <= 0x27bf)
+        || (c >= 0x2300 && c <= 0x23ff)
+        || (c >= 0x2b00 && c <= 0x2bff)
+        || c == 0x00a9
+        || c == 0x00ae
+        || c == 0x203c
+        || c == 0x2049
+        || c == 0x2122
+        || c == 0x2139
+        || c == 0x3030
+        || c == 0x303d
+        || c == 0x3297
+        || c == 0x3299
+        || c == 0xfe0f
+        || c == 0x20e3
+}
+
+priv fn is_emoji(g: str) -> bool {
+    for c in g.chars() {
+        if emoji_scalar(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Keeps emojis only, one per entry, dropping text and repeats.
+pub fn clean_emojis(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let g = text[at..end].clone()
+        if is_emoji(g) {
+            let seen = false
+            for old in found {
+                if old == g {
+                    seen = true
+                }
+            }
+            if !seen {
+                found.push(g)
+            }
+        }
+        at = end
+    }
+    found
+}
+
+test "reads WhatsApp's TIFF layout" {
+    // The EXIF WhatsApp's sticker makers write: a TIFF entry at offset 22.
+    let json = std.bytes.of_str("{\"sticker-pack-id\":\"x\",\"emojis\":[\"❤\"]}")
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"EXIF", tiff_block(json))
+    let file: Vec<u8> = []
+    file.push_bytes(b"RIFF")
+    file.push_u32_le((body.len() + 4).to_u32())
+    file.push_bytes(b"WEBP")
+    file.push_bytes(body)
+    assert emojis(file) == ["❤"]
+    let info = read(file) ?? StickerInfo {}
+    assert info.pack_id == "x"
+    assert info.pack_name == ""
+    assert info.publisher == ""
+    assert info.emojis.len() == 1
+    assert read(b"not a webp") is .None
+}
+
+test "reads JSON without a TIFF wrapper" {
+    let json = std.bytes.of_str("not json {\"sticker-pack-name\":\"Ducks\",\"emojis\":[\" 🦆 \",\"\"]} trailing")
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"EXIF", json)
+    let file: Vec<u8> = []
+    file.push_bytes(b"RIFF")
+    file.push_u32_le((body.len() + 4).to_u32())
+    file.push_bytes(b"WEBP")
+    file.push_bytes(body)
+    let info = read(file) ?? StickerInfo {}
+    assert info.pack_name == "Ducks"
+    assert info.emojis.len() == 2
+    assert emojis(file) == ["🦆"]
+}
+
+test "reads a big-endian TIFF block" {
+    let json = std.bytes.of_str("{\"sticker-pack-publisher\":\"ZapFast\"}")
+    let tiff: Vec<u8> = []
+    tiff.push_bytes(b"MM")
+    tiff.push_u16_be(0)
+    tiff.push_u32_be(8)
+    tiff.push_u16_be(1)
+    tiff.push_u16_be(STICKER_TAG)
+    tiff.push_u16_be(7)
+    tiff.push_u32_be(json.len().to_u32())
+    tiff.push_u32_be(22)
+    tiff.push_bytes(json)
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"EXIF", tiff)
+    let file: Vec<u8> = []
+    file.push_bytes(b"RIFF")
+    file.push_u32_le((body.len() + 4).to_u32())
+    file.push_bytes(b"WEBP")
+    file.push_bytes(body)
+    let info = read(file) ?? StickerInfo {}
+    assert info.publisher == "ZapFast"
+}
+
+test "reads VP8 and VP8L dimensions" {
+    let vp8: Vec<u8> = []
+    vp8.push_bytes(b"\x00\x00\x00\x9d\x01\x2a")
+    vp8.push_u16_le(320)
+    vp8.push_u16_le(240)
+    let file: Vec<u8> = []
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"VP8 ", vp8)
+    file.push_bytes(b"RIFF")
+    file.push_u32_le((body.len() + 4).to_u32())
+    file.push_bytes(b"WEBP")
+    file.push_bytes(body)
+    let list = chunks(file) ?? []
+    let canvas = simple_canvas(file, list[0]) ?? (0, 0, false)
+    assert canvas == (320, 240, false)
+
+    let bits: u32 = (7 - 1) | ((5 - 1) << 14) | (1 << 28)
+    let vp8l: Vec<u8> = []
+    vp8l.push(0x2f)
+    vp8l.push_u32_le(bits)
+    let body2: Vec<u8> = []
+    push_chunk(mut body2, b"VP8L", vp8l)
+    let file2: Vec<u8> = []
+    file2.push_bytes(b"RIFF")
+    file2.push_u32_le((body2.len() + 4).to_u32())
+    file2.push_bytes(b"WEBP")
+    file2.push_bytes(body2)
+    let list2 = chunks(file2) ?? []
+    let canvas2 = simple_canvas(file2, list2[0]) ?? (0, 0, false)
+    assert canvas2 == (7, 5, true)
+}
+
+test "writing metadata to a simple webp reads back" {
+    let bits: u32 = (7 - 1) | ((5 - 1) << 14) | (1 << 28)
+    let vp8l: Vec<u8> = []
+    vp8l.push(0x2f)
+    vp8l.push_u32_le(bits)
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"VP8L", vp8l)
+    let plain: Vec<u8> = []
+    plain.push_bytes(b"RIFF")
+    plain.push_u32_le((body.len() + 4).to_u32())
+    plain.push_bytes(b"WEBP")
+    plain.push_bytes(body)
+
+    assert read(plain) is .None
+    let info = StickerInfo {
+        pack_id: "zapfast.test",
+        pack_name: "Ducks",
+        publisher: "",
+        emojis: ["🦆", "😂"],
+    }
+    let tagged = write(plain, info) ?? []
+    let back = read(tagged) ?? StickerInfo {}
+    assert back == info
+    assert emojis(tagged) == ["🦆", "😂"]
+    let list = chunks(tagged) ?? []
+    assert std.bytes.eq(list[0].id, b"VP8X")
+    assert list[0].end - list[0].start == 10
+    // The canvas size survives in the VP8X header.
+    let header = tagged[list[0].start..list[0].end]
+    assert (header[4].to_u32() | (header[5].to_u32() << 8) | (header[6].to_u32() << 16)) + 1 == 7
+    assert (header[7].to_u32() | (header[8].to_u32() << 8) | (header[9].to_u32() << 16)) + 1 == 5
+    assert header[0] == 0x18
+}
+
+test "writing again replaces the old metadata" {
+    let vp8: Vec<u8> = []
+    vp8.push_bytes(b"\x00\x00\x00\x9d\x01\x2a")
+    vp8.push_u16_le(4)
+    vp8.push_u16_le(4)
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"VP8 ", vp8)
+    let plain: Vec<u8> = []
+    plain.push_bytes(b"RIFF")
+    plain.push_u32_le((body.len() + 4).to_u32())
+    plain.push_bytes(b"WEBP")
+    plain.push_bytes(body)
+
+    let first = StickerInfo {
+        pack_id: "zapfast.test",
+        pack_name: "Ducks",
+        emojis: ["🦆"],
+    }
+    let tagged = write(plain, first) ?? []
+    let other = StickerInfo { pack_id: "zapfast.test", emojis: ["🐸"] }
+    let again = write(tagged, other) ?? []
+    assert emojis(again) == ["🐸"]
+    let list = chunks(again) ?? []
+    let exif_count: u64 = 0
+    for chunk in list {
+        if std.bytes.eq(chunk.id, b"EXIF") {
+            exif_count += 1
+        }
+    }
+    assert exif_count == 1
+}
+
+test "JSON string fields escape when written" {
+    let vp8: Vec<u8> = []
+    vp8.push_bytes(b"\x00\x00\x00\x9d\x01\x2a")
+    vp8.push_u16_le(1)
+    vp8.push_u16_le(1)
+    let body: Vec<u8> = []
+    push_chunk(mut body, b"VP8 ", vp8)
+    let plain: Vec<u8> = []
+    plain.push_bytes(b"RIFF")
+    plain.push_u32_le((body.len() + 4).to_u32())
+    plain.push_bytes(b"WEBP")
+    plain.push_bytes(body)
+    let info = StickerInfo { pack_name: "quote \" and \\ slash", publisher: "line\nbreak" }
+    let tagged = write(plain, info) ?? []
+    let back = read(tagged) ?? StickerInfo {}
+    assert back == info
+}
+
+test "clean_emojis keeps emojis once and drops text" {
+    assert clean_emojis("😂 lol 😂🐸 ❤️") == ["😂", "🐸", "❤️"]
+}
+
+test "invalid webp chunks are rejected" {
+    assert chunks(b"not a webp") is .None
+    let truncated: Vec<u8> = []
+    truncated.push_bytes(b"RIFF")
+    truncated.push_u32_le(0)
+    truncated.push_bytes(b"WEBP")
+    truncated.push_bytes(b"EXIF")
+    truncated.push_u32_le(100)
+    assert chunks(truncated) is .None
+}

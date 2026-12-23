@@ -1,0 +1,286 @@
+//! Messages the user starred: the records kept for them and the order the
+//! Starred list shows them in.
+//!
+//! A star is written here only after WhatsApp confirms it, or when a
+//! `StarUpdate` arrives from the phone. The row keeps the latest event time,
+//! so a late or replayed star cannot undo a newer unstar. Two events that
+//! carry the same second are ordered by where they came from: a live event
+//! wins over a replayed one, and only a live event may replace a row it did
+//! not move forward in time.
+//!
+//! The archive's SQLite table (`SCHEMA`), the join on `chats` that hides a
+//! locked chat, the lookup of the message itself and the filter that drops a
+//! revoked message are database work and stay in the Rust archive for now.
+//! This module owns the pure records: keying by chat and message id, the
+//! time and replay rule, the ids starred in one chat, and the newest-first
+//! ordering with the most recent insert breaking a tie.
+
+namespace zapfast_ui.stars
+
+/// One row of the stars table.
+pub struct StarRecord {
+    pub chat: str = ""
+    pub id: str = ""
+    pub starred: bool = false
+    pub starred_at: i64 = 0
+    /// Insertion order, standing in for the archive table's `rowid`.
+    pub rowid: u64 = 0
+}
+
+/// The stars kept in memory, with the next rowid for a new row.
+pub struct Stars {
+    pub rows: Vec<StarRecord> = []
+    pub next_rowid: u64 = 1
+}
+
+/// One starred message, as the list shows it.
+pub struct Starred {
+    /// The message itself, whole. Personal data: never logged.
+    pub message: zapfast_ui.state.Message = zapfast_ui.state.Message {}
+    /// Unix seconds of the moment the star was confirmed.
+    pub starred_at: i64 = 0
+}
+
+/// A chat as the Starred list sees it: a locked chat keeps its stars out of
+/// the list until the folder is open.
+pub struct StarChat {
+    pub chat: str = ""
+    pub locked: bool = false
+}
+
+/// A message resolved for a star row. `None` stands for a message that is
+/// gone, or one revoked for everyone: either way it has no words and no
+/// Unstar left, so the list does not offer it.
+pub struct StarMessage {
+    pub chat: str = ""
+    pub id: str = ""
+    pub message: Option<zapfast_ui.state.Message> = .None
+}
+
+fn chat_open(chats: Vec<StarChat>, chat: str) -> bool {
+    for row in chats {
+        if row.chat == chat {
+            return !row.locked
+        }
+    }
+    false
+}
+
+/// Records a star or an unstar at `at` (Unix seconds), returning whether the
+/// row changed.
+///
+/// An older event loses to the time already stored, so a response that
+/// finished late cannot put the row back. `replayed` says the event came
+/// from a history replay, which the phone may send again at any time: with
+/// the times equal to the second, only a live event is allowed to replace
+/// the row. A replay that carried the same second would otherwise put back a
+/// star the user has already removed. A new `(chat, id)` is always inserted.
+pub fn set_star(mut s: Stars, chat: str, id: str, starred: bool, at: i64, replayed: bool) -> bool {
+    for row in mut s.rows {
+        if row.chat == chat && row.id == id {
+            if at > row.starred_at || (at == row.starred_at && !replayed) {
+                row.starred = starred
+                row.starred_at = at
+                return true
+            }
+            return false
+        }
+    }
+    s.rows.push(StarRecord {
+        chat: chat.clone(),
+        id: id.clone(),
+        starred: starred,
+        starred_at: at,
+        rowid: s.next_rowid,
+    })
+    s.next_rowid += 1
+    true
+}
+
+/// Marks a message as starred, remembering when. The callers here are local
+/// writes and confirmed answers, so the event is never a replay.
+pub fn star(mut s: Stars, chat: str, id: str, at: i64) -> bool {
+    set_star(mut s, chat, id, true, at, false)
+}
+
+pub fn unstar(mut s: Stars, chat: str, id: str, at: i64) -> bool {
+    set_star(mut s, chat, id, false, at, false)
+}
+
+/// The starred message ids of one chat, for the mark in the conversation.
+pub fn starred_ids(s: Stars, chat: str) -> Set<str> {
+    let ids = Set.new<str>()
+    for row in s.rows {
+        if row.chat == chat && row.starred {
+            ids.insert(row.id.clone())
+        }
+    }
+    ids
+}
+
+/// The starred rows in list order: newest star first, with a tie on the same
+/// second broken by the most recently inserted row.
+pub fn starred_rows(s: Stars, limit: u64) -> Vec<StarRecord> {
+    let rows: Vec<StarRecord> = [row.clone() for row in s.rows if row.starred]
+    rows.sort_by { a, b =>
+        match b.starred_at.cmp(a.starred_at) {
+            .Equal => b.rowid.cmp(a.rowid),
+            other => other,
+        }
+    }
+    if rows.len() > limit {
+        rows.slice(0, limit)
+    } else {
+        rows
+    }
+}
+
+/// Every starred message, newest star first, for the list.
+///
+/// `chats` is the known chats (a star whose chat is absent or locked stays
+/// out, like the archive's join). `messages` is the archive's lookup for each
+/// row; a missing or revoked message is skipped, as the archive does once it
+/// reads the row. The limit applies before the message lookup, so a skipped
+/// row leaves the list short rather than reaching past the limit.
+pub fn starred(s: Stars, chats: Vec<StarChat>, messages: Vec<StarMessage>, limit: u64) -> Vec<Starred> {
+    let rows: Vec<StarRecord> = []
+    for row in s.rows {
+        if row.starred && chat_open(chats, row.chat) {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b =>
+        match b.starred_at.cmp(a.starred_at) {
+            .Equal => b.rowid.cmp(a.rowid),
+            other => other,
+        }
+    }
+    let capped = if rows.len() > limit { rows.slice(0, limit) } else { rows }
+    let list: Vec<Starred> = []
+    for row in capped {
+        for found in messages {
+            if found.chat == row.chat && found.id == row.id {
+                if found.message is .Some(message) {
+                    list.push(Starred {
+                        message: message.clone(),
+                        starred_at: row.starred_at,
+                    })
+                }
+                break
+            }
+        }
+    }
+    list
+}
+
+test "set_star keeps the newest event" {
+    let s = Stars {}
+    assert set_star(mut s, "alice", "m1", true, 100, false)
+    assert s.rows.len() == 1
+    assert s.rows[0].starred
+    assert s.rows[0].starred_at == 100
+    assert !set_star(mut s, "alice", "m1", false, 99, false)
+    assert s.rows[0].starred
+    assert s.rows[0].starred_at == 100
+    assert set_star(mut s, "alice", "m1", false, 101, false)
+    assert !s.rows[0].starred
+    assert s.rows[0].starred_at == 101
+}
+
+test "same-second replay loses to a live event" {
+    let s = Stars {}
+    assert set_star(mut s, "alice", "m1", true, 100, false)
+    assert !set_star(mut s, "alice", "m1", false, 100, true)
+    assert s.rows[0].starred
+    assert set_star(mut s, "alice", "m1", false, 100, false)
+    assert !s.rows[0].starred
+    assert !set_star(mut s, "alice", "m1", true, 100, true)
+    assert !s.rows[0].starred
+    assert set_star(mut s, "alice", "m1", true, 101, true)
+    assert s.rows[0].starred
+}
+
+test "star and unstar are keyed by chat and id" {
+    let s = Stars {}
+    assert star(mut s, "alice", "m1", 10)
+    assert star(mut s, "bob", "m1", 11)
+    assert s.rows.len() == 2
+    assert unstar(mut s, "alice", "m1", 12)
+    assert !unstar(mut s, "alice", "m1", 11)
+    let alice = starred_ids(s, "alice")
+    assert alice.len() == 0
+    let bob = starred_ids(s, "bob")
+    assert bob.len() == 1
+    assert bob.contains("m1")
+}
+
+test "starred shows newest star first and breaks ties by insert" {
+    let s = Stars {}
+    star(mut s, "alice", "m1", 100)
+    star(mut s, "alice", "m2", 300)
+    star(mut s, "bob", "m3", 200)
+    star(mut s, "alice", "m4", 200)
+    let chats: Vec<StarChat> = [
+        StarChat { chat: "alice" },
+        StarChat { chat: "bob" },
+    ]
+    let messages: Vec<StarMessage> = [
+        StarMessage { chat: "alice", id: "m1", message: .Some(zapfast_ui.state.Message { id: "m1", text: "one" }) },
+        StarMessage { chat: "alice", id: "m2", message: .Some(zapfast_ui.state.Message { id: "m2", text: "two" }) },
+        StarMessage { chat: "bob", id: "m3", message: .Some(zapfast_ui.state.Message { id: "m3", text: "three" }) },
+        StarMessage { chat: "alice", id: "m4", message: .Some(zapfast_ui.state.Message { id: "m4", text: "four" }) },
+    ]
+    let list = starred(s, chats, messages, 10)
+    assert list.len() == 4
+    assert list[0].message.id == "m2"
+    assert list[0].starred_at == 300
+    assert list[1].message.id == "m4"
+    assert list[2].message.id == "m3"
+    assert list[3].message.id == "m1"
+}
+
+test "re-starring keeps a row's insertion order" {
+    let s = Stars {}
+    star(mut s, "alice", "m1", 100)
+    star(mut s, "alice", "m2", 100)
+    unstar(mut s, "alice", "m1", 100)
+    star(mut s, "alice", "m1", 100)
+    let rows = starred_rows(s, 10)
+    assert rows.len() == 2
+    assert rows[0].id == "m2"
+    assert rows[1].id == "m1"
+}
+
+test "limit caps rows before messages are looked up" {
+    let s = Stars {}
+    star(mut s, "alice", "m1", 100)
+    star(mut s, "alice", "m2", 200)
+    star(mut s, "alice", "m3", 300)
+    let chats: Vec<StarChat> = [StarChat { chat: "alice" }]
+    let messages: Vec<StarMessage> = [
+        StarMessage { chat: "alice", id: "m3", message: .None },
+        StarMessage { chat: "alice", id: "m2", message: .Some(zapfast_ui.state.Message { id: "m2" }) },
+        StarMessage { chat: "alice", id: "m1", message: .Some(zapfast_ui.state.Message { id: "m1" }) },
+    ]
+    let list = starred(s, chats, messages, 2)
+    assert list.len() == 1
+    assert list[0].message.id == "m2"
+}
+
+test "a locked chat stays out before the limit" {
+    let s = Stars {}
+    star(mut s, "alice", "m1", 300)
+    star(mut s, "bob", "m2", 200)
+    let chats: Vec<StarChat> = [
+        StarChat { chat: "alice", locked: true },
+        StarChat { chat: "bob" },
+    ]
+    let messages: Vec<StarMessage> = [
+        StarMessage { chat: "alice", id: "m1", message: .Some(zapfast_ui.state.Message { id: "m1" }) },
+        StarMessage { chat: "bob", id: "m2", message: .Some(zapfast_ui.state.Message { id: "m2" }) },
+    ]
+    let list = starred(s, chats, messages, 1)
+    assert list.len() == 1
+    assert list[0].message.id == "m2"
+    assert list[0].starred_at == 200
+}

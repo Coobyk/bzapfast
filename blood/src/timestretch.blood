@@ -1,0 +1,311 @@
+//! Pitch-preserving speed-up for voice playback.
+//!
+//! Playing samples faster by feeding them to the sink at a higher rate
+//! sharpens the voice, which the phone client does not do: it compresses the
+//! time and keeps the speaker's pitch. `speed_up` does that compression once,
+//! offline, with waveform-similarity overlap-add (WSOLA): the clip is cut
+//! into overlapping frames, the frames most similar to the natural
+//! continuation of the output are picked, and they are overlap-added back at
+//! a smaller hop. The sink then plays the result at normal rate.
+//!
+//! This is the pure windowing and similarity math only; the interleaved,
+//! playback-time streaming version is left to the native side.
+
+namespace zapfast_ui.timestretch
+
+/// Analysis frame, about 43 ms of speech at 48 kHz.
+pub const FRAME: u64 = 2048
+/// Synthesis hop; consecutive frames overlap three quarters.
+pub const HOP: u64 = FRAME / 4
+/// How far the similarity search may stray from the nominal read position.
+pub const SEARCH: u64 = 448
+/// The search runs on this decimation of the signal; 8 keeps the shape of
+/// speech while comparing far fewer samples.
+pub const STEP: u64 = 8
+
+/// The squared-sine analysis window of length `FRAME`.
+pub fn window() -> Vec<f32> {
+    let w: Vec<f32> = []
+    for i in 0..FRAME {
+        let phase = std.f32.PI * i.to_f32() / FRAME.to_f32()
+        let s = phase.sin()
+        w.push(s * s)
+    }
+    w
+}
+
+/// Averaged decimation by `STEP`. Carries the waveform shape the comparison
+/// needs.
+pub fn decimate(samples: [f32]) -> Vec<f32> {
+    let dec: Vec<f32> = []
+    let step = STEP.to_f32()
+    for i in 0..(samples.len() / STEP) {
+        let start = i * STEP
+        let sum = 0.0
+        for j in 0..STEP {
+            sum += samples[start + j]
+        }
+        dec.push(sum / step)
+    }
+    dec
+}
+
+fn copy_samples(samples: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in samples {
+        out.push(s)
+    }
+    out
+}
+
+/// Compresses mono samples by `factor` (above 1) without changing the pitch.
+///
+/// The result's length is the input's length divided by `factor`, rounded.
+pub fn speed_up(samples: [f32], factor: f32) -> Vec<f32> {
+    let result = speed_up_unless(samples, factor, false)
+    if result is .Some(v) {
+        v
+    } else {
+        []
+    }
+}
+
+/// Like `speed_up`, but gives up with `None` as soon as `cancelled` is set,
+/// so a compression nobody will play stops scanning a long clip.
+pub fn speed_up_unless(samples: [f32], factor: f32, cancelled: bool) -> Option<Vec<f32>> {
+    // Only finite speed-ups compress; anything else plays as recorded.
+    if !(factor.is_finite() && factor > 1.0) {
+        return .Some(copy_samples(samples))
+    }
+    let target = (samples.len().to_f64() / factor.to_f64()).round().to_u64()
+    if samples.len() < FRAME * 2 {
+        // Too short to overlap-add: drop samples, pitch and all. Clips this
+        // short are clicks and beeps, not speech.
+        let last = if samples.len() > 0 { samples.len() - 1 } else { 0 }
+        let out: Vec<f32> = []
+        for i in 0..target {
+            let idx = (i.to_f64() * factor.to_f64()).to_u64()
+            let at = if idx < last { idx } else { last }
+            out.push(samples[at])
+        }
+        return .Some(out)
+    }
+
+    let dec = decimate(samples)
+    let w = window()
+    let analysis_hop = (HOP.to_f64() * factor.to_f64()).round().to_u64()
+    let size = target + FRAME
+
+    let out: Vec<f32> = []
+    let weight: Vec<f32> = []
+    for _ in 0..size {
+        out.push(0.0)
+        weight.push(0.0)
+    }
+
+    let nominal = 0
+    let written = 0
+    let previous: Option<u64> = .None
+    let last_start = samples.len() - FRAME
+
+    while written + FRAME <= out.len() {
+        if cancelled {
+            return .None
+        }
+        let frame_end = {
+            let end = nominal + FRAME + SEARCH
+            if end < samples.len() { end } else { samples.len() }
+        }
+        let read = if frame_end < samples.len() { nominal } else { last_start }
+        let chosen = if previous is .Some(prev) && read + FRAME + SEARCH <= samples.len() {
+            let shift = best_alignment(dec, read, prev)
+            let raw = read.to_i64() + shift
+            if raw < 0 {
+                0
+            } else if raw > last_start.to_i64() {
+                last_start
+            } else {
+                raw.to_u64()
+            }
+        } else if read < last_start {
+            read
+        } else {
+            last_start
+        }
+        for i in 0..FRAME {
+            out[written + i] += samples[chosen + i] * w[i]
+            weight[written + i] += w[i]
+        }
+        previous = .Some(chosen)
+        written += HOP
+        if read == last_start {
+            break
+        }
+        nominal += analysis_hop
+    }
+    for i in 0..out.len() {
+        let divisor = if weight[i] > 0.001 { weight[i] } else { 0.001 }
+        out[i] = out[i] / divisor
+    }
+    out.truncate(target)
+    .Some(out)
+}
+
+/// Returns the offset within `±SEARCH` of `nominal` whose decimated frame
+/// best matches the natural continuation of the frame chosen at `previous`:
+/// the input `HOP` samples after it.
+pub fn best_alignment(dec: [f32], nominal: u64, previous: u64) -> i64 {
+    let width = FRAME / STEP
+    let template = previous / STEP + HOP / STEP
+    let centre = nominal / STEP
+    let reach = SEARCH / STEP
+    if template + width > dec.len() || centre < reach || centre + reach + width > dec.len() {
+        return 0
+    }
+    let best: i64 = 0
+    let best_score: f32 = std.f32.NEG_INFINITY
+    let reach_i = reach.to_i64()
+    let span = reach * 2 + 1
+    for k in 0..span {
+        let shift = k.to_i64() - reach_i
+        let at = (centre.to_i64() + shift).to_u64()
+        let dot = 0.0
+        let left = 0.0
+        let right = 0.0
+        for i in 0..width {
+            let a = dec[at + i]
+            let b = dec[template + i]
+            dot += a * b
+            left += a * a
+            right += b * b
+        }
+        let norm = (left * right).sqrt()
+        let divisor = if norm > 0.000000001 { norm } else { 0.000000001 }
+        let score = dot / divisor
+        if score > best_score {
+            best_score = score
+            best = shift * STEP.to_i64()
+        }
+    }
+    best
+}
+
+const RATE: f32 = 48_000.0
+
+fn sine_len(hz: f32, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let phase = i.to_f32() * hz * std.f32.TAU / RATE
+        out.push(phase.sin() * 0.8)
+    }
+    out
+}
+
+fn sine(hz: f32, seconds: f32) -> Vec<f32> {
+    sine_len(hz, (RATE * seconds).to_u64())
+}
+
+/// Positive-going zero crossings per second, ignoring the crossfaded ends.
+fn frequency(samples: [f32]) -> f32 {
+    let skip = 4_000
+    let body = samples.len() - skip * 2
+    let crossings: u64 = 0
+    for i in skip..(samples.len() - skip - 1) {
+        if samples[i] <= 0.0 && samples[i + 1] > 0.0 {
+            crossings += 1
+        }
+    }
+    crossings.to_f32() / (body.to_f32() / RATE)
+}
+
+fn assert_same(samples: [f32], factor: f32) {
+    let result = speed_up(samples, factor)
+    assert result.len() == samples.len()
+    for i in 0..samples.len() {
+        assert result[i] == samples[i]
+    }
+}
+
+test "the length shrinks by the factor" {
+    let samples = sine(440.0, 1.0)
+    let factors: [f32; 2] = [1.5, 2.0]
+    for factor in factors {
+        let faster = speed_up(samples, factor)
+        let expected = (samples.len().to_f32() / factor).round().to_u64()
+        assert faster.len() == expected
+    }
+    // Lengths that divide unevenly still land on the rounded target.
+    let uneven = sine_len(440.0, 123_457)
+    let faster = speed_up(uneven, 2.0)
+    assert faster.len() == 61_729
+}
+
+test "the pitch survives double speed" {
+    let samples = sine(440.0, 1.0)
+    let faster = speed_up(samples, 2.0)
+    let heard = frequency(faster)
+    assert heard >= 425.0 && heard <= 455.0
+}
+
+test "the pitch survives one and a half speed" {
+    let samples = sine(440.0, 1.0)
+    let faster = speed_up(samples, 1.5)
+    let heard = frequency(faster)
+    assert heard >= 425.0 && heard <= 455.0
+}
+
+test "the loudness survives" {
+    let samples = sine(440.0, 1.0)
+    let faster = speed_up(samples, 2.0)
+    let loudest = 0.0
+    for i in 4_000..(faster.len() - 4_000) {
+        let level = faster[i].abs()
+        if level > loudest {
+            loudest = level
+        }
+    }
+    assert loudest >= 0.6 && loudest <= 1.0
+}
+
+test "silence stays silent" {
+    let samples: Vec<f32> = []
+    for _ in 0..48_000 {
+        samples.push(0.0)
+    }
+    let faster = speed_up(samples, 2.0)
+    assert faster.len() == 24_000
+    for s in faster {
+        assert s.abs() < 0.000001
+    }
+}
+
+test "short clips fall back to dropping samples" {
+    let samples: Vec<f32> = []
+    for i in 0..1_000 {
+        samples.push(i.to_f32())
+    }
+    let faster = speed_up(samples, 2.0)
+    assert faster.len() == 500
+    assert faster[10] == 20.0
+    assert faster[499] == 998.0
+}
+
+test "a cancelled compression gives up" {
+    let samples = sine(440.0, 1.0)
+    let result = speed_up_unless(samples, 2.0, true)
+    assert result.is_none()
+}
+
+test "unusable factors return the same samples" {
+    let samples = sine(440.0, 0.1)
+    assert_same(samples, std.f32.NAN)
+    assert_same(samples, std.f32.INFINITY)
+    assert_same(samples, std.f32.NEG_INFINITY)
+    assert_same(samples, 0.0)
+    assert_same(samples, -2.0)
+}
+
+test "unit speed returns the same samples" {
+    let samples = sine(440.0, 0.1)
+    assert_same(samples, 1.0)
+}

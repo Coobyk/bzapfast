@@ -1,0 +1,376 @@
+//! Mentioning everyone in a group, and spelling out mentions in forwards.
+//!
+//! Ported from the Rust frontend's `src/mentions.rs`. The message body keeps
+//! the visible token `@all`; a localized word, such as `@todos`, is only a
+//! way to type it. The stored mention id is [`ALL_ID`], which is not a JID.
+
+namespace zapfast_ui.mentions
+
+/// Visible token, without the `@`. Case-sensitive on the wire.
+pub const ALL_USER: str = "all"
+/// Stored mention id. It has no `@`, so it is never parsed as a chat.
+pub const ALL_ID: str = "mention-all"
+/// `non_jid_mentions` bit that notifies everyone.
+pub const ALL_FLAG: u32 = 1
+/// At this size and below, every member who can post may mention everyone.
+pub const OPEN_LIMIT: u64 = 32
+
+/// A mention row, matching the Rust `model::MentionRef`.
+pub struct MentionRef {
+    pub user: str = ""
+    pub id: str = ""
+}
+
+/// The mention row stored for `@all`.
+pub fn everyone_ref() -> MentionRef {
+    MentionRef { user: ALL_USER.clone(), id: ALL_ID.clone() }
+}
+
+/// Recognizes a stored everyone mention by its reserved id.
+pub fn is_everyone(mention: MentionRef) -> bool {
+    mention.id == ALL_ID
+}
+
+/// Whether a stored mention names us, under any id we go by (`ours`: the
+/// phone number and the privacy id), or everyone.
+pub fn names_us(mention: MentionRef, ours: [str]) -> bool {
+    if is_everyone(mention) {
+        return true
+    }
+    for id in ours {
+        if id == mention.id {
+            return true
+        }
+        let at = id.find("@") ?? id.len()
+        let head: view str = id[0..at]
+        if head == mention.user {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends the everyone mention once.
+pub fn push_everyone(mut mentions: Vec<MentionRef>) {
+    for mention in mentions {
+        if is_everyone(mention) {
+            return
+        }
+    }
+    mentions.push(everyone_ref())
+}
+
+/// Appends [`ALL_ID`] once, beside real participant JIDs.
+pub fn push_everyone_id(mut ids: Vec<str>) {
+    for id in ids {
+        if id == ALL_ID {
+            return
+        }
+    }
+    ids.push(ALL_ID.clone())
+}
+
+/// Whether the context requests an everyone notification.
+pub fn flagged(bits: Option<u32>) -> bool {
+    if bits is .Some(b) {
+        return b & ALL_FLAG != 0
+    }
+    false
+}
+
+/// Sets bit 1 without clearing any other bit.
+pub fn with_flag(bits: Option<u32>) -> u32 {
+    (bits ?? 0) | ALL_FLAG
+}
+
+/// Clears bit 1. `None` stays `None`, and a zero result is dropped.
+pub fn without_flag(bits: Option<u32>) -> Option<u32> {
+    let cleared = (bits ?? 0) & ~ALL_FLAG
+    if cleared != 0 {
+        .Some(cleared)
+    } else {
+        .None
+    }
+}
+
+/// One-word alias for the interface language, from the translated word.
+///
+/// A translation with a space, or an empty one, is ignored: the composer
+/// would otherwise rewrite ordinary words. The catalog lookup
+/// (`i18n::pgettext`) is not ported because Blood has no translation catalog.
+pub fn everyone_alias(translated: str) -> str {
+    let alias = translated.trim()
+    if alias.is_empty() || has_whitespace(alias) {
+        ALL_USER.clone()
+    } else {
+        alias
+    }
+}
+
+/// Whether `text` contains the wire token `@all` on its own.
+pub fn has_everyone_token(text: str) -> bool {
+    for (at, character) in text.char_indices() {
+        if character == '@' && (everyone_token_end(text, at) is .Some(_)) {
+            return true
+        }
+    }
+    false
+}
+
+/// End byte of an `@all` token whose `@` is at `at`.
+pub fn everyone_token_end(text: str, at: u64) -> Option<u64> {
+    token_end(text, at, ALL_USER, false)
+}
+
+/// Rewrites each bounded localized alias to `@all`.
+///
+/// The alias match ignores case (`@Todos` becomes `@all`). The English alias
+/// does not rewrite `@ALL`: only the exact wire token counts. Returns whether
+/// a real `@all` token is present afterwards.
+pub fn rewrite_alias(mut text: str, alias: str) -> bool {
+    let alias = alias.trim()
+    if !alias.is_empty()
+        && !std.text.eq_ignore_ascii_case(alias, ALL_USER)
+        && !has_whitespace(alias)
+    {
+        let out = std.text.with_capacity(text.len())
+        let skip_until: u64 = 0
+        for (at, character) in text.char_indices() {
+            if at < skip_until {
+                continue
+            }
+            if character == '@' {
+                if token_end(text, at, alias, true) is .Some(end) {
+                    out.push("@all")
+                    skip_until = end
+                    continue
+                }
+            }
+            out.push_char(character)
+        }
+        text = out
+    }
+    has_everyone_token(text)
+}
+
+/// Writes each `@<user>` token that names one of `names` (`user`, name) as
+/// `@<name>`, for a forward, which carries no mentions: WhatsApp sends it
+/// without them so nobody is tagged again, and the bare token would read as a
+/// number or privacy id. The token is a whole run of digits after an `@`
+/// that starts a mention, as the message view reads it. Other tokens,
+/// `@all` among them, stay as they are.
+pub fn spell_out(text: str, names: [(str, str)]) -> str {
+    if names.is_empty() {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(text.len())
+    let copied: u64 = 0
+    for (at, character) in text.char_indices() {
+        if character != '@' || at < copied || !boundary_before(text, at) {
+            continue
+        }
+        let end = digits_end(text, at + 1)
+        let user: view str = text[at + 1..end]
+        let found = lookup_name(user, names)
+        if found is .Some(name) {
+            out.push(text[copied..at])
+            out.push_char(std.text.Char('@'))
+            out.push(name)
+            copied = end
+        }
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+priv fn lookup_name(user: str, names: [(str, str)]) -> Option<str> {
+    if user.is_empty() {
+        return .None
+    }
+    for pair in names {
+        if !pair.1.is_empty() && pair.0 == user {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && std.text.is_ascii_digit(text.byte(end)) {
+        end += 1
+    }
+    end
+}
+
+priv fn token_end(text: str, at: u64, token: str, ignore_case: bool) -> Option<u64> {
+    if at >= text.len() || text.byte(at) != '@' {
+        return .None
+    }
+    if !boundary_before(text, at) {
+        return .None
+    }
+    let rest_start = at + 1
+    let len = if ignore_case {
+        let .Some(len) = starts_with_ignore_case(text, rest_start, token) else {
+            return .None
+        }
+        len
+    } else {
+        let end = rest_start + token.len()
+        if end > text.len() {
+            return .None
+        }
+        let matched: view str = text[rest_start..end]
+        if matched != token {
+            return .None
+        }
+        token.len()
+    }
+    let end = at + 1 + len
+    if boundary_after(text, end) {
+        .Some(end)
+    } else {
+        .None
+    }
+}
+
+/// Characters that keep an `@` from starting a mention, matching the wire
+/// rule: ASCII letters and digits, plus `_ @ . + -`.
+priv fn boundary_before(text: str, at: u64) -> bool {
+    if at == 0 {
+        return true
+    }
+    let start = std.text.char_start_before(text, at)
+    let prev = std.text.decode_char(text, start).c
+    if is_ascii_alnum(prev) {
+        return false
+    }
+    if prev == '_' || prev == '@' || prev == '.' || prev == '+' || prev == '-' {
+        return false
+    }
+    true
+}
+
+/// A following letter, digit, or `_` continues the token, so `@alligator`
+/// and `@all_more` stay ordinary text. Other scripts count too, which keeps
+/// a localized word from swallowing the next character.
+priv fn boundary_after(text: str, end: u64) -> bool {
+    if end >= text.len() {
+        return true
+    }
+    let next = std.text.decode_char(text, end).c
+    next != '_' && !std.text.is_alphanumeric(next)
+}
+
+priv fn starts_with_ignore_case(text: str, start: u64, alias: str) -> Option<u64> {
+    let pos = start
+    for expected in std.text.chars(alias) {
+        if pos >= text.len() {
+            return .None
+        }
+        let decoded = std.text.decode_char(text, pos)
+        if !same_letter(expected, decoded.c) {
+            return .None
+        }
+        pos += decoded.len
+    }
+    .Some(pos - start)
+}
+
+priv fn same_letter(left: std.text.Char, right: std.text.Char) -> bool {
+    left == right || std.text.fold_char(left) == std.text.fold_char(right)
+}
+
+priv fn is_ascii_alnum(c: std.text.Char) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn has_whitespace(text: str) -> bool {
+    for c in std.text.chars(text) {
+        if std.text.is_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+test "a forward spells out the people it names" {
+    let names = [
+        ("100000000001", "Ada Lovelace"),
+        ("4915700000002", "+49 157 00000002"),
+    ]
+    assert spell_out("@100000000001 and (@4915700000002), see @all", names) ==
+        "@Ada Lovelace and (@+49 157 00000002), see @all"
+    assert spell_out("@1000000000012 a@100000000001 @999999999 @100000000001.", names) ==
+        "@1000000000012 a@100000000001 @999999999 @Ada Lovelace."
+    assert spell_out("@", names) == "@"
+    assert spell_out("@100000000001", []) == "@100000000001"
+}
+
+test "the wire token is a whole word" {
+    assert has_everyone_token("Hello @all")
+    assert has_everyone_token("@all")
+    assert has_everyone_token("(@all)")
+    assert has_everyone_token("see @all.")
+    assert !has_everyone_token("@alligator")
+    assert !has_everyone_token("mail@all.com")
+    assert !has_everyone_token("me@all.com")
+    assert !has_everyone_token("@all_")
+    assert !has_everyone_token("@all1")
+    assert !has_everyone_token(".@all")
+    assert !has_everyone_token("@ALL")
+    assert !has_everyone_token("@All")
+}
+
+test "a localized alias becomes the wire token" {
+    let text = "oi @todos e @Todos, nao mail@todos.com nem @todosX"
+    assert rewrite_alias(mut text, "todos")
+    assert text == "oi @all e @all, nao mail@todos.com nem @todosX"
+
+    let english = "@ALL stays, and so does @todos"
+    assert !rewrite_alias(mut english, "all")
+    assert english == "@ALL stays, and so does @todos"
+
+    let already = "ping @all"
+    assert rewrite_alias(mut already, "todos")
+    assert already == "ping @all"
+}
+
+test "the flag keeps other bits" {
+    assert with_flag(.None) == 1
+    assert with_flag(.Some(2)) == 3
+    assert without_flag(.Some(1)) is .None
+    assert (without_flag(.Some(3)) ?? 0) == 2
+    assert without_flag(.None) is .None
+    assert flagged(.Some(1))
+    assert !flagged(.Some(2))
+    assert !flagged(.None)
+}
+
+test "the everyone mention is recognized and pushed once" {
+    let ref = everyone_ref()
+    assert is_everyone(ref)
+    assert names_us(MentionRef { user: "all", id: "mention-all" }, [])
+    assert names_us(MentionRef { user: "4915", id: "4915@s.whatsapp.net" }, ["4915@lid"])
+    assert !names_us(MentionRef { user: "4915", id: "4915@s.whatsapp.net" }, ["9999@s.whatsapp.net"])
+
+    let mentions: Vec<MentionRef> = []
+    push_everyone(mut mentions)
+    push_everyone(mut mentions)
+    assert mentions.len() == 1
+    assert is_everyone(mentions[0])
+
+    let ids: Vec<str> = ["a@s.whatsapp.net"]
+    push_everyone_id(mut ids)
+    push_everyone_id(mut ids)
+    assert ids.len() == 2
+    assert ids[1] == ALL_ID
+}
+
+test "the alias falls back to all when unusable" {
+    assert everyone_alias("todos") == "todos"
+    assert everyone_alias(" todos ") == "todos"
+    assert everyone_alias("") == "all"
+    assert everyone_alias("todos dois") == "all"
+}

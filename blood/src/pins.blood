@@ -1,0 +1,415 @@
+//! Messages pinned in a chat for everyone: the records kept for them, the
+//! cap and the order they are shown in.
+//!
+//! Ported from `src/archive/pins.rs`: the in-memory pin table, the rule that
+//! an older event loses to the time already stored (so a replay or a late
+//! answer cannot put a pin back), the three-pin cap, expiry, the deletion rule
+//! and newest-first ordering with the most recent insert breaking a tie.
+//!
+//! The SQLite storage (`SCHEMA`, the upsert, the queries and the join on
+//! `messages`), the deletion barriers and the archive's message lookup stay
+//! in the Rust archive. Callers here pass the resolved targets in, the way
+//! `stars.blood` does with message lookups.
+
+namespace zapfast_ui.pins
+
+/// Active pins one chat may keep, matching WhatsApp.
+pub const MAX_ACTIVE: u64 = 3
+
+/// Who pinned a message, for the notice the chat shows.
+pub struct Pinner {
+    /// Whether this account made the pin.
+    pub by_me: bool = false,
+    /// Who made it, when it was someone else.
+    pub sender: str = "",
+}
+
+/// This account, which is who pins from this window.
+pub fn here() -> Pinner {
+    Pinner { by_me: true, sender: "" }
+}
+
+/// One row of the `message_pins` table.
+pub struct PinRecord {
+    pub chat: str = ""
+    pub id: str = ""
+    pub pinned: bool = false
+    pub pinned_at: i64 = 0
+    pub expires_at: i64 = 0
+    /// Who made the pin, kept even by an unpin so the notice can name them.
+    pub by_me: bool = false
+    pub sender: str = ""
+    /// Insertion order, standing in for the archive table's `rowid`.
+    pub rowid: u64 = 0
+}
+
+/// The pins kept in memory, with the next rowid for a new row.
+pub struct Pins {
+    pub rows: Vec<PinRecord> = []
+    pub next_rowid: u64 = 1
+}
+
+/// One pinned message, as the line under the chat header shows it.
+pub struct Pinned {
+    pub chat: str = ""
+    pub id: str = ""
+    pub pinned_at: i64 = 0
+    pub expires_at: i64 = 0
+    /// The message's own words, whole, for the line under the header.
+    pub text: str = ""
+    pub from_me: bool = false
+    pub sent_at: i64 = 0
+    /// Who made the pin, for the notice in the chat.
+    pub pinner: Pinner = Pinner {}
+}
+
+/// What the archive knows about a message a pin names.
+///
+/// `removed` stands for a deletion barrier (`message_removed`), `revoked`
+/// for a message deleted for everyone (`Content::Revoked`), and `message`
+/// for the stored message the pin row joins on. Without a target entry the
+/// message is simply absent, which the archive's join drops from the list
+/// but does not treat as gone when a pin is written.
+pub struct PinTarget {
+    pub chat: str = ""
+    pub id: str = ""
+    pub removed: bool = false
+    pub revoked: bool = false
+    pub message: Option<zapfast_ui.state.Message> = .None
+}
+
+/// Whether a message can no longer carry a pin: it was deleted here, or
+/// revoked for everyone.
+fn target_gone(targets: Vec<PinTarget>, chat: str, id: str) -> bool {
+    for target in targets {
+        if target.chat == chat && target.id == id {
+            return target.removed || target.revoked
+        }
+    }
+    false
+}
+
+/// Whether this chat already holds the WhatsApp pin cap.
+pub fn pin_full(s: Pins, chat: str, id: str, now: i64, targets: Vec<PinTarget>) -> bool {
+    let ids = pinned_ids(s, chat, now, targets.clone())
+    !ids.contains(id) && ids.len() >= MAX_ACTIVE
+}
+
+/// Records a pin or an unpin at `at`, returning whether the row changed.
+///
+/// An older event loses to the time already stored, so a replay or a
+/// response that finished late cannot put a pin back. The row stays after
+/// an unpin so that time is not forgotten. A message that is gone, deleted
+/// here or revoked for everyone, takes no pin at all: its row went with
+/// it, and a replayed pin would otherwise come back and hold one of the
+/// chat's three slots with nothing to show for it.
+pub fn set_pin(
+    mut s: Pins,
+    chat: str,
+    id: str,
+    pinned: bool,
+    at: i64,
+    expires_at: i64,
+    by: Pinner,
+    targets: Vec<PinTarget>,
+) -> bool {
+    if pinned && target_gone(targets, chat, id) {
+        return false
+    }
+    for row in mut s.rows {
+        if row.chat == chat && row.id == id {
+            if at >= row.pinned_at {
+                row.pinned = pinned
+                row.pinned_at = at
+                row.expires_at = expires_at
+                row.by_me = by.by_me
+                row.sender = by.sender.clone()
+                return true
+            }
+            return false
+        }
+    }
+    s.rows.push(PinRecord {
+        chat: chat.clone(),
+        id: id.clone(),
+        pinned: pinned,
+        pinned_at: at,
+        expires_at: expires_at,
+        by_me: by.by_me,
+        sender: by.sender.clone(),
+        rowid: s.next_rowid,
+    })
+    s.next_rowid += 1
+    true
+}
+
+/// Marks a message as pinned here, until `expires_at`.
+pub fn pin(mut s: Pins, chat: str, id: str, at: i64, expires_at: i64, targets: Vec<PinTarget>) -> bool {
+    set_pin(mut s, chat, id, true, at, expires_at, here(), targets)
+}
+
+/// Marks a message as pinned by someone else, whose notice names them.
+pub fn pin_from(
+    mut s: Pins,
+    chat: str,
+    id: str,
+    at: i64,
+    expires_at: i64,
+    by: Pinner,
+    targets: Vec<PinTarget>,
+) -> bool {
+    set_pin(mut s, chat, id, true, at, expires_at, by, targets)
+}
+
+/// Remembers an unpin at `at` without deleting the row.
+pub fn unpin(mut s: Pins, chat: str, id: str, at: i64, targets: Vec<PinTarget>) -> bool {
+    set_pin(mut s, chat, id, false, at, 0, here(), targets)
+}
+
+/// Forgets a message's pin, for a message that is gone.
+pub fn delete_pin(mut s: Pins, chat: str, id: str) {
+    let kept: Vec<PinRecord> = []
+    for row in s.rows {
+        if !(row.chat == chat && row.id == id) {
+            kept.push(row.clone())
+        }
+    }
+    s.rows = kept
+}
+
+/// Active pins of one chat, newest first, at most three. A pin whose
+/// message is gone does not count toward the cap, even where an older
+/// archive still holds its row.
+pub fn pinned_ids(s: Pins, chat: str, now: i64, targets: Vec<PinTarget>) -> Set<str> {
+    let rows: Vec<PinRecord> = []
+    for row in s.rows {
+        if row.chat == chat && row.pinned && row.expires_at > now {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b =>
+        match b.pinned_at.cmp(a.pinned_at) {
+            .Equal => b.rowid.cmp(a.rowid),
+            other => other,
+        }
+    }
+    let ids = Set.new<str>()
+    for row in rows {
+        if ids.len() >= MAX_ACTIVE {
+            break
+        }
+        if !target_gone(targets.clone(), row.chat, row.id) {
+            ids.insert(row.id.clone())
+        }
+    }
+    ids
+}
+
+/// Active pins of one chat in pin order (newest first), at most three.
+///
+/// The limit applies before the message lookup, matching the archive's SQL
+/// `LIMIT`, so a pin whose message is absent leaves the list short.
+pub fn chat_pins(s: Pins, chat: str, now: i64, targets: Vec<PinTarget>) -> Vec<Pinned> {
+    let rows: Vec<PinRecord> = []
+    for row in s.rows {
+        if row.chat == chat && row.pinned && row.expires_at > now {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b =>
+        match b.pinned_at.cmp(a.pinned_at) {
+            .Equal => b.rowid.cmp(a.rowid),
+            other => other,
+        }
+    }
+    let capped = if rows.len() > MAX_ACTIVE { rows.slice(0, MAX_ACTIVE) } else { rows }
+    let list: Vec<Pinned> = []
+    for row in capped {
+        if target_gone(targets.clone(), row.chat, row.id) {
+            continue
+        }
+        for target in targets {
+            if target.chat == row.chat && target.id == row.id {
+                if target.message is .Some(message) {
+                    list.push(Pinned {
+                        chat: row.chat.clone(),
+                        id: row.id.clone(),
+                        pinned_at: row.pinned_at,
+                        expires_at: row.expires_at,
+                        // The whole body: a pin row shows every line of the message.
+                        text: message.text.clone(),
+                        from_me: message.from_me,
+                        sent_at: message.time,
+                        pinner: Pinner {
+                            by_me: row.by_me,
+                            sender: row.sender.clone(),
+                        },
+                    })
+                }
+                break
+            }
+        }
+    }
+    list
+}
+
+test "pinning caps at three active and drops expired" {
+    let s = Pins {}
+    let targets: Vec<PinTarget> = []
+    let chat = "1@s.whatsapp.net"
+    pin(mut s, chat, "a", 10, 1_000, targets)
+    pin(mut s, chat, "b", 20, 1_000, targets)
+    pin(mut s, chat, "c", 30, 1_000, targets)
+    assert pin_full(s, chat, "d", 50, targets)
+    assert !pin_full(s, chat, "a", 50, targets)
+    assert unpin(mut s, chat, "b", 35, targets)
+    assert !pin_full(s, chat, "d", 50, targets)
+    pin(mut s, chat, "d", 40, 1_000, targets)
+    let ids = pinned_ids(s, chat, 50, targets)
+    assert ids.len() == 3
+    assert ids.contains("a") && ids.contains("c") && ids.contains("d")
+    assert !ids.contains("b")
+    assert pin(mut s, chat, "a", 10, 40, targets)
+    let ids = pinned_ids(s, chat, 50, targets)
+    assert !ids.contains("a")
+}
+
+test "chat_pins lists newest first with the message body" {
+    let s = Pins {}
+    let chat = "1@s.whatsapp.net"
+    let targets: Vec<PinTarget> = [
+        PinTarget {
+            chat: chat.clone(),
+            id: "old",
+            message: .Some(zapfast_ui.state.Message { id: "old", text: "message old", time: 10 }),
+        },
+        PinTarget {
+            chat: chat.clone(),
+            id: "new",
+            message: .Some(zapfast_ui.state.Message { id: "new", text: "message new", from_me: true, time: 20 }),
+        },
+    ]
+    pin(mut s, chat, "old", 1, 1_000, targets)
+    pin(mut s, chat, "new", 2, 1_000, targets)
+    pin(mut s, chat, "ghost", 3, 1_000, targets)
+    let rows = chat_pins(s, chat, 50, targets)
+    assert rows.len() == 2
+    assert rows[0].id == "new"
+    assert rows[0].text == "message new"
+    assert rows[0].from_me
+    assert rows[0].sent_at == 20
+    assert rows[0].pinner.by_me
+    assert rows[0].pinner.sender.is_empty()
+    assert rows[1].id == "old"
+}
+
+test "a pin made elsewhere remembers who made it" {
+    let s = Pins {}
+    let chat = "1@s.whatsapp.net"
+    let targets: Vec<PinTarget> = [
+        PinTarget {
+            chat: chat.clone(),
+            id: "m1",
+            message: .Some(zapfast_ui.state.Message { id: "m1", text: "hi", time: 10 }),
+        },
+    ]
+    let bob = Pinner { by_me: false, sender: "bob@s.whatsapp.net" }
+    assert pin_from(mut s, chat, "m1", 500, 9_000, bob, targets)
+    let rows = chat_pins(s, chat, 600, targets)
+    assert rows.len() == 1
+    assert !rows[0].pinner.by_me
+    assert rows[0].pinner.sender == "bob@s.whatsapp.net"
+    assert !pin_from(mut s, chat, "m1", 400, 9_000, bob, targets)
+    let rows = chat_pins(s, chat, 600, targets)
+    assert rows.len() == 1
+    assert rows[0].pinned_at == 500
+    assert set_pin(mut s, chat, "m1", false, 700, 0, bob, targets)
+    assert chat_pins(s, chat, 800, targets).len() == 0
+}
+
+test "an older pin does not undo a newer unpin" {
+    let s = Pins {}
+    let chat = "1@s.whatsapp.net"
+    let targets: Vec<PinTarget> = [
+        PinTarget {
+            chat: chat.clone(),
+            id: "m1",
+            message: .Some(zapfast_ui.state.Message { id: "m1", text: "hi", time: 100 }),
+        },
+    ]
+    assert pin(mut s, chat, "m1", 500, 9_000, targets)
+    assert !unpin(mut s, chat, "m1", 400, targets)
+    assert pinned_ids(s, chat, 600, targets).contains("m1")
+    assert unpin(mut s, chat, "m1", 700, targets)
+    assert pinned_ids(s, chat, 800, targets).len() == 0
+    assert !pin(mut s, chat, "m1", 650, 9_000, targets)
+    assert pinned_ids(s, chat, 800, targets).len() == 0
+}
+
+test "an event at the same second replaces the row" {
+    let s = Pins {}
+    let chat = "1@s.whatsapp.net"
+    let targets: Vec<PinTarget> = []
+    assert pin(mut s, chat, "m1", 100, 1_000, targets)
+    assert set_pin(mut s, chat, "m1", false, 100, 0, here(), targets)
+    assert s.rows.len() == 1
+    assert !s.rows[0].pinned
+    assert s.rows[0].pinned_at == 100
+    assert !pin_full(s, chat, "m1", 100, targets)
+}
+
+test "a message deleted here or for everyone stops being a pin" {
+    let s = Pins {}
+    let chat = "1@s.whatsapp.net"
+    let targets: Vec<PinTarget> = []
+    for id in ["a", "b", "c"] {
+        pin(mut s, chat, id, 10, 9_000, targets)
+    }
+    assert pin_full(s, chat, "d", 50, targets)
+
+    // Deleted here: the pin goes with the message, so the slot is free.
+    delete_pin(mut s, chat, "c")
+    assert !pin_full(s, chat, "d", 50, targets)
+    assert pinned_ids(s, chat, 50, targets).len() == 2
+
+    // Deleted for everyone: the barrier stops a replayed pin coming back.
+    let gone: Vec<PinTarget> = [PinTarget { chat: chat.clone(), id: "b", revoked: true }]
+    assert !pin_from(mut s, chat, "b", 10, 9_000, Pinner { by_me: false, sender: "2@s.whatsapp.net" }, gone)
+    assert !pin_full(s, chat, "d", 50, gone)
+    let ids = pinned_ids(s, chat, 50, gone)
+    assert ids.len() == 1
+    assert ids.contains("a")
+    assert !ids.contains("b")
+}
+
+test "tie on pinned_at is broken by the most recent insert" {
+    let s = Pins {}
+    let chat = "1@s.whatsapp.net"
+    let targets: Vec<PinTarget> = []
+    pin(mut s, chat, "first", 100, 1_000, targets)
+    pin(mut s, chat, "second", 100, 1_000, targets)
+    let rows = chat_pins(s, chat, 50, targets)
+    assert rows.len() == 0
+    let ids = pinned_ids(s, chat, 50, targets)
+    assert ids.len() == 2
+
+    // Re-pinning an existing row keeps its insertion order.
+    unpin(mut s, chat, "first", 50, targets)
+    assert pin(mut s, chat, "first", 100, 1_000, targets)
+    let targets2: Vec<PinTarget> = [
+        PinTarget {
+            chat: chat.clone(),
+            id: "first",
+            message: .Some(zapfast_ui.state.Message { id: "first", text: "1", time: 1 }),
+        },
+        PinTarget {
+            chat: chat.clone(),
+            id: "second",
+            message: .Some(zapfast_ui.state.Message { id: "second", text: "2", time: 2 }),
+        },
+    ]
+    let rows = chat_pins(s, chat, 50, targets2)
+    assert rows.len() == 2
+    assert rows[0].id == "second"
+    assert rows[1].id == "first"
+}

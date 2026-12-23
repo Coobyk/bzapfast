@@ -1,0 +1,337 @@
+//! Favorite chats, kept in the phone's order and synced with it.
+//!
+//! Ported from `src/archive/favorites.rs`: the ordering of the favorite list,
+//! the queue of local changes, and the merge and replay rules used when the
+//! phone's list arrives or when ours is accepted.
+//!
+//! WhatsApp stores the favorites as one app-state value holding the whole
+//! ordered list, so the phone's latest list replaces ours. A change made here
+//! is applied at once and also queued until the phone has our list: a phone
+//! list that arrives first is taken as it is and the queued changes are
+//! replayed on top, so neither side loses an edit.
+//!
+//! The archive's SQLite tables (`SCHEMA`), the `meta` row holding
+//! `favorites_synced_at`, the row-level transactions, the local-only mark
+//! migration (`adopt_local_marks`) and the archive's canonical-id lookup that
+//! drives `move_favorite` stay in the Rust archive for now. This module owns
+//! the pure list: ordering, queuing, merging and replaying.
+
+namespace zapfast_ui.favorites
+
+/// One favorite as the phone names it: the canonical chat id for the list
+/// here, and the JID to send back so the phone recognises its own entry.
+pub struct Favorite {
+    pub chat: str = ""
+    pub jid: str = ""
+}
+
+/// A queued local change waiting for the phone to accept our list.
+pub struct FavoriteChange {
+    /// Monotonic sequence, standing in for the `favorite_changes` rowid.
+    pub seq: i64 = 0
+    pub chat: str = ""
+    pub favorite: bool = false
+}
+
+/// The favorites in order, plus the changes still queued for the phone.
+pub struct Favorites {
+    /// Ordered list; the vector position stands in for the SQL `position`.
+    pub list: Vec<Favorite> = []
+    /// Queued changes in sequence order.
+    pub changes: Vec<FavoriteChange> = []
+    /// The next sequence number for a new queued change.
+    pub next_seq: i64 = 1
+    /// When the newest list applied was made, or `.None` while the phone's
+    /// list is still unknown.
+    pub synced_at: Option<i64> = .None
+}
+
+/// The favorites in order.
+pub fn favorites(f: Favorites) -> Vec<Favorite> {
+    f.list.clone()
+}
+
+/// When the newest favorites list applied here was made, or `.None` while the
+/// phone's list is still unknown.
+pub fn favorites_synced_at(f: Favorites) -> Option<i64> {
+    f.synced_at.clone()
+}
+
+/// Adds a favorite at the end of the list, or removes one, and queues the
+/// change for the phone. Returns whether anything changed.
+pub fn set_favorite(mut f: Favorites, chat: str, favorite: bool) -> bool {
+    let changed = false
+    if favorite {
+        let exists = f.list.find_index { row => row.chat == chat } is .Some
+        if !exists {
+            f.list.push(Favorite {
+                chat: chat.clone(),
+                jid: chat.clone(),
+            })
+            changed = true
+        }
+    } else {
+        let before = f.list.len()
+        let kept: Vec<Favorite> = []
+        for row in f.list {
+            if row.chat != chat {
+                kept.push(row.clone())
+            }
+        }
+        f.list = kept
+        changed = f.list.len() < before
+    }
+    if changed {
+        f.changes.push(FavoriteChange {
+            seq: f.next_seq,
+            chat: chat.clone(),
+            favorite: favorite,
+        })
+        f.next_seq += 1
+    }
+    changed
+}
+
+/// The newest queued change's sequence, when any wait for the phone.
+pub fn pending_favorites(f: Favorites) -> Option<i64> {
+    let newest: Option<i64> = .None
+    for change in f.changes {
+        if newest is .Some(seq) {
+            if change.seq > seq {
+                newest = .Some(change.seq)
+            }
+        } else {
+            newest = .Some(change.seq)
+        }
+    }
+    newest
+}
+
+/// Replaces the list with the phone's, made at `at` (milliseconds), then
+/// replays the changes still queued here. An older list than the newest
+/// applied is ignored and returns `.None`; otherwise returns every chat whose
+/// mark or place may have moved.
+pub fn apply_phone_favorites(
+    mut f: Favorites,
+    list: Vec<Favorite>,
+    at: i64,
+) -> Option<Vec<str>> {
+    if f.synced_at is .Some(synced) {
+        if at < synced {
+            return .None
+        }
+    }
+    let before: Vec<str> = []
+    for favorite in f.list {
+        before.push(favorite.chat.clone())
+    }
+    let merged: Vec<Favorite> = []
+    for favorite in list {
+        let seen = false
+        for existing in merged {
+            if existing.chat == favorite.chat {
+                seen = true
+            }
+        }
+        if !seen {
+            merged.push(Favorite {
+                chat: favorite.chat.clone(),
+                jid: favorite.jid.clone(),
+            })
+        }
+    }
+    f.list = merged
+    let queued: Vec<FavoriteChange> = f.changes.clone()
+    for change in queued {
+        if change.favorite {
+            let exists = f.list.find_index { row => row.chat == change.chat } is .Some
+            if !exists {
+                f.list.push(Favorite {
+                    chat: change.chat.clone(),
+                    jid: change.chat.clone(),
+                })
+            }
+        } else {
+            let kept: Vec<Favorite> = []
+            for row in f.list {
+                if row.chat != change.chat {
+                    kept.push(row.clone())
+                }
+            }
+            f.list = kept
+        }
+    }
+    f.synced_at = .Some(at)
+    let after: Vec<str> = []
+    for favorite in f.list {
+        after.push(favorite.chat.clone())
+    }
+    let touched: Vec<str> = []
+    for chat in before {
+        if !touched.contains(chat) {
+            touched.push(chat.clone())
+        }
+    }
+    for chat in after {
+        if !touched.contains(chat) {
+            touched.push(chat.clone())
+        }
+    }
+    .Some(touched)
+}
+
+/// The phone accepted our list, made at `at`, holding every change up to
+/// `through`. Later changes stay queued.
+pub fn favorites_sent(mut f: Favorites, through: i64, at: i64) {
+    let kept: Vec<FavoriteChange> = []
+    for change in f.changes {
+        if change.seq > through {
+            kept.push(change.clone())
+        }
+    }
+    f.changes = kept
+    if f.synced_at is .Some(synced) {
+        if synced > at {
+            f.synced_at = .Some(synced)
+        } else {
+            f.synced_at = .Some(at)
+        }
+    } else {
+        f.synced_at = .Some(at)
+    }
+}
+
+/// Files a favorite made under a privacy id under the phone number, and
+/// rewrites the queued changes to match. Returns whether a favorite moved.
+pub fn move_favorite(mut f: Favorites, from: str, to: str) -> bool {
+    let moved = false
+    let from_index = f.list.find_index { row => row.chat == from }
+    let to_index = f.list.find_index { row => row.chat == to }
+    if from_index is .Some(index) {
+        // UPDATE OR IGNORE: moving into an existing entry leaves it alone and
+        // the duplicate `from` entry is dropped below; moving to the same id
+        // counts as a changed row, as SQLite reports it.
+        if to_index is .Some(other) {
+            if other == index {
+                moved = true
+            }
+        } else {
+            f.list[index].chat = to.clone()
+            moved = true
+        }
+    }
+    // DELETE FROM favorites WHERE chat = from.
+    let kept: Vec<Favorite> = []
+    for row in f.list {
+        if row.chat != from {
+            kept.push(row.clone())
+        }
+    }
+    f.list = kept
+    for change in mut f.changes {
+        if change.chat == from {
+            change.chat = to.clone()
+        }
+    }
+    moved
+}
+
+fn favorite(chat: str) -> Favorite {
+    Favorite {
+        chat: chat.clone(),
+        jid: chat.clone(),
+    }
+}
+
+fn chats(f: Favorites) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in favorites(f) {
+        out.push(row.chat.clone())
+    }
+    out
+}
+
+test "the phone list replaces ours in its order" {
+    let f = Favorites {}
+    let applied = apply_phone_favorites(mut f, [favorite("b"), favorite("a")], 10)
+    assert applied is .Some
+    favorites_sent(mut f, 2147483647, 10)
+    let touched = apply_phone_favorites(
+        mut f,
+        [favorite("c"), favorite("b"), favorite("c")],
+        20,
+    ) ?? []
+    assert chats(f) == ["c", "b"]
+    assert touched.contains("a")
+    assert favorites_synced_at(f) is .Some(20)
+}
+
+test "an older list is ignored" {
+    let f = Favorites {}
+    apply_phone_favorites(mut f, [favorite("a")], 20)
+    let stale = apply_phone_favorites(mut f, [favorite("b")], 10)
+    assert stale is .None
+    assert chats(f) == ["a"]
+}
+
+test "queued changes replay on top of the phone list" {
+    let f = Favorites {}
+    assert set_favorite(mut f, "mine", true)
+    assert set_favorite(mut f, "gone", true)
+    assert set_favorite(mut f, "gone", false)
+    assert !set_favorite(mut f, "gone", false)
+    assert favorites_synced_at(f) is .None
+    apply_phone_favorites(mut f, [favorite("phone"), favorite("gone")], 5)
+    assert chats(f) == ["phone", "mine"]
+    let through = pending_favorites(f) ?? 0
+    set_favorite(mut f, "later", true)
+    favorites_sent(mut f, through, 7)
+    assert pending_favorites(f) is .Some
+    assert favorites_synced_at(f) is .Some(7)
+    assert chats(f) == ["phone", "mine", "later"]
+}
+
+test "favorites_sent keeps later changes and the newest timestamp" {
+    let f = Favorites {}
+    apply_phone_favorites(mut f, [favorite("a")], 20)
+    assert set_favorite(mut f, "b", true)
+    let through = pending_favorites(f) ?? 0
+    set_favorite(mut f, "c", true)
+    favorites_sent(mut f, through, 10)
+    assert pending_favorites(f) is .Some(2)
+    assert favorites_synced_at(f) is .Some(20)
+}
+
+test "move_favorite renames in place and keeps its position" {
+    let f = Favorites {}
+    apply_phone_favorites(
+        mut f,
+        [favorite("first"), favorite("9@lid"), favorite("last")],
+        1,
+    )
+    assert move_favorite(mut f, "9@lid", "1@s.whatsapp.net")
+    assert chats(f) == ["first", "1@s.whatsapp.net", "last"]
+}
+
+test "move_favorite rewrites queued changes" {
+    let f = Favorites {}
+    assert set_favorite(mut f, "9@lid", true)
+    assert move_favorite(mut f, "9@lid", "1@s.whatsapp.net")
+    assert chats(f) == ["1@s.whatsapp.net"]
+    assert f.changes.len() == 1
+    assert f.changes[0].chat == "1@s.whatsapp.net"
+}
+
+test "move_favorite into an existing entry keeps the destination's place" {
+    let f = Favorites {}
+    apply_phone_favorites(mut f, [favorite("1@s.whatsapp.net"), favorite("9@lid")], 1)
+    assert !move_favorite(mut f, "9@lid", "1@s.whatsapp.net")
+    assert chats(f) == ["1@s.whatsapp.net"]
+}
+
+test "move_favorite of a missing chat changes nothing" {
+    let f = Favorites {}
+    apply_phone_favorites(mut f, [favorite("a")], 1)
+    assert !move_favorite(mut f, "missing", "b")
+    assert chats(f) == ["a"]
+}

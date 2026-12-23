@@ -1,0 +1,934 @@
+//! Delivery and read receipt bookkeeping, ported from
+//! `src/archive/receipts.rs`.
+//!
+//! Group delivery is the least advanced recipient, using the audience saved
+//! when we send; a later membership change must not change that audience.
+//! Each group recipient's receipt is kept for "Message info". A direct chat's
+//! receipts live on the message row; they pass through here only while they
+//! wait for a message that has not arrived yet.
+//!
+//! The SQLite tables (`group_receipts`, `edit_ids`), their transactions,
+//! indexes, triggers and the other archive queries stay in the Rust archive.
+//! This module owns the same records and rules in memory: the message rows'
+//! status and stamps, the per-recipient receipts, the edit-id aliases, and
+//! the audience-first settlement used for groups.
+
+namespace zapfast_ui.receipts
+
+/// Outgoing-message delivery state, matching `model::Delivery`.
+///
+/// The rank order is the one the archive stores:
+/// None, Pending, Sent, Delivered, Read, Played, Failed.
+@derive(Copy, Eq)
+pub enum Delivery {
+    None,
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Played,
+    Failed,
+}
+
+/// The rank stored in the archive for a delivery state.
+pub fn status_rank(status: Delivery) -> i64 {
+    match status {
+        .None => 0,
+        .Pending => 1,
+        .Sent => 2,
+        .Delivered => 3,
+        .Read => 4,
+        .Played => 5,
+        .Failed => 6,
+    }
+}
+
+/// The delivery state for a stored rank; unknown ranks read as `None`.
+pub fn status_from_rank(rank: i64) -> Delivery {
+    match rank {
+        1 => .Pending,
+        2 => .Sent,
+        3 => .Delivered,
+        4 => .Read,
+        5 => .Played,
+        6 => .Failed,
+        _ => .None,
+    }
+}
+
+/// The earliest known time of an optional pair, ignoring a missing one.
+fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if x < y {
+                return .Some(x)
+            }
+            return .Some(y)
+        }
+        return .Some(x)
+    }
+    b
+}
+
+/// The latest known time of an optional pair, ignoring a missing one.
+fn latest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if x > y {
+                return .Some(x)
+            }
+            return .Some(y)
+        }
+        return .Some(x)
+    }
+    b
+}
+
+/// One recipient's receipts for a message, as "Message info" shows them.
+@derive(Eq)
+pub struct Recipient {
+    pub id: str = ""
+    pub expected: bool = false
+    pub delivered_at: Option<i64> = .None
+    pub read_at: Option<i64> = .None
+    pub played_at: Option<i64> = .None
+}
+
+/// One row of the archive's `group_receipts` table.
+@derive(Eq)
+pub struct GroupReceipt {
+    pub chat: str = ""
+    pub id: str = ""
+    pub recipient: str = ""
+    /// Whether the recipient was in the audience saved when we sent.
+    pub expected: bool = false
+    pub status: Delivery = .None
+    pub delivered_at: Option<i64> = .None
+    pub read_at: Option<i64> = .None
+    pub played_at: Option<i64> = .None,
+}
+
+/// One row of the archive's `edit_ids` table: the id an edit went out under
+/// and the message it edits.
+@derive(Eq)
+pub struct EditId {
+    pub chat: str = ""
+    pub edit: str = ""
+    pub id: str = ""
+}
+
+/// The fields of a message row that receipt settlement reads and moves.
+///
+/// The archive keeps these on the `messages` table; here they stand in for
+/// that row.
+@derive(Eq)
+pub struct MessageState {
+    pub chat: str = ""
+    pub id: str = ""
+    pub from_me: bool = false
+    pub status: Delivery = .None
+    pub delivered_at: Option<i64> = .None
+    pub read_at: Option<i64> = .None
+}
+
+/// The receipts and edits kept in memory, with the message rows they serve.
+pub struct Receipts {
+    pub rows: Vec<GroupReceipt> = []
+    pub edit_ids: Vec<EditId> = []
+    pub messages: Vec<MessageState> = []
+}
+
+/// Adds a message row for settlement to act on.
+pub fn Receipts.add_message(
+    mut r: Receipts,
+    chat: str,
+    id: str,
+    from_me: bool,
+    status: Delivery,
+    delivered_at: Option<i64>,
+    read_at: Option<i64>,
+) {
+    let index = r.messages.find_index { m => m.chat == chat && m.id == id }
+    if index is .Some(i) {
+        r.messages[i].from_me = from_me
+        r.messages[i].status = status
+        r.messages[i].delivered_at = delivered_at
+        r.messages[i].read_at = read_at
+    } else {
+        r.messages.push(MessageState {
+            chat: chat.clone(),
+            id: id.clone(),
+            from_me: from_me,
+            status: status,
+            delivered_at: delivered_at,
+            read_at: read_at,
+        })
+    }
+}
+
+/// Deletes a message row and its receipts and edit aliases, as the archive's
+/// delete trigger does.
+pub fn Receipts.delete_message(mut r: Receipts, chat: str, id: str) {
+    let messages: Vec<MessageState> = []
+    for m in r.messages {
+        if m.chat != chat || m.id != id {
+            messages.push(m.clone())
+        }
+    }
+    r.messages = messages
+    let rows: Vec<GroupReceipt> = []
+    for row in r.rows {
+        if row.chat != chat || row.id != id {
+            rows.push(row.clone())
+        }
+    }
+    r.rows = rows
+    r.edit_ids.retain { e => e.chat != chat || e.id != id }
+}
+
+/// Called once for a newly filed outgoing message, before sending it.
+/// An empty/unknown audience cannot establish that everyone has read.
+///
+/// Returns false when there is no outgoing message row to attach the
+/// audience to (the archive's lookup would fail).
+pub fn Receipts.snapshot_group_recipients(
+    mut r: Receipts,
+    chat: str,
+    id: str,
+    recipients: Vec<str>,
+) -> bool {
+    let mine = r.messages.find_index { m => m.chat == chat && m.id == id && m.from_me } is .Some
+    if !mine {
+        return false
+    }
+    for recipient in recipients {
+        let index = r.rows.find_index { row => row.chat == chat && row.id == id && row.recipient == recipient }
+        if index is .Some(i) {
+            r.rows[i].expected = true
+        } else {
+            r.rows.push(GroupReceipt {
+                chat: chat.clone(),
+                id: id.clone(),
+                recipient: recipient.clone(),
+                expected: true,
+                status: .None,
+                delivered_at: .None,
+                read_at: .None,
+                played_at: .None,
+            })
+        }
+    }
+    true
+}
+
+/// Records only the named message: a group member reading a later message
+/// does not prove that all members read any earlier ones.
+pub fn Receipts.group_receipt(
+    mut r: Receipts,
+    chat: str,
+    id: str,
+    recipient: str,
+    status: Delivery,
+    at: i64,
+    now: i64,
+) -> bool {
+    if !r.file_receipt(chat, id, recipient, status, at) {
+        return false
+    }
+    r.settle_group(chat, id, now)
+}
+
+/// Keeps one recipient's receipt without touching the message's ticks.
+/// Returns whether `status` is a receipt worth keeping.
+///
+/// A receipt can arrive before the message it names: our other devices'
+/// sends are decrypted while receipts are handled, so those rows wait here
+/// for [`settle_group`] or [`settle_direct`].
+pub fn Receipts.file_receipt(
+    mut r: Receipts,
+    chat: str,
+    id: str,
+    recipient: str,
+    status: Delivery,
+    at: i64,
+) -> bool {
+    if status != .Delivered && status != .Read && status != .Played {
+        return false
+    }
+    let rank = status_rank(status)
+    let read_at: Option<i64> = if rank >= status_rank(.Read) {
+        .Some(at)
+    } else {
+        .None
+    }
+    let played_at: Option<i64> = if status == .Played {
+        .Some(at)
+    } else {
+        .None
+    }
+    let index = r.rows.find_index { row => row.chat == chat && row.id == id && row.recipient == recipient }
+    if index is .Some(i) {
+        if rank > status_rank(r.rows[i].status) {
+            r.rows[i].status = status
+        }
+        r.rows[i].delivered_at = earliest(r.rows[i].delivered_at, .Some(at))
+        r.rows[i].read_at = earliest(r.rows[i].read_at, read_at)
+        r.rows[i].played_at = earliest(r.rows[i].played_at, played_at)
+    } else {
+        r.rows.push(GroupReceipt {
+            chat: chat.clone(),
+            id: id.clone(),
+            recipient: recipient.clone(),
+            expected: false,
+            status: status,
+            delivered_at: .Some(at),
+            read_at: read_at,
+            played_at: played_at,
+        })
+    }
+    true
+}
+
+/// Files many receipts for one group message at once, as history sync
+/// reports them. Returns whether the message's ticks moved.
+pub fn Receipts.file_receipts(
+    mut r: Receipts,
+    chat: str,
+    id: str,
+    receipts: Vec<(str, Delivery, i64)>,
+    now: i64,
+) -> bool {
+    for item in receipts {
+        let (recipient, status, at) = item
+        r.file_receipt(chat, id, recipient, status, at)
+    }
+    if r.has_group_audience(chat, id) {
+        r.settle_group(chat, id, now)
+    } else {
+        false
+    }
+}
+
+/// Whether the audience of a group message was saved.
+pub fn Receipts.has_group_audience(r: Receipts, chat: str, id: str) -> bool {
+    for row in r.rows {
+        if row.chat == chat && row.id == id && row.expected {
+            return true
+        }
+    }
+    false
+}
+
+/// Moves a message's ticks to its least advanced saved recipient. Returns
+/// whether the message's state changed.
+pub fn Receipts.settle_group(mut r: Receipts, chat: str, id: str, now: i64) -> bool {
+    let found = false
+    let rank = 0
+    let delivered_at: Option<i64> = .None
+    let read_at: Option<i64> = .None
+    let played_at: Option<i64> = .None
+    for row in r.rows {
+        if row.chat == chat && row.id == id && row.expected {
+            if !found {
+                found = true
+                rank = status_rank(row.status)
+            } else if status_rank(row.status) < rank {
+                rank = status_rank(row.status)
+            }
+            delivered_at = latest(delivered_at, row.delivered_at)
+            read_at = latest(read_at, row.read_at)
+            played_at = latest(played_at, row.played_at)
+        }
+    }
+    let changed = false
+    if rank >= status_rank(.Delivered) {
+        let at = delivered_at ?? now
+        if r.set_status(chat, id, .Delivered, at) {
+            changed = true
+        }
+    }
+    if rank >= status_rank(.Read) {
+        let at = read_at ?? now
+        if r.set_status(chat, id, .Read, at) {
+            changed = true
+        }
+    }
+    if rank >= status_rank(.Played) {
+        let at = played_at ?? now
+        if r.set_status(chat, id, .Played, at) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Applies receipts that arrived before a direct message, then forgets
+/// them: the message row keeps a direct chat's delivery times. Returns the
+/// furthest state reached and when, if the message moved.
+pub fn Receipts.settle_direct(
+    mut r: Receipts,
+    chat: str,
+    id: str,
+    now: i64,
+) -> Option<(Delivery, i64)> {
+    let found = false
+    let rank = 0
+    let delivered_at: Option<i64> = .None
+    let read_at: Option<i64> = .None
+    let played_at: Option<i64> = .None
+    for row in r.rows {
+        if row.chat == chat && row.id == id {
+            if !found {
+                found = true
+                rank = status_rank(row.status)
+            } else if status_rank(row.status) > rank {
+                rank = status_rank(row.status)
+            }
+            delivered_at = earliest(delivered_at, row.delivered_at)
+            read_at = earliest(read_at, row.read_at)
+            played_at = earliest(played_at, row.played_at)
+        }
+    }
+    if !found {
+        return .None
+    }
+    let exists = r.messages.find_index { m => m.chat == chat && m.id == id } is .Some
+    if !exists {
+        return .None
+    }
+    let changed: Option<(Delivery, i64)> = .None
+    if rank >= status_rank(.Delivered) {
+        let at = delivered_at ?? now
+        if r.set_status(chat, id, .Delivered, at) {
+            changed = .Some((.Delivered, at))
+        }
+    }
+    if rank >= status_rank(.Read) {
+        let at = read_at ?? now
+        if r.set_status(chat, id, .Read, at) {
+            changed = .Some((.Read, at))
+        }
+    }
+    if rank >= status_rank(.Played) {
+        let at = played_at ?? now
+        if r.set_status(chat, id, .Played, at) {
+            changed = .Some((.Played, at))
+        }
+    }
+    r.rows.retain { row => row.chat != chat || row.id != id }
+    changed
+}
+
+/// Ids of our messages in `chat` with receipts waiting to be applied.
+pub fn Receipts.waiting_receipts(r: Receipts, chat: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in r.rows {
+        if row.chat != chat {
+            continue
+        }
+        let mine = r.messages.find_index { m => m.chat == row.chat && m.id == row.id && m.from_me } is .Some
+        if !mine {
+            continue
+        }
+        let seen = false
+        for id in out {
+            if id == row.id {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(row.id.clone())
+        }
+    }
+    out
+}
+
+/// Every receipt kept for one message, saved audience included, sorted by
+/// recipient.
+pub fn Receipts.receipts(r: Receipts, chat: str, id: str) -> Vec<Recipient> {
+    let out: Vec<Recipient> = []
+    for row in r.rows {
+        if row.chat == chat && row.id == id {
+            out.push(Recipient {
+                id: row.recipient.clone(),
+                expected: row.expected,
+                delivered_at: row.delivered_at,
+                read_at: row.read_at,
+                played_at: row.played_at,
+            })
+        }
+    }
+    for i in 0..out.len() {
+        for j in i + 1..out.len() {
+            if out[j].id < out[i].id {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+        }
+    }
+    out
+}
+
+/// Remembers that `edit` is the id an edit of message `id` went out under,
+/// and moves to the message any receipts that already named the edit.
+/// Returns whether there were any.
+pub fn Receipts.record_edit_id(mut r: Receipts, chat: str, edit: str, id: str) -> bool {
+    if edit == id {
+        return false
+    }
+    let index = r.edit_ids.find_index { e => e.chat == chat && e.edit == edit }
+    if index is .Some(i) {
+        r.edit_ids[i].id = id.clone()
+    } else {
+        r.edit_ids.push(EditId {
+            chat: chat.clone(),
+            edit: edit.clone(),
+            id: id.clone(),
+        })
+    }
+    r.move_receipts(chat, edit, id)
+}
+
+/// Forgets any edit-id alias recorded under `edit`, for when that id is
+/// archived as its own message.
+pub fn Receipts.remove_edit_id(mut r: Receipts, chat: str, edit: str) {
+    r.edit_ids.retain { e => e.chat != chat || e.edit != edit }
+}
+
+/// Refiles the receipts kept under `edit` under message `id`. Returns
+/// whether there were any.
+fn Receipts.move_receipts(mut r: Receipts, chat: str, edit: str, id: str) -> bool {
+    let moving: Vec<GroupReceipt> = []
+    for row in r.rows {
+        if row.chat == chat && row.id == edit {
+            moving.push(row.clone())
+        }
+    }
+    let moved = moving.len() > 0
+    for row in moving {
+        let index = r.rows.find_index { x => x.chat == chat && x.id == id && x.recipient == row.recipient }
+        if index is .Some(i) {
+            if row.expected {
+                r.rows[i].expected = true
+            }
+            if status_rank(row.status) > status_rank(r.rows[i].status) {
+                r.rows[i].status = row.status
+            }
+            r.rows[i].delivered_at = earliest(r.rows[i].delivered_at, row.delivered_at)
+            r.rows[i].read_at = earliest(r.rows[i].read_at, row.read_at)
+            r.rows[i].played_at = earliest(r.rows[i].played_at, row.played_at)
+        } else {
+            r.rows.push(GroupReceipt {
+                chat: chat.clone(),
+                id: id.clone(),
+                recipient: row.recipient.clone(),
+                expected: row.expected,
+                status: row.status,
+                delivered_at: row.delivered_at,
+                read_at: row.read_at,
+                played_at: row.played_at,
+            })
+        }
+    }
+    r.rows.retain { row => row.chat != chat || row.id != edit }
+    moved
+}
+
+/// The message a receipt naming `id` is about: the edited message when
+/// `id` belongs to one of its edits, otherwise `id` itself.
+pub fn Receipts.receipt_target(r: Receipts, chat: str, id: str) -> str {
+    for e in r.edit_ids {
+        if e.chat == chat && e.edit == id {
+            return e.id.clone()
+        }
+    }
+    id.clone()
+}
+
+/// Drops receipts whose message has not arrived within a day. It is not
+/// coming: receipts also name our reactions, edits, and votes, which are
+/// never archived as messages, and messages deleted here.
+pub fn Receipts.prune_waiting_receipts(mut r: Receipts, now: i64) {
+    let cutoff = now - 24 * 60 * 60
+    let kept: Vec<GroupReceipt> = []
+    for row in r.rows {
+        let exists = r.messages.find_index { m => m.chat == row.chat && m.id == row.id } is .Some
+        let stamp = row.delivered_at ?? row.read_at ?? row.played_at ?? 0
+        if !exists && stamp < cutoff {
+            continue
+        }
+        kept.push(row.clone())
+    }
+    r.rows = kept
+}
+
+/// A privacy id and a phone number identify one person, not two readers.
+///
+/// Moves the receipts filed under `lid`, both as a recipient and as a chat,
+/// to `pn`, and pulls receipts waiting under an edit alias across with them.
+pub fn Receipts.merge_group_recipient(mut r: Receipts, lid: str, pn: str) {
+    let by_recipient: Vec<GroupReceipt> = []
+    for row in r.rows {
+        if row.recipient == lid {
+            by_recipient.push(row.clone())
+        }
+    }
+    for row in by_recipient {
+        let index = r.rows.find_index { x => x.chat == row.chat && x.id == row.id && x.recipient == pn }
+        if index is .Some(i) {
+            if row.expected {
+                r.rows[i].expected = true
+            }
+            if status_rank(row.status) > status_rank(r.rows[i].status) {
+                r.rows[i].status = row.status
+            }
+            r.rows[i].delivered_at = earliest(r.rows[i].delivered_at, row.delivered_at)
+            r.rows[i].read_at = earliest(r.rows[i].read_at, row.read_at)
+            r.rows[i].played_at = earliest(r.rows[i].played_at, row.played_at)
+        } else {
+            r.rows.push(GroupReceipt {
+                chat: row.chat.clone(),
+                id: row.id.clone(),
+                recipient: pn.clone(),
+                expected: row.expected,
+                status: row.status,
+                delivered_at: row.delivered_at,
+                read_at: row.read_at,
+                played_at: row.played_at,
+            })
+        }
+    }
+    r.rows.retain { row => row.recipient != lid }
+
+    // A direct chat's waiting receipts are keyed by the chat as well.
+    let by_chat: Vec<GroupReceipt> = []
+    for row in r.rows {
+        if row.chat == lid {
+            by_chat.push(row.clone())
+        }
+    }
+    for row in by_chat {
+        let exists = r.rows.find_index { x => x.chat == pn && x.id == row.id && x.recipient == row.recipient } is .Some
+        if !exists {
+            r.rows.push(GroupReceipt {
+                chat: pn.clone(),
+                id: row.id.clone(),
+                recipient: row.recipient.clone(),
+                expected: row.expected,
+                status: row.status,
+                delivered_at: row.delivered_at,
+                read_at: row.read_at,
+                played_at: row.played_at,
+            })
+        }
+    }
+    r.rows.retain { row => row.chat != lid }
+
+    let edits: Vec<EditId> = []
+    for e in r.edit_ids {
+        if e.chat == lid {
+            edits.push(e.clone())
+        }
+    }
+    for e in edits {
+        let exists = r.edit_ids.find_index { x => x.chat == pn && x.edit == e.edit } is .Some
+        if !exists {
+            r.edit_ids.push(EditId {
+                chat: pn.clone(),
+                edit: e.edit.clone(),
+                id: e.id.clone(),
+            })
+        }
+    }
+    r.edit_ids.retain { e => e.chat != lid }
+
+    // One name may have held the edit's id and the other its receipts.
+    let waiting: Vec<EditId> = []
+    for e in r.edit_ids {
+        if e.chat == pn {
+            let has = r.rows.find_index { x => x.chat == pn && x.id == e.edit } is .Some
+            if has {
+                waiting.push(e.clone())
+            }
+        }
+    }
+    for e in waiting {
+        r.move_receipts(pn, e.edit, e.id)
+    }
+}
+
+/// Changes a message row's status and stamp the way `Archive::set_status`
+/// does: a non-Failed status only moves forward, and a stamp is set only
+/// once. Returns whether the row changed.
+fn Receipts.set_status(mut r: Receipts, chat: str, id: str, status: Delivery, at: i64) -> bool {
+    let rank = status_rank(status)
+    let index = r.messages.find_index { m => m.chat == chat && m.id == id }
+    if index is .Some(i) {
+        if status == .Failed {
+            r.messages[i].status = status
+            return true
+        }
+        if status_rank(r.messages[i].status) < rank {
+            r.messages[i].status = status
+            if status == .Delivered {
+                if r.messages[i].delivered_at is .None {
+                    r.messages[i].delivered_at = .Some(at)
+                }
+            } else if status == .Read || status == .Played {
+                if r.messages[i].read_at is .None {
+                    r.messages[i].read_at = .Some(at)
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+test "a group waits for its least advanced recipient" {
+    let r = Receipts {}
+    r.add_message("123-456@g.us", "m", true, .Sent, .None, .None)
+    assert r.snapshot_group_recipients("123-456@g.us", "m", ["a@lid", "b@lid"])
+    assert r.has_group_audience("123-456@g.us", "m")
+
+    // One reader is not enough: the message keeps its sent state.
+    assert r.group_receipt("123-456@g.us", "m", "a@lid", .Read, 150, 200) == false
+    let row = r.messages[0]
+    assert row.status == .Sent
+
+    // Both delivered: the delivered tick moves, at the last reader's time.
+    assert r.group_receipt("123-456@g.us", "m", "b@lid", .Delivered, 130, 200)
+    assert r.group_receipt("123-456@g.us", "m", "a@lid", .Delivered, 140, 200) == false
+    let row = r.messages[0]
+    assert row.status == .Delivered
+    assert row.delivered_at is .Some(150)
+
+    // Both read: the read tick moves, and the earlier read time is kept.
+    assert r.group_receipt("123-456@g.us", "m", "b@lid", .Read, 170, 200)
+    let row = r.messages[0]
+    assert row.status == .Read
+    assert row.read_at is .Some(170)
+
+    // Both played: the played tick moves.
+    assert r.group_receipt("123-456@g.us", "m", "a@lid", .Played, 180, 200) == false
+    assert r.group_receipt("123-456@g.us", "m", "b@lid", .Played, 190, 200)
+    let row = r.messages[0]
+    assert row.status == .Played
+}
+
+test "a reader outside the saved audience does not move the tick" {
+    let r = Receipts {}
+    r.add_message("123-456@g.us", "m", true, .Sent, .None, .None)
+    assert r.snapshot_group_recipients("123-456@g.us", "m", ["a@lid"])
+    assert r.group_receipt("123-456@g.us", "m", "c@lid", .Played, 50, 100) == false
+    let row = r.messages[0]
+    assert row.status == .Sent
+
+    // The same receipt is kept for Message info, marked not expected.
+    let rows = r.receipts("123-456@g.us", "m")
+    assert rows.len() == 2
+    assert rows[0].id == "a@lid"
+    assert rows[0].expected
+    assert rows[1].id == "c@lid"
+    assert !rows[1].expected
+    assert rows[1].read_at is .Some(50)
+    assert rows[1].played_at is .Some(50)
+}
+
+test "unknown group audience cannot prove everyone has read" {
+    let r = Receipts {}
+    r.add_message("123-456@g.us", "unknown", true, .Sent, .None, .None)
+    assert r.group_receipt("123-456@g.us", "unknown", "a@lid", .Read, 100, 200) == false
+    let row = r.messages[0]
+    assert row.status == .Sent
+    assert r.has_group_audience("123-456@g.us", "unknown") == false
+    assert r.snapshot_group_recipients("123-456@g.us", "unknown", ["a@lid"])
+    assert r.has_group_audience("123-456@g.us", "unknown")
+    assert r.settle_group("123-456@g.us", "unknown", 200)
+    let row = r.messages[0]
+    assert row.status == .Read
+    assert row.read_at is .Some(100)
+}
+
+test "each recipients times are kept, earliest first" {
+    let r = Receipts {}
+    r.add_message("123-456@g.us", "m", true, .Sent, .None, .None)
+    assert r.snapshot_group_recipients("123-456@g.us", "m", ["a@lid", "b@s.whatsapp.net"])
+    assert r.file_receipt("123-456@g.us", "m", "a@lid", .Delivered, 101)
+    assert r.file_receipt("123-456@g.us", "m", "a@lid", .Read, 105)
+    // A late delivery receipt cannot move the first delivery time.
+    assert r.file_receipt("123-456@g.us", "m", "a@lid", .Delivered, 109)
+    assert r.file_receipt("123-456@g.us", "m", "c@s.whatsapp.net", .Played, 107)
+
+    let rows = r.receipts("123-456@g.us", "m")
+    assert rows.len() == 3
+    assert rows[0].id == "a@lid"
+    assert rows[0].expected
+    assert rows[0].delivered_at is .Some(101)
+    assert rows[0].read_at is .Some(105)
+    assert rows[0].played_at is .None
+    assert rows[1].id == "b@s.whatsapp.net"
+    assert rows[1].expected
+    assert rows[1].delivered_at is .None
+    assert rows[2].id == "c@s.whatsapp.net"
+    assert !rows[2].expected
+    assert rows[2].delivered_at is .Some(107)
+    assert rows[2].read_at is .Some(107)
+    assert rows[2].played_at is .Some(107)
+}
+
+test "receipts that beat their message wait and apply when it arrives" {
+    let r = Receipts {}
+    let peer = "4917663430455@s.whatsapp.net"
+    let group = "123-456@g.us"
+    assert r.file_receipt(peer, "early", peer, .Delivered, 100)
+    assert r.file_receipt(peer, "early", peer, .Read, 103)
+    assert r.file_receipt(group, "early", "a@s.whatsapp.net", .Read, 104)
+    assert r.settle_direct(peer, "early", 200) is .None
+
+    r.add_message(peer, "early", true, .Sent, .None, .None)
+    assert r.waiting_receipts(peer) == ["early"]
+    assert r.settle_direct(peer, "early", 200) is .Some((.Read, 103))
+    let row = r.messages[0]
+    assert row.status == .Read
+    assert row.delivered_at is .Some(100)
+    assert row.read_at is .Some(103)
+    assert r.waiting_receipts(peer).len() == 0
+    assert r.receipts(peer, "early").len() == 0
+
+    r.add_message(group, "early", true, .Sent, .None, .None)
+    assert r.has_group_audience(group, "early") == false
+    assert r.snapshot_group_recipients(group, "early", ["a@s.whatsapp.net"])
+    assert r.settle_group(group, "early", 200)
+    let row = r.messages[1]
+    assert row.status == .Read
+}
+
+test "receipts naming an edit count for the edited message" {
+    let r = Receipts {}
+    let group = "123-456@g.us"
+    r.add_message(group, "m", true, .Sent, .None, .None)
+    assert r.snapshot_group_recipients(group, "m", ["a@lid", "b@lid"])
+    assert r.file_receipt(group, "m", "a@lid", .Delivered, 101)
+    // This one outruns the record of the edit's id.
+    assert r.file_receipt(group, "edit", "a@lid", .Read, 105)
+    assert r.record_edit_id(group, "edit", "m")
+    assert r.receipt_target(group, "edit") == "m"
+    assert r.receipt_target(group, "m") == "m"
+    assert r.receipts(group, "edit").len() == 0
+    let rows = r.receipts(group, "m")
+    assert rows[0].read_at is .Some(105)
+    assert rows[0].delivered_at is .Some(101)
+    assert rows[0].expected
+
+    r.delete_message(group, "m")
+    assert r.receipts(group, "m").len() == 0
+    assert r.receipt_target(group, "edit") == "edit"
+}
+
+test "a recorded edit id replaces its predecessor and can be forgotten" {
+    let r = Receipts {}
+    assert r.record_edit_id("chat", "edit", "edit") == false
+    assert r.record_edit_id("chat", "edit", "m1") == false
+    assert r.receipt_target("chat", "edit") == "m1"
+    assert r.record_edit_id("chat", "edit", "m2") == false
+    assert r.receipt_target("chat", "edit") == "m2"
+    r.remove_edit_id("chat", "edit")
+    assert r.receipt_target("chat", "edit") == "edit"
+    assert r.edit_ids.len() == 0
+}
+
+test "merging chats moves receipts that waited under an edit" {
+    let lid = "167650256810092@lid"
+    let pn = "4917663430455@s.whatsapp.net"
+    // The edit's id and its receipt may each be under either name.
+    for round in 0..2 {
+        let r = Receipts {}
+        r.add_message(pn, "m", true, .Sent, .None, .None)
+        let mapped = if round == 0 { lid } else { pn }
+        let filed = if round == 0 { pn } else { lid }
+        r.record_edit_id(mapped, "edit", "m")
+        assert r.file_receipt(filed, "edit", filed, .Read, 20)
+        r.merge_group_recipient(lid, pn)
+        assert r.waiting_receipts(pn) == ["m"]
+        assert r.settle_direct(pn, "m", 100) is .Some((.Read, 20))
+    }
+}
+
+test "waiting receipts follow a direct chat to its phone number" {
+    let r = Receipts {}
+    let lid = "167650256810092@lid"
+    let pn = "4917663430455@s.whatsapp.net"
+    r.add_message(pn, "m", true, .Sent, .None, .None)
+    assert r.file_receipt(lid, "m", lid, .Delivered, 20)
+    r.merge_group_recipient(lid, pn)
+    assert r.waiting_receipts(pn) == ["m"]
+    assert r.settle_direct(pn, "m", 100) is .Some((.Delivered, 20))
+}
+
+test "merging a recipient keeps the furthest state and earliest times" {
+    let r = Receipts {}
+    r.add_message("g@g.us", "m", true, .Sent, .None, .None)
+    assert r.snapshot_group_recipients("g@g.us", "m", ["9@lid", "1@s.whatsapp.net"])
+    assert r.file_receipt("g@g.us", "m", "9@lid", .Read, 50)
+    assert r.file_receipt("g@g.us", "m", "1@s.whatsapp.net", .Delivered, 40)
+    r.merge_group_recipient("9@lid", "1@s.whatsapp.net")
+    let rows = r.receipts("g@g.us", "m")
+    assert rows.len() == 1
+    // The earlier delivery and the later read are both kept.
+    assert r.rows[0].status == .Read
+    assert rows[0].id == "1@s.whatsapp.net"
+    assert rows[0].expected
+    assert rows[0].delivered_at is .Some(40)
+    assert rows[0].read_at is .Some(50)
+}
+
+test "receipts for a message that never came are pruned after a day" {
+    let r = Receipts {}
+    let now = 10 * 24 * 60 * 60
+    assert r.file_receipt("p@s.whatsapp.net", "stale", "p@s.whatsapp.net", .Read, now - 25 * 60 * 60)
+    assert r.file_receipt("p@s.whatsapp.net", "fresh", "p@s.whatsapp.net", .Read, now)
+    r.prune_waiting_receipts(now)
+    let rows = r.receipts("p@s.whatsapp.net", "fresh")
+    assert rows.len() == 1
+    assert r.receipts("p@s.whatsapp.net", "stale").len() == 0
+
+    // A message that exists keeps its waiting receipts past the cutoff.
+    let kept = Receipts {}
+    kept.add_message("p@s.whatsapp.net", "stale", true, .Sent, .None, .None)
+    assert kept.file_receipt("p@s.whatsapp.net", "stale", "p@s.whatsapp.net", .Read, now - 25 * 60 * 60)
+    kept.prune_waiting_receipts(now)
+    assert kept.receipts("p@s.whatsapp.net", "stale").len() == 1
+}
+
+test "history receipts file many rows at once and settle the group" {
+    let r = Receipts {}
+    r.add_message("g@g.us", "m", true, .Sent, .None, .None)
+    assert r.snapshot_group_recipients("g@g.us", "m", ["a@lid", "b@lid"])
+    assert r.file_receipts(
+        "g@g.us",
+        "m",
+        [("a@lid", .Delivered, 10), ("b@lid", .Delivered, 20)],
+        100,
+    )
+    let row = r.messages[0]
+    assert row.status == .Delivered
+    assert row.delivered_at is .Some(20)
+}
+
+test "non-receipt statuses are dropped" {
+    let r = Receipts {}
+    assert r.file_receipt("c", "m", "r", .Sent, 10) == false
+    assert r.file_receipt("c", "m", "r", .Failed, 10) == false
+    assert r.file_receipt("c", "m", "r", .None, 10) == false
+    assert r.rows.len() == 0
+}
+
+test "unknown audience cannot snapshot without an outgoing message" {
+    let r = Receipts {}
+    assert r.snapshot_group_recipients("g@g.us", "m", ["a@lid"]) == false
+    r.add_message("g@g.us", "m", false, .None, .None, .None)
+    assert r.snapshot_group_recipients("g@g.us", "m", ["a@lid"]) == false
+    assert r.rows.len() == 0
+}

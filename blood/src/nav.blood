@@ -1,0 +1,237 @@
+//! Browser-like history for the mouse's back and forward buttons.
+
+namespace zapfast_ui.nav
+
+/// The top-level pages of the window.
+@derive(Eq)
+pub enum Page {
+    Chats,
+    Calls,
+    Updates,
+    Communities,
+    Settings,
+    Wallpaper,
+}
+
+/// A place in the interface the back and forward buttons return to: the page
+/// and the chat open on it. Overlays are not places; Escape closes those, and
+/// the buttons stay inert while one is open. Chats belong to the account that
+/// owns them, so the history is cleared when the window switches accounts.
+@derive(Eq)
+pub struct Location {
+    /// The page the window shows.
+    pub page: Page
+    /// The chat open on that page, if any.
+    pub chat: Option<str> = .None
+}
+
+/// The places visited in this window and where the back and forward buttons
+/// stand among them.
+pub struct History {
+    /// Places before the current one, oldest first.
+    past: Vec<Location> = []
+    /// Places after the current one, the most recently left first.
+    future: Vec<Location> = []
+    /// The place now showing, if one has been recorded.
+    current: Option<Location> = .None
+}
+
+/// The most places kept; older ones fall off the back.
+const LIMIT: u64 = 64
+
+/// Whether the page and chat now showing are already the recorded place.
+pub fn History.is_current(h: History, page: Page, chat: Option<str>) -> bool {
+    if h.current is .Some(current) {
+        if current.page == page && current.chat == chat {
+            return true
+        }
+    }
+    false
+}
+
+/// Records `location` as the place now showing. Visiting a new place drops
+/// the forward history, as a browser does.
+pub fn History.visit(mut h: History, location: Location) {
+    let previous: Option<Location> = if h.current is .Some(current) {
+        if current == location {
+            return
+        }
+        Option.Some(current.clone())
+    } else {
+        Option.None
+    }
+    h.current = .Some(location.clone())
+    if previous is .Some(prev) {
+        h.past.push(prev)
+        if h.past.len() > LIMIT {
+            let _ = try { h.past.remove(0)?; () } catch { std.NotFound { .. } => () }
+        }
+        h.future.clear()
+    }
+}
+
+/// Forgets every place that had `chat` open, for a chat that is gone.
+pub fn History.forget(mut h: History, chat: str) {
+    h.past = keep_without_chat(h.past, chat)
+    h.future = keep_without_chat(h.future, chat)
+    if h.current is .Some(location) {
+        if location_chat_is(location, chat) {
+            // The next recorded place takes its place without pushing.
+            h.current = .None
+        }
+    }
+}
+
+/// Steps back, returning the place to show, or `None` at the oldest.
+pub fn History.back(mut h: History) -> Option<Location> {
+    let popped: Option<Location> = try {
+        Option.Some(h.past.pop()?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if popped is .Some(target) {
+        if h.current is .Some(current) {
+            h.future.push(current.clone())
+        }
+        h.current = .Some(target.clone())
+        return .Some(target)
+    }
+    .None
+}
+
+/// Steps forward again, returning the place to show, or `None` at the newest.
+pub fn History.forward(mut h: History) -> Option<Location> {
+    let popped: Option<Location> = try {
+        Option.Some(h.future.pop()?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if popped is .Some(target) {
+        if h.current is .Some(current) {
+            h.past.push(current.clone())
+        }
+        h.current = .Some(target.clone())
+        return .Some(target)
+    }
+    .None
+}
+
+/// Forgets every place, for another session or account.
+pub fn History.clear(mut h: History) {
+    h.past.clear()
+    h.future.clear()
+    h.current = .None
+}
+
+fn location_chat_is(location: Location, chat: str) -> bool {
+    if location.chat is .Some(open) {
+        return open == chat
+    }
+    false
+}
+
+fn keep_without_chat(locations: Vec<Location>, chat: str) -> Vec<Location> {
+    let kept = Vec.new<Location>()
+    for location in locations {
+        if !location_chat_is(location, chat) {
+            kept.push(location.clone())
+        }
+    }
+    kept
+}
+
+test "visiting records places and deduplicates the current one" {
+    let h = History {}
+    let chats = Location { page: Page.Chats }
+    let calls = Location { page: Page.Calls }
+    h.visit(chats.clone())
+    assert h.is_current(Page.Chats, .None)
+    h.visit(chats.clone())
+    assert h.past.len() == 0
+    assert h.future.len() == 0
+    h.visit(calls.clone())
+    assert h.is_current(Page.Calls, .None)
+    assert h.past.len() == 1
+    assert h.past[0] == chats
+}
+
+test "back and forward walk history like a browser" {
+    let h = History {}
+    let a = Location { page: Page.Chats, chat: .Some("alice") }
+    let b = Location { page: Page.Chats, chat: .Some("bob") }
+    let c = Location { page: Page.Settings }
+    h.visit(a.clone())
+    h.visit(b.clone())
+    h.visit(c.clone())
+    let back = h.back() ?? c
+    assert back == b
+    assert h.is_current(Page.Chats, .Some("bob"))
+    let front = h.forward() ?? b
+    assert front == c
+    assert h.is_current(Page.Settings, .None)
+    assert h.forward() is .None
+}
+
+test "visiting a new place drops forward history" {
+    let h = History {}
+    let a = Location { page: Page.Chats }
+    let b = Location { page: Page.Calls }
+    let c = Location { page: Page.Updates }
+    h.visit(a.clone())
+    h.visit(b.clone())
+    let _ = h.back()
+    assert h.forward() is .Some
+    h.visit(c.clone())
+    assert h.forward() is .None
+    assert h.is_current(Page.Updates, .None)
+}
+
+test "forget removes places that had a chat open" {
+    let h = History {}
+    let alice = Location { page: Page.Chats, chat: .Some("alice") }
+    let bob = Location { page: Page.Chats, chat: .Some("bob") }
+    let calls = Location { page: Page.Calls }
+    h.visit(alice)
+    h.visit(bob.clone())
+    h.visit(calls)
+    assert h.past.len() == 2
+    h.forget("alice")
+    assert h.past.len() == 1
+    let first = h.back() ?? calls
+    assert first == bob
+    assert h.back() is .None
+    h.forget("bob")
+    assert !h.is_current(Page.Chats, .Some("bob"))
+}
+
+test "forgetting the current chat clears it without a push" {
+    let h = History {}
+    let alice = Location { page: Page.Chats, chat: .Some("alice") }
+    h.visit(Location { page: Page.Calls })
+    h.visit(alice)
+    h.forget("alice")
+    assert !h.is_current(Page.Chats, .Some("alice"))
+    let chats = Location { page: Page.Chats, chat: .None }
+    h.visit(chats.clone())
+    assert h.is_current(Page.Chats, .None)
+    assert h.past.len() == 1
+}
+
+test "history keeps at most 64 places" {
+    let h = History {}
+    for i in 0..80 {
+        h.visit(Location { page: Page.Chats, chat: .Some("c${i}") })
+    }
+    assert h.past.len() == 64
+    assert h.is_current(Page.Chats, .Some("c79"))
+}
+
+test "clear forgets every place" {
+    let h = History {}
+    h.visit(Location { page: Page.Chats })
+    h.visit(Location { page: Page.Calls })
+    h.clear()
+    assert !h.is_current(Page.Calls, .None)
+    assert h.back() is .None
+    assert h.forward() is .None
+}
