@@ -655,6 +655,26 @@ struct PendingSend {
     pub message_id: str = ""
 }
 
+fn presence_available() -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "presence",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "type", value: "available" }],
+        content: .None,
+    }
+}
+
+fn read_receipt(to: str, id: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "receipt",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: to.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "read" },
+        ],
+        content: .None,
+    }
+}
+
 fn wa_device(device: StoredDevice) -> zapfast_ui.wa_live.Device {
     zapfast_ui.wa_live.Device {
         identity_private: array32(device.identity.clone()),
@@ -732,6 +752,81 @@ fn record_message(
     }
 }
 
+
+fn sort_rows(rows: Vec<zapfast_ui.protocol.MessageRow>) -> Vec<zapfast_ui.protocol.MessageRow> {
+    let out = rows.clone()
+    let i: u64 = 1
+    while i < out.len() {
+        let current = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].time > current.time {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = current.clone()
+        i += 1
+    }
+    out
+}
+
+fn record_history(
+    mut chats: Vec<zapfast_ui.protocol.ChatRow>,
+    mut threads: Vec<LiveThread>,
+    chat: zapfast_ui.wa_history.HistoryChat,
+) {
+    let index = ensure_chat(mut chats, chat.id.clone())
+    if !chat.name.is_empty() {
+        chats[index].name = chat.name.clone()
+    }
+    if chat.unread > 0 {
+        chats[index].unread = chat.unread.to_u64()
+    }
+    if chat.time > 0 {
+        chats[index].time = chat.time
+    }
+    if chat.messages.len() > 0 {
+        chats[index].preview = chat.messages[chat.messages.len() - 1].text.clone()
+    }
+    let t: u64 = 0
+    while t < threads.len() {
+        if threads[t].chat == chat.id {
+            for msg in chat.messages.clone() {
+                let exists = false
+                let r: u64 = 0
+                while r < threads[t].rows.len() {
+                    if threads[t].rows[r].id == msg.id && !msg.id.is_empty() {
+                        exists = true
+                    }
+                    r += 1
+                }
+                if !exists {
+                    threads[t].rows.push(zapfast_ui.protocol.MessageRow {
+                        id: msg.id.clone(),
+                        from_me: msg.from_me,
+                        sender: chat_name(msg.sender.clone()),
+                        text: msg.text.clone(),
+                        time: msg.time,
+                    })
+                }
+            }
+            threads[t].rows = sort_rows(threads[t].rows.clone())
+            return
+        }
+        t += 1
+    }
+    let rows: Vec<zapfast_ui.protocol.MessageRow> = []
+    for msg in chat.messages.clone() {
+        rows.push(zapfast_ui.protocol.MessageRow {
+            id: msg.id.clone(),
+            from_me: msg.from_me,
+            sender: chat_name(msg.sender.clone()),
+            text: msg.text.clone(),
+            time: msg.time,
+        })
+    }
+    threads.push(LiveThread { chat: chat.id.clone(), rows: sort_rows(rows) })
+}
+
 fn thread_rows(threads: Vec<LiveThread>, chat: str) -> Vec<zapfast_ui.protocol.MessageRow> {
     for thread in threads {
         if thread.chat == chat {
@@ -780,7 +875,12 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let threads: Vec<LiveThread> = []
     let live_state = zapfast_ui.wa_live.SessionSet {}
     let pending: Vec<PendingSend> = []
+    let announced = false
     loop {
+        if !announced {
+            let _ = c.send_node(presence_available(), next_deadline(5_000))
+            announced = true
+        }
         if c.closed {
             c.ws.abort()
             return 1
@@ -844,6 +944,20 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                     if env.cmd == "open_chat" {
                         clear_chat_unread(mut chats, env.chat.clone())
                         let rows = thread_rows(threads.clone(), env.chat.clone())
+                        let last_id = ""
+                        let i: u64 = 0
+                        while i < rows.len() {
+                            if !rows[i].from_me {
+                                last_id = rows[i].id.clone()
+                            }
+                            i += 1
+                        }
+                        if !last_id.is_empty() {
+                            let _ = c.send_node(
+                                read_receipt(env.chat.clone(), last_id.clone()),
+                                deadline,
+                            )
+                        }
                         emit_event(zapfast_ui.protocol.messages_event(env.chat.clone(), rows))
                         emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                     }
@@ -923,7 +1037,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                             let enc_type = node_attr(child.clone(), "type") ?? "msg"
                             let version = parse_u8(node_attr(child.clone(), "v") ?? "2")
                             if bytes_content(child.clone()) is .Some(ct) {
-                                let decrypted = zapfast_ui.wa_live.decrypt_incoming(
+                                let decrypted = zapfast_ui.wa_live.decrypt_raw(
                                     wa_device(device_state.clone()),
                                     live_state.clone(),
                                     from.clone(),
@@ -932,28 +1046,56 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                     version,
                                     array32(random_bytes(32)),
                                 )
-                                if decrypted.1 is .Some(text) {
+                                if decrypted.1 is .Some(plaintext) {
                                     live_state = decrypted.0
-                                    record_message(
-                                        mut chats,
-                                        mut threads,
-                                        chat_key.clone(),
-                                        message_id.clone(),
-                                        false,
-                                        text.clone(),
-                                        stamp,
-                                    )
-                                    emit_event(zapfast_ui.protocol.messages_event(
-                                        chat_key.clone(),
-                                        thread_rows(threads.clone(), chat_key.clone()),
-                                    ))
-                                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
-                                    let ack = zapfast_ui.wa_live.ack_receipt(
-                                        message_id.clone(),
-                                        from.clone(),
-                                    )
-                                    let _ = c.send_node(ack, deadline)
-                                    done = true
+                                    if zapfast_ui.wa_history.decode_inline_history(
+                                        plaintext.view_of(),
+                                    ) is .Some(history) {
+                                        for chat in history {
+                                            let chat_id = chat.id.clone()
+                                            record_history(
+                                                mut chats,
+                                                mut threads,
+                                                chat,
+                                            )
+                                            emit_event(zapfast_ui.protocol.messages_event(
+                                                chat_id.clone(),
+                                                thread_rows(threads.clone(), chat_id.clone()),
+                                            ))
+                                        }
+                                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                        let ack = zapfast_ui.wa_live.ack_receipt(
+                                            message_id.clone(),
+                                            from.clone(),
+                                        )
+                                        let _ = c.send_node(ack, deadline)
+                                        done = true
+                                    } else if zapfast_ui.wa_live.content_text(
+                                        plaintext.view_of(),
+                                    ) is .Some(text) {
+                                        if !text.is_empty() {
+                                            record_message(
+                                                mut chats,
+                                                mut threads,
+                                                chat_key.clone(),
+                                                message_id.clone(),
+                                                false,
+                                                text.clone(),
+                                                stamp,
+                                            )
+                                            emit_event(zapfast_ui.protocol.messages_event(
+                                                chat_key.clone(),
+                                                thread_rows(threads.clone(), chat_key.clone()),
+                                            ))
+                                            emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                            let ack = zapfast_ui.wa_live.ack_receipt(
+                                                message_id.clone(),
+                                                from.clone(),
+                                            )
+                                            let _ = c.send_node(ack, deadline)
+                                            done = true
+                                        }
+                                    }
                                 }
                             }
                         }

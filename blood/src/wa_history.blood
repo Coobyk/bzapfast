@@ -1,0 +1,236 @@
+//! History sync: the initial conversations and messages the phone sends a
+//! newly linked companion.
+//!
+//! A `HistorySyncNotification` arrives inside a Signal-encrypted
+//! `ProtocolMessage`. When the notification carries its initial payload
+//! inline, the bytes are a zlib-compressed `HistorySync` protobuf whose
+//! conversations hold `WebMessageInfo` frames. This module unwraps that
+//! chain and flattens the text messages; media and app state stay out.
+
+namespace zapfast_ui.wa_history
+
+/// Message.protocolMessage
+const MSG_PROTOCOL: u32 = 12
+/// ProtocolMessage.historySyncNotification
+const PROTO_HISTORY_SYNC: u32 = 6
+/// HistorySyncNotification.initialHistBootstrapInlinePayload
+const NOTIF_INLINE_PAYLOAD: u32 = 11
+/// HistorySync.conversations
+const HS_CONVERSATIONS: u32 = 2
+/// Conversation fields
+const CONV_ID: u32 = 1
+const CONV_MESSAGES: u32 = 2
+const CONV_UNREAD: u32 = 6
+const CONV_TIMESTAMP: u32 = 12
+const CONV_NAME: u32 = 13
+const CONV_DISPLAY_NAME: u32 = 38
+/// HistorySyncMsg.message
+const HSM_MESSAGE: u32 = 1
+/// WebMessageInfo fields
+const WMI_KEY: u32 = 1
+const WMI_MESSAGE: u32 = 2
+const WMI_TIMESTAMP: u32 = 3
+
+pub struct HistoryMessage {
+    pub id: str = ""
+    pub from_me: bool = false
+    pub sender: str = ""
+    pub text: str = ""
+    pub time: i64 = 0
+}
+
+pub struct HistoryChat {
+    pub id: str = ""
+    pub name: str = ""
+    pub unread: u32 = 0
+    pub time: i64 = 0
+    pub messages: Vec<HistoryMessage> = []
+}
+
+fn utf8(bytes: [u8]) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8(bytes.to_vec())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    out
+}
+
+fn text_of(bytes: [u8]) -> str {
+    utf8(bytes) ?? ""
+}
+
+fn fields_of(data: [u8]) -> Vec<zapfast_ui.wa_proto.Field> {
+    zapfast_ui.wa_proto.field_list(data) ?? Vec.new<zapfast_ui.wa_proto.Field>()
+}
+
+fn len_field(list: Vec<zapfast_ui.wa_proto.Field>, number: u32) -> Option<Vec<u8>> {
+    for field in list {
+        if field.number == number {
+            return Option.Some(field.bytes.clone())
+        }
+    }
+    Option.None
+}
+
+fn varint_field(list: Vec<zapfast_ui.wa_proto.Field>, number: u32) -> u64 {
+    for field in list {
+        if field.number == number {
+            return field.varint
+        }
+    }
+    0
+}
+
+fn message_text(message_bytes: [u8]) -> str {
+    if zapfast_ui.wa_proto.decode_message(message_bytes) is .Some(message) {
+        if !message.conversation.is_empty() {
+            return message.conversation
+        }
+        if message.extended_text is .Some(extended) {
+            return extended.text
+        }
+    }
+    "".clone()
+}
+
+fn decode_history_message(frame_bytes: [u8]) -> Option<HistoryMessage> {
+    let fields = fields_of(frame_bytes)
+    let key_bytes = len_field(fields.clone(), WMI_KEY)?
+    let message_bytes = len_field(fields.clone(), WMI_MESSAGE)?
+    let timestamp = varint_field(fields, WMI_TIMESTAMP)
+    let key = zapfast_ui.wa_proto.decode_message_key(key_bytes.view_of())?
+    let text = message_text(message_bytes.view_of())
+    if text.is_empty() {
+        return Option.None
+    }
+    let sender = if !key.participant.is_empty() {
+        key.participant.clone()
+    } else if !key.from_me {
+        key.remote_jid.clone()
+    } else {
+        "".clone()
+    }
+    Option.Some(HistoryMessage {
+        id: key.id,
+        from_me: key.from_me,
+        sender: sender,
+        text: text,
+        time: (timestamp / 1000).to_i64(),
+    })
+}
+
+fn decode_conversation(bytes: [u8]) -> Option<HistoryChat> {
+    let fields = fields_of(bytes)
+    let id = text_of(len_field(fields.clone(), CONV_ID) ?? [])
+    if id.is_empty() {
+        return Option.None
+    }
+    let name = text_of(len_field(fields.clone(), CONV_NAME) ?? [])
+    let display = text_of(len_field(fields.clone(), CONV_DISPLAY_NAME) ?? [])
+    if !display.is_empty() {
+        name = display
+    }
+    let chat = HistoryChat {
+        id: id,
+        name: name,
+        unread: varint_field(fields.clone(), CONV_UNREAD).to_u32(),
+        time: (varint_field(fields.clone(), CONV_TIMESTAMP) / 1000).to_i64(),
+    }
+    for field in fields {
+        if field.number == CONV_MESSAGES {
+            let wrap = fields_of(field.bytes.view_of())
+            if len_field(wrap, HSM_MESSAGE) is .Some(frame) {
+                if decode_history_message(frame.view_of()) is .Some(message) {
+                    chat.messages.push(message)
+                }
+            }
+        }
+    }
+    Option.Some(chat)
+}
+
+/// Decodes an inflated `HistorySync` protobuf into chats.
+pub fn decode_history_sync(bytes: [u8]) -> Vec<HistoryChat> {
+    let out: Vec<HistoryChat> = []
+    for field in fields_of(bytes) {
+        if field.number == HS_CONVERSATIONS {
+            if decode_conversation(field.bytes.view_of()) is .Some(chat) {
+                out.push(chat)
+            }
+        }
+    }
+    out
+}
+
+/// Unwraps a decrypted `Message` for an inline history sync payload and
+/// inflates it. Returns `None` when the message is not a history sync or has
+/// no inline payload.
+pub fn decode_inline_history(message_bytes: [u8]) -> Option<Vec<HistoryChat>> {
+    let message_fields = fields_of(message_bytes)
+    let protocol_bytes = len_field(message_fields, MSG_PROTOCOL)?
+    let protocol_fields = fields_of(protocol_bytes.view_of())
+    let notification_bytes = len_field(protocol_fields, PROTO_HISTORY_SYNC)?
+    let notification_fields = fields_of(notification_bytes.view_of())
+    let compressed = len_field(notification_fields, NOTIF_INLINE_PAYLOAD)?
+    if compressed.len() == 0 {
+        return Option.None
+    }
+    let inflated: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_zlib(
+            compressed.view_of(),
+            std.compress.deflate.Options.default(),
+        )?)
+    } catch {
+        _ => Option.None
+    }
+    if inflated is .Some(raw) {
+        return Option.Some(decode_history_sync(raw.view_of()))
+    }
+    Option.None
+}
+
+test "an inline history notification decodes its conversations" {
+    let key = zapfast_ui.wa_proto.encode_message_key(zapfast_ui.wa_proto.MessageKey {
+        remote_jid: "alice@s.whatsapp.net",
+        from_me: false,
+        id: "m1",
+        participant: "",
+    })
+    let content = zapfast_ui.wa_proto.encode_message(
+        zapfast_ui.wa_proto.Message { conversation: "hello from history" },
+    )
+    let frame: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut frame, WMI_KEY, key.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut frame, WMI_MESSAGE, content.view_of())
+    zapfast_ui.wa_proto.write_varint_field(mut frame, WMI_TIMESTAMP, 1_700_000_000_000)
+    let wrap: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut wrap, HSM_MESSAGE, frame.view_of())
+    let conversation: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut conversation, CONV_ID, "alice@s.whatsapp.net")
+    zapfast_ui.wa_proto.write_string_field(mut conversation, CONV_NAME, "Alice")
+    zapfast_ui.wa_proto.write_varint_field(mut conversation, CONV_UNREAD, 2)
+    zapfast_ui.wa_proto.write_bytes_field(mut conversation, CONV_MESSAGES, wrap.view_of())
+    let history: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut history, HS_CONVERSATIONS, conversation.view_of())
+    let compressed = std.compress.deflate.deflate_zlib(history.view_of())
+    let notification: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut notification, NOTIF_INLINE_PAYLOAD, compressed.view_of())
+    let protocol: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut protocol, PROTO_HISTORY_SYNC, notification.view_of())
+    let message: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut message, MSG_PROTOCOL, protocol.view_of())
+    let chats = decode_inline_history(message.view_of()) ?? []
+    assert chats.len() == 1
+    if chats.len() == 1 {
+        assert chats[0].id == "alice@s.whatsapp.net"
+        assert chats[0].name == "Alice"
+        assert chats[0].unread == 2
+        assert chats[0].messages.len() == 1
+        if chats[0].messages.len() == 1 {
+            assert chats[0].messages[0].text == "hello from history"
+            assert chats[0].messages[0].time == 1_700_000_000
+            assert !chats[0].messages[0].from_me
+        }
+    }
+}
