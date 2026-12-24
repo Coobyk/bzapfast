@@ -1,0 +1,787 @@
+//! Pure rules from the second slice of `src/demo.rs` (lines 16000–31228).
+//!
+//! That slice holds no production functions: it is the tail of the file's
+//! `#[cfg(test)] mod tests` and the `wallpaper_tests`, `long_chat_tests`,
+//! `picture_edge_tests`, `bubble_detail_tests`, `call_surface_tests`,
+//! `call_preview_tests` and `rail_tests` modules. Every test there mounts an
+//! egui `App` and draws the window, or inspects egui shapes, accessibility
+//! nodes, textures, focus ids and input events.
+//!
+//! Ported here, as the pure data and rules those tests assert:
+//! - the album quote grouping the conversation draws (one preview per quoted
+//!   target, in first-seen order, a later copy supplying missing text);
+//! - the album's manual download targets and the Download all button's
+//!   all-downloading state;
+//! - an album member's automatic-download decision and its accessibility
+//!   label (kind and download state);
+//! - whether the reaction list repeats each emoji beside its count;
+//! - stepping through an album in the image preview, stopping at its edges;
+//! - what Enter in the GIF search does after a failed page, and what Retry
+//!   requests;
+//! - the synthetic long-chat, picture-edge, lengthened-chat and poll fixtures.
+//!
+//! Skipped, because they mount egui, send worker commands, wait for texture
+//! decoding, read or write files, or read `App`:
+//! - the album tests (selection, download all, automatic downloads,
+//!   accessibility labels, delivery failures, shared/distinct/partial quotes,
+//!   midnight dividers);
+//! - the preview tests (keyboard ownership, arrow browsing, wheel and pinch
+//!   zoom, dragging, double click, long document and image names, viewer
+//!   sender names, stage-edge controls);
+//! - the sticker viewer tests (pack/publisher, favorite toggle, unreadable
+//!   and animated stickers, Escape, retry on click);
+//! - the connection banner, reaction summary/list, GIF pagination, composer
+//!   format and clipboard menu, batch deletion, selection bar, selection
+//!   sweeps, checkboxes, accessibility node and focus tests;
+//! - the pinned page, bubble/message menus, history fidelity, interactive
+//!   buttons, opener/copy-image, lock code, reaction picker and hover
+//!   controls, settings/privacy, account switcher, favorites and filter
+//!   chips, unread lists, delete scopes, pack removal and toasts;
+//! - the scroll tests (end/follow, page keys, animations, unread divider,
+//!   older history, virtualization) and the camera/paste tests;
+//! - the text selection, copy and double-click reply tests, chat/menu
+//!   layout, muting, editing, arrow-up edit, bracket shortcuts, private
+//!   reply, numbered shortcuts, quote mentions/bar colour/jump flash, field
+//!   centring, call entry, theme guide, spacing and plus-menu tests;
+//! - the focus, dialog, mention list, help, emoji picker, recent emoji,
+//!   about, shortcuts, avatar, picture/video decoding, sidebar drag and
+//!   narrow-window rail tests;
+//! - the wallpaper tests (`theme`, `wallpaper-image`), including image
+//!   textures, palette colours and `Action::RemoveWallpaperImage`;
+//! - the long chat and picture edge tests' egui frames and deferred decode,
+//!   keeping only their synthetic message rows;
+//! - the bubble detail tests (balloon tails, voice dots, audio badges,
+//!   forwarded labels, picture/voice footers, drafts in the list);
+//! - the call surface tests (Escape, hang up, incoming call, bar and
+//!   farewell, group calls, phone-only notices, labels and previews) and
+//!   the rail tests (destinations, badges, lights, title bar, plates,
+//!   short-window scrolling, calls chips, archive, headers, Calls tab and
+//!   narrow-window hiding).
+//!
+//! `zapfast_ui.demo_p1` carries the sample chats and scenario fixtures; this
+//! module stands alone on `zapfast_ui.model`, `zapfast_ui.conv_p3` and
+//! `zapfast_ui.i18n`.
+
+namespace zapfast_ui.demo_p2
+
+/// The chat id the touch fixtures share.
+priv const TOUCH_CHAT: str = "chat@s.whatsapp.net"
+
+/// Rows the long-chat fixture lays out, from `long_chat_tests::ROWS`.
+pub const LONG_CHAT_ROWS: i64 = 1500
+
+/// A quoted reply chosen to head its album's single quote block.
+@derive(Eq)
+pub struct AlbumQuote {
+    /// The album member that supplies the quote and carries its block.
+    pub member: u64 = 0
+    /// The quoted message's chat, resolved to the album's chat when unset.
+    pub target_chat: str = ""
+    /// The quoted message's id.
+    pub id: str = ""
+    /// The quoted sender's id.
+    pub sender: str = ""
+    /// The quote itself.
+    pub quoted: zapfast_ui.model.Quoted = zapfast_ui.model.Quoted {},
+}
+
+/// The quotes an album shows, one per distinct target. Targets keep their
+/// first-seen order; a later copy with text replaces an empty first copy
+/// without changing that order.
+pub fn album_quotes(
+    members: Vec<zapfast_ui.model.Message>,
+    chat: str,
+) -> Vec<AlbumQuote> {
+    let out: Vec<AlbumQuote> = []
+    let index: u64 = 0
+    for member in members {
+        if member.quoted is .Some(quoted) {
+            let target_chat = if quoted.chat is .Some(target) {
+                target.clone()
+            } else {
+                chat.clone()
+            }
+            let found: Option<u64> = .None
+            let at: u64 = 0
+            while at < out.len() {
+                if out[at].target_chat == target_chat.clone()
+                    && out[at].id == quoted.id.clone()
+                    && out[at].sender == quoted.sender.clone()
+                {
+                    found = .Some(at)
+                }
+                at += 1
+            }
+            if found is .Some(at) {
+                if out[at].quoted.summary.trim().is_empty()
+                    && !quoted.summary.trim().is_empty()
+                {
+                    out[at].member = index
+                    out[at].quoted = quoted.clone()
+                }
+            } else {
+                out.push(AlbumQuote {
+                    member: index,
+                    target_chat: target_chat.clone(),
+                    id: quoted.id.clone(),
+                    sender: quoted.sender.clone(),
+                    quoted: quoted.clone(),
+                })
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+/// The ids a click on Download all asks the backend for: every album member
+/// whose file is still missing and is not already downloading, whatever its
+/// size.
+pub fn album_download_targets(members: Vec<zapfast_ui.model.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for member in members {
+        if member.content.media() is .Some(media) {
+            if media.path is .None && !(media.state is .Downloading) {
+                out.push(member.id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Whether every missing album member is already downloading, which disables
+/// Download all. An album with nothing missing reports false (there is no
+/// Download all button then).
+pub fn album_all_downloading(members: Vec<zapfast_ui.model.Message>) -> bool {
+    let missing: u64 = 0
+    let downloading: u64 = 0
+    for member in members {
+        if member.content.media() is .Some(media) {
+            if media.path is .None {
+                missing += 1
+                if media.state is .Downloading {
+                    downloading += 1
+                }
+            }
+        }
+    }
+    missing > 0 && downloading == missing
+}
+
+/// Whether an album member starts downloading as it comes into view: idle,
+/// missing, inside the automatic limit, and automatic downloads allowed.
+pub fn album_auto_download(message: zapfast_ui.model.Message, auto_download: bool) -> bool {
+    if message.content.media() is .Some(media) {
+        if media.path is .None && media.state is .Idle {
+            return zapfast_ui.conv_p3.auto_download_allowed(media, false, auto_download)
+        }
+    }
+    false
+}
+
+/// The kind an album tile names for screen readers.
+pub fn album_tile_kind(content: zapfast_ui.model.Content) -> str {
+    match content {
+        .Image { .. } => "Photo",
+        _ => "Video",
+    }
+}
+
+/// An album tile's download state name: Open when saved, else the download
+/// state with a failure's message.
+pub fn album_tile_state(
+    media: zapfast_ui.model.Media,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    if media.path is .Some(_) {
+        return zapfast_ui.i18n.gettext(catalog, locale, "Open")
+    }
+    match media.state.clone() {
+        .Downloading => zapfast_ui.i18n.gettext(catalog, locale, "Downloading"),
+        .Failed(error) => {
+            let template = zapfast_ui.i18n.gettext(catalog, locale, "Failed: {error}")
+            template.replace("{error}", error.clone())
+        }
+        .Idle => zapfast_ui.i18n.gettext(catalog, locale, "Download"),
+    }
+}
+
+/// The accessible button label for an album member: "{kind}, {state}".
+pub fn album_tile_label(
+    content: zapfast_ui.model.Content,
+    media: zapfast_ui.model.Media,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let kind = album_tile_kind(content)
+    let state = album_tile_state(media, catalog, locale)
+    "${kind}, ${state}"
+}
+
+/// The emoji drawn at the right of each reaction row. The popup shows none
+/// when every reaction is the same emoji (its summary already names it), and
+/// one per reaction when the list mixes emoji.
+pub fn reaction_list_emojis(
+    reactions: Vec<zapfast_ui.model.Reaction>,
+) -> Vec<str> {
+    let none: Vec<str> = []
+    if reactions.is_empty() {
+        return none
+    }
+    let first = reactions[0].emoji.clone()
+    let mixed = false
+    for reaction in reactions.clone() {
+        if reaction.emoji != first.clone() {
+            mixed = true
+        }
+    }
+    if !mixed {
+        return none
+    }
+    let out: Vec<str> = []
+    for reaction in reactions {
+        out.push(reaction.emoji.clone())
+    }
+    out
+}
+
+/// The album index a step from the preview's current item lands on, or None
+/// when there is no item there: stepping stops at either end.
+pub fn viewer_step(
+    album: Vec<zapfast_ui.model.MediaItem>,
+    message: str,
+    card: Option<u64>,
+    step: i64,
+) -> Option<u64> {
+    let position: Option<u64> = .None
+    let index: u64 = 0
+    for item in album.clone() {
+        if item.id == message.clone() && item.card == card {
+            position = .Some(index)
+        }
+        index += 1
+    }
+    if position is .Some(at) {
+        let next = at.to_i64() + step
+        if next >= 0 && next.to_u64() < album.len() {
+            return .Some(next.to_u64())
+        }
+    }
+    .None
+}
+
+/// What pressing Enter in the GIF search does after a page failed.
+@derive(Eq)
+pub enum GifSubmit {
+    None,
+    /// Request the failing page again, keeping the results on screen.
+    Page(u64),
+    /// Start a new search, clearing the results.
+    Search(str),
+}
+
+/// The GIF search's Enter rule: a changed query searches from the start;
+/// an unchanged query after a failure retries the next page when there is
+/// one, and otherwise searches again from the start; with no error and no
+/// change, Enter does nothing.
+pub fn gif_submit_action(
+    previous_query: str,
+    next_offset: Option<u64>,
+    typed: str,
+    has_error: bool,
+) -> GifSubmit {
+    let query = typed.trim()
+    let previous = previous_query.trim()
+    if query != previous {
+        return .Search(typed.clone())
+    }
+    if !has_error {
+        return GifSubmit.None
+    }
+    if next_offset is .Some(offset) {
+        return .Page(offset)
+    }
+    .Search(typed.clone())
+}
+
+/// The page the Retry button under a failed GIF list requests: the next page
+/// when one is known, keeping the results already shown.
+pub fn gif_retry_offset(next_offset: Option<u64>) -> Option<u64> {
+    next_offset
+}
+
+/// Builds the long-chat fixture's rows from `template`: `LONG_CHAT_ROWS`
+/// messages whose timestamps climb three seconds apart and whose bodies vary
+/// from two to seventy-one words.
+pub fn long_chat_rows(template: zapfast_ui.model.Message) -> Vec<zapfast_ui.model.Message> {
+    let out: Vec<zapfast_ui.model.Message> = []
+    let n: i64 = 0
+    while n < LONG_CHAT_ROWS {
+        let row = template.clone()
+        row.id = "long-${n}"
+        row.from_me = n % 3 == 0
+        row.timestamp = template.timestamp - (LONG_CHAT_ROWS - n) * 3000
+        let words = 2 + (n * 7919 % 70)
+        let body: str = ""
+        let w: i64 = 0
+        while w < words {
+            if w > 0 {
+                body.push(" ")
+            }
+            body.push("lorem")
+            w += 1
+        }
+        row.content = zapfast_ui.model.Content.text("Row ${n} ${body}")
+        out.push(row)
+        n += 1
+    }
+    out
+}
+
+/// Builds the picture-edge fixture's rows: `30 + 1 + after` rows with a
+/// portrait picture without dimensions at index 30, followed by `after` text
+/// rows.
+pub fn picture_edge_rows(
+    template: zapfast_ui.model.Message,
+    after: i64,
+    photo: str,
+) -> Vec<zapfast_ui.model.Message> {
+    let out: Vec<zapfast_ui.model.Message> = []
+    let rows = 30 + 1 + after
+    let n: i64 = 0
+    while n < rows {
+        let row = template.clone()
+        row.id = "edge-${n}"
+        row.from_me = n % 3 == 0
+        row.reactions.clear()
+        row.quoted = .None
+        row.timestamp = template.timestamp - (rows - n) * 60
+        let words = 3 + (n * 7 % 20)
+        let body: str = ""
+        let w: i64 = 0
+        while w < words {
+            if w > 0 {
+                body.push(" ")
+            }
+            body.push("lorem")
+            w += 1
+        }
+        row.content = zapfast_ui.model.Content.text("Row ${n} ${body}")
+        if n == 30 {
+            let media = zapfast_ui.model.Media {
+                mime: "image/jpeg",
+                size: 402_113,
+                path: .Some(photo.clone()),
+            }
+            row.content = .Image {
+                motion: .None,
+                caption: .Some("Row 30 picture"),
+                media: media,
+            }
+        }
+        out.push(row)
+        n += 1
+    }
+    out
+}
+
+/// Appends `count` synthetic messages to `messages`: "Line 0" through
+/// "Line {count - 1}", alternating sides, one second apart ending at `when`.
+pub fn lengthen_chat(
+    messages: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    count: i64,
+    prefix: str,
+    when: i64,
+) -> Vec<zapfast_ui.model.Message> {
+    let out = messages.clone()
+    let n: i64 = 0
+    while n < count {
+        out.push(zapfast_ui.model.Message {
+            id: "${prefix}-${n}",
+            chat: chat.clone(),
+            from_me: n % 2 == 0,
+            timestamp: when - (count - n),
+            content: zapfast_ui.model.Content.text("Line ${n}"),
+        })
+        n += 1
+    }
+    out
+}
+
+/// The voted poll the scroll tests insert into a transcript.
+pub fn poll_message(chat: str, id: str, when: i64) -> zapfast_ui.model.Message {
+    let options: Vec<str> = ["Yes", "No"]
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: chat.clone(),
+        from_me: false,
+        timestamp: when,
+        content: .Poll {
+            question: "Pizza tonight?",
+            options: options,
+            state: zapfast_ui.model.PollState { voters: 1 },
+        },
+    }
+}
+
+priv fn album_member(
+    id: str,
+    state: zapfast_ui.model.MediaState,
+    path: Option<str>,
+    size: u64,
+) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: TOUCH_CHAT,
+        content: .Image {
+            motion: .None,
+            caption: .None,
+            media: zapfast_ui.model.Media {
+                mime: "image/jpeg",
+                size: size,
+                album: .Some("demo-album"),
+                path: path.clone(),
+                state: state.clone(),
+            },
+        },
+    }
+}
+
+priv fn quoted_album_member(id: str, quoted: zapfast_ui.model.Quoted) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: TOUCH_CHAT,
+        quoted: .Some(quoted.clone()),
+        content: .Image {
+            motion: .None,
+            caption: .None,
+            media: zapfast_ui.model.Media {
+                mime: "image/jpeg",
+                size: 1,
+                album: .Some("demo-album"),
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "album quotes show each shared target once and let a later copy supply text" {
+    let messages: Vec<zapfast_ui.model.Message> = []
+    let i: u64 = 0
+    while i < 4 {
+        let quoted = if i == 1 {
+            zapfast_ui.model.Quoted {
+                chat: .None,
+                id: "other-quoted-message",
+                sender: "alex",
+                summary: "Another reply target",
+            }
+        } else {
+            zapfast_ui.model.Quoted {
+                chat: .None,
+                id: "shared-quoted-message",
+                sender: "alex",
+                summary: "",
+            }
+        }
+        messages.push(quoted_album_member("album-${i}", quoted))
+        i += 1
+    }
+    let quotes = album_quotes(messages.clone(), TOUCH_CHAT)
+    assert quotes.len() == 2
+    assert quotes[0].id == "shared-quoted-message"
+    assert quotes[0].member == 0
+    assert quotes[1].id == "other-quoted-message"
+    assert quotes[1].member == 1
+
+    messages[2].quoted = .Some(zapfast_ui.model.Quoted {
+        chat: .None,
+        id: "shared-quoted-message",
+        sender: "alex",
+        summary: "Available quoted text",
+    })
+    let quotes = album_quotes(messages.clone(), TOUCH_CHAT)
+    assert quotes.len() == 2
+    assert quotes[0].member == 2
+    assert quotes[0].quoted.summary == "Available quoted text"
+    assert quotes[1].member == 1
+
+    // All-empty copies still keep one preview.
+    messages[2].quoted = .Some(zapfast_ui.model.Quoted {
+        chat: .None,
+        id: "shared-quoted-message",
+        sender: "alex",
+        summary: "   ",
+    })
+    let quotes = album_quotes(messages, TOUCH_CHAT)
+    assert quotes.len() == 2
+    assert quotes[0].member == 0
+    assert quotes[0].quoted.summary == ""
+}
+
+test "album quotes keep distinct targets apart" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        quoted_album_member("album-0", zapfast_ui.model.Quoted {
+            chat: .None,
+            id: "same",
+            sender: "alex",
+            summary: "A reference for the album",
+        }),
+        quoted_album_member("album-1", zapfast_ui.model.Quoted {
+            chat: .None,
+            id: "another-message",
+            sender: "alex",
+            summary: "A reference for the album",
+        }),
+        quoted_album_member("album-2", zapfast_ui.model.Quoted {
+            chat: .Some("group@s.whatsapp.net"),
+            id: "same",
+            sender: "alex",
+            summary: "A reference for the album",
+        }),
+        quoted_album_member("album-3", zapfast_ui.model.Quoted {
+            chat: .None,
+            id: "same",
+            sender: "me@s.whatsapp.net",
+            summary: "A reference for the album",
+        }),
+    ]
+    let quotes = album_quotes(messages, TOUCH_CHAT)
+    assert quotes.len() == 4
+    let i: u64 = 0
+    while i < 4 {
+        assert quotes[i].member == i
+        i += 1
+    }
+}
+
+test "album download all takes missing members that are not downloading" {
+    let members: Vec<zapfast_ui.model.Message> = [
+        album_member("album-0", .Idle, .None, 180_000),
+        album_member(
+            "album-1",
+            .Idle,
+            .None,
+            zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT + 1,
+        ),
+        album_member("album-2", .Downloading, .None, 200_000),
+        album_member("album-3", .Idle, .Some("/cache/saved.jpg"), 210_000),
+        album_member("album-4", .Failed("Synthetic download error"), .None, 220_000),
+    ]
+    let targets = album_download_targets(members.clone())
+    assert targets == ["album-0", "album-1", "album-4"]
+    assert !album_all_downloading(members.clone())
+
+    let all_missing_downloading: Vec<zapfast_ui.model.Message> = [
+        album_member("album-0", .Downloading, .None, 180_000),
+        album_member("album-1", .Idle, .Some("/cache/saved.jpg"), 210_000),
+        album_member("album-2", .Downloading, .None, 200_000),
+    ]
+    assert album_download_targets(all_missing_downloading.clone()) == []
+    assert album_all_downloading(all_missing_downloading)
+
+    let all_saved: Vec<zapfast_ui.model.Message> = [
+        album_member("album-0", .Idle, .Some("/cache/saved.jpg"), 180_000),
+    ]
+    assert album_download_targets(all_saved.clone()) == []
+    assert !album_all_downloading(all_saved)
+}
+
+test "album members auto-download only when idle, in range and enabled" {
+    let idle = album_member("album-0", .Idle, .None, 180_000)
+    let over = album_member(
+        "album-1",
+        .Idle,
+        .None,
+        zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT + 1,
+    )
+    let failed = album_member("album-2", .Failed("Synthetic download error"), .None, 190_000)
+    let downloading = album_member("album-3", .Downloading, .None, 200_000)
+    let saved = album_member("album-4", .Idle, .Some("/cache/saved.jpg"), 210_000)
+
+    assert album_auto_download(idle.clone(), true)
+    assert !album_auto_download(idle, false)
+    assert !album_auto_download(over, true)
+    assert !album_auto_download(failed, true)
+    assert !album_auto_download(downloading, true)
+    assert !album_auto_download(saved, true)
+}
+
+test "album tiles name their kind and download state" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let idle = zapfast_ui.model.Media { state: .Idle }
+    assert album_tile_kind(zapfast_ui.model.Content.text("")) == "Video"
+    assert album_tile_state(idle.clone(), catalog, locale) == "Download"
+    assert album_tile_state(
+        zapfast_ui.model.Media { state: .Downloading },
+        catalog,
+        locale,
+    ) == "Downloading"
+    assert album_tile_state(
+        zapfast_ui.model.Media { state: .Failed("Synthetic download error") },
+        catalog,
+        locale,
+    ) == "Failed: Synthetic download error"
+    assert album_tile_state(
+        zapfast_ui.model.Media { path: .Some("/cache/saved.jpg") },
+        catalog,
+        locale,
+    ) == "Open"
+
+    let image = zapfast_ui.model.Content.Image {
+        motion: .None,
+        caption: .None,
+        media: idle.clone(),
+    }
+    assert album_tile_kind(image.clone()) == "Photo"
+    assert album_tile_label(image, idle, catalog, locale) == "Photo, Download"
+    let video = zapfast_ui.model.Content.Video {
+        caption: .None,
+        media: zapfast_ui.model.Media { state: .Downloading },
+        seconds: .Some(1),
+        gif: false,
+        note: false,
+    }
+    assert album_tile_kind(video.clone()) == "Video"
+    assert album_tile_label(
+        video,
+        zapfast_ui.model.Media { state: .Downloading },
+        catalog,
+        locale,
+    ) == "Video, Downloading"
+}
+
+test "reaction lists repeat emoji only when they mix" {
+    let same: Vec<zapfast_ui.model.Reaction> = [
+        zapfast_ui.model.Reaction { emoji: "👍" },
+        zapfast_ui.model.Reaction { emoji: "👍" },
+        zapfast_ui.model.Reaction { emoji: "👍" },
+    ]
+    assert reaction_list_emojis(same).len() == 0
+    let mixed: Vec<zapfast_ui.model.Reaction> = [
+        zapfast_ui.model.Reaction { emoji: "👍" },
+        zapfast_ui.model.Reaction { emoji: "👍" },
+        zapfast_ui.model.Reaction { emoji: "❤️" },
+    ]
+    let shown = reaction_list_emojis(mixed)
+    assert shown.len() == 3
+    assert shown[0] == "👍"
+    assert shown[2] == "❤️"
+    let empty: Vec<zapfast_ui.model.Reaction> = []
+    assert reaction_list_emojis(empty).len() == 0
+}
+
+test "preview stepping stops at the album edges" {
+    let album: Vec<zapfast_ui.model.MediaItem> = [
+        zapfast_ui.model.MediaItem { id: "a", card: .None },
+        zapfast_ui.model.MediaItem { id: "b", card: .None },
+        zapfast_ui.model.MediaItem { id: "c", card: .Some(1) },
+    ]
+    assert viewer_step(album.clone(), "a", .None, 1) == .Some(1)
+    assert viewer_step(album.clone(), "a", .None, -1) == .None
+    assert viewer_step(album.clone(), "c", .Some(1), 1) == .None
+    assert viewer_step(album.clone(), "c", .Some(1), -1) == .Some(1)
+    assert viewer_step(album.clone(), "missing", .None, 1) == .None
+}
+
+test "GIF enter retries a failed page without losing results" {
+    assert gif_submit_action("cats", .Some(24), " cats ", true) == GifSubmit.Page(24)
+    assert gif_submit_action("cats", .None, "cats", true) == GifSubmit.Search("cats")
+    assert gif_submit_action("cats", .Some(24), "dogs", true) == GifSubmit.Search("dogs")
+    assert gif_submit_action("cats", .Some(24), "cats", false) == GifSubmit.None
+    assert gif_submit_action("cats", .None, "cats", false) == GifSubmit.None
+    assert gif_retry_offset(.Some(24)) == .Some(24)
+    assert gif_retry_offset(.None) == .None
+}
+
+test "long chat fixture lays out the varied rows" {
+    let template = zapfast_ui.model.Message {
+        id: "template",
+        chat: TOUCH_CHAT,
+        timestamp: 1_773_237_600,
+        content: zapfast_ui.model.Content.text("template"),
+    }
+    let rows = long_chat_rows(template.clone())
+    assert rows.len() == 1500
+    assert rows[0].id == "long-0"
+    assert rows[0].from_me
+    assert !rows[1].from_me
+    assert rows[3].from_me
+    assert rows[0].timestamp == template.timestamp - 1500 * 3000
+    assert rows[1499].timestamp == template.timestamp - 3000
+    if rows[0].content is .Text { text, .. } {
+        assert text == "Row 0 lorem lorem"
+    } else {
+        assert false
+    }
+    if rows[1].content is .Text { text, .. } {
+        assert text == "Row 1 lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem"
+    } else {
+        assert false
+    }
+}
+
+test "picture edge fixture puts the portrait at row 30" {
+    let template = zapfast_ui.model.Message {
+        id: "template",
+        chat: TOUCH_CHAT,
+        timestamp: 1_000_000,
+        content: zapfast_ui.model.Content.text("template"),
+    }
+    let rows = picture_edge_rows(template.clone(), 2, "/cache/photo.jpg")
+    assert rows.len() == 33
+    assert rows[0].timestamp == template.timestamp - 33 * 60
+    assert rows[32].timestamp == template.timestamp - 60
+    if rows[30].content is .Image { caption, media, .. } {
+        assert caption == .Some("Row 30 picture")
+        assert media.path == .Some("/cache/photo.jpg")
+        assert media.size == 402_113
+    } else {
+        assert false
+    }
+    if rows[29].content is .Text { text, .. } {
+        assert text.starts_with("Row 29 lorem")
+    } else {
+        assert false
+    }
+}
+
+test "lengthen chat appends short alternating lines" {
+    let base: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "base", chat: TOUCH_CHAT },
+    ]
+    let extended = lengthen_chat(base, TOUCH_CHAT, 60, "true-bottom", 10_000)
+    assert extended.len() == 61
+    assert extended[0].id == "base"
+    assert extended[1].id == "true-bottom-0"
+    assert extended[1].from_me
+    assert !extended[2].from_me
+    assert extended[1].timestamp == 10_000 - 60
+    assert extended[60].timestamp == 10_000 - 1
+    if extended[60].content is .Text { text, .. } {
+        assert text == "Line 59"
+    } else {
+        assert false
+    }
+}
+
+test "poll fixture carries the voted poll" {
+    let poll = poll_message(TOUCH_CHAT, "poll-1", 42)
+    assert poll.id == "poll-1"
+    assert poll.chat == TOUCH_CHAT
+    assert !poll.from_me
+    assert poll.timestamp == 42
+    if poll.content is .Poll { question, options, state } {
+        assert question == "Pizza tonight?"
+        assert options == ["Yes", "No"]
+        assert state.voters == 1
+    } else {
+        assert false
+    }
+}

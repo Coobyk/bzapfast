@@ -1,0 +1,1010 @@
+//! Pure logic from the first slice of `src/ui/conversation.rs`
+//! (lines 1–5200): header and composer geometry, pinned-message line state and
+//! ordering, composer mention/emoji triggers, message-run and album grouping,
+//! the unread divider, estimated row heights, the reaction affordance's
+//! rectangle and visibility, and a few small layout helpers.
+//!
+//! Skipped, because they draw egui widgets, paint textures, mint egui ids,
+//! translate strings, or read `App`:
+//!
+//! - `show`, `pin_banner`, `empty`, `header_veil`, `glass_button`, `glass`,
+//!   `header`, `subtitle`, `emoji_suggestions`, `mention_picker`, `composer`,
+//!   `composer_tools_menu`, `unsent_voice_strip`, `upload_strips`, `edit_strip`,
+//!   `reply_strip`, `link_preview_strip`, `messages`, `top_of_history`,
+//!   `typing_bubble`, `typing_dots`, `reaction_affordance`, `bubble`,
+//!   `timer_notice`, `sticky_date`, `floating_circle`: they draw the view;
+//! - the `_id` functions (`pin_cursor_id`, `header_rect_id`, `composer_id`, …)
+//!   and `SelectionLeash`, which need egui ids or input hooks;
+//! - `group_activity_line`, `pin_notice_label`: they look up translated strings
+//!   in the Rust `i18n` catalogue;
+//! - `emoji_match_score`, `emoji_suggestion`, `emoji_candidates`: already
+//!   ported in `zapfast_ui.emoji`;
+//! - `composer_thumbnail_id`: hashes with Rust's `DefaultHasher`;
+//! - `estimated_height`'s callers that need egui font layout, and the transcript
+//!   export helpers (`transcript_row`, `selected_text`, `message_copy_row`),
+//!   which go through the Rust markup/transcript layers;
+//! - `local time` (`util::day_key`): album grouping compares UTC calendar days
+//!   here until local time is ported.
+
+namespace zapfast_ui.conv_p1
+
+/// Group-message avatar size.
+pub const SENDER_AVATAR: f32 = 28.0
+/// Message text size, matching `widgets::MESSAGE_TEXT_SIZE`.
+pub const BODY_SIZE: f32 = 14.5
+/// Extra space above the first message of a run from one side.
+pub const RUN_GAP: f32 = 5.0
+/// How much of the transcript's width a bubble may take in the Messages style
+/// and in WhatsApp's.
+pub const MESSAGES_WIDTH_SHARE: f32 = 0.65
+pub const WHATSAPP_WIDTH_SHARE: f32 = 0.72
+/// The transcript's side margin in each style.
+pub const MESSAGES_SIDE_MARGIN: i8 = 17
+pub const WHATSAPP_SIDE_MARGIN: i8 = 18
+/// Room around a Messages bubble's contents.
+pub const MESSAGES_BUBBLE_MARGIN_LEFT: i8 = 13
+pub const MESSAGES_BUBBLE_MARGIN_RIGHT: i8 = 13
+pub const MESSAGES_BUBBLE_MARGIN_TOP: i8 = 8
+pub const MESSAGES_BUBBLE_MARGIN_BOTTOM: i8 = 8
+/// The side of a selecting row's check box, and the column that holds it.
+pub const SELECT_BOX: f32 = 18.0
+pub const SELECT_GUTTER: f32 = SELECT_BOX + 14.0
+/// Height of the pinned-message line under the header.
+pub const PIN_ROW_HEIGHT: f32 = 44.0
+/// Gap between the banner edge and the pin count bar, and the icon's own box.
+pub const PIN_ROW_INSET: f32 = 12.0
+pub const PIN_ICON: f32 = 16.0
+/// The bar at the line's left edge: one segment per pin, the shown one lit.
+pub const PIN_BAR_WIDTH: f32 = 3.0
+pub const PIN_BAR_GAP: f32 = 2.0
+/// The share of a vibrant header over which its frost and veil ease off, and
+/// how far below it they carry on.
+pub const HEADER_EASE: f32 = 0.35
+pub const HEADER_TAIL: f32 = 24.0
+/// Rows of the veil's ease.
+pub const VEIL_STEPS: u64 = 8
+/// How round the glass under a vibrant header's name is.
+pub const NAME_GLASS_RADIUS: f32 = 12.0
+/// The room around the name and status on their glass.
+pub const NAME_GLASS_PADDING_X: f32 = 14.0
+pub const NAME_GLASS_PADDING_Y: f32 = 3.5
+/// The room above and below a name alone on its glass.
+pub const NAME_GLASS_SINGLE: f32 = 7.0
+/// How tall the name and status stand together on glass.
+pub const NAME_GLASS_LINES: f32 = 32.0
+/// How wide the round glass under each header button is.
+pub const BUTTON_GLASS: f32 = 36.0
+/// The space between two of a vibrant header's buttons, beyond their glass.
+pub const BUTTON_GAP: f32 = 10.0
+/// What the chat header needs beside the caption buttons ZapFast draws.
+pub const HEADER_MIN_CONTENT: f32 = 320.0
+/// How many members the mention list shows before it scrolls.
+pub const MENTION_ROWS: u64 = 5
+/// Corner radius of the composer's rounded field.
+pub const COMPOSER_RADIUS: u8 = 24
+/// Padding around the text of a one-line composer row.
+pub const COMPOSER_PADDING: f32 = 14.0
+/// Height of the plus and emoji buttons.
+pub const COMPOSER_CONTROL: f32 = 36.0
+/// Space between the composer's rounded field and the buttons at its ends.
+pub const COMPOSER_INSET: i8 = 2
+/// Space between the plus and emoji buttons' hit areas.
+pub const COMPOSER_PAIR_GAP: f32 = -4.0
+/// From the emoji button's edge to the text.
+pub const COMPOSER_TEXT_GAP: f32 = 6.0
+/// Width of the plus button: its 22-point icon and its padding.
+pub const PLUS_EDGE: f32 = 34.0
+/// From a strip above the composer to the field it belongs to.
+pub const STRIP_GAP: f32 = 3.0
+/// Corner radius of the strips above the composer and suggestion lists.
+pub const STRIP_RADIUS: u8 = 16
+/// Space between a suggestion list's edge and its rows.
+pub const SUGGESTION_INSET: i8 = 4
+/// A suggestion row's corners, concentric with the list's.
+pub const SUGGESTION_ROW_RADIUS: f32 = 12.0
+/// The fewest pictures in a row that draw as an album without an album id.
+pub const LOOSE_ALBUM_MIN: u64 = 4
+/// The longest pause between two consecutive loose pictures in one album.
+pub const LOOSE_ALBUM_GAP: i64 = 2 * 60
+/// What one pin notice takes in the transcript: the chip and its spacing.
+pub const PIN_NOTICE_HEIGHT: f32 = 32.0
+/// How long the sticky date stays after the transcript stops moving.
+pub const STICKY_DATE_HOLD: f64 = 1.0
+/// How long the sticky date takes to fade out.
+pub const STICKY_DATE_FADE: f32 = 0.25
+/// The recording icon's size in the typing bubble.
+pub const MIC_ICON: f32 = 18.0
+/// The three dots' radius, the gap between them, and how far each lifts.
+pub const DOT_RADIUS: f32 = 3.0
+pub const DOT_GAP: f32 = 5.0
+pub const DOT_LIFT: f32 = 3.0
+/// Lines an attachment's name may take before it is cut.
+pub const ATTACHMENT_NAME_ROWS: u64 = 2
+/// The hover reaction control's side and the gap beside the bubble.
+pub const REACTION_AFFORDANCE_SIZE: f32 = 26.0
+pub const REACTION_AFFORDANCE_GAP: f32 = 6.0
+
+/// A 2D vector in window points, as `egui::Vec2`.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.splat(value: f32) -> Vec2 {
+    Vec2 { x: value, y: value }
+}
+
+/// A rectangle in window points, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Vec2 = Vec2 {}
+    pub max: Vec2 = Vec2 {}
+}
+
+pub fn Rect.from_min_max(min: Vec2, max: Vec2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.from_min_size(min: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: min,
+        max: Vec2.new(min.x + size.x, min.y + size.y),
+    }
+}
+
+pub fn Rect.from_center_size(center: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: Vec2.new(center.x - size.x / 2.0, center.y - size.y / 2.0),
+        max: Vec2.new(center.x + size.x / 2.0, center.y + size.y / 2.0),
+    }
+}
+
+pub fn Rect.left(r: Rect) -> f32 {
+    r.min.x
+}
+
+pub fn Rect.right(r: Rect) -> f32 {
+    r.max.x
+}
+
+pub fn Rect.top(r: Rect) -> f32 {
+    r.min.y
+}
+
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.max.y
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    r.max.x - r.min.x
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    r.max.y - r.min.y
+}
+
+pub fn Rect.center(r: Rect) -> Vec2 {
+    Vec2.new((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0)
+}
+
+pub fn Rect.contains(r: Rect, point: Vec2) -> bool {
+    point.x >= r.min.x && point.x <= r.max.x && point.y >= r.min.y && point.y <= r.max.y
+}
+
+pub fn Rect.union(r: Rect, other: Rect) -> Rect {
+    Rect {
+        min: Vec2.new(std.f32.min(r.min.x, other.min.x), std.f32.min(r.min.y, other.min.y)),
+        max: Vec2.new(std.f32.max(r.max.x, other.max.x), std.f32.max(r.max.y, other.max.y)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header geometry
+// ---------------------------------------------------------------------------
+
+/// How wide `buttons` of the chat header are together.
+pub fn controls_width(buttons: f32, vibrant: bool) -> f32 {
+    if vibrant {
+        buttons * 36.0 + (buttons - 0.5) * BUTTON_GAP + (BUTTON_GLASS - 30.0)
+    } else {
+        buttons * 44.0
+    }
+}
+
+/// Whether a header `width` wide holds the avatar, a readable name and
+/// `buttons` and `extra` more on their right.
+pub fn header_fits(width: f32, buttons: f32, extra: f32, vibrant: bool) -> bool {
+    let avatar: f32 = 40.0 + 14.0
+    let name: f32 = 140.0
+    width >= avatar + name + controls_width(buttons, vibrant) + extra
+}
+
+/// Space between the header's last button and caption buttons `room` wide.
+pub fn caption_gap(room: f32) -> f32 {
+    if room > 0.0 { 8.0 } else { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned messages
+// ---------------------------------------------------------------------------
+
+/// Which pin the line shows: the one it showed last, or the newest pin when
+/// that one is gone. `rows` is newest first.
+pub fn shown_pin(rows: Vec<zapfast_ui.pins.Pinned>, cursor: Option<str>) -> u64 {
+    if cursor is .Some(id) {
+        let index: u64 = 0
+        for row in rows {
+            if row.id == id {
+                return index
+            }
+            index += 1
+        }
+    }
+    0
+}
+
+/// The pin a click leaves on the line: the next older one, back to the newest
+/// after the oldest.
+pub fn next_pin(rows: u64, shown: u64) -> u64 {
+    if rows == 0 {
+        0
+    } else {
+        (shown + 1) % rows
+    }
+}
+
+/// Where each segment of the pin count bar goes, top to bottom, for `count`
+/// pins in a bar `height` tall. The newest pin is the bottom segment.
+pub fn pin_bar_segments(top: f32, height: f32, count: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let used = std.num.max(count, 1)
+    let gaps = PIN_BAR_GAP * (used - 1).to_f32()
+    let segment = std.f32.max((height - gaps) / used.to_f32(), 1.0)
+    for index in 0..used {
+        let start = top + (segment + PIN_BAR_GAP) * index.to_f32()
+        out.push((start, start + segment))
+    }
+    out
+}
+
+/// The pins the transcript places, oldest first.
+pub fn pin_notices_in_time_order(rows: Vec<zapfast_ui.pins.Pinned>) -> Vec<zapfast_ui.pins.Pinned> {
+    let sorted = rows.clone()
+    sorted.sort_by { a, b => a.pinned_at.cmp(b.pinned_at) }
+    sorted
+}
+
+/// How many notices, from the front of the list, belong above a message that
+/// arrived at `timestamp`.
+pub fn notices_above(notices: Vec<zapfast_ui.pins.Pinned>, timestamp: i64) -> u64 {
+    let count: u64 = 0
+    for notice in notices {
+        if notice.pinned_at <= timestamp {
+            count += 1
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// The pins the line under the header shows: one that has run out its seven
+/// days leaves, whether or not a refresh has reached this window yet.
+pub fn live_pins(rows: Vec<zapfast_ui.pins.Pinned>, now: i64) -> Vec<zapfast_ui.pins.Pinned> {
+    let out: Vec<zapfast_ui.pins.Pinned> = []
+    for row in rows {
+        if row.expires_at > now {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Composer triggers
+// ---------------------------------------------------------------------------
+
+/// The byte offset of the `index`-th character of `text`, or `fallback` when
+/// the text is shorter.
+priv fn byte_at_char(text: str, index: u64, fallback: u64) -> u64 {
+    let at: u64 = 0
+    for (offset, _) in text.char_indices() {
+        if at == index {
+            return offset
+        }
+        at += 1
+    }
+    fallback
+}
+
+/// Byte position of a freshly typed standalone trigger immediately before the
+/// text cursor. Colons inside times and URLs, and `@` inside addresses, remain
+/// ordinary text.
+pub fn standalone_trigger(text: str, cursor: u64, trigger: std.text.Char) -> Option<u64> {
+    let cursor_byte = byte_at_char(text.clone(), cursor, text.len())
+    let at: u64 = 0
+    let found: Option<std.text.Char> = .None
+    for (offset, letter) in text.char_indices() {
+        if offset < cursor_byte {
+            at = offset
+            found = .Some(letter)
+        }
+    }
+    if found is .Some(letter) {
+        if letter != trigger {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    if at == 0 {
+        return .Some(at)
+    }
+    let before: Option<std.text.Char> = .None
+    for (offset, letter) in text.char_indices() {
+        if offset < at {
+            before = .Some(letter)
+        }
+    }
+    if before is .Some(letter) && std.text.is_alphanumeric(letter) {
+        return .None
+    }
+    .Some(at)
+}
+
+/// Active mention query from its `@` through the current text cursor.
+pub fn active_mention(text: str, start: Option<u64>, cursor: u64) -> Option<(u64, str)> {
+    if start is .None {
+        return .None
+    }
+    let at = start ?? 0
+    if at + 1 > text.len() {
+        return .None
+    }
+    let end = byte_at_char(text.clone(), cursor, text.len())
+    if end < at + 1 || end > text.len() {
+        return .None
+    }
+    let query = text[at + 1..end]
+    if query.contains("@") || query.contains("\n") {
+        return .None
+    }
+    .Some((end, query.clone()))
+}
+
+/// Active emoji query from its `:` through the current text cursor. Spaces
+/// and punctuation end autocomplete without changing what the user typed.
+pub fn active_emoji(text: str, start: Option<u64>, cursor: u64) -> Option<(u64, str)> {
+    if start is .None {
+        return .None
+    }
+    let at = start ?? 0
+    if at + 1 > text.len() || text[at..at + 1] != ":" {
+        return .None
+    }
+    let after = at + 1
+    let end = byte_at_char(text.clone(), cursor, text.len())
+    if end < after || end > text.len() {
+        return .None
+    }
+    let query = text[after..end]
+    for character in query.chars() {
+        if !(std.text.is_alphanumeric(character)
+            || character == '_'
+            || character == '-'
+            || character == '+')
+        {
+            return .None
+        }
+    }
+    .Some((end, query.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Message runs and albums
+// ---------------------------------------------------------------------------
+
+/// Protocol album parent carried by pictures and ordinary videos.
+pub fn album_id(message: zapfast_ui.model.Message) -> Option<str> {
+    match message.content {
+        .Image { media, .. } => media.album.clone(),
+        .Video { media, note, .. } => {
+            if note {
+                .None
+            } else {
+                media.album.clone()
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Whether a message can join a run of pictures no album id ties together:
+/// a plain photo, with nothing of its own to say beside the picture.
+pub fn loose_picture(message: zapfast_ui.model.Message) -> bool {
+    if message.quoted is .Some(_) {
+        return false
+    }
+    match message.content {
+        .Image { caption, media, .. } => caption is .None && media.album is .None,
+        _ => false,
+    }
+}
+
+/// The UTC calendar day of a Unix timestamp, until local time is ported.
+priv fn utc_day(timestamp: i64) -> i64 {
+    let day = timestamp / 86400
+    if timestamp < 0 && timestamp % 86400 != 0 {
+        day - 1
+    } else {
+        day
+    }
+}
+
+priv fn loose_joins(earlier: zapfast_ui.model.Message, later: zapfast_ui.model.Message) -> bool {
+    let difference = later.timestamp - earlier.timestamp
+    let gap = if difference < 0 { -difference } else { difference }
+    loose_picture(earlier.clone())
+        && loose_picture(later.clone())
+        && later.from_me == earlier.from_me
+        && later.sender == earlier.sender
+        && utc_day(later.timestamp) == utc_day(earlier.timestamp)
+        && gap <= LOOSE_ALBUM_GAP
+}
+
+/// The run of at least [`LOOSE_ALBUM_MIN`] loose pictures holding `index`, as
+/// a half-open range `(start, end)`.
+pub fn loose_run(messages: Vec<zapfast_ui.model.Message>, index: u64) -> Option<(u64, u64)> {
+    if index >= messages.len() {
+        return .None
+    }
+    if !loose_picture(messages[index].clone()) {
+        return .None
+    }
+    let start = index
+    while start > 0 && loose_joins(messages[start - 1].clone(), messages[start].clone()) {
+        start -= 1
+    }
+    let end = index + 1
+    while end < messages.len() && loose_joins(messages[end - 1].clone(), messages[end].clone()) {
+        end += 1
+    }
+    if end - start >= LOOSE_ALBUM_MIN {
+        .Some((start, end))
+    } else {
+        .None
+    }
+}
+
+/// Whether the message at `index` is drawn in the album row of the one before
+/// it, as the list draws albums outside a selection.
+pub fn album_continues(messages: Vec<zapfast_ui.model.Message>, index: u64) -> bool {
+    if index == 0 || index >= messages.len() {
+        return false
+    }
+    let previous = messages[index - 1].clone()
+    let message = messages[index].clone()
+    if loose_run(messages.clone(), index) is .Some(run) {
+        if run.0 < index {
+            return true
+        }
+    }
+    if album_id(message.clone()) is .Some(album) {
+        if album_id(previous.clone()) is .Some(before) {
+            return before == album
+                && previous.from_me == message.from_me
+                && previous.sender == message.sender
+                && utc_day(previous.timestamp) == utc_day(message.timestamp)
+        }
+    }
+    false
+}
+
+/// The index of the first message of each row the message list draws.
+pub fn row_starts(messages: Vec<zapfast_ui.model.Message>, selecting: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for index in 0..messages.len() {
+        if selecting || !album_continues(messages.clone(), index) {
+            out.push(index)
+        }
+    }
+    out
+}
+
+/// Which of `starts`' rows draws the message at `index`.
+pub fn row_of(starts: Vec<u64>, index: u64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = starts.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if starts[mid] < index {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < starts.len() && starts[low] == index {
+        low
+    } else {
+        low.saturating_sub(1)
+    }
+}
+
+/// The consecutive messages belonging to the album beginning at `start`, as
+/// a half-open range `(start, end)`. A single marked item is not grouped.
+pub fn album_run(messages: Vec<zapfast_ui.model.Message>, start: u64) -> Option<(u64, u64)> {
+    if start >= messages.len() {
+        return .None
+    }
+    let first = messages[start].clone()
+    if loose_run(messages.clone(), start) is .Some(run) {
+        if run.0 == start {
+            return .Some(run)
+        }
+        return .None
+    }
+    let album = album_id(first.clone())
+    if album is .None {
+        return .None
+    }
+    let wanted = album ?? ""
+    let end = start + 1
+    while end < messages.len() {
+        let message = messages[end].clone()
+        if album_id(message.clone()) != .Some(wanted.clone())
+            || message.from_me != first.from_me
+            || message.sender != first.sender
+            || utc_day(message.timestamp) != utc_day(first.timestamp)
+        {
+            break
+        }
+        end += 1
+    }
+    if end > start + 1 {
+        .Some((start, end))
+    } else {
+        .None
+    }
+}
+
+/// Incoming messages carry their sender's picture and name in groups only.
+pub fn shows_sender_pictures(chat: zapfast_ui.model.Chat) -> bool {
+    chat.is_group()
+}
+
+/// The index of the message the unread divider sits before: the `count`-th
+/// incoming row from the end, skipping rows ZapFast filed for itself.
+pub fn unread_divider_index(
+    messages: Vec<zapfast_ui.model.Message>,
+    count: u32,
+) -> Option<u64> {
+    let remaining: u64 = if count == 0 { 0 } else { count.to_u64() - 1 }
+    let seen: u64 = 0
+    let index = messages.len()
+    while index > 0 {
+        index -= 1
+        let message = messages[index].clone()
+        if !message.from_me && !zapfast_ui.model.local_message_id(message.id.clone()) {
+            if seen == remaining {
+                return .Some(index)
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Layout measurements and selection helpers
+// ---------------------------------------------------------------------------
+
+/// The scroll offset that brings row `selected` into a list showing `visible`
+/// rows of `row_height`, moving as little as it can from `offset`.
+pub fn reveal_row(selected: u64, visible: u64, row_height: f32, offset: f32) -> f32 {
+    let top = selected.to_f32() * row_height
+    let bottom = top + row_height
+    let height = visible.to_f32() * row_height
+    if top < offset {
+        top
+    } else if bottom > offset + height {
+        bottom - height
+    } else {
+        offset
+    }
+}
+
+/// `points` rounded down to whole points.
+pub fn whole_points(points: f32) -> i8 {
+    std.f32.floor(points).clamp(0.0, 127.0).to_i8()
+}
+
+/// The visible width of an attachment name inside a card.
+pub fn attachment_name_width(card: f32) -> f32 {
+    std.f32.max(card - 70.0, 0.0)
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn estimated_text_rows(text: str, bubble: f32) -> f32 {
+    let per_row = bubble / 7.5
+    std.f32.ceil(char_count(text).to_f32() / per_row).max(1.0)
+}
+
+priv fn estimated_caption_rows(caption: Option<str>, bubble: f32) -> f32 {
+    if caption is .Some(text) {
+        estimated_text_rows(text, bubble) * 19.0
+    } else {
+        0.0
+    }
+}
+
+/// A row height to assume for a message that has not been laid out yet.
+pub fn estimated_height(
+    message: zapfast_ui.model.Message,
+    width: f32,
+    new_day: bool,
+    notices: u64,
+) -> f32 {
+    // Bubbles take at most 72% of the transcript, and 560 points.
+    let bubble = std.f32.max(std.f32.min(width * 0.72, 560.0) - 20.0, 40.0)
+    let body = match message.content {
+        .Text { text, preview } => {
+            estimated_text_rows(text, bubble) * 19.0
+                + if preview is .Some(_) { 60.0 } else { 0.0 }
+        }
+        .Interactive { text, .. } => estimated_text_rows(text, bubble) * 19.0 + 60.0,
+        .Image { caption, .. } | .Video { caption, .. } => {
+            200.0 + estimated_caption_rows(caption, bubble)
+        }
+        .Document {
+            file_name, caption, ..
+        } => {
+            // A long name takes a second line before it is cut.
+            let per_row = std.f32.max(attachment_name_width(bubble) / 7.5, 1.0)
+            let name_rows = std.f32
+                .clamp(
+                    std.f32.ceil(char_count(file_name).to_f32() / per_row),
+                    1.0,
+                    ATTACHMENT_NAME_ROWS.to_f32(),
+                )
+            70.0 + (name_rows - 1.0) * 19.0 + estimated_caption_rows(caption, bubble)
+        }
+        .Sticker { .. } => 140.0,
+        .Audio { .. } => 60.0,
+        .DisappearingTimer { .. } => 0.0,
+        _ => 40.0,
+    }
+    // Bubble padding, the sender line, and the row spacing, plus the date
+    // chip above the first message of a day and any pin notice this row holds.
+    40.0 + body
+        + if new_day { 36.0 } else { 0.0 }
+        + notices.to_f32() * PIN_NOTICE_HEIGHT
+}
+
+// ---------------------------------------------------------------------------
+// Reaction affordance
+// ---------------------------------------------------------------------------
+
+/// Places the hover reaction control beside the bubble, swapping sides near
+/// an edge.
+pub fn reaction_affordance_rect(bubble: Rect, bounds: Rect, own: bool) -> Rect {
+    let size = Vec2.splat(REACTION_AFFORDANCE_SIZE)
+    let before = bubble.left() - REACTION_AFFORDANCE_GAP - size.x
+    let after = bubble.right() + REACTION_AFFORDANCE_GAP
+    let preferred = if own { before } else { after }
+    let fallback = if own { after } else { before }
+    let x = if rect_fits_x(bounds, size.x, preferred) {
+        preferred
+    } else if rect_fits_x(bounds, size.x, fallback) {
+        fallback
+    } else {
+        std.f32.clamp(
+            preferred,
+            bounds.left(),
+            std.f32.max(bounds.right() - size.x, bounds.left()),
+        )
+    }
+    // Centred on the whole bubble, quote and footer included.
+    let y = std.f32.clamp(
+        bubble.center().y - size.y / 2.0,
+        bounds.top(),
+        std.f32.max(bounds.bottom() - size.y, bounds.top()),
+    )
+    Rect.from_min_size(Vec2.new(x, y), size)
+}
+
+priv fn rect_fits_x(bounds: Rect, width: f32, x: f32) -> bool {
+    x >= bounds.left() && x + width <= bounds.right()
+}
+
+/// Includes the small gap so moving from the bubble to the control does not
+/// hide it.
+pub fn reaction_affordance_visible(pointer: Option<Vec2>, bubble: Rect, button: Rect) -> bool {
+    if pointer is .Some(pos) {
+        bubble.union(button).contains(pos)
+    } else {
+        false
+    }
+}
+
+/// Opens the reaction picker beside the message, as its hover control and the
+/// message list's E (`from_list`) do.
+pub fn open_reaction_picker_action(
+    chat: str,
+    message: str,
+    from_list: bool,
+) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.OpenReactionPicker {
+        chat: chat.clone(),
+        message: message.clone(),
+        beside_menu: false,
+        from_list: from_list,
+    }
+}
+
+/// Clamps message-selection drags to the view while the pointer is outside it.
+pub fn clamp_into(pos: Vec2, view: Rect) -> Vec2 {
+    Vec2.new(
+        std.f32.clamp(pos.x, view.left() + 2.0, view.right() - 18.0),
+        std.f32.clamp(pos.y, view.top() + 2.0, view.bottom() - 2.0),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn media(album: Option<str>) -> zapfast_ui.model.Media {
+    zapfast_ui.model.Media { album: album.clone() }
+}
+
+priv fn picture(id: str, album: Option<str>, sender: str, timestamp: i64) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: "chat@example",
+        sender: sender.clone(),
+        timestamp: timestamp,
+        content: zapfast_ui.model.Content.Image {
+            motion: .None,
+            caption: .None,
+            media: media(album),
+        },
+    }
+}
+
+priv fn text_message(id: str, sender: str, from_me: bool, timestamp: i64, text: str) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: "chat@example",
+        sender: sender.clone(),
+        from_me: from_me,
+        timestamp: timestamp,
+        content: zapfast_ui.model.Content.Text { text: text.clone(), preview: .None },
+    }
+}
+
+priv fn pinned(id: str, pinned_at: i64, expires_at: i64) -> zapfast_ui.pins.Pinned {
+    zapfast_ui.pins.Pinned {
+        chat: "chat@example",
+        id: id.clone(),
+        pinned_at: pinned_at,
+        expires_at: expires_at,
+        text: "pinned",
+        from_me: false,
+        sent_at: pinned_at,
+        pinner: zapfast_ui.pins.Pinner { by_me: false, sender: "alice" },
+    }
+}
+
+test "header folds its buttons rather than covering the name" {
+    let narrow = controls_width(2.0, false)
+    assert narrow == 88.0
+    let vibrant = controls_width(2.0, true)
+    assert (vibrant - 93.0).abs() < 0.01
+    assert header_fits(400.0, 2.0, 0.0, false)
+    assert !header_fits(200.0, 5.0, 0.0, false)
+    assert caption_gap(10.0) == 8.0
+    assert caption_gap(0.0) == 0.0
+}
+
+test "pin line shows the newest pin and a click walks the rest" {
+    let rows: Vec<zapfast_ui.pins.Pinned> = [pinned("p2", 20, 200), pinned("p1", 10, 200)]
+    assert shown_pin(rows.clone(), .Some("p1")) == 1
+    assert shown_pin(rows.clone(), .Some("missing")) == 0
+    assert shown_pin(rows.clone(), .None) == 0
+    assert next_pin(2, 0) == 1
+    assert next_pin(2, 1) == 0
+    assert next_pin(0, 0) == 0
+}
+
+test "pin bar has a segment per pin inside the line" {
+    let segments = pin_bar_segments(0.0, 28.0, 3)
+    assert segments.len() == 3
+    // 28 points with two 2-point gaps leaves 8 per segment.
+    assert (segments[0].0 - 0.0).abs() < 0.001
+    assert (segments[0].1 - 8.0).abs() < 0.001
+    assert (segments[1].0 - 10.0).abs() < 0.001
+    assert (segments[2].1 - 28.0).abs() < 0.001
+    assert pin_bar_segments(0.0, 0.0, 0).len() == 1
+}
+
+test "pin notices follow pin times and expired pins leave" {
+    let rows: Vec<zapfast_ui.pins.Pinned> = [pinned("p2", 20, 200), pinned("p1", 10, 100)]
+    let ordered = pin_notices_in_time_order(rows.clone())
+    assert ordered[0].id == "p1"
+    assert ordered[1].id == "p2"
+    assert notices_above(ordered.clone(), 9) == 0
+    assert notices_above(ordered.clone(), 10) == 1
+    assert notices_above(ordered.clone(), 99) == 2
+    assert live_pins(rows.clone(), 50).len() == 2
+    assert live_pins(rows, 150).len() == 1
+}
+
+test "composer triggers start only at word boundaries and stop at punctuation" {
+    assert standalone_trigger("hello :sm", 7, std.text.Char(':')) is .Some(6)
+    assert standalone_trigger("12:30", 5, std.text.Char(':')) is .None
+    assert standalone_trigger("a:sm", 4, std.text.Char(':')) is .None
+    assert standalone_trigger("hi @al", 4, std.text.Char('@')) is .Some(3)
+    assert active_emoji("hi :smi", .Some(3), 7) is .Some((7, "smi"))
+    assert active_emoji("hi :sm i", .Some(3), 8) is .None
+    assert active_emoji("hi :sm", .Some(3), 99) is .Some((6, "sm"))
+    assert active_mention("hi @ali", .Some(3), 7) is .Some((7, "ali"))
+    assert active_mention("hi @al@i", .Some(3), 8) is .None
+}
+
+test "protocol album items group and stop at a calendar day boundary" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        picture("m1", .Some("album"), "alice", 100),
+        picture("m2", .Some("album"), "alice", 101),
+        picture("m3", .Some("album"), "alice", 102),
+    ]
+    assert album_id(messages[0].clone()) == .Some("album")
+    assert album_continues(messages.clone(), 0) == false
+    assert album_continues(messages.clone(), 1) == true
+    assert album_continues(messages.clone(), 2) == true
+    assert album_run(messages.clone(), 0) == .Some((0, 3))
+    assert album_run(messages.clone(), 1) == .Some((1, 3))
+    let starts = row_starts(messages.clone(), false)
+    assert starts.len() == 1 && starts[0] == 0
+    assert row_starts(messages.clone(), true).len() == 3
+    assert row_of(starts, 2) == 0
+
+    let next_day: Vec<zapfast_ui.model.Message> = [
+        picture("m1", .Some("album"), "alice", 86399),
+        picture("m2", .Some("album"), "alice", 86400),
+    ]
+    assert !album_continues(next_day.clone(), 1)
+    assert album_run(next_day, 0) is .None
+}
+
+test "four pictures in a row group without an album id" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        picture("m1", .None, "alice", 100),
+        picture("m2", .None, "alice", 101),
+        picture("m3", .None, "alice", 102),
+        picture("m4", .None, "alice", 103),
+    ]
+    assert loose_picture(messages[0].clone())
+    assert loose_run(messages.clone(), 0) == .Some((0, 4))
+    assert album_continues(messages.clone(), 1)
+    assert album_run(messages.clone(), 0) == .Some((0, 4))
+    let starts = row_starts(messages.clone(), false)
+    assert starts.len() == 1 && starts[0] == 0
+}
+
+test "loose pictures split on a pause and stay together without one" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        picture("m1", .None, "alice", 100),
+        picture("m2", .None, "alice", 101),
+        picture("m3", .None, "alice", 102),
+        picture("m4", .None, "alice", 103),
+        picture("m5", .None, "alice", 400),
+    ]
+    assert loose_run(messages.clone(), 0) == .Some((0, 4))
+    assert loose_run(messages.clone(), 4) is .None
+}
+
+test "unrelated pictures or another sender are not grouped" {
+    let mixed: Vec<zapfast_ui.model.Message> = [
+        picture("m1", .None, "alice", 100),
+        picture("m2", .None, "bob", 101),
+        picture("m3", .None, "alice", 102),
+        picture("m4", .None, "alice", 103),
+        picture("m5", .None, "alice", 104),
+    ]
+    assert loose_run(mixed.clone(), 0) is .None
+    let captioned: Vec<zapfast_ui.model.Message> = [
+        picture("m1", .None, "alice", 100),
+        picture("m2", .None, "alice", 101),
+        text_message("m3", "alice", false, 102, "hi"),
+        picture("m4", .None, "alice", 103),
+    ]
+    assert loose_run(captioned, 0) is .None
+}
+
+test "the unread divider skips rows that are not counted" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        text_message("m1", "alice", false, 100, "a"),
+        text_message("m2", "alice", false, 101, "b"),
+        text_message("zapfast-call-1", "alice", false, 102, "c"),
+        text_message("m4", "alice", false, 103, "d"),
+    ]
+    assert unread_divider_index(messages.clone(), 1) == .Some(3)
+    assert unread_divider_index(messages.clone(), 2) == .Some(1)
+    assert unread_divider_index(messages.clone(), 3) == .Some(0)
+    assert unread_divider_index(messages, 4) is .None
+}
+
+test "estimated heights keep the image, text and notice rows" {
+    let image = picture("m1", .None, "alice", 100)
+    let plain = estimated_height(image.clone(), 400.0, false, 0)
+    assert plain == 240.0
+    let with_day_and_notice = estimated_height(image, 400.0, true, 2)
+    assert (with_day_and_notice - (240.0 + 36.0 + 64.0)).abs() < 0.001
+    let text = text_message("m1", "alice", false, 100, "hello");
+    assert (estimated_height(text, 400.0, false, 0) - 59.0).abs() < 0.001
+}
+
+test "reveal row moves as little as it can" {
+    assert reveal_row(0, 5, 40.0, 0.0) == 0.0
+    assert reveal_row(6, 5, 40.0, 0.0) == 80.0
+    assert reveal_row(1, 5, 40.0, 100.0) == 40.0
+    assert reveal_row(2, 5, 40.0, 0.0) == 0.0
+    assert whole_points(3.9) == 3
+    assert whole_points(-1.0) == 0
+}
+
+test "reaction affordance swaps sides and clamps inside the view" {
+    let bounds = Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(300.0, 200.0))
+    let bubble = Rect.from_min_max(Vec2.new(50.0, 60.0), Vec2.new(200.0, 100.0))
+    let left = reaction_affordance_rect(bubble.clone(), bounds.clone(), true)
+    assert (left.left() - 18.0).abs() < 0.001
+    assert (left.center().y - 80.0).abs() < 0.001
+    let right = reaction_affordance_rect(bubble.clone(), bounds.clone(), false)
+    assert (right.left() - 206.0).abs() < 0.001
+    let near_edge = Rect.from_min_max(Vec2.new(10.0, 0.0), Vec2.new(290.0, 100.0))
+    let clamped = reaction_affordance_rect(near_edge, bounds.clone(), true)
+    assert clamped.left() == 0.0
+    assert reaction_affordance_visible(.Some(Vec2.new(40.0, 80.0)), bubble, left)
+    assert !reaction_affordance_visible(.Some(Vec2.new(280.0, 190.0)), bubble.clone(), left)
+    assert !reaction_affordance_visible(.None, bubble, left)
+}
+
+test "selection drags clamp into the view and sender pictures follow groups" {
+    let view = Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(100.0, 100.0))
+    let clamped = clamp_into(Vec2.new(-10.0, 200.0), view)
+    assert clamped.x == 2.0 && clamped.y == 98.0
+    let direct = clamp_into(Vec2.new(30.0, 40.0), view)
+    assert direct.x == 30.0 && direct.y == 40.0
+    assert shows_sender_pictures(zapfast_ui.model.Chat { kind: .Group })
+    assert !shows_sender_pictures(zapfast_ui.model.Chat { kind: .Direct })
+}
+
+test "reaction picker action carries the chat and message" {
+    let action = open_reaction_picker_action("chat", "m1", true)
+    match action {
+        zapfast_ui.model.Action.OpenReactionPicker {
+            chat,
+            message,
+            beside_menu,
+            from_list,
+        } => {
+            assert chat == "chat"
+            assert message == "m1"
+            assert beside_menu == false
+            assert from_list == true
+        }
+        _ => assert false,
+    }
+}

@@ -1,0 +1,1224 @@
+//! Pure worker rules from the second slice of the Rust worker
+//! (`src/backend/worker.rs`, lines 8000–16000).
+//!
+//! These are the decisions the worker makes around history loading, group
+//! edits, forwarding and sending, downloads, avatars, search, edits,
+//! deletions, pins, media naming, live locations, uploads and GIF search
+//! that need no connection, archive, filesystem or protobuf.
+//!
+//! Ported:
+//! - forwarding rules: which contents may be forwarded, whether the quote
+//!   source is allowed, the shape of a forwarded row, the limit when a
+//!   message was forwarded many times, preview matching for composed text,
+//!   and attaching the caption/quote only to the first file;
+//! - the picker's download pacing (in-flight count, shelf refresh, retry
+//!   limit), avatar retry bookkeeping and file change detection;
+//! - in-chat and global search truncation, transcript page windows, and the
+//!   read-sync guard for an already-read chat;
+//! - accepted/superseded/refused text edits and the everyone-mention rule;
+//! - deletion alias expansion (phone numbers and privacy ids);
+//! - pin generation/expiry and disappearing-message expiration filtering;
+//! - media naming and routing (`named_media_path`, `in_document_portal`,
+//!   `media`, picture MIME detection) and GIF query percent-encoding;
+//! - live locations: the 15-minute gap, arrival/sequence ordering, the
+//!   history notice carry-over and finished shares;
+//! - edit/forward mention helpers and the `non_empty` trim check.
+//!
+//! Skipped, because they need the connection, archive, filesystem,
+//! protobuf or localized strings:
+//! - `handle_command`, the command match and every event emit;
+//! - history requests (`fetch_older`, `reload_history`, `request_history`,
+//!   `older_sent`, `older_failed`, `pump_prefetch`,
+//!   `refresh_prefetch_queue`), the pending/late maps and the prefetch
+//!   queue;
+//! - group edits and leaving (`may_edit_group`, `set_group_name`,
+//!   `set_group_description`, `set_group_picture`, `group_edited`,
+//!   `leave_group`, `finish_leave`, `save_group_recipients`) and the
+//!   localization of refusal text;
+//! - quote resolution (`quote_target`, `quote`), which reads the archive
+//!   and decodes raw protobuf;
+//! - sending (`send_text`, `compose_text`, `send_location`, `forward_limit`,
+//!   `forward_to_chats`, `forward_messages`, `advance_serial_forward`,
+//!   `destination_writable`, `forward_writable`, `next_writable_forward`,
+//!   `abandon_forwards`, `take_queued_forwards`, `fail_forwards`,
+//!   `forward_job`, `send_files`, `send_pasted_image`, `send_voice`,
+//!   `mark_played`, `send_sticker`, `send_gif`, `outbound`, `react`,
+//!   `set_pin`, `ingest_pin`, `emit_pins`, `send_outgoing`, `outgoing_*`,
+//!   `spell_out_*`, `apply_ephemeral_expiration`'s protobuf write,
+//!   `attach_preview`, `silence_everyone`, `context_of`, `mentioned_of`,
+//!   `recorded_mention_ids`, `thumbnail_of`, `live_location_of`,
+//!   `sticker_of`, `sticker_audio_of`);
+//! - downloads (`download`, `download_media`, `file_motion_clip`,
+//!   `download_motion`, `downloaded`, `fetch_missing_stickers`), which
+//!   touch the archive, filesystem, network and attachment pipeline, plus
+//!   `Progress`/`UploadGate` and cancellation;
+//! - avatars (`refresh_avatar`, `show_sent_picture`, `fetch_avatar`,
+//!   `fetch_avatar_try`, `avatar_failed`, `retry_avatars`,
+//!   `retry_pending_avatars`, `last_avatar`, `download_avatar`,
+//!   `store_avatar`'s writes, `profile_picture_jpeg`,
+//!   `square_picture_jpeg`) and the image codec;
+//! - archive-backed search and pages (`load_chat_media`,
+//!   `search_chat_messages`, `search_messages`, `send_page`, `withhold`,
+//!   `load_until`), and `polish`;
+//! - edits, deletions and revokes that read/write the archive
+//!   (`edit_text`, `begin_edit`, `prepare_text_edit`, `edit_settled`,
+//!   `delete_message_for_me`, `retry_message_removals`,
+//!   `retry_confirmed_message_removals`, `message_removal_in_flight`,
+//!   `delete_message_here`, `revoke`, `start_revoke`, `revoke_accepted`,
+//!   `revoke_failed`);
+//! - protobuf classification (`classify`, `classify_base`,
+//!   `motion_photo_child`, `group_status_mention`, `hd_copy`,
+//!   `motion_clip`, `album_media`) and the `BaseMessage` trait;
+//! - filesystem media paths and album copies (`media_path`,
+//!   `derived_media_path`, `media_key`'s SHA-256, `slot_media_path`,
+//!   `shared_save_dir`, `save_dialog_dir`, `note_save_dir`,
+//!   `remembered_save_dir`, `copy_unless_same_file`, `is_same_file`,
+//!   `save_album_copy`), image encoding (`encode_jpeg`, `thumbnail_jpeg`)
+//!   and the JPEG/thumbnail pipeline;
+//! - uploads (`Uploading`, `Counted`, `CountedReader`, `upload_media`,
+//!   `prepare_voice`, `prepare_media`, `prepare_document`,
+//!   `prepare_sticker`) and GIF search/download (`search_gifs`);
+//! - helpers already in `zapfast_ui.worker`: `seconds`, `sanitize`,
+//!   `safe_extension`, `extension_for`, `cut_to_bytes`, `removal_point`,
+//!   `participant_mentions`, `group_edit_refused`, `avatar_lookup_due`,
+//!   `whatsapp_audio_mime`, `whatsapp_video_mime`, `read_receipt_batches`,
+//!   `pins` and `read_receipt_batches`; and `fallback_name` /
+//!   `keeps_its_name` in `zapfast_ui.contact_names`, `forward_limit` in
+//!   `zapfast_ui.model`, and `sticker_pack_content` in
+//!   `zapfast_ui.worker_stickers`.
+
+namespace zapfast_ui.worker_p2
+
+/// How long a sender's live location may go without a position before a
+/// position that names no message starts a new share instead of moving it.
+pub const LIVE_LOCATION_GAP: i64 = 15 * 60
+
+/// How many in-chat matches the pane lists. One more is asked for, so a
+/// full page can be told apart from a truncated one.
+pub const CHAT_SEARCH_LIMIT: u64 = 80
+
+/// A profile-picture lookup is given up after this many attempts.
+pub const AVATAR_RETRY_LIMIT: u32 = 3
+
+/// The forwarding score WhatsApp shows as "forwarded many times".
+pub const FREQUENTLY_FORWARDED_SCORE: u32 = 5
+
+/// Why a cancelled upload stopped; it never reaches the reader.
+pub const UPLOAD_CANCELLED: str = "Upload cancelled"
+
+// ---------------------------------------------------------------------------
+// Forwarding and sending rules
+// ---------------------------------------------------------------------------
+
+/// Whether a message may be forwarded. Revoked messages, phone-only and
+/// unsupported messages, polls, interactive messages and timer notices are
+/// refused with "This message cannot be forwarded".
+pub fn forwardable_content(content: zapfast_ui.model.Content) -> bool {
+    match content {
+        .Revoked
+        | .Unsupported { .. }
+        | .PhoneOnly { .. }
+        | .Poll { .. }
+        | .Interactive { .. }
+        | .DisappearingTimer { .. } => false,
+        _ => true,
+    }
+}
+
+/// A reply whose original came from another chat (a private reply) is valid
+/// only when the archived row names a private-reply recipient and its sender
+/// is this chat.
+pub fn quote_source_allowed(
+    source: str,
+    chat: str,
+    has_private_reply_recipient: bool,
+    sender_is_chat: bool,
+) -> bool {
+    if source == chat {
+        return true
+    }
+    has_private_reply_recipient && sender_is_chat
+}
+
+/// Whether a composed text may carry `preview_url` as its link card. The
+/// preview goes along only when previews are enabled and it describes the
+/// first link of the text, so an edit never carries a stale card.
+pub fn preview_fits(text: str, preview_url: str, disabled: bool) -> bool {
+    if disabled {
+        return false
+    }
+    let link = zapfast_ui.safety.first_link(text)
+    if link is .Some(found) {
+        let wanted = zapfast_ui.safety.preview_url(found)
+        let offered = zapfast_ui.safety.preview_url(preview_url)
+        if wanted is .Some(left) && offered is .Some(right) {
+            return left == right
+        }
+    }
+    false
+}
+
+/// Whether staged files may be sent view-once: exactly one picture and no
+/// documents.
+pub fn view_once_files_allowed(
+    documents: bool,
+    file_count: u64,
+    first_is_photo: bool,
+) -> bool {
+    !documents && file_count == 1 && first_is_photo
+}
+
+/// A chat read here still needs its read state synced when it had unread
+/// messages or had been marked unread on the phone.
+pub fn mark_read_needs_sync(unread: u64, marked_unread: bool) -> bool {
+    unread > 0 || marked_unread
+}
+
+/// The stored shape of a sent forward: the source's content, re-addressed,
+/// without reactions, quote or edit state, and marked forwarded.
+pub fn forwarded_row(
+    source: zapfast_ui.model.Message,
+    chat: str,
+    sender: str,
+    id: str,
+    timestamp: i64,
+    mentions: Vec<zapfast_ui.model.MentionRef>,
+    thumbnail: Option<Vec<u8>>,
+) -> zapfast_ui.model.Message {
+    let row = source.clone()
+    row.id = id.clone()
+    row.chat = chat.clone()
+    row.sender = sender.clone()
+    row.sender_name = .None
+    row.from_me = true
+    row.timestamp = timestamp
+    row.status = zapfast_ui.model.Delivery.Pending
+    row.delivered_at = .None
+    row.read_at = .None
+    row.quoted = .None
+    row.reactions.clear()
+    row.edited = false
+    row.mentions = mentions.clone()
+    row.forwarded = true
+    row.thumbnail = thumbnail.clone()
+    row
+}
+
+/// Whether WhatsApp shows this message as forwarded. A forwarding score
+/// above zero counts even when the flag itself is unset.
+pub fn forwarded_of(is_forwarded: Option<bool>, score: Option<u32>) -> bool {
+    let flagged = if is_forwarded is .Some(value) { value } else { false }
+    let scored = if score is .Some(value) { value } else { 0 }
+    flagged || scored > 0
+}
+
+/// Whether WhatsApp shows this message as forwarded many times: the
+/// forwarding score reaches five.
+pub fn frequently_forwarded(score: Option<u32>) -> bool {
+    if score is .Some(value) {
+        value >= FREQUENTLY_FORWARDED_SCORE
+    } else {
+        false
+    }
+}
+
+/// An outgoing edit's mention list: adding everyone when the edit asks for
+/// it, and suppressing a repeated everyone mention in the payload when the
+/// original already mentioned everyone.
+pub fn edit_mentions(
+    mut mentions: Vec<str>,
+    wants_all: bool,
+    already_all: bool,
+) -> Vec<str> {
+    if wants_all {
+        zapfast_ui.mentions.push_everyone_id(mut mentions)
+    }
+    let outbound: Vec<str> = []
+    for id in mentions {
+        if already_all && id == zapfast_ui.mentions.ALL_ID {
+            continue
+        }
+        outbound.push(id.clone())
+    }
+    outbound
+}
+
+/// A disappearing-message expiration is applied and reported only when it is
+/// positive.
+pub fn ephemeral_expiration(expiration: Option<u32>) -> Option<u32> {
+    if expiration is .Some(seconds) {
+        if seconds > 0 {
+            return .Some(seconds)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Edits
+// ---------------------------------------------------------------------------
+
+/// What WhatsApp's answer to an edit does to the bubble and archive.
+@derive(Eq)
+pub enum EditSettled {
+    /// The edit is the newest accepted one: store it and redraw.
+    Apply,
+    /// Superseded, unlinked, or the phone changed the message since.
+    Ignore,
+    /// Refused: show the error, and put the stored text back only while this
+    /// was still the newest edit sent.
+    Refused { restore: bool },
+}
+
+/// Applies an accepted edit unless a newer one was applied already; a refusal
+/// restores the bubble only when no newer edit is still in flight.
+pub fn edit_outcome(
+    accepted: bool,
+    generation: u64,
+    applied: Option<u64>,
+    sent: Option<u64>,
+) -> EditSettled {
+    if accepted {
+        if applied is .Some(last) && generation > last {
+            return .Apply
+        }
+        return .Ignore
+    }
+    if sent is .Some(latest) && latest == generation {
+        return .Refused { restore: true }
+    }
+    .Refused { restore: false }
+}
+
+// ---------------------------------------------------------------------------
+// Removal boundaries
+// ---------------------------------------------------------------------------
+
+/// All chat ids a confirmed deletion touches: the chat, its canonical id,
+/// and every privacy id that maps to the canonical phone number.
+pub fn removal_aliases(
+    chat: str,
+    canonical: str,
+    lid_to_pn: Vec<(str, str)>,
+) -> Vec<str> {
+    let aliases: Vec<str> = [chat.clone(), canonical.clone()]
+    if canonical.ends_with("@s.whatsapp.net") {
+        let suffix = "@s.whatsapp.net"
+        let pn = canonical[0..canonical.len() - suffix.len()].clone()
+        for (lid, mapped) in lid_to_pn {
+            if mapped == pn {
+                aliases.push("${lid}@lid")
+            }
+        }
+    }
+    aliases.sort_by { a, b => a.cmp(b) }
+    let unique: Vec<str> = []
+    for alias in aliases {
+        if !unique.contains(alias.clone()) {
+            unique.push(alias.clone())
+        }
+    }
+    unique
+}
+
+// ---------------------------------------------------------------------------
+// Pins
+// ---------------------------------------------------------------------------
+
+/// When a pin expires. A pin without a chosen duration lasts the seven days
+/// WhatsApp offers.
+pub fn pin_expiry(at: i64, duration: u32) -> i64 {
+    if duration == 0 {
+        at + zapfast_ui.worker.PIN_SECS
+    } else {
+        at + duration.to_i64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Picker and avatar rules
+// ---------------------------------------------------------------------------
+
+/// Picker downloads in flight, recent and chat stickers together.
+pub fn picker_downloads(fetches: u64, downloads: u64) -> u64 {
+    fetches + downloads
+}
+
+/// The shelf refresh after a picker download settles: once every
+/// [`zapfast_ui.worker.SHELF_REFRESH_EVERY`] arrivals, and when none is left
+/// in flight. Returns whether to refresh and the new arrival count.
+pub fn picker_sticker_settled(
+    arrivals: u64,
+    downloads: u64,
+    arrived: bool,
+) -> (bool, u64) {
+    let next = if arrived { arrivals + 1 } else { arrivals }
+    if downloads == 0 || next >= zapfast_ui.worker.SHELF_REFRESH_EVERY {
+        (true, 0)
+    } else {
+        (false, next)
+    }
+}
+
+/// How many unfetched stickers to ask the archive for: the batch plus one
+/// for each row that failed this session.
+pub fn picker_fetch_limit(failed: u64) -> u64 {
+    zapfast_ui.worker.STICKER_FETCH_LIMIT + failed
+}
+
+/// A profile-picture request waiting for the connection or a retry.
+@derive(Eq)
+pub struct PendingAvatar {
+    pub attempts: u32 = 0,
+    pub force: bool = false,
+}
+
+/// Records a failed lookup; the count is kept across retries so the retry
+/// limit is reached and the asking stops.
+pub fn PendingAvatar.failed(
+    mut p: PendingAvatar,
+    attempt: u32,
+    force: bool,
+) -> PendingAvatar {
+    let next = attempt + 1
+    if next > p.attempts {
+        p.attempts = next
+    }
+    p.force = p.force || force
+    p
+}
+
+/// Carries a request's attempt count and forced flag over a wait for the
+/// connection.
+pub fn PendingAvatar.deferred(
+    mut p: PendingAvatar,
+    attempt: u32,
+    force: bool,
+) -> PendingAvatar {
+    if attempt > p.attempts {
+        p.attempts = attempt
+    }
+    p.force = p.force || force
+    p
+}
+
+/// Whether a queued picture lookup has used up its attempts.
+pub fn avatar_retry_gave_up(attempts: u32) -> bool {
+    attempts >= AVATAR_RETRY_LIMIT
+}
+
+/// Whether newly downloaded avatar bytes differ from what is already on
+/// disk. Matching bytes leave the file untouched and only refresh its time.
+pub fn avatar_changed(existing: Option<Vec<u8>>, bytes: Vec<u8>) -> bool {
+    if existing is .Some(old) {
+        old != bytes
+    } else {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search and transcript windows
+// ---------------------------------------------------------------------------
+
+/// Applies the in-chat search limit. The archive is asked for one more row
+/// than [`CHAT_SEARCH_LIMIT`] so a full page can be told from a cut one.
+pub fn chat_search_rows(
+    rows: Vec<zapfast_ui.model.Message>,
+    limit: u64,
+) -> (Vec<zapfast_ui.model.Message>, bool) {
+    let truncated = rows.len() > limit
+    let kept: Vec<zapfast_ui.model.Message> = []
+    let index: u64 = 0
+    for row in rows {
+        if index < limit {
+            kept.push(row.clone())
+        }
+        index += 1
+    }
+    (kept, truncated)
+}
+
+/// A transcript page from the newest end. The archive is asked for
+/// `zapfast_ui.app_p1.PAGE` plus one; the extra row tells a complete page
+/// from a cut one and is dropped.
+pub fn send_page_window(
+    rows: Vec<zapfast_ui.model.Message>,
+) -> (Vec<zapfast_ui.model.Message>, bool) {
+    let complete = rows.len() <= zapfast_ui.app_p1.PAGE
+    let kept: Vec<zapfast_ui.model.Message> = []
+    let index: u64 = 0
+    for row in rows {
+        if complete || index > 0 {
+            kept.push(row.clone())
+        }
+        index += 1
+    }
+    (kept, complete)
+}
+
+// ---------------------------------------------------------------------------
+// Media naming and MIME routing
+// ---------------------------------------------------------------------------
+
+/// A MIME type that `prepare_media` sends as an image message (and may
+/// re-encode to JPEG).
+pub fn is_picture_mime(mime: str) -> bool {
+    mime == "image/jpeg"
+        || mime == "image/png"
+        || mime == "image/webp"
+        || mime == "image/bmp"
+        || mime == "image/tiff"
+}
+
+/// Local attachment metadata from optional protocol fields: an absent MIME
+/// type is empty and an absent size is zero.
+pub fn media(
+    mime: Option<str>,
+    size: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> zapfast_ui.model.Media {
+    let text: str = ""
+    if mime is .Some(value) {
+        text = value.clone()
+    }
+    let length: u64 = 0
+    if size is .Some(value) {
+        length = value
+    }
+    zapfast_ui.model.Media {
+        mime: text,
+        size: length,
+        width: width,
+        height: height,
+    }
+}
+
+/// An optional text that is kept only when it has non-whitespace content.
+pub fn non_empty(text: Option<str>) -> Option<str> {
+    if text is .Some(value) {
+        if !value.trim().is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+priv fn last_piece(text: str, delimiter: str) -> str {
+    let parts = text.split(delimiter)
+    if parts.len() > 0 {
+        parts[parts.len() - 1].clone()
+    } else {
+        text.clone()
+    }
+}
+
+/// A document's own name made safe for every platform's file system: the
+/// last path component, no control or disguising characters, no characters
+/// Windows refuses, no leading or trailing dot or space, at most 120
+/// characters and `MAX_STEM_BYTES` bytes before a validated extension.
+/// Returns the file name (without directory); `.None` when nothing is left.
+pub fn named_media_name(mime: str, file_name: str) -> Option<str> {
+    let extension = zapfast_ui.worker.extension_for(mime, .Some(file_name.clone()))
+    let name = last_piece(last_piece(file_name.clone(), "/"), "\\")
+    let dot: Option<u64> = try {
+        .Some(name.rfind(".")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let stem = if dot is .Some(at) {
+        name[0..at].clone()
+    } else {
+        name.clone()
+    }
+    let cleaned = std.text.with_capacity(stem.len())
+    let count: u64 = 0
+    for c in stem.chars() {
+        if count >= 120 {
+            break
+        }
+        let bad = is_control(c)
+            || zapfast_ui.safety.disguises(c)
+            || c == 0x3C
+            || c == 0x3E
+            || c == 0x3A
+            || c == 0x22
+            || c == 0x2F
+            || c == 0x5C
+            || c == 0x7C
+            || c == 0x3F
+            || c == 0x2A
+        if bad {
+            cleaned.push_scalar('_')
+        } else {
+            cleaned.push_scalar(c)
+        }
+        count += 1
+    }
+    let cut = zapfast_ui.worker.cut_to_bytes(cleaned, zapfast_ui.worker.MAX_STEM_BYTES)
+    let start: u64 = 0
+    while start < cut.len() {
+        let b = cut.byte(start)
+        if b == '.' || b == ' ' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = cut.len()
+    while end > start {
+        let b = cut.byte(end - 1)
+        if b == '.' || b == ' ' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let stem = cut[start..end].clone()
+    if stem.is_empty() {
+        return .None
+    }
+    let first = stem.split(".")
+    let device = if first.len() > 0 { first[0].clone() } else { stem.clone() }
+    let lower = std.text.ascii_lower_str(device)
+    let reserved: bool = lower == "con"
+        || lower == "prn"
+        || lower == "aux"
+        || lower == "nul"
+    if (lower.starts_with("com") || lower.starts_with("lpt")) && lower.len() == 4 {
+        let last = lower.byte(3)
+        if last >= '0' && last <= '9' {
+            reserved = true
+        }
+    }
+    let final_stem = if reserved { "_${stem}" } else { stem.clone() }
+    .Some("${final_stem}.${extension}")
+}
+
+/// Whether a directory belongs to the Flatpak document portal. It holds the
+/// one file the person chose, so a save dialog opened there shows nothing
+/// else.
+pub fn in_document_portal(dir: str) -> bool {
+    if dir.starts_with("/run/flatpak/doc") {
+        return true
+    }
+    if !dir.starts_with("/run/user") {
+        return false
+    }
+    let prefix_len: u64 = 9
+    let rest = dir[prefix_len..dir.len()].clone()
+    let parts: Vec<str> = []
+    for part in rest.split("/") {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    parts.len() > 1 && parts[1] == "doc"
+}
+
+/// Percent-encodes a GIF search query, keeping unreserved ASCII characters
+/// and encoding everything else as uppercase `%XX`.
+pub fn percent_encode(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.text.with_capacity(text.len())
+    let hex = "0123456789ABCDEF"
+    for byte in bytes {
+        let keep = (byte >= 'A' && byte <= 'Z')
+            || (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '-'
+            || byte == '_'
+            || byte == '.'
+            || byte == '~'
+        if keep {
+            out.push_byte(byte)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((byte >> 4) & 0x0F).to_u64()))
+            out.push_byte(hex.byte((byte & 0x0F).to_u64()))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Live locations
+// ---------------------------------------------------------------------------
+
+/// The fields of a live location the content model takes, without the
+/// protobuf.
+@derive(Eq)
+pub struct LiveFix {
+    pub latitude: f64 = 0.0
+    pub longitude: f64 = 0.0
+    pub accuracy_m: Option<u32> = .None
+    pub speed_mps: Option<f32> = .None
+    pub heading_deg: Option<u32> = .None
+    pub sequence: i64 = 0
+    // A finished share's offset from its message time, in seconds.
+    pub time_offset: i64 = 0
+}
+
+/// Builds the live location content for a position.
+pub fn live_location_content(fix: LiveFix, ended: bool) -> zapfast_ui.model.Content {
+    .LiveLocation {
+        latitude: fix.latitude,
+        longitude: fix.longitude,
+        accuracy_m: fix.accuracy_m,
+        speed_mps: fix.speed_mps,
+        heading_deg: fix.heading_deg,
+        sequence: fix.sequence,
+        ended: ended,
+        updated: 0,
+        newer_on_phone: false,
+    }
+}
+
+/// The last position of a share that history reports as finished: its
+/// update time follows the message's own timestamp plus the position's
+/// offset.
+pub fn finished_live_location(fix: LiveFix, sent: i64) -> zapfast_ui.model.Content {
+    let content = live_location_content(fix.clone(), true)
+    let updated_at = sent + fix.time_offset
+    match content {
+        .LiveLocation {
+            latitude,
+            longitude,
+            accuracy_m,
+            speed_mps,
+            heading_deg,
+            sequence,
+            ended,
+            updated: _,
+            newer_on_phone,
+        } => .LiveLocation {
+            latitude: latitude,
+            longitude: longitude,
+            accuracy_m: accuracy_m,
+            speed_mps: speed_mps,
+            heading_deg: heading_deg,
+            sequence: sequence,
+            ended: ended,
+            updated: updated_at,
+            newer_on_phone: newer_on_phone,
+        },
+        other => other,
+    }
+}
+
+/// Unix seconds of a stored live location's latest position.
+pub fn live_location_time(message: zapfast_ui.model.Message) -> i64 {
+    match message.content.clone() {
+        .LiveLocation { updated, .. } => {
+            if updated > 0 {
+                updated
+            } else {
+                message.timestamp
+            }
+        }
+        _ => message.timestamp,
+    }
+}
+
+/// Whether `incoming` moves the stored live location `share` forward. An
+/// ended share takes no more positions. Sequence numbers order positions
+/// when both carry one, and arrival time orders the rest.
+pub fn live_location_newer(
+    share: zapfast_ui.model.Message,
+    incoming: zapfast_ui.model.Content,
+) -> bool {
+    match (share.content.clone(), incoming) {
+        (
+            .LiveLocation { sequence: old, ended, .. },
+            .LiveLocation { sequence: new, updated, .. },
+        ) => {
+            if ended {
+                false
+            } else if old > 0 && new > 0 {
+                new > old
+            } else {
+                updated > live_location_time(share.clone())
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Carries a stored live location's notice about the positions the phone
+/// keeps to itself into a replayed classification of the same message. A
+/// replay brings no newer readable position, so the notice stands; only an
+/// advancing position or a share the phone reports as finished takes it
+/// back.
+pub fn keep_live_location_notice(
+    incoming: zapfast_ui.model.Content,
+    existing: zapfast_ui.model.Message,
+) -> zapfast_ui.model.Content {
+    if !(incoming is .LiveLocation { .. }) {
+        return incoming.clone()
+    }
+    let stored = match existing.content.clone() {
+        .LiveLocation { newer_on_phone, .. } => newer_on_phone,
+        _ => false,
+    }
+    let advances = live_location_newer(existing.clone(), incoming.clone())
+    let ended = match incoming.clone() {
+        .LiveLocation { ended, .. } => ended,
+        _ => false,
+    }
+    let newer = stored && !advances && !ended
+    match incoming.clone() {
+        .LiveLocation {
+            latitude,
+            longitude,
+            accuracy_m,
+            speed_mps,
+            heading_deg,
+            sequence,
+            ended,
+            updated,
+            newer_on_phone: _,
+        } => .LiveLocation {
+            latitude: latitude,
+            longitude: longitude,
+            accuracy_m: accuracy_m,
+            speed_mps: speed_mps,
+            heading_deg: heading_deg,
+            sequence: sequence,
+            ended: ended,
+            updated: updated,
+            newer_on_phone: newer,
+        },
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "only forwardable contents may be forwarded" {
+    assert forwardable_content(zapfast_ui.model.Content.text("hi"))
+    assert forwardable_content(zapfast_ui.model.Content.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media {},
+        motion: .None,
+    })
+    assert !forwardable_content(zapfast_ui.model.Content.Revoked)
+    assert !forwardable_content(zapfast_ui.model.Content.Unsupported { what: "event" })
+    assert !forwardable_content(zapfast_ui.model.Content.PhoneOnly { view_once: true })
+    assert !forwardable_content(zapfast_ui.model.Content.Poll {
+        question: "Q",
+        options: [],
+        state: zapfast_ui.model.PollState {},
+    })
+    assert !forwardable_content(zapfast_ui.model.Content.Interactive { text: "menu" })
+    assert !forwardable_content(zapfast_ui.model.Content.DisappearingTimer { seconds: 60 })
+}
+
+test "a private reply quote must come from a private-reply recipient" {
+    assert quote_source_allowed("a", "a", false, false)
+    assert !quote_source_allowed("b", "a", false, false)
+    assert !quote_source_allowed("b", "a", false, true)
+    assert !quote_source_allowed("b", "a", true, false)
+    assert quote_source_allowed("b", "a", true, true)
+}
+
+test "a preview card matches the first link and respects the setting" {
+    assert preview_fits("see https://example.com/a now", "https://example.com/a", false)
+    assert !preview_fits("see https://example.com/a now", "https://example.com/a", true)
+    assert !preview_fits("see https://example.com/a now", "https://example.com/b", false)
+    assert !preview_fits("no link here", "https://example.com/a", false)
+}
+
+test "view-once files are one photo and no documents" {
+    assert view_once_files_allowed(false, 1, true)
+    assert !view_once_files_allowed(true, 1, true)
+    assert !view_once_files_allowed(false, 2, true)
+    assert !view_once_files_allowed(false, 1, false)
+}
+
+test "an already-read chat skips the sync only when not marked unread" {
+    assert !mark_read_needs_sync(0, false)
+    assert mark_read_needs_sync(1, false)
+    assert mark_read_needs_sync(0, true)
+}
+
+test "a forwarded row is re-addressed and cleaned" {
+    let source = zapfast_ui.model.Message {
+        id: "old",
+        chat: "from",
+        sender: "peer",
+        sender_name: .Some("Peer"),
+        from_me: false,
+        timestamp: 100,
+        content: zapfast_ui.model.Content.text("hi"),
+        status: .Sent,
+        delivered_at: .Some(110),
+        read_at: .Some(120),
+        quoted: .Some(zapfast_ui.model.Quoted { id: "q" }),
+        reactions: [zapfast_ui.model.Reaction { sender: "x", emoji: "y" }],
+        edited: true,
+        forwarded: false,
+    }
+    let mention = zapfast_ui.model.MentionRef { user: "1", id: "1@s.whatsapp.net" }
+    let row = forwarded_row(
+        source.clone(),
+        "to",
+        "me",
+        "new",
+        500,
+        [mention.clone()],
+        .Some([9, 8]),
+    )
+    assert row.id == "new"
+    assert row.chat == "to"
+    assert row.sender == "me"
+    assert row.sender_name is .None
+    assert row.from_me
+    assert row.timestamp == 500
+    assert row.status == .Pending
+    assert row.delivered_at is .None
+    assert row.read_at is .None
+    assert row.quoted is .None
+    assert row.reactions.is_empty()
+    assert !row.edited
+    assert row.forwarded
+    assert row.mentions.len() == 1
+    assert row.mentions[0].id == "1@s.whatsapp.net"
+    assert row.thumbnail == .Some([9, 8])
+    // The source itself was not changed.
+    assert source.id == "old" && source.forwarded == false
+}
+
+test "forwarded state counts the flag and the score" {
+    assert !forwarded_of(.None, .None)
+    assert forwarded_of(.Some(true), .None)
+    assert forwarded_of(.None, .Some(1))
+    assert !forwarded_of(.Some(false), .Some(0))
+}
+
+test "forwarded many times starts at five" {
+    assert !frequently_forwarded(.None)
+    assert !frequently_forwarded(.Some(4))
+    assert frequently_forwarded(.Some(5))
+    assert frequently_forwarded(.Some(127))
+}
+
+test "an edit suppresses a repeated everyone mention" {
+    let first = edit_mentions(mut ["a@s.whatsapp.net"], true, false)
+    assert first.len() == 2
+    assert first[0] == "a@s.whatsapp.net"
+    assert first[1] == zapfast_ui.mentions.ALL_ID
+    let second = edit_mentions(mut first, true, true)
+    assert second == ["a@s.whatsapp.net"]
+    let nothing = edit_mentions(mut ["b@s.whatsapp.net"], false, true)
+    assert nothing == ["b@s.whatsapp.net"]
+}
+
+test "only a positive disappearing timer is applied" {
+    assert ephemeral_expiration(.None) is .None
+    assert ephemeral_expiration(.Some(0)) is .None
+    assert ephemeral_expiration(.Some(30)) == .Some(30)
+}
+
+test "an accepted edit applies only when newer than the last applied" {
+    assert edit_outcome(true, 2, .Some(1), .Some(2)) == .Apply
+    assert edit_outcome(true, 1, .Some(1), .Some(2)) == .Ignore
+    assert edit_outcome(true, 1, .None, .Some(1)) == .Ignore
+    assert edit_outcome(false, 2, .Some(1), .Some(2)) == .Refused { restore: true }
+    assert edit_outcome(false, 1, .Some(1), .Some(2)) == .Refused { restore: false }
+    assert edit_outcome(false, 1, .None, .None) == .Refused { restore: false }
+}
+
+test "deletion aliases cover the phone number and privacy ids" {
+    let aliases = removal_aliases(
+        "4915@lid",
+        "4915@s.whatsapp.net",
+        [("4915", "4915"), ("999", "999")],
+    )
+    assert aliases == ["4915@lid", "4915@s.whatsapp.net"]
+    let only = removal_aliases("a@g.us", "a@g.us", [])
+    assert only == ["a@g.us"]
+    let direct = removal_aliases("old@lid", "4915@s.whatsapp.net", [("old", "4915")])
+    assert direct == ["4915@s.whatsapp.net", "old@lid"]
+}
+
+test "a pin without a duration lasts seven days" {
+    assert pin_expiry(1000, 0) == 1000 + zapfast_ui.worker.PIN_SECS
+    assert pin_expiry(1000, 3600) == 4600
+}
+
+test "picker download pacing refreshes on the batch or when idle" {
+    assert picker_downloads(2, 3) == 5
+    let (refresh, arrivals) = picker_sticker_settled(3, 2, true)
+    assert refresh && arrivals == 0
+    let (refresh, arrivals) = picker_sticker_settled(1, 2, true)
+    assert !refresh && arrivals == 2
+    let (refresh, arrivals) = picker_sticker_settled(1, 0, false)
+    assert refresh && arrivals == 0
+    assert picker_fetch_limit(3) == zapfast_ui.worker.STICKER_FETCH_LIMIT + 3
+}
+
+test "avatar retries carry their count and give up after three" {
+    let empty = PendingAvatar {}
+    let failed = empty.failed(0, false)
+    assert failed.attempts == 1
+    assert !failed.force
+    let again = failed.failed(1, true)
+    assert again.attempts == 2
+    assert again.force
+    let carried = empty.deferred(2, true)
+    assert carried.attempts == 2
+    assert carried.force
+    let kept = again.deferred(1, false)
+    assert kept.attempts == 2
+    assert !avatar_retry_gave_up(2)
+    assert avatar_retry_gave_up(3)
+}
+
+test "avatar bytes change only when different or absent" {
+    assert avatar_changed(.None, [1, 2])
+    assert !avatar_changed(.Some([1, 2]), [1, 2])
+    assert avatar_changed(.Some([1, 2]), [1, 3])
+}
+
+test "in-chat search cuts at the limit and notes truncation" {
+    let rows: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "a" },
+        zapfast_ui.model.Message { id: "b" },
+        zapfast_ui.model.Message { id: "c" },
+    ]
+    let (kept, truncated) = chat_search_rows(rows, 2)
+    assert truncated
+    assert kept.len() == 2
+    assert kept[0].id == "a" && kept[1].id == "b"
+    let (all, truncated) = chat_search_rows([zapfast_ui.model.Message { id: "a" }], 2)
+    assert !truncated && all.len() == 1
+}
+
+test "a transcript page drops the extra newest row when cut" {
+    let rows: Vec<zapfast_ui.model.Message> = []
+    let i: u64 = 0
+    while i < 61 {
+        rows.push(zapfast_ui.model.Message { id: "${i}" })
+        i += 1
+    }
+    let (kept, complete) = send_page_window(rows)
+    assert !complete
+    assert kept.len() == 60
+    assert kept[0].id == "1"
+    assert kept[59].id == "60"
+    let (one, complete) = send_page_window([zapfast_ui.model.Message { id: "a" }])
+    assert complete && one.len() == 1
+}
+
+test "media defaults missing fields" {
+    let attachment = media(.Some("image/png"), .Some(10), .Some(3), .None)
+    assert attachment.mime == "image/png"
+    assert attachment.size == 10
+    assert attachment.width == .Some(3)
+    assert attachment.height is .None
+    let empty = media(.None, .None, .None, .None)
+    assert empty.mime.is_empty() && empty.size == 0
+    assert is_picture_mime("image/png")
+    assert is_picture_mime("image/tiff")
+    assert !is_picture_mime("application/pdf")
+}
+
+test "only non-whitespace text is non-empty" {
+    assert non_empty(.None) is .None
+    assert non_empty(.Some("  \t")) is .None
+    assert non_empty(.Some(" hi ")) == .Some(" hi ")
+}
+
+test "document names are sanitized for every platform" {
+    assert named_media_name("application/pdf", "Report.PDF") == .Some("Report.pdf")
+    assert named_media_name("application/pdf", "C:\\Users\\me\\invoice.pdf")
+        == .Some("invoice.pdf")
+    assert named_media_name("text/plain", "dir/sub/note.txt") == .Some("note.txt")
+    assert named_media_name("text/plain", "CON.txt") == .Some("_CON.txt")
+    assert named_media_name("text/plain", "com1.log") == .Some("_com1.log")
+    assert named_media_name("text/plain", "nul") == .Some("_nul.txt")
+    assert named_media_name("application/pdf", ". .name.txt") == .Some("name.txt")
+    assert named_media_name("text/plain", "a:b?.txt") == .Some("a_b_.txt")
+    assert named_media_name("text/plain", "a\u{202E}b.txt") == .Some("a_b.txt")
+    assert named_media_name("text/plain", "...") is .None
+    assert named_media_name("text/plain", "   ") is .None
+}
+
+test "the flatpak document portal is recognized" {
+    assert in_document_portal("/run/flatpak/doc/abc")
+    assert in_document_portal("/run/user/1000/doc")
+    assert !in_document_portal("/run/user/1000")
+    assert !in_document_portal("/home/me/Documents")
+}
+
+test "gif queries are percent-encoded" {
+    assert percent_encode("hello world") == "hello%20world"
+    assert percent_encode("a-b_c.d~e") == "a-b_c.d~e"
+    assert percent_encode("caf\u{e9}") == "caf%C3%A9"
+    assert percent_encode("100%") == "100%25"
+}
+
+test "live location content carries the fix" {
+    let fix = LiveFix {
+        latitude: 1.5,
+        longitude: -2.5,
+        accuracy_m: .Some(5),
+        sequence: 3,
+        time_offset: 10,
+    }
+    let content = live_location_content(fix, false)
+    match content {
+        .LiveLocation {
+            latitude,
+            longitude,
+            accuracy_m,
+            sequence,
+            ended,
+            updated,
+            newer_on_phone,
+            ..
+        } => {
+            assert latitude == 1.5
+            assert longitude == -2.5
+            assert accuracy_m == .Some(5)
+            assert sequence == 3
+            assert !ended
+            assert updated == 0
+            assert !newer_on_phone
+        }
+        _ => assert false
+    }
+    let finished = finished_live_location(fix, 1000)
+    match finished {
+        .LiveLocation { ended, updated, .. } => {
+            assert ended
+            assert updated == 1010
+        }
+        _ => assert false
+    }
+}
+
+test "live location times prefer the position's update time" {
+    let updated = zapfast_ui.model.Message {
+        timestamp: 900,
+        content: zapfast_ui.model.Content.LiveLocation {
+            latitude: 0.0,
+            longitude: 0.0,
+            updated: 1000,
+        },
+    }
+    assert live_location_time(updated) == 1000
+    let plain = zapfast_ui.model.Message {
+        timestamp: 900,
+        content: zapfast_ui.model.Content.LiveLocation {
+            latitude: 0.0,
+            longitude: 0.0,
+        },
+    }
+    assert live_location_time(plain) == 900
+}
+
+test "live locations advance by sequence or arrival and stop when ended" {
+    let share = zapfast_ui.model.Message {
+        timestamp: 1000,
+        content: zapfast_ui.model.Content.LiveLocation {
+            latitude: 0.0,
+            longitude: 0.0,
+            sequence: 2,
+            updated: 1000,
+        },
+    }
+    let next = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        sequence: 3,
+        updated: 900,
+    }
+    assert live_location_newer(share.clone(), next)
+    let old = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        sequence: 1,
+        updated: 2000,
+    }
+    assert !live_location_newer(share.clone(), old)
+    let by_time = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        updated: 1001,
+    }
+    assert live_location_newer(share.clone(), by_time)
+    let ended = zapfast_ui.model.Message {
+        timestamp: 1000,
+        content: zapfast_ui.model.Content.LiveLocation {
+            latitude: 0.0,
+            longitude: 0.0,
+            sequence: 2,
+            ended: true,
+        },
+    }
+    let newer = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        sequence: 9,
+    }
+    assert !live_location_newer(ended, newer)
+}
+
+test "a stored live location notice stands until the share advances or ends" {
+    let existing = zapfast_ui.model.Message {
+        timestamp: 1000,
+        content: zapfast_ui.model.Content.LiveLocation {
+            latitude: 0.0,
+            longitude: 0.0,
+            sequence: 2,
+            updated: 1000,
+            newer_on_phone: true,
+        },
+    }
+    let replay = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        sequence: 2,
+        updated: 1000,
+    }
+    match keep_live_location_notice(replay, existing.clone()) {
+        .LiveLocation { newer_on_phone, .. } => assert newer_on_phone,
+        _ => assert false,
+    }
+    let advanced = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        sequence: 3,
+        updated: 1100,
+    }
+    match keep_live_location_notice(advanced, existing.clone()) {
+        .LiveLocation { newer_on_phone, .. } => assert !newer_on_phone,
+        _ => assert false,
+    }
+    let ended = zapfast_ui.model.Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        sequence: 2,
+        ended: true,
+    }
+    match keep_live_location_notice(ended, existing) {
+        .LiveLocation { newer_on_phone, .. } => assert !newer_on_phone,
+        _ => assert false,
+    }
+    match keep_live_location_notice(zapfast_ui.model.Content.text("hi"), zapfast_ui.model.Message {}) {
+        .Text { text, .. } => assert text == "hi",
+        _ => assert false,
+    }
+}
+
+test "the cancelled upload message is kept" {
+    assert UPLOAD_CANCELLED == "Upload cancelled"
+}

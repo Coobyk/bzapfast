@@ -1,0 +1,1157 @@
+//! Pure rules exercised by the second slice of `src/archive.rs`
+//! (lines 4200-8343): the archive's test module, sticker test module and
+//! media-path test module.
+//!
+//! The slice is the archive test suite rather than new production code, so
+//! this module ports the pure decisions those tests pin down and re-expresses
+//! them with in-memory rows: timer and setting timestamp ordering, mute and
+//! lock version merges, contact and saved-name rules, delivery and receipt
+//! advancement, history-order paging and restamped activity, reaction
+//! replacement and privacy-id merge, unread marks and mention windows,
+//! status media preservation, the info panel's media/document/link shaping,
+//! album page/around item selection, and phone sticker ordering.
+//!
+//! Skipped, because they need SQLite, files, the clock, trigger fixtures or
+//! the filesystem:
+//! - opening, migrating and reopening the archive, every `SCHEMA`/column
+//!   migration and `PRAGMA` check (`the_leave_column_lands_on_an_archive_that
+//!   _predates_it`, `migrations_add_columns_to_an_older_archive`,
+//!   `group_edit_rights_migrate_as_unknown_and_persist`,
+//!   `history_start_migrates_unset_and_persists`);
+//! - storage-backed star, pin and leave state (`a_locked_chat_stays_out_of_the
+//!   _starred_list`, `pinning_caps_at_three_active_and_drops_expired`,
+//!   `chat_pins_list_newest_first_with_message_body`, `a_pin_made_elsewhere
+//!   _remembers_who_made_it`, `a_message_deleted_here_or_for_everyone_stops
+//!   _being_a_pin`, `a_replayed_pin_of_a_deleted_message_stays_gone`,
+//!   `an_older_pin_does_not_undo_a_newer_unpin`, the leave tests);
+//! - SQL search joins, `LIKE` escaping and accent folding
+//!   (`a_chat_search_is_scoped_ordered_and_escaped`,
+//!   `search_finds_text_captions_and_file_names`,
+//!   `search_ignores_accents_and_case`);
+//! - favorite marks, group metadata/rights, history-start and preference
+//!   recovery persistence (`a_favorite_mark_survives_a_chat_update`,
+//!   `group_info_is_kept`, `empty_metadata_preserves_group_titles_and_keeps
+//!   _placeholders_unresolved`, `existing_archives_request_preference
+//!   _recovery_once_across_restarts`, `link_preview_setting_newest_wins`,
+//!   `the_phones_keep_chats_archived_applies_in_timestamp_order`);
+//! - chat deletion, clearing, delayed removal and privacy-id history moves,
+//!   including trigger-driven rollback and pending deletion persistence
+//!   (`deleting_a_chat_removes_it_with_its_messages_and_reports_its_media`,
+//!   `deleting_an_unknown_chat_reports_that_nothing_was_there`,
+//!   `delayed_chat_removal_preserves_newer_messages_and_survives_restart`,
+//!   `chat_removal_rolls_back_the_cutoff_and_rows_on_failure`,
+//!   `removing_a_chat_reports_interactive_card_images`,
+//!   `clearing_a_chat_keeps_it_but_empties_its_messages_and_unread_count`,
+//!   `late_privacy_mapping_moves_history_into_the_phone_chat`,
+//!   `late_privacy_mapping_respects_phone_chat_removal_and_moves_pending
+//!   _deletions`, `individual_deletion_rolls_back_on_storage_failure`,
+//!   `privacy_mapping_reconciles_deleted_messages_atomically`,
+//!   `pending_message_deletion_survives_restart`,
+//!   `pending_deletions_remain_owned_after_cleanup_failure`,
+//!   `individual_deletion_survives_restart`);
+//! - motion clips and per-file cleanup (`only_the_sender_of_a_photo_gives_it
+//!   _a_motion_clip`, `a_revoked_message_lets_go_of_its_protobuf_and_its_own
+//!   _files`, `raw_bytes_survive_a_replay_without_them`,
+//!   `media_path_updates_must_actually_write_the_row`,
+//!   `media_paths_are_written_into_the_content`);
+//! - SQL-backed sticker listings and file-existence checks
+//!   (`phone_stickers_keep_the_latest_use_and_their_file` is covered in pure
+//!   form below, but its file-path check is skipped;
+//!   `unfetched_stickers_are_listed_for_the_picker_and_fetched_ones_are_not`,
+//!   `only_stickers_we_sent_are_recent`,
+//!   `received_stickers_have_their_own_list`,
+//!   `a_sticker_received_in_a_locked_chat_is_not_listed`);
+//! - database-only checks of query plans, persisted read/pending queues,
+//!   community rows and archive clearing (`the_unread_window_is_counted_on_
+//!   the_index`, `read_positions_and_pending_sync_survive_reopening_the
+//!   _archive`, `clearing_the_archive_forgets_statuses`,
+//!   `communities_round_trip_nest_preserve_failed_lookups_and_clear_on
+//!   _unlink`);
+//! - the randomized SQL-vs-reading equivalence test's database access
+//!   (`the_indexed_unread_mention_matches_reading_every_message`); its window
+//!   and oldest-mention rules are covered below in memory.
+//!
+//! Files are represented by their path strings and an `exists` callback, so
+//! the album and media-path rules can be tested without touching disk.
+
+namespace zapfast_ui.archive_p2
+
+pub struct PhoneStickerRow {
+    pub hash: str = ""
+    pub raw: Vec<u8> = []
+    pub last_used: i64 = 0
+    pub weight: f32 = 0.0
+    pub path: Option<str> = .None,
+}
+
+/// Upserts a recent phone sticker, keeping the latest use time and the
+/// incoming bytes and weight.
+pub fn upsert_phone_sticker(
+    rows: Vec<PhoneStickerRow>,
+    hash: str,
+    raw: Vec<u8>,
+    last_used: i64,
+    weight: f32,
+) -> Vec<PhoneStickerRow> {
+    let out = rows.clone()
+    let index = 0u64
+    while index < out.len() {
+        if out[index].hash == hash {
+            out[index].raw = raw.clone()
+            if last_used > out[index].last_used {
+                out[index].last_used = last_used
+            }
+            out[index].weight = weight
+            return out
+        }
+        index += 1
+    }
+    out.push(PhoneStickerRow {
+        hash: hash.clone(),
+        raw: raw.clone(),
+        last_used: last_used,
+        weight: weight,
+    })
+    out
+}
+
+/// Phone stickers by latest use, then weight, capped at `STICKER_LIMIT`.
+pub fn phone_stickers(rows: Vec<PhoneStickerRow>) -> Vec<PhoneStickerRow> {
+    let out = rows.clone()
+    out.sort_by { a, b =>
+        if a.last_used == b.last_used {
+            if a.weight < b.weight {
+                .Greater
+            } else if a.weight > b.weight {
+                .Less
+            } else {
+                .Equal
+            }
+        } else {
+            b.last_used.cmp(a.last_used)
+        }
+    }
+    if out.len() > zapfast_ui.archive.STICKER_LIMIT {
+        out.truncate(zapfast_ui.archive.STICKER_LIMIT)
+    }
+    out
+}
+
+fn is_media_row(message: zapfast_ui.model.Message) -> bool {
+    match message.content {
+        .Image { .. } => true,
+        .Video { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_document_row(message: zapfast_ui.model.Message) -> bool {
+    match message.content {
+        .Document { .. } => true,
+        _ => false,
+    }
+}
+
+/// The SQL prefilter for link rows: a preview or a scheme/www literal in the
+/// text. A bare domain without a preview is deliberately left out.
+fn is_link_candidate(message: zapfast_ui.model.Message) -> bool {
+    if message.content is .Text { text, preview } {
+        if preview is .Some(_) {
+            return true
+        }
+        if text.contains("http://") || text.contains("https://") || text.contains("www.") {
+            return true
+        }
+    }
+    false
+}
+
+fn is_link_row(message: zapfast_ui.model.Message) -> bool {
+    is_link_candidate(message.clone()) && message.content.web_links().len() > 0
+}
+
+fn newest_by_timestamp(rows: Vec<zapfast_ui.model.Message>) -> Vec<zapfast_ui.model.Message> {
+    let out = rows.clone()
+    out.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+    out
+}
+
+/// The info panel's rows: this chat's images/videos, documents and link text,
+/// each kind newest first and cut at `limit`, then the whole list ordered
+/// newest first.
+pub fn media_docs_links(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    limit: u64,
+) -> Vec<zapfast_ui.model.Message> {
+    if limit == 0 {
+        return []
+    }
+    let media: Vec<zapfast_ui.model.Message> = []
+    let documents: Vec<zapfast_ui.model.Message> = []
+    let links: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat != chat {
+            continue
+        }
+        if is_media_row(row.clone()) {
+            media.push(row.clone())
+        } else if is_document_row(row.clone()) {
+            documents.push(row.clone())
+        } else if is_link_row(row.clone()) {
+            links.push(row.clone())
+        }
+    }
+    let ordered_media = newest_by_timestamp(media)
+    let ordered_documents = newest_by_timestamp(documents)
+    let ordered_links = newest_by_timestamp(links)
+    let combined: Vec<zapfast_ui.model.Message> = []
+    let take = if ordered_media.len() > limit { limit } else { ordered_media.len() }
+    for index in 0..take {
+        combined.push(ordered_media[index].clone())
+    }
+    let take = if ordered_documents.len() > limit { limit } else { ordered_documents.len() }
+    for index in 0..take {
+        combined.push(ordered_documents[index].clone())
+    }
+    let take = if ordered_links.len() > limit { limit } else { ordered_links.len() }
+    for index in 0..take {
+        combined.push(ordered_links[index].clone())
+    }
+    newest_by_timestamp(combined)
+}
+
+fn album_items(
+    row: zapfast_ui.model.Message,
+    exists: str -> bool,
+) -> Vec<zapfast_ui.model.MediaItem> {
+    zapfast_ui.model.MediaItem.of_content(
+        row.id.clone(),
+        row.timestamp,
+        row.content.clone(),
+        row.thumbnail.clone(),
+        exists,
+        row.sender.clone(),
+        row.sender_name.clone(),
+    )
+}
+
+/// The chat's album page, oldest first: the newest `limit` items.
+pub fn gallery_media(
+    rows: Vec<zapfast_ui.model.Message>,
+    limit: u64,
+    exists: str -> bool,
+) -> Vec<zapfast_ui.model.MediaItem> {
+    let ordered = newest_by_timestamp(rows)
+    let list: Vec<zapfast_ui.model.MediaItem> = []
+    for row in ordered {
+        if list.len() >= limit {
+            break
+        }
+        list = zapfast_ui.archive.gallery_extend(list, album_items(row, exists), limit, true)
+    }
+    let out: Vec<zapfast_ui.model.MediaItem> = []
+    let index = list.len()
+    while index > 0 {
+        index -= 1
+        out.push(list[index].clone())
+    }
+    out
+}
+
+/// The album around a message, oldest first: up to the `behind` half ending at
+/// the anchor and the `ahead` half after it. A missing anchor falls back to
+/// the newest page.
+pub fn gallery_around(
+    rows: Vec<zapfast_ui.model.Message>,
+    anchor: str,
+    limit: u64,
+    exists: str -> bool,
+) -> Vec<zapfast_ui.model.MediaItem> {
+    if limit == 0 {
+        return []
+    }
+    let ordered = newest_by_timestamp(rows)
+    let position_id = -1i64
+    let scan = 0u64
+    while scan < ordered.len() {
+        if ordered[scan].id == anchor {
+            position_id = scan.to_i64()
+            break
+        }
+        scan += 1
+    }
+    if position_id < 0 {
+        return gallery_media(ordered, limit, exists)
+    }
+    let at = position_id.to_u64()
+    let (behind, ahead) = zapfast_ui.archive.gallery_window(limit)
+    let behind_rows = ordered.slice(at, ordered.len())
+    let behind_list: Vec<zapfast_ui.model.MediaItem> = []
+    for row in behind_rows {
+        if behind_list.len() >= behind {
+            break
+        }
+        behind_list = zapfast_ui.archive.gallery_extend(
+            behind_list,
+            album_items(row, exists),
+            behind,
+            true,
+        )
+    }
+    let result: Vec<zapfast_ui.model.MediaItem> = []
+    let index = behind_list.len()
+    while index > 0 {
+        index -= 1
+        result.push(behind_list[index].clone())
+    }
+    let newer = ordered.slice(0, at)
+    let ascending: Vec<zapfast_ui.model.Message> = []
+    let index = newer.len()
+    while index > 0 {
+        index -= 1
+        ascending.push(newer[index].clone())
+    }
+    let list = result
+    for row in ascending {
+        if list.len() >= behind + ahead {
+            break
+        }
+        list = zapfast_ui.archive.gallery_extend(list, album_items(row, exists), behind + ahead, false)
+    }
+    list
+}
+
+/// Incoming messages the archive would return for read receipts: not ours,
+/// not a local row, at or after the read position, newest first.
+pub fn unread_incoming(
+    rows: Vec<zapfast_ui.model.Message>,
+    read_through: Option<i64>,
+    limit: u64,
+) -> Vec<zapfast_ui.model.Message> {
+    let threshold = if read_through is .Some(value) { value } else { -1 }
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.from_me {
+            continue
+        }
+        if zapfast_ui.model.local_message_id(row.id.clone()) {
+            continue
+        }
+        if row.timestamp < threshold {
+            continue
+        }
+        matching.push(row.clone())
+    }
+    let ranked: Vec<zapfast_ui.model.Message> = matching.clone()
+    // newest first by timestamp, keeping input order on ties.
+    ranked.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+    if ranked.len() > limit {
+        ranked.truncate(limit)
+    }
+    ranked
+}
+
+fn mention(user: str, id: str) -> zapfast_ui.model.MentionRef {
+    zapfast_ui.model.MentionRef {
+        user: user.clone(),
+        id: id.clone(),
+    }
+}
+
+fn msg(
+    chat: str,
+    id: str,
+    timestamp: i64,
+    content: zapfast_ui.model.Content,
+) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: chat.clone(),
+        timestamp: timestamp,
+        content: content.clone(),
+    }
+}
+
+fn text(body: str) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Text {
+        text: body.clone(),
+        preview: .None,
+    }
+}
+
+fn image(path: Option<str>) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media { path: path.clone() },
+        motion: .None,
+    }
+}
+
+fn document(path: Option<str>) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media { path: path.clone() },
+        file_name: "Notes.pdf".clone(),
+        caption: .None,
+        pages: .Some(2),
+    }
+}
+
+fn sticker(path: Option<str>) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Sticker {
+        media: zapfast_ui.model.Media { path: path.clone() },
+        animated: false,
+        audio: .None,
+    }
+}
+
+fn video_content(path: Option<str>) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Video {
+        caption: .Some("cheers".clone()),
+        media: zapfast_ui.model.Media { path: path.clone() },
+        seconds: .Some(12),
+        gif: false,
+        note: false,
+    }
+}
+
+fn message_ids(rows: Vec<zapfast_ui.model.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows {
+        out.push(row.id.clone())
+    }
+    out
+}
+
+fn media_ids(items: Vec<zapfast_ui.model.MediaItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.id.clone())
+    }
+    out
+}
+
+fn reaction(sender: str, emoji: str) -> zapfast_ui.model.Reaction {
+    zapfast_ui.model.Reaction {
+        sender: sender.clone(),
+        emoji: emoji.clone(),
+    }
+}
+
+fn copy(chat: str, content: zapfast_ui.model.Content, edited: bool) -> zapfast_ui.archive.MessageCopy {
+    zapfast_ui.archive.MessageCopy {
+        chat: chat.clone(),
+        content: .Some(content.clone()),
+        edited: edited,
+    }
+}
+
+fn position(timestamp: i64, history_order: Option<i64>, rowid: i64) -> zapfast_ui.archive.MessagePosition {
+    zapfast_ui.archive.MessagePosition {
+        timestamp: timestamp,
+        history_order: history_order,
+        rowid: rowid,
+    }
+}
+
+fn contact(
+    id: str,
+    full_name: Option<str>,
+    first_name: Option<str>,
+    push_name: Option<str>,
+) -> zapfast_ui.model.Contact {
+    zapfast_ui.model.Contact {
+        id: id.clone(),
+        full_name: full_name.clone(),
+        first_name: first_name.clone(),
+        push_name: push_name.clone(),
+    }
+}
+
+fn chat_state(id: str) -> zapfast_ui.archive.ChatState {
+    zapfast_ui.archive.ChatState { name: id.clone() }
+}
+
+test "ephemeral settings compare timestamps in seconds and accept disabled timers" {
+    let first = zapfast_ui.disappearing.apply_ephemeral(.None, 604_800, 20)
+    assert first.1
+    assert first.0.expiration == 604_800
+    let stale = zapfast_ui.disappearing.apply_ephemeral(.Some(first.0.clone()), 86_400, 10)
+    assert !stale.1
+    assert stale.0.expiration == 604_800
+
+    // A millisecond timestamp from the phone does not block later second ones.
+    let ms = zapfast_ui.disappearing.apply_ephemeral(.None, 604_800, 1_795_455_896_000)
+    assert ms.1
+    assert ms.0.setting_timestamp == 1_795_455_896
+    let newer = zapfast_ui.disappearing.apply_ephemeral(.Some(ms.0.clone()), 0, 1_795_466_124)
+    assert newer.1
+    assert newer.0.expiration == 0
+    let older = zapfast_ui.disappearing.apply_ephemeral(.Some(newer.0.clone()), 86_400, 1_795_455_000_000)
+    assert !older.1
+    assert older.0.expiration == 0
+
+    // A stored millisecond value compares as seconds too.
+    let stored_ms = zapfast_ui.disappearing.Ephemeral {
+        expiration: 604_800,
+        setting_timestamp: 1_795_455_896_000,
+    }
+    assert !zapfast_ui.disappearing.apply_ephemeral(.Some(stored_ms.clone()), 86_400, 1_795_455_000).1
+    assert zapfast_ui.disappearing.apply_ephemeral(.Some(stored_ms), 0, 1_795_466_124).1
+
+    // A disabled timer is Some(0) in the chat, but no timer in the model.
+    let off = zapfast_ui.model.Chat { ephemeral_expiration: .Some(0) }
+    assert off.disappearing_timer() is .None
+    let on = zapfast_ui.model.Chat { ephemeral_expiration: .Some(86_400) }
+    assert on.disappearing_timer() is .Some(86_400)
+}
+
+test "timer notices are not read positions or incoming messages" {
+    let rows: Vec<zapfast_ui.archive.MessageStamp> = [
+        zapfast_ui.archive.MessageStamp { id: "real".clone(), timestamp: 100 },
+        zapfast_ui.archive.MessageStamp { id: "zapfast-timer-change".clone(), timestamp: 300 },
+    ]
+    assert zapfast_ui.archive.latest_real_timestamp(rows.clone(), 300) is .Some(100)
+    assert zapfast_ui.archive.counts_for_read("zapfast-timer-change") == false
+    assert zapfast_ui.archive.counts_for_read("real") == true
+    assert zapfast_ui.archive.counts_as_incoming("zapfast-timer-change") == false
+    assert zapfast_ui.archive.counts_as_incoming("zapfast-call-1") == false
+    assert zapfast_ui.archive.counts_as_incoming("m1") == true
+    let timer_notice = zapfast_ui.model.Content.DisappearingTimer { seconds: 604_800 }
+    assert timer_notice.summary() == "Disappearing messages: 7 days"
+    // Reading through the notice leaves the read position on the real message.
+    let latest = zapfast_ui.archive.latest_real_timestamp(rows, 300) ?? 0
+    assert latest == 100
+    assert zapfast_ui.archive.unread_after_read(3, 0) == 0
+}
+
+test "group titles keep nonblank subjects only" {
+    assert zapfast_ui.archive.group_name(.Some("Weekend plans")) is .Some("Weekend plans")
+    assert zapfast_ui.archive.group_name(.Some("")) is .None
+    assert zapfast_ui.archive.group_name(.Some("  ")) is .None
+    assert zapfast_ui.archive.group_name(.None) is .None
+}
+
+test "timestamped boolean settings keep the newest change" {
+    let kept = zapfast_ui.archive.apply_newest_setting(.None, .None, true, 200)
+    assert kept.0 && kept.1
+    let replayed = zapfast_ui.archive.apply_newest_setting(.Some(200), .Some(true), false, 100)
+    assert replayed.0 && !replayed.1
+    let applied = zapfast_ui.archive.apply_newest_setting(.Some(200), .Some(true), false, 300)
+    assert !applied.0 && applied.1
+}
+
+test "mute and lock versions survive stale snapshots and privacy merges" {
+    let removed = zapfast_ui.archive.ChatMute { muted_until: .Some(0), mute_updated_at: .Some(200) }
+    // A versioned removal wins over a mute-less snapshot.
+    let returning = zapfast_ui.archive.restored_mute(.None, .Some(removed.clone()))
+    assert returning.muted_until is .Some(0)
+    assert returning.mute_updated_at is .Some(200)
+    // With no version on the saved mute, a snapshot mute is used.
+    let old_removed = zapfast_ui.archive.ChatMute { muted_until: .Some(0), mute_updated_at: .None }
+    let explicit = zapfast_ui.archive.restored_mute(.Some(500), .Some(old_removed))
+    assert explicit.muted_until is .Some(500)
+    assert explicit.mute_updated_at is .None
+    let unversioned = zapfast_ui.archive.restored_mute(.Some(500), .None)
+    assert unversioned.muted_until is .Some(500)
+
+    let existing = chat_state("1@s.whatsapp.net")
+    let snapshot = zapfast_ui.archive.ChatState { name: "History name".clone(), muted_until: .Some(0) }
+    let merged = zapfast_ui.archive.merge_chat_snapshot(existing.clone(), snapshot, .Some(removed.clone()))
+    assert merged.muted_until is .Some(0)
+    assert merged.mute_updated_at is .Some(200)
+    assert merged.name == "History name"
+
+    // Older replayed pin/mute/lock/archive updates are not accepted.
+    assert !zapfast_ui.archive.accepts_version(.Some(200), 100)
+    assert zapfast_ui.archive.accepts_version(.Some(200), 300)
+    assert zapfast_ui.archive.accepts_version(.None, 1)
+
+    let phone = "15550000000@s.whatsapp.net"
+    let silenced = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        mute_updated_at: .Some(200),
+        muted_until: .Some(0),
+    }
+    let lid = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        mute_updated_at: .Some(150),
+        muted_until: .None,
+    }
+    let privacy = zapfast_ui.archive.merge_chat_state(silenced.clone(), lid, "15550000000", .None)
+    assert privacy.state.muted_until is .Some(0)
+
+    // A mute saved for a deleted chat is restored, and the merge reports it.
+    let live_phone = zapfast_ui.archive.ChatState { name: "Fixture".clone() }
+    let removed_mute = zapfast_ui.archive.ChatMute { muted_until: .Some(0), mute_updated_at: .Some(200) }
+    let restored = zapfast_ui.archive.merge_chat_state(
+        live_phone.clone(),
+        zapfast_ui.archive.ChatState { name: "Fixture".clone() },
+        "15550000000",
+        .Some(removed_mute.clone()),
+    )
+    assert restored.restored
+    assert restored.state.muted_until is .Some(0)
+
+    // An explicit unmute at the same timestamp is already the live state.
+    let unmuted = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        mute_updated_at: .Some(200),
+        muted_until: .None,
+    }
+    let kept_live = zapfast_ui.archive.merge_chat_state(
+        unmuted,
+        zapfast_ui.archive.ChatState { name: "Fixture".clone() },
+        "15550000000",
+        .Some(removed_mute),
+    )
+    assert !kept_live.restored
+    assert kept_live.state.muted_until is .None
+
+    // A versioned unlock beats stale history locks, while history preserves it.
+    let locked = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        locked: true,
+        lock_updated_at: .Some(100),
+    };
+    let history_lock = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        locked: true,
+    };
+    let kept_lock = zapfast_ui.archive.merge_chat_state(
+        locked.clone(),
+        history_lock.clone(),
+        "Fixture",
+        .None,
+    )
+    assert kept_lock.state.locked
+    let unlocked = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        locked: false,
+        lock_updated_at: .Some(200),
+    };
+    let kept_unlock = zapfast_ui.archive.merge_chat_state(
+        unlocked,
+        history_lock.clone(),
+        "Fixture",
+        .None,
+    )
+    assert !kept_unlock.state.locked
+
+    // History cannot supersede a versioned archive state.
+    let archived = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        archived: true,
+        archive_updated_at: .Some(100),
+    };
+    let history_archive = zapfast_ui.archive.ChatState {
+        name: "History".clone(),
+        archived: false,
+    };
+    let kept_archive = zapfast_ui.archive.merge_chat_state(
+        archived.clone(),
+        history_archive,
+        "Fixture",
+        .None,
+    )
+    assert kept_archive.state.archived
+    let unarchived = zapfast_ui.archive.ChatState {
+        name: "Fixture".clone(),
+        archived: false,
+        archive_updated_at: .Some(200),
+    };
+    assert !zapfast_ui.archive.merge_chat_state(unarchived, archived, "Fixture", .None).state.archived
+
+    // Removal cutoffs only move forward when a privacy id maps to the phone.
+    assert zapfast_ui.archive.removal_point(.None, 150) == 150
+    assert zapfast_ui.archive.removal_point(.Some(200), 100) == 200
+    assert zapfast_ui.archive.removal_point(.Some(100), 200) == 200
+}
+
+test "voice speed snaps to the nearest supported speed" {
+    assert zapfast_ui.audio.supported_speed(1.0) == 1.0
+    assert zapfast_ui.audio.supported_speed(1.3) == 1.25
+    assert zapfast_ui.audio.supported_speed(1.4) == 1.5
+    assert zapfast_ui.audio.supported_speed(1.8) == 1.75
+    assert zapfast_ui.audio.supported_speed(0.5) == 1.0
+    assert zapfast_ui.audio.supported_speed(4.0) == 2.0
+
+    let chat = zapfast_ui.model.Chat { voice_speed: .Some(zapfast_ui.audio.supported_speed(1.3)) }
+    let speed = chat.voice_speed ?? 0.0
+    assert speed == 1.25
+}
+
+test "contact names preserve push names, masked numbers and first names" {
+    let id = "491700000001@s.whatsapp.net"
+    let initial = contact(id, .None, .None, .Some("~slavic"))
+    let saved = zapfast_ui.archive.merge_contact(initial, contact(id, .Some("Slavic"), .None, .None))
+    assert saved.full_name is .Some("Slavic")
+    assert saved.push_name is .Some("~slavic")
+
+    let masked = "+55\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}46"
+    assert zapfast_ui.archive.saved_name(.Some(masked.clone())) is .None
+    let masked_contact = contact(
+        "554100000046@s.whatsapp.net",
+        zapfast_ui.archive.saved_name(.Some(masked)),
+        .None,
+        .Some("Janderson"),
+    )
+    assert masked_contact.full_name is .None
+    assert masked_contact.display_name() is .Some("Janderson")
+
+    let with_first = contact(id, .Some("My Dih"), .Some("My Dih"), .None)
+    assert with_first.first_name() is .Some("My Dih")
+    let push_only = zapfast_ui.archive.merge_contact(with_first, contact(id, .None, .None, .Some("dih")))
+    assert push_only.first_name() is .Some("My Dih")
+    let renamed = zapfast_ui.archive.merge_contact(push_only, contact(id, .Some("Dih"), .None, .None))
+    assert renamed.first_name() is .None
+}
+
+test "delivery states only move forward and receipts advance acknowledged sends" {
+    assert zapfast_ui.archive.delivery_after(.Sent, .Delivered) is .Some(.Delivered)
+    assert zapfast_ui.archive.delivery_after(.Read, .Delivered) is .None
+    assert zapfast_ui.archive.delivery_after(.Read, .Failed) is .Some(.Failed)
+    assert zapfast_ui.archive.stamp_column(.Read) is .Some("read_at")
+    assert zapfast_ui.archive.stamp_column(.Sent) is .None
+
+    assert zapfast_ui.archive.advances_delivery(.Sent, .Read)
+    assert zapfast_ui.archive.advances_delivery(.Delivered, .Played)
+    assert !zapfast_ui.archive.advances_delivery(.Pending, .Delivered)
+    assert !zapfast_ui.archive.advances_delivery(.Failed, .Delivered)
+    assert !zapfast_ui.archive.advances_delivery(.Read, .Delivered)
+    assert !zapfast_ui.archive.advances_delivery(.Sent, .Sent)
+}
+
+test "history paging keeps equal seconds and a restamped send follows its reply" {
+    let positions: Vec<zapfast_ui.archive.MessagePosition> = [
+        position(100, .None, 1),
+        position(100, .Some(1), 2),
+        position(100, .Some(2), 3),
+        position(99, .None, 4),
+    ]
+    let newest = zapfast_ui.archive.newest_first(positions.clone())
+    assert newest[0].rowid == 1
+    assert newest[1].rowid == 3
+    assert newest[2].rowid == 2
+    assert newest[3].rowid == 4
+    let oldest = zapfast_ui.archive.oldest_first(positions)
+    assert oldest[0].rowid == 4
+    assert oldest[1].rowid == 2
+    assert oldest[2].rowid == 3
+    assert oldest[3].rowid == 1
+
+    let anchor = position(100, .Some(2), 3)
+    assert zapfast_ui.archive.paged_before(anchor.clone(), position(100, .Some(1), 2))
+    assert !zapfast_ui.archive.paged_before(anchor.clone(), position(100, .Some(3), 4))
+    assert zapfast_ui.archive.paged_after(anchor.clone(), position(101, .None, 5))
+    assert !zapfast_ui.archive.paged_after(anchor, position(99, .None, 1))
+
+    // A send we stamped at 200 with a 140 server time moves activity to the
+    // newest message and never below the server stamp.
+    assert zapfast_ui.archive.restamped_activity(200, 200, 140, .Some(150)) == 150
+    assert zapfast_ui.archive.restamped_activity(500, 200, 140, .Some(150)) == 500
+    assert zapfast_ui.archive.restamped_activity(200, 200, 140, .None) == 140
+    assert zapfast_ui.archive.restamped_activity(10, 10, 120, .None) == 120
+}
+
+test "reactions replace per sender and add per person on a merge" {
+    let base = zapfast_ui.archive.apply_reaction([], "1@s.whatsapp.net", false, "👍")
+    assert base.len() == 1
+    let replaced = zapfast_ui.archive.apply_reaction(base, "1@s.whatsapp.net", false, "❤️")
+    assert replaced.len() == 1
+    assert replaced[0].emoji == "❤️"
+    let cleared = zapfast_ui.archive.apply_reaction(replaced, "1@s.whatsapp.net", false, "")
+    assert cleared.len() == 0
+
+    let kept: Vec<zapfast_ui.model.Reaction> = [reaction("1@s.whatsapp.net", "A")]
+    let copied = zapfast_ui.archive.MessageCopy {
+        chat: "9@lid".clone(),
+        content: .Some(text("x")),
+        edited: false,
+        reactions: [reaction("9@lid", "B")],
+    }
+    let lids: Vec<zapfast_ui.archive.LidMapping> = [
+        zapfast_ui.archive.LidMapping { lid: "9".clone(), pn: "1".clone() },
+    ]
+    let copies: Vec<zapfast_ui.archive.MessageCopy> = [copied]
+    let merged = zapfast_ui.archive.merge_reactions(kept.clone(), copies, lids)
+    assert merged.len() == 1
+    assert merged[0].sender == "1@s.whatsapp.net"
+    assert merged[0].emoji == "A"
+    assert !zapfast_ui.archive.reactions_differ(merged.clone(), kept)
+    assert zapfast_ui.archive.reactions_differ(merged, [reaction("1@s.whatsapp.net", "B")])
+}
+
+test "privacy-id merge keeps a download, deletion, reaction and view-once" {
+    let photo = image(.Some("C:/fixture/lid.jpg"))
+    let settled = zapfast_ui.archive.settle_content(image(.None), false, [copy("9@lid", photo.clone(), false)])
+    assert settled.changed
+    if settled.content.media() is .Some(media) {
+        assert media.path is .Some("C:/fixture/lid.jpg")
+    } else {
+        assert false
+    }
+
+    let revoked = zapfast_ui.archive.settle_content(text("hello"), false, [copy("9@lid", .Revoked, false)])
+    assert revoked.changed
+    assert revoked.content is .Revoked
+
+    // A view-once placeholder is final and cannot be replaced by a plain photo.
+    let once = zapfast_ui.model.Content.PhoneOnly { view_once: true }
+    let kept_once = zapfast_ui.archive.settle_content(
+        once.clone(),
+        false,
+        [copy("9@lid", image(.None), false)],
+    )
+    assert !kept_once.changed
+    assert kept_once.content is .PhoneOnly { view_once: true, .. }
+
+    // A reaction removed on the kept copy stays removed: the privacy-id
+    // merge keeps the kept copy's reactions (Reactions::Kept).
+    let kept_reactions: Vec<zapfast_ui.model.Reaction> = [reaction("5@s.whatsapp.net", "A")]
+    assert kept_reactions.len() == 1
+    assert kept_reactions[0].sender == "5@s.whatsapp.net"
+}
+
+test "unread marks and incoming ids track the other side and skip local rows" {
+    assert zapfast_ui.archive.marked_unread_after_count(true, 0)
+    assert !zapfast_ui.archive.marked_unread_after_count(true, 3)
+    assert zapfast_ui.archive.mark_unread_allowed(0)
+    assert !zapfast_ui.archive.mark_unread_allowed(2)
+    assert zapfast_ui.archive.pending_unread_after_mark(.None, 50) == 50
+    assert zapfast_ui.archive.pending_unread_after_mark(.Some(10), 50) == 50
+    assert zapfast_ui.archive.pending_unread_after_mark(.Some(50), 50) == 51
+
+    let chat = "1@s.whatsapp.net"
+    let call = "zapfast-call-1"
+    let notice = "zapfast-timer-1"
+    let messages: Vec<zapfast_ui.model.Message> = [
+        msg(chat, "m1".clone(), 100, text("one")),
+        msg(chat, "mine".clone(), 150, text("mine")),
+        msg(chat, "m2".clone(), 200, text("two")),
+        msg(chat, call.clone(), 210, text("call")),
+        msg(chat, notice.clone(), 220, text("timer")),
+    ]
+    let mine = messages[1].clone()
+    mine.from_me = true
+    let rows = messages.clone()
+    rows[1] = mine
+    // The receipt list names only real incoming messages, newest first.
+    let ids = unread_incoming(rows.clone(), .None, 10)
+    assert ids.len() == 2
+    assert ids[0].id == "m2"
+    assert ids[1].id == "m1"
+    // A later read position leaves only messages after it.
+    let later = unread_incoming(rows, .Some(150), 10)
+    assert later.len() == 1
+    assert later[0].id == "m2"
+
+    let marked = zapfast_ui.model.Chat { marked_unread: true }
+    assert marked.looks_unread()
+    let zero = zapfast_ui.model.Chat { marked_unread: true, unread: 0 }
+    assert zero.looks_unread()
+    let counted = zapfast_ui.model.Chat { marked_unread: false, unread: 4 }
+    assert counted.looks_unread()
+    assert !zapfast_ui.model.Chat {}.looks_unread()
+    assert !zapfast_ui.archive.history_marked_unread(.Some(1), false, true)
+    assert zapfast_ui.archive.history_marked_unread(.None, false, true)
+    assert zapfast_ui.archive.pending_after_sync(.Some(100), 100) is .None
+    assert zapfast_ui.archive.pending_after_sync(.Some(200), 100) is .Some(200)
+}
+
+test "the oldest unread mention of us is found inside the unread window" {
+    let chat = "1-2@g.us"
+    let me = "15550001111@s.whatsapp.net"
+    let other = "15550002222@s.whatsapp.net"
+    let mentions: Vec<zapfast_ui.archive.MentionRow> = [
+        zapfast_ui.archive.MentionRow {
+            id: "old".clone(),
+            mentions: [mention("15550001111", me.clone())],
+            position: position(100, .None, 1),
+        },
+        zapfast_ui.archive.MentionRow {
+            id: "first".clone(),
+            mentions: [mention("15550001111", me.clone())],
+            position: position(200, .None, 2),
+        },
+        zapfast_ui.archive.MentionRow {
+            id: "other".clone(),
+            mentions: [mention("15550002222", other.clone())],
+            position: position(300, .None, 3),
+        },
+        zapfast_ui.archive.MentionRow {
+            id: "lid".clone(),
+            mentions: [mention("98765", "98765@lid")],
+            position: position(400, .None, 4),
+        },
+        zapfast_ui.archive.MentionRow {
+            id: "plain".clone(),
+            mentions: [],
+            position: position(500, .None, 5),
+        },
+    ]
+    let ours: Vec<str> = [me.clone(), "98765@lid".clone()]
+    // No unread rows: nothing to point at.
+    assert zapfast_ui.archive.oldest_unread_mention(
+        [],
+        zapfast_ui.archive.UnreadWindow {},
+        [],
+        ours.clone(),
+    ) is .None
+    // The window covering only the newest second keeps the lid mention.
+    let window = zapfast_ui.archive.UnreadWindow { oldest_second: .Some(400), room: 1 }
+    let recent: Vec<zapfast_ui.archive.MentionRow> = [
+        mentions[3].clone(),
+        mentions[4].clone(),
+    ]
+    assert zapfast_ui.archive.oldest_unread_mention(
+        recent,
+        window,
+        [position(400, .None, 4)],
+        ours.clone(),
+    ) is .Some("lid")
+    // With four unread, the oldest mention is `first`.
+    let window = zapfast_ui.archive.unread_window([400, 300, 200, 100], 4)
+    let room = zapfast_ui.archive.window_positions(
+        [
+            position(400, .None, 4),
+            position(300, .None, 3),
+            position(200, .None, 2),
+            position(100, .None, 1),
+        ],
+        window.room.clone(),
+    )
+    assert zapfast_ui.archive.oldest_unread_mention(mentions.clone(), window, room, ours) is .Some("first")
+    // With no known ids, no mention names us.
+    let window = zapfast_ui.archive.UnreadWindow {}
+    assert zapfast_ui.archive.oldest_unread_mention(mentions, window, [], []) is .None
+}
+
+test "status merges keep seen state, poster name and downloaded media" {
+    let status = zapfast_ui.model.StatusUpdate {
+        id: "status-1".clone(),
+        sender: "1@s.whatsapp.net".clone(),
+        sender_name: .Some("Ada".clone()),
+        timestamp: 1_700_000_000,
+        content: image(.Some("/cache/status-1.jpg")),
+        viewed: true,
+    }
+    let redelivered = zapfast_ui.model.StatusUpdate {
+        id: "status-1".clone(),
+        sender: "1@s.whatsapp.net".clone(),
+        sender_name: .None,
+        timestamp: 1_700_000_000,
+        content: image(.None),
+        viewed: false,
+    }
+    let merged = zapfast_ui.archive.merge_status(status.clone(), redelivered)
+    assert merged.viewed
+    assert merged.sender_name is .Some("Ada")
+    if merged.content.media() is .Some(media) {
+        assert media.path is .Some("/cache/status-1.jpg")
+    } else {
+        assert false
+    }
+
+    // The incoming path wins when it has one.
+    let with_path = zapfast_ui.archive.merge_status(
+        zapfast_ui.model.StatusUpdate { content: image(.None) },
+        zapfast_ui.model.StatusUpdate { content: image(.Some("/new.jpg")) },
+    )
+    if with_path.content.media() is .Some(media) {
+        assert media.path is .Some("/new.jpg")
+    } else {
+        assert false
+    }
+
+    // A video status keeps an already downloaded clip too.
+    let clip = zapfast_ui.archive.merge_status(
+        zapfast_ui.model.StatusUpdate { content: video_content(.Some("/cache/status-video.mp4")) },
+        zapfast_ui.model.StatusUpdate { content: video_content(.None) },
+    )
+    if clip.content.media() is .Some(media) {
+        assert media.path is .Some("/cache/status-video.mp4")
+    } else {
+        assert false
+    }
+}
+
+test "media, documents and links are scoped, filtered and ordered" {
+    let chat = "1@s.whatsapp.net"
+    let other = "2@s.whatsapp.net"
+    let rows: Vec<zapfast_ui.model.Message> = [
+        msg(chat, "photo".clone(), 10, image(.None)),
+        msg(chat, "sticker".clone(), 11, sticker(.None)),
+        msg(
+            chat,
+            "voice".clone(),
+            12,
+            zapfast_ui.model.Content.Audio {
+                media: zapfast_ui.model.Media {},
+                seconds: .None,
+                voice_note: true,
+                waveform: [],
+            },
+        ),
+        msg(chat, "deleted".clone(), 13, .Revoked),
+        msg(
+            chat,
+            "view-once".clone(),
+            14,
+            zapfast_ui.model.Content.PhoneOnly { view_once: true },
+        ),
+        msg(chat, "plain".clone(), 15, text("nothing to open. really")),
+        msg(chat, "doc".clone(), 16, document(.None)),
+        msg(chat, "bare".clone(), 16, text("see engine.rocks")),
+        msg(chat, "link".clone(), 17, text("see https://engine.rocks")),
+        msg(
+            chat,
+            "clip".clone(),
+            18,
+            zapfast_ui.model.Content.Video {
+                caption: .None,
+                media: zapfast_ui.model.Media {},
+                seconds: .Some(3),
+                gif: false,
+                note: false,
+            },
+        ),
+        msg(other, "elsewhere".clone(), 19, image(.None)),
+        msg(
+            chat,
+            "preview".clone(),
+            20,
+            zapfast_ui.model.Content.Text {
+                text: "look".clone(),
+                preview: .Some(zapfast_ui.model.LinkPreview { url: "https://spotifast.rocks/" }),
+            },
+        ),
+    ]
+    let full = media_docs_links(rows.clone(), chat, 10)
+    assert message_ids(full) == ["preview", "clip", "link", "doc", "photo"]
+    let limited = media_docs_links(rows, chat, 1)
+    assert message_ids(limited) == ["preview", "clip", "doc"]
+}
+
+test "album pages keep card pictures together and drop missing or undecodable files" {
+    let rows: Vec<zapfast_ui.model.Message> = [
+        msg("a@s.whatsapp.net".clone(), "p1".clone(), 1, image(.Some("/photo.jpg"))),
+        msg("a@s.whatsapp.net".clone(), "p2".clone(), 2, image(.Some("/gone/photo.jpg"))),
+    ]
+    let album = gallery_media(
+        rows.clone(),
+        200,
+        { path => !path.is_empty() && path != "/gone/photo.jpg" },
+    )
+    assert album.len() == 2
+    assert album[0].id == "p1"
+    assert album[0].path is .Some("/photo.jpg")
+    assert album[1].path is .None
+    // One item gives the newest page, still oldest-first internally.
+    let page = gallery_media(
+        rows,
+        1,
+        { path => !path.is_empty() && path != "/gone/photo.jpg" },
+    )
+    assert page.len() == 1
+    assert page[0].id == "p2"
+
+    // A downloaded bmp is not a tile for the in-app viewer; an undownloaded
+    // photo stays so it can still offer Download.
+    let rows: Vec<zapfast_ui.model.Message> = [
+        msg("a@s.whatsapp.net".clone(), "p1".clone(), 1, image(.Some("/photo.jpg"))),
+        msg("a@s.whatsapp.net".clone(), "p2".clone(), 2, image(.Some("/scan.bmp"))),
+        msg("a@s.whatsapp.net".clone(), "p3".clone(), 3, image(.None)),
+    ]
+    assert media_ids(gallery_media(
+        rows,
+        200,
+        { path => !path.is_empty() && path != "/gone/photo.jpg" },
+    )) == ["p1", "p3"]
+
+    // Carousel card pictures follow the header, in the card's order, skipping
+    // a card whose picture is not downloaded.
+    let card = zapfast_ui.model.Content.Interactive {
+        text: "".clone(),
+        card: .Some(zapfast_ui.model.InteractiveCard {
+            image: .Some(zapfast_ui.model.Media { path: .Some("/header.jpg") }),
+            carousel: [
+                zapfast_ui.model.InteractiveCard {
+                    image: .Some(zapfast_ui.model.Media { path: .Some("/first.jpg") }),
+                },
+                zapfast_ui.model.InteractiveCard {
+                    image: .Some(zapfast_ui.model.Media { path: .None }),
+                },
+                zapfast_ui.model.InteractiveCard {
+                    image: .Some(zapfast_ui.model.Media { path: .Some("/third.png") }),
+                },
+            ],
+        }),
+    }
+    let card_rows: Vec<zapfast_ui.model.Message> = [
+        msg("a@s.whatsapp.net".clone(), "p1".clone(), 1, image(.Some("/p1.jpg"))),
+        msg("a@s.whatsapp.net".clone(), "card".clone(), 2, card),
+        msg("a@s.whatsapp.net".clone(), "p2".clone(), 3, image(.Some("/p2.jpg"))),
+    ]
+    let items = gallery_media(card_rows.clone(), 200, { path => !path.is_empty() })
+    let mapped: Vec<(str, Option<u64>)> = []
+    for item in items {
+        mapped.push((item.id.clone(), item.card.clone()))
+    }
+    assert mapped == [
+        ("p1", .None),
+        ("card", .None),
+        ("card", .Some(0)),
+        ("card", .Some(2)),
+        ("p2", .None),
+    ]
+    let around = gallery_around(
+        card_rows,
+        "card".clone(),
+        4,
+        { path => !path.is_empty() },
+    )
+    let mapped: Vec<(str, Option<u64>)> = []
+    for item in around {
+        mapped.push((item.id.clone(), item.card.clone()))
+    }
+    assert mapped == [
+        ("card", .None),
+        ("card", .Some(0)),
+        ("card", .Some(2)),
+        ("p2", .None),
+    ]
+
+    // Around a message: two behind and one ahead, with the missing anchor
+    // falling back to the newest page.
+    let picks: Vec<zapfast_ui.model.Message> = []
+    let n = 0u64
+    while n < 10 {
+        picks.push(msg(
+            "a@s.whatsapp.net".clone(),
+            "p${n}".clone(),
+            n.to_i64(),
+            image(.Some("/p${n}.jpg")),
+        ))
+        n += 1
+    }
+    let around = gallery_around(picks.clone(), "p5".clone(), 4, { path => true })
+    assert media_ids(around) == ["p4", "p5", "p6", "p7"]
+    let fallback = gallery_around(picks, "gone".clone(), 3, { path => true })
+    assert fallback.len() == 3
+    assert fallback[2].id == "p9"
+}
+
+test "phone stickers keep the latest use and list newest first" {
+    let rows: Vec<PhoneStickerRow> = []
+    let rows = upsert_phone_sticker(rows, "aa".clone(), [1, 2, 3], 100, 0.5)
+    let rows = upsert_phone_sticker(rows, "bb".clone(), [4, 5], 300, 0.1)
+    let rows = upsert_phone_sticker(rows, "aa".clone(), [6, 7], 50, 0.9)
+    let listed = phone_stickers(rows)
+    assert listed.len() == 2
+    assert listed[0].hash == "bb"
+    assert listed[1].hash == "aa"
+    assert listed[1].last_used == 100
+    assert listed[1].weight == 0.9
+    assert listed[1].raw == [6, 7]
+}

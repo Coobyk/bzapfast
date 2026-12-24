@@ -1,0 +1,577 @@
+//! The pure rules of the third slice of `src/backend/worker.rs`
+//! (lines 16000-24000).
+//!
+//! This module keeps the decisions the worker makes around GIPHY search
+//! results and history parsing that need no connection, archive, filesystem
+//! or protobuf:
+//!
+//! - GIPHY query encoding, search URLs, result cache names and the small
+//!   WebP/MP4 rendition pick;
+//! - the history chat end-of-transfer mapping (`more_on_phone`), mute and
+//!   activity timestamps, history order conversion and the outgoing/incoming
+//!   delivery status mapping;
+//! - the receipt promotion rule for historical one-to-one messages;
+//! - attached pin snapshots: pin/unpin kind, action time, actor identity and
+//!   the target-name check;
+//! - the delete/clear boundary fallback to the current time.
+//!
+//! Skipped, because they need the connection, archive, filesystem, protobuf
+//! or localized strings:
+//! - `search_gifs`, `fetch_gif`, `store_gif`: HTTP through the proxy, GIPHY
+//!   JSON decoding, localized errors, thumbnails on disk and staging;
+//! - outgoing attachments and quoting (`quoted_outbound`, `quoted_view_once`,
+//!   `attach_quote`, `add_mentions`, `mark_view_once_photo`,
+//!   `attachment_archive_raw`, `file_outbound`): protobuf construction,
+//!   message ids, uploads and media storage;
+//! - `parse_history`, `fill_from_edit`, `history_quote`,
+//!   `parse_conversation`: protobuf history chunks, edits, quotes, content
+//!   classification and raw-message retention;
+//! - message secrets (`message_secret_from_raw`, `ensure_message_secret`):
+//!   protobuf encode/decode and the 32-byte secret;
+//! - helpers already ported elsewhere: `pin_action`, `reaction_emoji`,
+//!   `seconds`, `sanitize` and `safe_extension` in `zapfast_ui.worker`, and
+//!   the archive/clock side of `clear_boundary`.
+
+namespace zapfast_ui.worker_p3
+
+// ---------------------------------------------------------------------------
+// GIPHY queries and result caches
+// ---------------------------------------------------------------------------
+
+/// Percent-encodes a GIPHY search query: RFC 3986 unreserved characters
+/// stand, every other byte becomes `%XX` in uppercase.
+pub fn percent_encode(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let unreserved = (byte >= 'A' && byte <= 'Z')
+            || (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '-'
+            || byte == '_'
+            || byte == '.'
+            || byte == '~'
+        if unreserved {
+            out.push_scalar(byte.to_u32())
+        } else {
+            out.push("%${upper_hex_byte(byte)}")
+        }
+    }
+    out.clone()
+}
+
+priv fn upper_hex_byte(value: u8) -> str {
+    let high = value / 16
+    let low = value % 16
+    let out = std.text.with_capacity(2)
+    if high < 10 {
+        out.push_scalar((48 + high).to_u32())
+    } else {
+        out.push_scalar((55 + high).to_u32())
+    }
+    if low < 10 {
+        out.push_scalar((48 + low).to_u32())
+    } else {
+        out.push_scalar((55 + low).to_u32())
+    }
+    out
+}
+
+/// The GIPHY URL for a query: trending when the query is blank, else a
+/// search with the query trimmed and percent-encoded.
+pub fn giphy_url(query: str, key: str, offset: u64) -> str {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        "https://api.giphy.com/v1/gifs/trending?api_key=${key}&limit=24&offset=${offset}&rating=pg-13"
+    } else {
+        "https://api.giphy.com/v1/gifs/search?api_key=${key}&q=${percent_encode(trimmed)}&limit=24&offset=${offset}&rating=pg-13"
+    }
+}
+
+/// Where one GIF result's rendition lives in the search cache.
+pub fn gif_path(dir: str, id: str, extension: str) -> str {
+    let name = "${zapfast_ui.worker.sanitize(id)}.${zapfast_ui.worker.safe_extension(extension)}"
+    std.path.join(dir, name)
+}
+
+/// One GIPHY rendition entry with the two fields the picker reads.
+pub struct GifRendition {
+    pub webp: Option<str> = .None,
+    pub mp4: Option<str> = .None,
+}
+
+/// The two rendition entries the animated tile chooses between.
+pub struct GifImages {
+    pub fixed_width_small: GifRendition = GifRendition {},
+    pub fixed_width: GifRendition = GifRendition {},
+}
+
+/// The animated rendition for a result tile: a small WebP, else a wider
+/// WebP, else an MP4. The returned extension is `webp` or `mp4`.
+pub fn gif_rendition(images: GifImages) -> Option<(str, str)> {
+    if images.fixed_width_small.webp is .Some(url) {
+        return .Some((url.clone(), "webp"))
+    }
+    if images.fixed_width.webp is .Some(url) {
+        return .Some((url.clone(), "webp"))
+    }
+    if images.fixed_width_small.mp4 is .Some(url) {
+        return .Some((url.clone(), "mp4"))
+    }
+    if images.fixed_width.mp4 is .Some(url) {
+        return .Some((url.clone(), "mp4"))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// History chat fields
+// ---------------------------------------------------------------------------
+
+/// `EndOfHistoryTransferType` as far as `more_on_phone` reads it. Variants
+/// added later are `.Other` and say nothing either way.
+@derive(Copy, Eq)
+pub enum HistoryEndKind {
+    CompleteButMoreMessagesRemainOnPrimary,
+    CompleteOnDemandSyncButMoreMsgRemainOnPrimary,
+    CompleteAndNoMoreMessageRemainOnPrimary,
+    CompleteOnDemandSyncWithMoreMsgOnPrimaryButNoAccess,
+    Other,
+}
+
+/// Whether the phone has more history for the chat, or nothing when the
+/// transfer type says neither.
+pub fn more_on_phone(kind: Option<HistoryEndKind>) -> Option<bool> {
+    if kind is .Some(value) {
+        match value {
+            .CompleteButMoreMessagesRemainOnPrimary => return .Some(true),
+            .CompleteOnDemandSyncButMoreMsgRemainOnPrimary => return .Some(true),
+            .CompleteAndNoMoreMessageRemainOnPrimary => return .Some(false),
+            .CompleteOnDemandSyncWithMoreMsgOnPrimaryButNoAccess => return .Some(false),
+            .Other => return .None,
+        }
+    }
+    .None
+}
+
+/// The chat's mute end as history carries it: nothing preserves the existing
+/// value, `Some(.None)` clears it (a zero end time), and `Some(.Some(at))`
+/// replaces it with normalized seconds (a wrapped `-1` becomes zero).
+pub fn muted_until(end: Option<i64>) -> Option<Option<i64>> {
+    if end is .Some(value) {
+        if value != 0 {
+            return .Some(.Some(zapfast_ui.worker.seconds(value)))
+        }
+        return .Some(.None)
+    }
+    .None
+}
+
+/// The chat's last activity: the conversation's own timestamp, else its last
+/// message's, raised to the newest message seen in the chunk.
+pub fn last_activity(
+    conversation_timestamp: Option<i64>,
+    last_msg_timestamp: Option<i64>,
+    newest: i64,
+) -> i64 {
+    let timestamp = if conversation_timestamp is .Some(value) {
+        value
+    } else if last_msg_timestamp is .Some(value) {
+        value
+    } else {
+        0
+    }
+    std.num.max(timestamp, newest)
+}
+
+/// A history order as the archive stores it, when it fits a signed 64-bit
+/// integer.
+pub fn history_order(order: Option<u64>) -> Option<i64> {
+    if order is .Some(value) {
+        if value <= 9223372036854775807 {
+            return .Some(value.to_i64())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Delivery status and historical receipts
+// ---------------------------------------------------------------------------
+
+/// The history status field, as far as a delivery state needs it.
+@derive(Copy, Eq)
+pub enum WebStatus {
+    Read,
+    Played,
+    DeliveryAck,
+    ServerAck,
+    Pending,
+    Error,
+    Other,
+}
+
+/// The delivery state a history message starts with: our own messages map
+/// every status, a peer's message is only known to be played elsewhere.
+pub fn delivery_status(
+    from_me: bool,
+    status: WebStatus,
+) -> zapfast_ui.model.Delivery {
+    if from_me {
+        match status {
+            .Read => return .Read,
+            .Played => return .Played,
+            .DeliveryAck => return .Delivered,
+            .ServerAck => return .Sent,
+            .Pending => return .Pending,
+            .Error => return .Failed,
+            .Other => return .Sent,
+        }
+    }
+    if status == .Played {
+        return .Played
+    }
+    .None
+}
+
+/// One individual receipt in a history message.
+pub struct UserReceipt {
+    pub read_timestamp: Option<i64> = .None,
+    pub receipt_timestamp: Option<i64> = .None,
+}
+
+/// A group's individual receipts may be only a partial list. Only a
+/// positive receipt time in a one-to-one chat proves delivery or reading;
+/// a zero receipt time proves nothing.
+pub fn receipt_status(
+    status: zapfast_ui.model.Delivery,
+    from_me: bool,
+    kind: zapfast_ui.model.ChatKind,
+    receipts: Vec<UserReceipt>,
+) -> zapfast_ui.model.Delivery {
+    if from_me && kind != .Group && status < .Read {
+        for receipt in receipts.clone() {
+            if receipt.read_timestamp is .Some(at) {
+                if at > 0 {
+                    return .Read
+                }
+            }
+        }
+        if status < .Delivered {
+            for receipt in receipts {
+                if receipt.receipt_timestamp is .Some(at) {
+                    if at > 0 {
+                        return .Delivered
+                    }
+                }
+            }
+        }
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Attached history pins
+// ---------------------------------------------------------------------------
+
+/// Who pinned a message, and whether it was us.
+pub struct Pinner {
+    pub by_me: bool = false,
+    pub sender: str = "",
+}
+
+/// The message key naming the pin's author.
+pub struct PinKey {
+    pub id: Option<str> = .None,
+    pub from_me: Option<bool> = .None,
+    pub participant: Option<str> = .None,
+    pub remote_jid: Option<str> = .None,
+}
+
+/// A pin action's kind in an attached snapshot.
+@derive(Copy, Eq)
+pub enum PinKind {
+    PinForAll,
+    UnpinForAll,
+    Other,
+}
+
+/// A history pin attached to the message it affects.
+pub struct HistoryPin {
+    pub target: str = "",
+    pub pinned: bool = false,
+    pub duration_secs: u32 = 0,
+    pub at: i64 = 0,
+    pub pinner: Pinner = Pinner {},
+}
+
+/// Whether an attached pin's key names the message it belongs to.
+pub fn pin_names_message(key_id: Option<str>, target: str) -> bool {
+    if key_id is .Some(id) {
+        return id == target
+    }
+    false
+}
+
+/// Builds the pin snapshot for a message: the first positive action time
+/// (server time, else sender time) in seconds, the pin kind, and the actor
+/// unless its key names the target itself.
+pub fn history_pin(
+    target: str,
+    kind: PinKind,
+    server_ms: Option<i64>,
+    sender_ms: Option<i64>,
+    duration: u32,
+    actor: Option<PinKey>,
+) -> Option<HistoryPin> {
+    let pinned = match kind {
+        .PinForAll => true,
+        .UnpinForAll => false,
+        .Other => return .None,
+    }
+    let at: Option<i64> = .None
+    if server_ms is .Some(ms) {
+        let secs = ms / 1000
+        if secs > 0 {
+            at = .Some(secs)
+        }
+    }
+    if at is .None {
+        if sender_ms is .Some(ms) {
+            let secs = ms / 1000
+            if secs > 0 {
+                at = .Some(secs)
+            }
+        }
+    }
+    let .Some(time) = at else {
+        return .None
+    }
+    let kept: Option<PinKey> = .None
+    if actor is .Some(key) {
+        if key.id is .Some(id) {
+            if !id.is_empty() && id != target {
+                kept = .Some(key.clone())
+            }
+        }
+    }
+    let by_me = false
+    let sender = ""
+    if kept is .Some(key) {
+        if key.from_me is .Some(value) {
+            by_me = value
+        }
+        if key.participant is .Some(value) {
+            sender = value.clone()
+        } else if key.remote_jid is .Some(value) {
+            sender = value.clone()
+        }
+    }
+    .Some(HistoryPin {
+        target: target.clone(),
+        pinned: pinned,
+        duration_secs: duration,
+        at: time,
+        pinner: Pinner {
+            by_me: by_me,
+            sender: sender.clone(),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Clear boundary
+// ---------------------------------------------------------------------------
+
+/// The newest timestamp the archive holds for a chat: the point the phone is
+/// asked to clear or delete through. An unreadable archive yields no
+/// boundary; an empty page falls back to the current time.
+pub fn clear_boundary(read: Option<Vec<i64>>, now: i64) -> Option<i64> {
+    if read is .Some(page) {
+        if page.len() > 0 {
+            return .Some(page[page.len() - 1])
+        }
+        return .Some(now)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "queries keep unreserved bytes and encode the rest" {
+    assert percent_encode("hello world") == "hello%20world"
+    assert percent_encode("a-b_c.d~e/f") == "a-b_c.d~e%2Ff"
+    assert percent_encode("caf\u{e9}") == "caf%C3%A9"
+    assert percent_encode("") == ""
+}
+
+test "GIPHY URLs choose trending or search and encode the search" {
+    assert giphy_url("  ", "KEY", 24)
+        == "https://api.giphy.com/v1/gifs/trending?api_key=KEY&limit=24&offset=24&rating=pg-13"
+    assert giphy_url(" happy cat ", "KEY", 0)
+        == "https://api.giphy.com/v1/gifs/search?api_key=KEY&q=happy%20cat&limit=24&offset=0&rating=pg-13"
+}
+
+test "GIF cache names sanitize ids and validate extensions" {
+    assert gif_path("/cache", "abc/123", "webp") == "/cache/abc_123.webp"
+    assert gif_path("/cache", "fixture", "../bin") == "/cache/fixture.bin"
+}
+
+test "GIF renditions prefer small webp, then wide webp, then mp4" {
+    let small = gif_rendition(GifImages {
+        fixed_width_small: GifRendition {
+            webp: .Some("small.webp"),
+            mp4: .Some("small.mp4"),
+        },
+        fixed_width: GifRendition { webp: .Some("wide.webp") },
+    }) ?? ("", "")
+    assert small.0 == "small.webp"
+    assert small.1 == "webp"
+
+    let wide = gif_rendition(GifImages {
+        fixed_width_small: GifRendition {},
+        fixed_width: GifRendition { webp: .Some("wide.webp") },
+    }) ?? ("", "")
+    assert wide.0 == "wide.webp"
+    assert wide.1 == "webp"
+
+    let mp4 = gif_rendition(GifImages {
+        fixed_width_small: GifRendition { mp4: .Some("small.mp4") },
+        fixed_width: GifRendition {},
+    }) ?? ("", "")
+    assert mp4.0 == "small.mp4"
+    assert mp4.1 == "mp4"
+
+    assert gif_rendition(GifImages {}) is .None
+}
+
+test "history transfer types say whether more is on the phone" {
+    assert more_on_phone(.Some(.CompleteButMoreMessagesRemainOnPrimary)) == .Some(true)
+    assert more_on_phone(.Some(.CompleteOnDemandSyncButMoreMsgRemainOnPrimary)) == .Some(true)
+    assert more_on_phone(.Some(.CompleteAndNoMoreMessageRemainOnPrimary)) == .Some(false)
+    assert more_on_phone(.Some(.CompleteOnDemandSyncWithMoreMsgOnPrimaryButNoAccess)) == .Some(false)
+    assert more_on_phone(.Some(.Other)) is .None
+    assert more_on_phone(.None) is .None
+}
+
+test "history mutes preserve absence, clear zero and normalize seconds" {
+    assert muted_until(.None) is .None
+    assert muted_until(.Some(0)) == .Some(.None)
+    assert muted_until(.Some(1_800_000_000)) == .Some(.Some(1_800_000_000))
+    assert muted_until(.Some(1_800_000_000_000)) == .Some(.Some(1_800_000_000))
+    assert muted_until(.Some(-1)) == .Some(.Some(0))
+}
+
+test "last activity takes the conversation time else last message and newer" {
+    assert last_activity(.Some(100), .Some(200), 50) == 100
+    assert last_activity(.None, .Some(200), 50) == 200
+    assert last_activity(.None, .None, 50) == 50
+    assert last_activity(.Some(10), .Some(200), 300) == 300
+}
+
+test "history order fits into a signed integer" {
+    assert history_order(.Some(42)) == .Some(42)
+    assert history_order(.Some(9223372036854775807)) == .Some(9223372036854775807)
+    assert history_order(.Some(9223372036854775808)) is .None
+    assert history_order(.None) is .None
+}
+
+test "delivery status maps own and incoming history states" {
+    assert delivery_status(true, .Read) == .Read
+    assert delivery_status(true, .Played) == .Played
+    assert delivery_status(true, .DeliveryAck) == .Delivered
+    assert delivery_status(true, .ServerAck) == .Sent
+    assert delivery_status(true, .Pending) == .Pending
+    assert delivery_status(true, .Error) == .Failed
+    assert delivery_status(true, .Other) == .Sent
+    assert delivery_status(false, .Played) == .Played
+    assert delivery_status(false, .Read) == .None
+    assert delivery_status(false, .Other) == .None
+}
+
+test "one-to-one receipts promote historical delivery and reading" {
+    let direct = zapfast_ui.model.ChatKind.from_id("15550001111@s.whatsapp.net")
+    let group = zapfast_ui.model.ChatKind.from_id("120363000000000000@g.us")
+    let read: Vec<UserReceipt> = [UserReceipt { read_timestamp: .Some(10) }]
+    let delivered: Vec<UserReceipt> = [UserReceipt { receipt_timestamp: .Some(10) }]
+    let zero: Vec<UserReceipt> = [UserReceipt {
+        read_timestamp: .Some(0),
+        receipt_timestamp: .Some(0),
+    }]
+
+    assert receipt_status(.Sent, true, direct, read) == .Read
+    assert receipt_status(.Sent, true, direct, delivered) == .Delivered
+    assert receipt_status(.Sent, true, direct, zero) == .Sent
+    assert receipt_status(.Sent, true, group, read) == .Sent
+    assert receipt_status(.Sent, false, direct, read) == .Sent
+    assert receipt_status(.Read, true, direct, delivered) == .Read
+}
+
+test "remote pins use their action time and keep the actor" {
+    let actor = PinKey {
+        id: .Some("pin-1"),
+        from_me: .Some(true),
+        participant: .Some("15550002222@s.whatsapp.net"),
+    }
+    let pin = history_pin(
+        "message-1",
+        .PinForAll,
+        .Some(1_700_000_000_500),
+        .Some(1_700_000_100_000),
+        86_400,
+        .Some(actor),
+    ) ?? HistoryPin {}
+    assert pin.target == "message-1"
+    assert pin.pinned
+    assert pin.duration_secs == 86_400
+    assert pin.at == 1_700_000_000
+    assert pin.pinner.by_me
+    assert pin.pinner.sender == "15550002222@s.whatsapp.net"
+
+    let sender_time = history_pin(
+        "message-1",
+        .UnpinForAll,
+        .Some(0),
+        .Some(2_000_000),
+        0,
+        .Some(PinKey {
+            id: .Some("pin-2"),
+            remote_jid: .Some("15550003333@s.whatsapp.net"),
+        }),
+    ) ?? HistoryPin {}
+    assert !sender_time.pinned
+    assert sender_time.at == 2000
+    assert !sender_time.pinner.by_me
+    assert sender_time.pinner.sender == "15550003333@s.whatsapp.net"
+
+    assert history_pin("message-1", .Other, .Some(1_000), .None, 0, .None) is .None
+    assert history_pin("message-1", .PinForAll, .Some(500), .Some(500), 0, .None) is .None
+}
+
+test "an actor key naming the target itself is not the pinner" {
+    let same = history_pin(
+        "message-1",
+        .PinForAll,
+        .Some(1_000_000),
+        .None,
+        0,
+        .Some(PinKey {
+            id: .Some("message-1"),
+            from_me: .Some(true),
+            participant: .Some("15550002222@s.whatsapp.net"),
+        }),
+    ) ?? HistoryPin {}
+    assert !same.pinner.by_me
+    assert same.pinner.sender == ""
+    assert pin_names_message(.Some("message-1"), "message-1")
+    assert !pin_names_message(.Some("other"), "message-1")
+    assert !pin_names_message(.None, "message-1")
+}
+
+test "clear boundary uses the last row and falls back to now" {
+    assert clear_boundary(.Some([10, 20, 30]), 99) == .Some(30)
+    assert clear_boundary(.Some([]), 99) == .Some(99)
+    assert clear_boundary(.None, 99) is .None
+}

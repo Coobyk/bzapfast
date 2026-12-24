@@ -1,0 +1,1741 @@
+//! Pure application rules from the fourth slice of `src/app.rs`
+//! (lines 24000–30913), the tail of the app's tests.
+//!
+//! This slice owns the search schedule and the in-chat search pane, the info
+//! panel's media listing lifecycle, the composer's link-preview state machine,
+//! refusal recovery (text, location, attachments and private quotes), the
+//! requests the app lock holds until unlock, notification content and
+//! limiting, status posting and viewing, private-reply eligibility, mention
+//! and message text resolution, unread counts and small lock/voice rules.
+//!
+//! Skipped, because they need egui, the platform, the runtime, the worker,
+//! the filesystem or media decoding:
+//! - `App::apply`, `handle_events`, `apply_backend_event`, `background_frame`,
+//!   `tick`, `tick_video`, `attach`, window focus, tray and notification
+//!   delivery, and every `Command`/`Event` exchange;
+//! - attachment staging (camera frames, crop editor, pasted pictures, file
+//!   ordering), audio stickers and their playback, video players, GIFs and
+//!   sticker sound downloads;
+//! - the conversation transcript's merge and re-stamp behaviour, which is
+//!   already pure in `zapfast_ui.app_p1`;
+//! - the profile-picture cache, filesystem checks, image textures, the
+//!   archive's media listings and thumbnails, and the chat-list's own search
+//!   filter and ordering (already in `zapfast_ui.app_p1`);
+//! - `send_refused`'s command sending, toast strings and the translated
+//!   "You"/"AI assistant"/"Unknown" labels;
+//! - the app lock's password verifier/backoff and screen drawing, already in
+//!   `zapfast_ui.app_lock`/`zapfast_ui.ui_lock`;
+//! - the live archive/app lifecycle (`forget_chat`, `open_chat`, restoring
+//!   snapshots, link handling and the chat-lock code entry itself).
+
+namespace zapfast_ui.app_p4
+
+/// Delay before the chat list's search scans the archive, in milliseconds.
+pub const SEARCH_DELAY_MS: i64 = 250
+/// How long the composer's text rests before its link is previewed, seconds.
+pub const PREVIEW_PAUSE: f64 = 0.5
+
+// ---------------------------------------------------------------------------
+// Chat-list search scheduling
+// ---------------------------------------------------------------------------
+
+/// The chat list's delayed archive scan. Typing starts (or restarts) the
+/// wait; the scan runs once when it ends, with the query in force then.
+pub struct SearchSchedule {
+    pub query: str = ""
+    pub due: Option<i64> = .None,
+    pub hits: Vec<str> = []
+}
+
+/// Records a keystroke: an empty query cancels the scan and clears its hits.
+pub fn SearchSchedule.set_query(mut s: SearchSchedule, text: str, now_ms: i64) -> bool {
+    s.query = text.clone()
+    if text.trim().is_empty() {
+        s.due = .None
+        s.hits.clear()
+        return false
+    }
+    s.due = .Some(now_ms + SEARCH_DELAY_MS)
+    true
+}
+
+/// The query to scan when the wait has ended, once. A locked folder never
+/// scans the archive.
+pub fn SearchSchedule.due_query(mut s: SearchSchedule, now_ms: i64, locked: bool) -> Option<str> {
+    if s.due is .Some(at) {
+        if now_ms < at {
+            return .None
+        }
+        s.due = .None
+        let query = s.query.trim()
+        if !locked && !query.is_empty() {
+            return .Some(query)
+        }
+    }
+    .None
+}
+
+/// Files an answer only when it belongs to the query still in force. An
+/// older answer leaves a later keystroke's wait alone.
+pub fn SearchSchedule.accept_hits(mut s: SearchSchedule, query: str, ids: Vec<str>) {
+    if query == s.query.trim() {
+        s.hits = ids.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-chat search pane
+// ---------------------------------------------------------------------------
+
+/// State of the pane that searches the open chat. Its query and day filter
+/// are independent from the chat list's search.
+pub struct ChatSearch {
+    pub open: bool = false
+    pub query: str = ""
+    pub pending: bool = false,
+    pub hits: Vec<str> = [],
+    /// Unix seconds `(from, until)` of the day in force, when one is picked.
+    pub day: Option<(i64, i64)> = .None,
+    pub calendar: bool = false,
+}
+
+pub fn ChatSearch.open_pane(mut s: ChatSearch) {
+    s.open = true
+    s.calendar = false
+}
+
+pub fn ChatSearch.set_query(mut s: ChatSearch, text: str) -> bool {
+    s.query = text.clone()
+    request_chat_search(mut s)
+}
+
+pub fn ChatSearch.set_day(mut s: ChatSearch, day: Option<(i64, i64)>) -> bool {
+    s.day = day
+    s.calendar = false
+    request_chat_search(mut s)
+}
+
+priv fn request_chat_search(mut s: ChatSearch) -> bool {
+    if s.query.trim().is_empty() && s.day is .None {
+        s.hits.clear()
+        s.pending = false
+        return false
+    }
+    s.pending = true
+    true
+}
+
+/// Takes an answer only when both the query and the day bounds still match.
+/// An older answer leaves the wait for the current one in place.
+pub fn ChatSearch.accept_hits(
+    mut s: ChatSearch,
+    query: str,
+    bounds: Option<(i64, i64)>,
+    ids: Vec<str>,
+) -> bool {
+    if query != s.query.trim() || bounds != s.day {
+        return false
+    }
+    s.hits = ids.clone()
+    s.pending = false
+    true
+}
+
+/// Closes the pane and forgets everything it held.
+pub fn ChatSearch.clear(mut s: ChatSearch) {
+    s.open = false
+    s.query = ""
+    s.pending = false
+    s.hits.clear()
+    s.day = .None
+    s.calendar = false
+}
+
+/// Whether the pane is on screen: it belongs to the open chat and only the
+/// chat view shows it.
+pub fn ChatSearch.visible(s: ChatSearch, chat_open: bool, chat_view: bool) -> bool {
+    s.open && chat_open && chat_view
+}
+
+// ---------------------------------------------------------------------------
+// Side panel (info panel vs. in-chat search)
+// ---------------------------------------------------------------------------
+
+/// The panel beside the open chat: the info panel and the search pane take
+/// each other's place.
+pub struct SidePanel {
+    pub chat_search: bool = false,
+    pub info_chat: Option<str> = .None,
+}
+
+pub fn SidePanel.open_search(mut p: SidePanel) {
+    p.info_chat = .None
+    p.chat_search = true
+}
+
+pub fn SidePanel.open_info(mut p: SidePanel, chat: str) {
+    p.chat_search = false
+    p.info_chat = .Some(chat.clone())
+}
+
+pub fn SidePanel.close_search(mut p: SidePanel) {
+    p.chat_search = false
+}
+
+pub fn SidePanel.close_info(mut p: SidePanel) {
+    p.info_chat = .None
+}
+
+pub fn SidePanel.search_visible(p: SidePanel, chat_open: bool, chat_view: bool) -> bool {
+    p.chat_search && chat_open && chat_view
+}
+
+pub fn SidePanel.info_visible(p: SidePanel, chat_open: bool, chat_view: bool) -> bool {
+    p.info_chat is .Some && chat_open && chat_view
+}
+
+// ---------------------------------------------------------------------------
+// Info panel media listing
+// ---------------------------------------------------------------------------
+
+/// The info panel's listing of a chat's shared media, with the request whose
+/// answer is still accepted. One request is in flight at a time; a change
+/// during the wait asks once more when the wait ends.
+pub struct InfoMedia {
+    pub panel_chat: Option<str> = .None,
+    pub request: u64 = 0,
+    pub pending: bool = false,
+    pub stale: bool = false,
+    pub failed: bool = false,
+    pub loaded: bool = false,
+    pub chat_locked: bool = false,
+    pub folder_open: bool = false,
+}
+
+/// Whether the panel may list its chat's media. A locked chat's media stays
+/// in the locked folder, so a member's panel opened from an unlocked group
+/// shows nothing shared with them.
+pub fn info_media_allowed(chat_locked: bool, folder_open: bool) -> bool {
+    !chat_locked || folder_open
+}
+
+/// Dropping the listing also invalidates the request still out for it.
+fn reset_listing(mut m: InfoMedia) {
+    m.loaded = false
+    m.pending = false
+    m.stale = false
+    m.failed = false
+    m.request += 1
+}
+
+fn start_listing(mut m: InfoMedia) -> Option<u64> {
+    m.request += 1
+    m.pending = true
+    m.failed = false
+    .Some(m.request)
+}
+
+fn request_if_unloaded(mut m: InfoMedia) -> Option<u64> {
+    if m.panel_chat is .Some
+        && info_media_allowed(m.chat_locked, m.folder_open)
+        && !m.loaded
+        && !m.pending
+        && !m.failed
+    {
+        return start_listing(mut m)
+    }
+    .None
+}
+
+/// Opens the panel on `chat`'s overview. Switching from another chat
+/// invalidates the listing and its pending request even when the new chat
+/// cannot be asked for yet; opening the same chat asks only when nothing is
+/// loaded.
+pub fn InfoMedia.open(
+    mut m: InfoMedia,
+    chat: str,
+    chat_locked: bool,
+    folder_open: bool,
+) -> Option<u64> {
+    m.chat_locked = chat_locked
+    m.folder_open = folder_open
+    let same = if m.panel_chat is .Some(current) { current == chat } else { false }
+    if !same {
+        m.panel_chat = .Some(chat.clone())
+        reset_listing(mut m)
+    }
+    request_if_unloaded(mut m)
+}
+
+/// Keeps the panel's listing current after its chat changed: one request in
+/// flight at a time, and one more after it lands.
+pub fn InfoMedia.refresh(mut m: InfoMedia, chat: str) -> Option<u64> {
+    let same = if m.panel_chat is .Some(current) { current == chat } else { false }
+    if !same || !info_media_allowed(m.chat_locked, m.folder_open) {
+        return .None
+    }
+    if m.pending {
+        m.stale = true
+        return .None
+    }
+    start_listing(mut m)
+}
+
+/// Accepts an answer only for the newest request; a stale answer changes
+/// nothing. After a successful listing that went stale during the wait, the
+/// collected refresh is asked for once.
+pub fn InfoMedia.accept(mut m: InfoMedia, request: u64, ok: bool) -> Option<u64> {
+    if m.panel_chat is .None || request != m.request {
+        return .None
+    }
+    let had_stale = m.stale
+    m.pending = false
+    m.stale = false
+    if ok {
+        m.loaded = true
+        m.failed = false
+    } else {
+        m.loaded = false
+        m.failed = true
+    }
+    if had_stale && info_media_allowed(m.chat_locked, m.folder_open) {
+        return start_listing(mut m)
+    }
+    .None
+}
+
+/// Retries a failed listing as a fresh request.
+pub fn InfoMedia.retry(mut m: InfoMedia) -> Option<u64> {
+    if m.panel_chat is .None || !info_media_allowed(m.chat_locked, m.folder_open) {
+        return .None
+    }
+    start_listing(mut m)
+}
+
+pub fn InfoMedia.close(mut m: InfoMedia) {
+    m.panel_chat = .None
+    reset_listing(mut m)
+}
+
+/// The locked folder opening or closing. Closing it ends a locked chat's
+/// session and takes the panel and its listing with it.
+pub fn InfoMedia.set_folder_open(mut m: InfoMedia, open: bool) -> Option<u64> {
+    m.folder_open = open
+    if !open && m.chat_locked {
+        m.close()
+        return .None
+    }
+    request_if_unloaded(mut m)
+}
+
+/// A chat's lock state changed (from a chat update or the phone unlocking a
+/// single chat). A newly locked chat's panel closes while its folder is shut;
+/// an unlocked one is listed once.
+pub fn InfoMedia.set_chat_locked(mut m: InfoMedia, chat: str, locked: bool) -> Option<u64> {
+    let same = if m.panel_chat is .Some(current) { current == chat } else { false }
+    if !same {
+        return .None
+    }
+    m.chat_locked = locked
+    if locked && !m.folder_open {
+        m.close()
+        return .None
+    }
+    request_if_unloaded(mut m)
+}
+
+pub fn InfoMedia.is_open(m: InfoMedia) -> bool {
+    m.panel_chat is .Some
+}
+
+// ---------------------------------------------------------------------------
+// Composer link previews
+// ---------------------------------------------------------------------------
+
+/// What [`PreviewWatch.watch`] asks the caller to do next.
+pub enum PreviewStep {
+    /// Repaint after this many seconds when the text has rested long enough.
+    Wait(f64),
+    /// Send a preview request for this URL.
+    Ask(str),
+    /// Nothing to ask for now.
+    Idle,
+}
+
+/// The composer's link-preview state machine. The pause and repaint wait are
+/// driven by the caller's frame clock.
+fn is_loading(state: zapfast_ui.app_p1.LinkPreviewState) -> bool {
+    match state {
+        .Loading => true,
+        .Ready(_) | .Dismissed => false,
+    }
+}
+
+pub struct PreviewWatch {
+    pub account: str = ""
+    pub chat: Option<str> = .None,
+    pub text: str = ""
+    pub staged: bool = false,
+    pub typed_at: Option<f64> = .None,
+    pub preview: Option<zapfast_ui.app_p1.ComposerPreview> = .None,
+}
+
+fn preview_matches(
+    p: zapfast_ui.app_p1.ComposerPreview,
+    account: str,
+    chat: str,
+    url: str,
+) -> bool {
+    p.account.value == account && p.chat == chat && p.url == url
+}
+
+/// Watches the open chat's composer at `now` (seconds). The link is asked for
+/// once after its text has rested for half a second, unless editing, disabled,
+/// attachments are staged, or nothing in the chat can be sent.
+pub fn PreviewWatch.watch(
+    mut w: PreviewWatch,
+    account: str,
+    chat: Option<str>,
+    text: str,
+    now: f64,
+    staged: bool,
+    disabled: bool,
+    editing: bool,
+    can_send: bool,
+) -> PreviewStep {
+    let unchanged = w.account == account
+        && w.chat == chat
+        && w.text == text
+        && w.staged == staged
+    if !unchanged {
+        w.account = account.clone()
+        w.chat = chat.clone()
+        w.text = text.clone()
+        w.staged = staged
+        w.typed_at = .Some(now)
+    }
+    if w.typed_at is .Some(typed) {
+        let waited = now - typed
+        if waited < PREVIEW_PAUSE {
+            return .Wait(PREVIEW_PAUSE - waited)
+        }
+        w.typed_at = .None
+    }
+    let url: Option<str> = if !disabled && !editing && can_send && chat is .Some {
+        zapfast_ui.app_p1.composer_link(text)
+    } else {
+        .None
+    }
+    if url is .None {
+        w.preview = .None
+        return .Idle
+    }
+    let target_url = (url ?? "").clone()
+    let target_chat = (chat ?? "").clone()
+    if staged {
+        // A caption never gets a card, but a dismissed or finished one is
+        // kept for its link; only a fetch still running is dropped, to be
+        // asked for again once the attachments are gone.
+        if w.preview is .Some(current) {
+            if is_loading(current.state.clone()) {
+                w.preview = .None
+            }
+        }
+        return .Idle
+    }
+    if w.preview is .Some(current) {
+        if preview_matches(current.clone(), account.clone(), target_chat.clone(), target_url.clone()) {
+            return .Idle
+        }
+    }
+    w.preview = .Some(zapfast_ui.app_p1.ComposerPreview {
+        account: zapfast_ui.model.AccountId { value: account.clone() },
+        chat: target_chat,
+        url: target_url.clone(),
+        state: .Loading,
+    })
+    .Ask(target_url)
+}
+
+/// The composer's preview while it belongs to `text` in `chat` of the
+/// account on screen, and previews may be shown.
+pub fn PreviewWatch.shown(
+    w: PreviewWatch,
+    account: str,
+    chat: str,
+    text: str,
+    staged: bool,
+    disabled: bool,
+    editing: bool,
+) -> Option<zapfast_ui.app_p1.ComposerPreview> {
+    if disabled || editing || staged {
+        return .None
+    }
+    if zapfast_ui.app_p1.composer_link(text) is .Some(url) {
+        if w.preview is .Some(current) {
+            if preview_matches(current, account, chat, url) {
+                return .Some(current.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The preview a message sent from the composer now would carry.
+pub fn PreviewWatch.current(
+    w: PreviewWatch,
+    account: str,
+    chat: str,
+    text: str,
+    staged: bool,
+    disabled: bool,
+    editing: bool,
+) -> Option<zapfast_ui.model.ComposedPreview> {
+    let shown = PreviewWatch.shown(w, account, chat, text, staged, disabled, editing)
+    if shown is .Some(current) {
+        return zapfast_ui.app_p1.ComposerPreview.ready(current)
+    }
+    .None
+}
+
+/// Dismisses the card for the current link only.
+pub fn PreviewWatch.dismiss(mut w: PreviewWatch) {
+    if w.preview is .Some(current) {
+        w.preview = .Some(zapfast_ui.app_p1.ComposerPreview {
+            account: current.account.clone(),
+            chat: current.chat.clone(),
+            url: current.url.clone(),
+            state: .Dismissed,
+        })
+    }
+}
+
+/// Files a fetched preview with the request that asked for it. A hidden
+/// account's answer is not for the window's composer, and a phone that turned
+/// previews off gets none.
+pub fn PreviewWatch.arrived(
+    mut w: PreviewWatch,
+    account: str,
+    chat: str,
+    url: str,
+    preview: Option<zapfast_ui.model.ComposedPreview>,
+    hidden: bool,
+    disabled: bool,
+) -> bool {
+    if hidden || disabled {
+        if hidden {
+            if w.preview is .Some(current) {
+                if current.account.value == account && current.url == url && is_loading(current.state.clone()) {
+                    w.preview = .None
+                }
+            }
+            if w.account == account {
+                w.text = ""
+                w.chat = .None
+            }
+        }
+        return false
+    }
+    if w.preview is .Some(current) {
+        if preview_matches(current.clone(), account, chat, url) && is_loading(current.state.clone()) {
+            let next_state = if preview is .Some(ready) {
+                zapfast_ui.app_p1.LinkPreviewState.Ready(ready.clone())
+            } else {
+                zapfast_ui.app_p1.LinkPreviewState.Dismissed
+            }
+            w.preview = .Some(zapfast_ui.app_p1.ComposerPreview {
+                account: current.account.clone(),
+                chat: current.chat.clone(),
+                url: current.url.clone(),
+                state: next_state,
+            })
+            return true
+        }
+    }
+    false
+}
+
+/// Sending takes the card with the message.
+pub fn PreviewWatch.take(mut w: PreviewWatch) {
+    w.preview = .None
+}
+
+// ---------------------------------------------------------------------------
+// Refusal recovery
+// ---------------------------------------------------------------------------
+
+/// Where a refused send puts its text or spot back.
+@derive(Copy, Eq)
+pub enum Destination {
+    /// The "send location" dialog takes the spot back.
+    Dialog,
+    /// The open chat's composer.
+    Composer,
+    /// The chat's stored draft while another chat is open.
+    Draft,
+    /// Nothing changes: a newer composer text or draft is kept.
+    Nothing,
+}
+
+/// A refused location goes back to its dialog when that chat is open and
+/// nothing has opened since; otherwise it becomes composer text or a draft,
+/// so a late refusal never replaces newer state and is never lost.
+pub fn location_refusal_place(
+    open_chat: Option<str>,
+    dialog_location_chat: Option<str>,
+    composer_empty: bool,
+    editing: bool,
+    existing_draft_empty: bool,
+    chat: str,
+) -> Destination {
+    let open = if open_chat is .Some(open) { open == chat } else { false }
+    if open && dialog_location_chat is .None {
+        return .Dialog
+    }
+    if open {
+        if composer_empty && !editing {
+            return .Composer
+        }
+        return .Nothing
+    }
+    if existing_draft_empty {
+        .Draft
+    } else {
+        .Nothing
+    }
+}
+
+/// Refused text returns to the open chat's composer when it is untouched,
+/// otherwise to the chat's draft while another chat is open.
+pub fn text_refusal_place(
+    open_chat: Option<str>,
+    composer_empty: bool,
+    editing: bool,
+    existing_draft_empty: bool,
+    chat: str,
+) -> Destination {
+    let open = if open_chat is .Some(open) { open == chat } else { false }
+    if open {
+        if composer_empty && !editing {
+            return .Composer
+        }
+        return .Nothing
+    }
+    if existing_draft_empty {
+        .Draft
+    } else {
+        .Nothing
+    }
+}
+
+/// Re-arms a refused reply unless the user moved on to another reply or an
+/// edit. Returns the reply target to keep.
+pub fn restored_reply(
+    current: Option<zapfast_ui.model.ReplyTarget>,
+    refused: Option<zapfast_ui.model.ReplyTarget>,
+    editing: bool,
+    open: bool,
+) -> Option<zapfast_ui.model.ReplyTarget> {
+    if refused is .None {
+        return current.clone()
+    }
+    if current is .Some {
+        return current.clone()
+    }
+    if editing {
+        return .None
+    }
+    if open {
+        refused.clone()
+    } else {
+        .None
+    }
+}
+
+/// A refusal for a chat that was deleted must not recreate its draft or
+/// restore a private quote whose destination no longer exists.
+pub fn refusal_reaches_chat(destination_exists: bool, private_quote: bool) -> bool {
+    !private_quote || destination_exists
+}
+
+// ---------------------------------------------------------------------------
+// Requests held by the app lock
+// ---------------------------------------------------------------------------
+
+/// One request the app lock holds until it is unlocked.
+@derive(Eq)
+pub enum Deferred {
+    /// A clicked notification's message, with its account.
+    Message {
+        account: u64,
+        chat: str,
+        message: Option<str>,
+    }
+    /// A chat a link named, with the text it carried.
+    Chat {
+        chat: str,
+        text: Option<str>,
+    }
+    /// The code of a group invite a link named.
+    Invite(str),
+}
+
+fn same_deferred_kind(a: Deferred, b: Deferred) -> bool {
+    match (a, b) {
+        (.Message { .. }, .Message { .. }) => true,
+        (.Chat { .. }, .Chat { .. }) => true,
+        (.Invite(_), .Invite(_)) => true,
+        _ => false,
+    }
+}
+
+/// Holds a request, replacing an earlier one of the same kind and keeping its
+/// new place at the end: the last request asked for ends up on screen.
+pub fn defer(mut queue: Vec<Deferred>, request: Deferred) -> Vec<Deferred> {
+    let kept: Vec<Deferred> = []
+    for held in queue {
+        if !same_deferred_kind(held.clone(), request.clone()) {
+            kept.push(held.clone())
+        }
+    }
+    kept.push(request.clone())
+    kept
+}
+
+/// Adds a link's text to the waiting chat request when it is for that chat.
+pub fn defer_text(mut queue: Vec<Deferred>, chat: str, text: str) -> Vec<Deferred> {
+    let out: Vec<Deferred> = []
+    for held in queue {
+        let updated = match held {
+            .Chat { chat: held_chat, text: _ } if held_chat == chat => {
+                Deferred.Chat { chat: held_chat.clone(), text: .Some(text.clone()) }
+            }
+            other => other.clone(),
+        }
+        out.push(updated)
+    }
+    out
+}
+
+/// Forgetting the lock forgets what was waiting on it.
+pub fn forget_deferred(queue: Vec<Deferred>) -> Vec<Deferred> {
+    let _ = queue
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+/// The title, body, picture and sound a notification ends up with.
+pub struct NotificationText {
+    pub title: str = ""
+    pub body: str = ""
+    pub picture: bool = false,
+    pub sound: Option<str> = .None,
+}
+
+/// A locked app or a content-off setting never names the chat or its sender
+/// text; the chat's own notification sound would name it too.
+pub fn notification_text(
+    locked: bool,
+    content_enabled: bool,
+    chat_name: str,
+    body: str,
+    picture: bool,
+    chat_sound: Option<str>,
+    default_sound: Option<str>,
+) -> NotificationText {
+    if locked || !content_enabled {
+        return NotificationText {
+            title: "ZapFast",
+            body: "New message",
+            picture: false,
+            sound: default_sound.clone(),
+        }
+    }
+    NotificationText {
+        title: chat_name.clone(),
+        body: body.clone(),
+        picture: picture,
+        sound: chat_sound.clone(),
+    }
+}
+
+/// The per-chat wait enforced by a notification limit. A chat notifies once,
+/// then stays quiet until it is opened here or read elsewhere. Mentions and
+/// replies to us bypass the limit and never start or use its wait.
+pub struct NotificationGate {
+    pub limit: zapfast_ui.settings.NotificationLimit = .off,
+    pub waiting: Vec<str> = [],
+}
+
+pub fn NotificationGate.maybe_notify(
+    mut g: NotificationGate,
+    chat: str,
+    is_group: bool,
+    addressed_to_us: bool,
+    display_off: bool,
+) -> bool {
+    if display_off {
+        return false
+    }
+    if addressed_to_us {
+        return true
+    }
+    if !g.limit.applies(is_group) {
+        return true
+    }
+    if g.waiting.contains(chat.clone()) {
+        return false
+    }
+    g.waiting.push(chat.clone())
+    true
+}
+
+/// Opening the chat resets its wait.
+pub fn NotificationGate.opened(mut g: NotificationGate, chat: str) {
+    let kept: Vec<str> = []
+    for held in g.waiting {
+        if held != chat {
+            kept.push(held.clone())
+        }
+    }
+    g.waiting = kept
+}
+
+/// A chat read on another device (unread drops to zero) resets its wait.
+pub fn NotificationGate.chat_updated(mut g: NotificationGate, chat: str, unread: u32) {
+    if unread == 0 {
+        g.opened(chat)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status posting and viewing
+// ---------------------------------------------------------------------------
+
+/// A status draft waiting for its post's answer. A failure keeps the draft
+/// for retry; a late answer to an older attempt changes nothing.
+pub struct StatusPost {
+    pub composing: bool = false,
+    pub text: str = "",
+    pub posting: Option<u64> = .None,
+    pub next: u64 = 1,
+}
+
+pub fn StatusPost.begin(mut p: StatusPost) -> Option<u64> {
+    if p.text.trim().is_empty() {
+        return .None
+    }
+    let attempt = p.next
+    p.next += 1
+    p.posting = .Some(attempt)
+    .Some(attempt)
+}
+
+pub fn StatusPost.failed(mut p: StatusPost, attempt: u64) -> bool {
+    if p.posting == .Some(attempt) {
+        p.posting = .None
+        return true
+    }
+    false
+}
+
+pub fn StatusPost.posted(mut p: StatusPost, attempt: u64) -> bool {
+    if p.posting == .Some(attempt) {
+        p.posting = .None
+        p.text = ""
+        p.composing = false
+        return true
+    }
+    false
+}
+
+/// A status is marked seen only while the viewer is visible; once is enough.
+/// Returns the receipt choice to send with it.
+pub fn status_view_receipt(
+    focused: bool,
+    receipts: bool,
+    already_viewed: bool,
+) -> Option<bool> {
+    if !focused || already_viewed {
+        return .None
+    }
+    .Some(receipts)
+}
+
+/// A status video is asked for once per post when the viewer reaches it; a
+/// retry asks again.
+pub fn status_video_fetch(asked: Vec<str>, post: str, retry: bool) -> (bool, Vec<str>) {
+    if retry {
+        return (true, asked.clone())
+    }
+    if asked.contains(post.clone()) {
+        return (false, asked.clone())
+    }
+    let updated: Vec<str> = []
+    for id in asked {
+        updated.push(id.clone())
+    }
+    updated.push(post.clone())
+    (true, updated)
+}
+
+// ---------------------------------------------------------------------------
+// Private replies
+// ---------------------------------------------------------------------------
+
+/// Only a visible incoming group message with an accessible sender, an
+/// unlocked source chat and an existing unlocked recipient can start a
+/// private reply.
+pub fn can_private_reply(
+    from_me: bool,
+    revoked: bool,
+    sender_is_recipient: bool,
+    sender_locked: bool,
+    source_locked: bool,
+    source_authorized: bool,
+    recipient_locked: bool,
+) -> bool {
+    if from_me || revoked || !sender_is_recipient || sender_locked {
+        return false
+    }
+    if source_locked && !source_authorized {
+        return false
+    }
+    !recipient_locked
+}
+
+/// A private quote's preview follows the source lock's authorization: a
+/// locked source shows no preview outside the authenticated folder.
+pub fn private_reply_preview_visible(source_locked: bool, source_authorized: bool) -> bool {
+    !source_locked || source_authorized
+}
+
+/// A bare private quote is kept in the chat's attachment draft but is not a
+/// visible draft in the chat list without text or attachments.
+pub fn draft_visible_in_list(has_text: bool, attachments: u64) -> bool {
+    has_text || attachments > 0
+}
+
+/// Leaving or deleting one chat removes its own quote draft and keeps every
+/// other recipient's.
+pub fn remove_quote_draft(
+    drafts: Vec<(str, zapfast_ui.model.ReplyTarget)>,
+    left_chat: str,
+) -> Vec<(str, zapfast_ui.model.ReplyTarget)> {
+    let kept: Vec<(str, zapfast_ui.model.ReplyTarget)> = []
+    for (chat, quote) in drafts {
+        if chat != left_chat {
+            kept.push((chat.clone(), quote.clone()))
+        }
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// Names, mentions and message text
+// ---------------------------------------------------------------------------
+
+/// The name a mention shows: our own name instead of "You", and everyone's
+/// token for the reserved id.
+pub fn mention_name(dir: zapfast_ui.app_p1.NameDirectory, id: str) -> str {
+    if id == zapfast_ui.mentions.ALL_ID {
+        return zapfast_ui.mentions.ALL_USER
+    }
+    if dir.me is .Some(me) {
+        if me == id {
+            if dir.me_name is .Some(name) {
+                if !name.is_empty() {
+                    return name.clone()
+                }
+            }
+            return dir.labels.you.clone()
+        }
+    }
+    zapfast_ui.app_p1.display_name(dir, id, .None)
+}
+
+/// A message's own mention rows with their display names.
+pub fn mention_list(
+    dir: zapfast_ui.app_p1.NameDirectory,
+    message: zapfast_ui.model.Message,
+) -> Vec<zapfast_ui.markup.Mention> {
+    let out: Vec<zapfast_ui.markup.Mention> = []
+    for mention in message.mentions {
+        out.push(zapfast_ui.markup.Mention {
+            user: mention.user.clone(),
+            name: mention_name(dir.clone(), mention.id),
+        })
+    }
+    out
+}
+
+/// The known people a bare `@<digits>` preview token may name. Short number
+/// runs are not mentions, so `@1` stays as written.
+fn known_mention_names(dir: zapfast_ui.app_p1.NameDirectory) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if dir.me is .Some(me) {
+        if mention_user(me.clone()) is .Some(user) {
+            out.push((user, mention_name(dir.clone(), me)))
+        }
+    }
+    for contact in dir.contacts.clone() {
+        if mention_user(contact.id.clone()) is .Some(user) {
+            out.push((user, mention_name(dir.clone(), contact.id)))
+        }
+    }
+    for chat in dir.chats.clone() {
+        if mention_user(chat.id.clone()) is .Some(user) {
+            out.push((user, mention_name(dir.clone(), chat.id)))
+        }
+    }
+    out
+}
+
+fn mention_user(id: str) -> Option<str> {
+    let at = id.find("@") ?? id.len()
+    let user: view str = id[0..at]
+    if user.len() < 5 {
+        return .None
+    }
+    for character in user.chars() {
+        if character < '0' || character > '9' {
+            return .None
+        }
+    }
+    .Some(user.to_owned())
+}
+
+/// Resolves `@user` tokens in previews without mention metadata, for people
+/// the directory knows. Returns the text with those tokens replaced.
+pub fn resolve_mention_tokens(dir: zapfast_ui.app_p1.NameDirectory, text: str) -> str {
+    zapfast_ui.mentions.spell_out(text, known_mention_names(dir))
+}
+
+/// One-line plain-text message summary with resolved mentions.
+pub fn message_text(
+    dir: zapfast_ui.app_p1.NameDirectory,
+    message: zapfast_ui.model.Message,
+) -> str {
+    let mentions = mention_list(dir.clone(), message.clone())
+    match message.content.clone() {
+        .Text { text, .. } | .Interactive { text, .. } => {
+            zapfast_ui.markup.plain(text, mentions)
+        }
+        other => preview_line(
+            dir,
+            zapfast_ui.model.Content.summary(other),
+            message,
+        ),
+    }
+}
+
+/// Plain text taken from `message` (a caption summary, a matched line) with
+/// its mentions named as its body names them, including privacy-id mentions
+/// the contact list cannot resolve on its own.
+pub fn preview_line(
+    dir: zapfast_ui.app_p1.NameDirectory,
+    text: str,
+    message: zapfast_ui.model.Message,
+) -> str {
+    let mentions = mention_list(dir.clone(), message)
+    resolve_mention_tokens(dir, zapfast_ui.markup.plain(text, mentions))
+}
+
+// ---------------------------------------------------------------------------
+// Counts and small lock/voice rules
+// ---------------------------------------------------------------------------
+
+/// The taskbar count: unarchived, unlocked, unmuted chats that look unread.
+/// WhatsApp counts chats here, not the messages inside them.
+pub fn unread_chat_count(chats: Vec<zapfast_ui.model.Chat>, now: i64) -> u32 {
+    let count: u32 = 0
+    for chat in chats {
+        if !chat.archived && !chat.locked && !chat.muted(now) && chat.looks_unread() {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The chat-lock hint shows while a locked chat exists, no code is set and
+/// the hint has not been dismissed.
+pub fn should_show_chat_lock_hint(
+    locked_count: u64,
+    has_code: bool,
+    dismissed: bool,
+) -> bool {
+    locked_count > 0 && !has_code && !dismissed
+}
+
+/// A locked chat is hidden from the list unless the locked folder is open.
+pub fn chat_visible_when_locked(locked: bool, folder_open: bool) -> bool {
+    !locked || folder_open
+}
+
+/// Locking the open chat closes it; a locked chat is never restored from a
+/// snapshot.
+pub fn closes_on_lock(open_chat: Option<str>, chat: str, now_locked: bool) -> bool {
+    if !now_locked {
+        return false
+    }
+    if open_chat is .Some(open) {
+        return open == chat
+    }
+    false
+}
+
+pub fn restores_locked_chat(chat_locked: bool) -> bool {
+    !chat_locked
+}
+
+/// A chat's own voice speed wins; otherwise Settings' speed applies.
+pub fn voice_speed_in(chat_speed: Option<f32>, settings_speed: f32) -> f32 {
+    if chat_speed is .Some(speed) {
+        speed
+    } else {
+        settings_speed
+    }
+}
+
+/// An audio sticker plays at 1x no matter the chat's voice speed.
+pub fn voice_speed_for(
+    is_audio_sticker: bool,
+    chat_speed: Option<f32>,
+    settings_speed: f32,
+) -> f32 {
+    if is_audio_sticker {
+        return 1.0
+    }
+    voice_speed_in(chat_speed, settings_speed)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "chat search waits for typing to stop and scans once" {
+    let schedule = SearchSchedule {}
+    schedule.set_query("e", 1000)
+    schedule.set_query("en", 1100)
+    schedule.set_query("eng", 1200)
+    assert schedule.due_query(1300, false) is .None
+    assert schedule.due_query(1449, false) is .None
+    let query = schedule.due_query(1450, false)
+    assert query is .Some
+    if query is .Some(found) {
+        assert found == "eng"
+    }
+    assert schedule.due_query(2000, false) is .None
+    assert schedule.set_query("eng", 3000)
+}
+
+test "an older hit list keeps the scan a later keystroke asked for" {
+    let schedule = SearchSchedule {}
+    schedule.set_query("a", 0)
+    schedule.set_query("ab", 10)
+    schedule.set_query("a", 20)
+    let due = schedule.due
+    schedule.accept_hits("a", ["old"])
+    assert schedule.due == due
+    assert schedule.due_query(20 + SEARCH_DELAY_MS, false) is .Some("a")
+    assert schedule.due is .None
+}
+
+test "the in-chat pane lists only the query and day in force" {
+    let pane = ChatSearch {}
+    pane.open_pane()
+    assert !pane.set_query("")
+    assert !pane.pending
+    assert pane.set_query("eng")
+    assert pane.pending
+    assert pane.set_query(" engine ")
+    let none: Option<(i64, i64)> = .None
+    assert !pane.accept_hits("eng", none.clone(), ["old"])
+    assert pane.pending
+    assert pane.accept_hits("engine", none.clone(), ["m1", "m2"])
+    assert !pane.pending
+    assert pane.hits == ["m1", "m2"]
+    let day: Option<(i64, i64)> = .Some((100, 200))
+    assert pane.set_day(day.clone())
+    assert pane.pending
+    assert !pane.accept_hits("engine", none, ["m3"])
+    assert pane.accept_hits("engine", day.clone(), ["m1"])
+    assert pane.hits == ["m1"]
+    // A day on its own lists that day; with neither, nothing is asked.
+    assert pane.set_query("")
+    assert pane.pending
+    assert !pane.set_day(.None)
+    assert pane.hits.is_empty()
+    assert !pane.pending
+    assert pane.visible(true, true)
+    assert !pane.visible(false, true)
+    pane.clear()
+    assert !pane.open
+    assert pane.hits.is_empty()
+}
+
+test "the info panel and search pane never show together" {
+    let panel = SidePanel {}
+    panel.open_search()
+    assert panel.search_visible(true, true)
+    panel.open_info("1@s.whatsapp.net")
+    assert panel.info_visible(true, true)
+    assert !panel.search_visible(true, true)
+    assert panel.info_chat is .Some("1@s.whatsapp.net")
+    panel.open_search()
+    assert panel.info_chat is .None
+    assert panel.search_visible(true, true)
+    panel.close_info()
+    assert !panel.info_visible(true, true)
+    panel.close_search()
+    assert !panel.search_visible(true, true)
+}
+
+test "info panel opens once and accepts only its newest request" {
+    let media = InfoMedia {}
+    let first = media.open("1@s.whatsapp.net", false, false)
+    assert first is .Some
+    let first_id = first ?? 0
+    assert first_id > 0
+    assert media.pending
+    // Opened again for the same chat with a listing loaded asks nothing more.
+    assert media.open("1@s.whatsapp.net", false, false) is .None
+    assert media.accept(first_id, true) is .None
+    assert media.loaded
+    assert !media.pending
+    assert media.open("1@s.whatsapp.net", false, false) is .None
+    // Closing and reopening asks again; a late old answer is stale.
+    media.close()
+    let second = media.open("1@s.whatsapp.net", false, false)
+    assert second is .Some
+    let second_id = second ?? 0
+    assert second_id != first_id
+    assert media.accept(first_id, true) is .None
+    assert media.pending
+    assert media.accept(second_id, true) is .None
+    assert media.loaded
+    assert !media.pending
+}
+
+test "a failed listing is reported and retried as a new request" {
+    let media = InfoMedia {}
+    let opened = media.open("1@s.whatsapp.net", false, false)
+    let first = opened ?? 0
+    assert media.accept(first, false) is .None
+    assert !media.pending
+    assert media.failed
+    let retry = media.retry()
+    assert retry is .Some
+    let again = retry ?? 0
+    assert again != first
+    assert media.pending
+    media.accept(again, true)
+    assert !media.failed
+    assert media.loaded
+}
+
+test "a change during a listing waits and asks once more after it lands" {
+    let media = InfoMedia {}
+    let opened = media.open("1@s.whatsapp.net", false, false)
+    let first = opened ?? 0
+    assert media.refresh("1@s.whatsapp.net") is .None
+    assert media.stale
+    assert media.refresh("2@s.whatsapp.net") is .None
+    let next = media.accept(first, true)
+    assert next is .Some
+    assert (next ?? 0) != first
+    assert media.pending
+    assert !media.stale
+}
+
+test "a locked panel closes with the session and reopens when allowed" {
+    let media = InfoMedia {}
+    // Locked while the folder is closed: not asked for.
+    assert media.open("2@s.whatsapp.net", true, false) is .None
+    assert !media.pending
+    // Authentication asks once.
+    let asked = media.set_folder_open(true)
+    assert asked is .Some
+    let first = asked ?? 0
+    assert media.pending
+    media.accept(first, true)
+    assert media.loaded
+    // Closing the folder takes the panel and its listing.
+    assert media.set_folder_open(false) is .None
+    assert !media.is_open()
+    assert !media.loaded
+    // A chat unlocked alone opens the way and lists once.
+    media.open("2@s.whatsapp.net", true, false)
+    let listed = media.set_chat_locked("2@s.whatsapp.net", false)
+    assert listed is .Some
+    let second = listed ?? 0
+    assert second != first
+    assert media.pending
+    // Locking the shown chat under its panel closes it while the folder is shut.
+    media.accept(second, true)
+    assert media.loaded
+    media.set_chat_locked("2@s.whatsapp.net", true)
+    assert !media.is_open()
+}
+
+test "link preview waits for the pause and asks once" {
+    let watch = PreviewWatch {}
+    let none: Option<str> = .None
+    let step = watch.watch(
+        "1",
+        .Some("chat"),
+        "hi https://ex.com/a",
+        1.0,
+        false,
+        false,
+        false,
+        true,
+    )
+    assert step is .Wait
+    if step is .Wait(seconds) {
+        assert seconds == 0.5
+    }
+    let waiting = watch.watch(
+        "1",
+        .Some("chat"),
+        "hi https://ex.com/a",
+        1.2,
+        false,
+        false,
+        false,
+        true,
+    )
+    assert waiting is .Wait
+    if waiting is .Wait(seconds) {
+        assert (seconds - 0.3).abs() < 0.000001
+    }
+    let asked = watch.watch(
+        "1",
+        .Some("chat"),
+        "hi https://ex.com/a",
+        1.5,
+        false,
+        false,
+        false,
+        true,
+    )
+    assert asked is .Ask("https://ex.com/a")
+    // Nothing more to ask for while the same link is loaded here.
+    let again = watch.watch(
+        "1",
+        .Some("chat"),
+        "hi https://ex.com/a",
+        1.6,
+        false,
+        false,
+        false,
+        true,
+    )
+    assert again is .Idle
+    let _ = none
+    let _ = watch.take()
+}
+
+test "a ready preview is sent and a failed one stays dismissed" {
+    let watch = PreviewWatch {}
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a", 0.0, false, false, false, true)
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a", 0.6, false, false, false, true)
+    let composed = zapfast_ui.model.ComposedPreview {
+        preview: zapfast_ui.model.LinkPreview {
+            url: "https://ex.com/a",
+            title: .Some("title"),
+        },
+    }
+    assert watch.arrived(
+        "1",
+        "chat",
+        "https://ex.com/a",
+        .Some(composed.clone()),
+        false,
+        false,
+    )
+    let current = watch.current(
+        "1",
+        "chat",
+        "hi https://ex.com/a",
+        false,
+        false,
+        false,
+    )
+    assert current is .Some
+    if current is .Some(found) {
+        assert found == composed
+    }
+    watch.take()
+    assert watch.current("1", "chat", "hi https://ex.com/a", false, false, false) is .None
+
+    // A page with nothing to show leaves no card and is not asked again.
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a", 2.0, false, false, false, true)
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a", 2.6, false, false, false, true)
+    watch.arrived("1", "chat", "https://ex.com/a", .None, false, false)
+    assert watch.current("1", "chat", "hi https://ex.com/a", false, false, false) is .None
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a again", 3.0, false, false, false, true)
+    assert watch.watch("1", .Some("chat"), "hi https://ex.com/a again", 3.6, false, false, false, true) is .Idle
+}
+
+test "a dismissed preview is not sent and stays out until the link changes" {
+    let watch = PreviewWatch {}
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a", 0.0, false, false, false, true)
+    watch.watch("1", .Some("chat"), "hi https://ex.com/a", 0.6, false, false, false, true)
+    assert watch.arrived(
+        "1",
+        "chat",
+        "https://ex.com/a",
+        .Some(zapfast_ui.model.ComposedPreview {}),
+        false,
+        false,
+    )
+    watch.dismiss()
+    assert watch.current("1", "chat", "hi https://ex.com/a", false, false, false) is .None
+    watch.take()
+    // Dismissing is for that link only: sent, it is offered again.
+    assert watch.watch("1", .Some("chat"), "hi https://ex.com/a again", 1.0, false, false, false, true) is .Wait
+    assert watch.watch("1", .Some("chat"), "hi https://ex.com/a again", 1.6, false, false, false, true) is .Ask("https://ex.com/a")
+}
+
+test "a preview is not requested while editing, disabled or staged" {
+    let disabled = PreviewWatch {}
+    assert disabled.watch("1", .Some("chat"), "https://ex.com/a", 0.0, false, true, false, true) is .Wait
+    assert disabled.watch("1", .Some("chat"), "https://ex.com/a", 0.6, false, true, false, true) is .Idle
+    let editing = PreviewWatch {}
+    assert editing.watch("1", .Some("chat"), "https://ex.com/a", 0.0, false, false, true, true) is .Wait
+    assert editing.watch("1", .Some("chat"), "https://ex.com/a", 0.6, false, false, true, true) is .Idle
+    let staged = PreviewWatch {}
+    assert staged.watch("1", .Some("chat"), "https://ex.com/a", 0.0, true, false, false, true) is .Wait
+    assert staged.watch("1", .Some("chat"), "https://ex.com/a", 0.6, true, false, false, true) is .Idle
+}
+
+test "a hidden accounts answer is dropped and asked again on return" {
+    let watch = PreviewWatch {}
+    watch.watch("2", .Some("chat"), "https://ex.com/a", 0.0, false, false, false, true)
+    watch.watch("2", .Some("chat"), "https://ex.com/a", 0.6, false, false, false, true)
+    assert !watch.arrived(
+        "2",
+        "chat",
+        "https://ex.com/a",
+        .Some(zapfast_ui.model.ComposedPreview {}),
+        true,
+        false,
+    )
+    assert watch.preview is .None
+    // Back on the account, the pause runs again and asks once more.
+    assert watch.watch("2", .Some("chat"), "https://ex.com/a", 5.0, false, false, false, true) is .Wait
+    assert watch.watch("2", .Some("chat"), "https://ex.com/a", 5.6, false, false, false, true) is .Ask("https://ex.com/a")
+}
+
+test "refused locations return to the dialog, composer or draft" {
+    assert location_refusal_place(
+        .Some("chat"),
+        .None,
+        true,
+        false,
+        true,
+        "chat",
+    ) == .Dialog
+    // A late refusal with a newer spot in the dialog goes to the composer.
+    assert location_refusal_place(
+        .Some("chat"),
+        .Some("chat"),
+        true,
+        false,
+        true,
+        "chat",
+    ) == .Composer
+    // The reader moved to another chat: the spot waits in its own draft.
+    assert location_refusal_place(
+        .Some("other"),
+        .None,
+        true,
+        false,
+        true,
+        "chat",
+    ) == .Draft
+    assert location_refusal_place(
+        .Some("other"),
+        .None,
+        true,
+        false,
+        false,
+        "chat",
+    ) == .Nothing
+    // Text typed since is not overwritten.
+    assert text_refusal_place(.Some("chat"), false, false, true, "chat") == .Nothing
+    assert text_refusal_place(.Some("chat"), true, false, true, "chat") == .Composer
+    assert text_refusal_place(.Some("other"), true, false, true, "chat") == .Draft
+    let refused = zapfast_ui.model.ReplyTarget { id: "original" }
+    assert restored_reply(.None, .Some(refused.clone()), false, true) is .Some
+    assert restored_reply(.None, .Some(refused.clone()), true, true) is .None
+    assert restored_reply(.None, .Some(refused), false, false) is .None
+    assert !refusal_reaches_chat(false, true)
+    assert refusal_reaches_chat(true, true)
+    assert refusal_reaches_chat(false, false)
+}
+
+test "held lock requests replay in order and replace their kind" {
+    let invite = Deferred.Invite("AbC")
+    let chat = Deferred.Chat { chat: "1@s.whatsapp.net", text: .None }
+    let queue = defer(mut [], invite.clone())
+    let queue = defer(mut queue, chat.clone())
+    assert queue == [invite.clone(), chat.clone()]
+    // A second request of a kind replaces the first, keeping its new turn.
+    let queue = defer(mut queue, invite.clone())
+    assert queue == [chat.clone(), invite]
+    let queue = defer_text(mut queue, "1@s.whatsapp.net", "Invoice 123")
+    assert queue == [
+        Deferred.Chat { chat: "1@s.whatsapp.net", text: .Some("Invoice 123") },
+        Deferred.Invite("AbC"),
+    ]
+    assert forget_deferred(queue).is_empty()
+}
+
+test "notifications hide content when locked or content is off" {
+    let normal = notification_text(
+        false,
+        true,
+        "Ada Lovelace",
+        "the engine is ready",
+        true,
+        .Some("Alert"),
+        .Some("Chime"),
+    )
+    assert normal.title == "Ada Lovelace"
+    assert normal.body == "the engine is ready"
+    assert normal.picture
+    assert normal.sound is .Some("Alert")
+    let locked = notification_text(
+        true,
+        true,
+        "Ada Lovelace",
+        "the engine is ready",
+        true,
+        .Some("Alert"),
+        .Some("Chime"),
+    )
+    assert locked.title == "ZapFast"
+    assert locked.body == "New message"
+    assert !locked.picture
+    assert locked.sound is .Some("Chime")
+    let off = notification_text(
+        false,
+        false,
+        "Ada Lovelace",
+        "the engine is ready",
+        true,
+        .Some("Alert"),
+        .Some("Chime"),
+    )
+    assert off.title == "ZapFast"
+    assert off.body == "New message"
+    assert off.sound is .Some("Chime")
+}
+
+test "notification limits wait per chat and reset on open or remote read" {
+    let gate = NotificationGate { limit: .direct }
+    assert gate.maybe_notify("1", false, false, false)
+    assert !gate.maybe_notify("1", false, false, false)
+    gate.opened("1")
+    assert gate.maybe_notify("1", false, false, false)
+    gate.chat_updated("1", 1)
+    assert !gate.maybe_notify("1", false, false, false)
+    gate.chat_updated("1", 0)
+    assert gate.maybe_notify("1", false, false, false)
+    // A group is unlimited under a direct limit.
+    assert gate.maybe_notify("group", true, false, false)
+    assert gate.maybe_notify("group", true, false, false)
+    // The display being off suppresses everything.
+    assert !gate.maybe_notify("2", false, false, true)
+    // Mentions and replies bypass the wait and never start or use it.
+    let gate = NotificationGate { limit: .group }
+    assert gate.maybe_notify("group", true, true, false)
+    assert gate.maybe_notify("group", true, true, false)
+    assert gate.waiting.is_empty()
+    assert gate.maybe_notify("group", true, false, false)
+    assert !gate.maybe_notify("group", true, false, false)
+    assert gate.maybe_notify("group", true, true, false)
+    // The direct and group limits are independent.
+    let gate = NotificationGate { limit: .group }
+    assert gate.maybe_notify("1", false, false, false)
+    assert gate.maybe_notify("1", false, false, false)
+    assert gate.maybe_notify("group", true, false, false)
+    assert !gate.maybe_notify("group", true, false, false)
+}
+
+test "a status draft waits for its posts answer and late answers change nothing" {
+    let post = StatusPost { composing: true, text: "What a day" }
+    let first = post.begin()
+    assert first is .Some(1)
+    assert post.text == "What a day"
+    assert post.failed(1)
+    assert post.posting is .None
+    assert post.text == "What a day"
+    let second = post.begin()
+    assert second is .Some(2)
+    // The first attempt's late success is not this one's.
+    assert !post.posted(1)
+    assert post.text == "What a day"
+    assert post.posting is .Some(2)
+    assert post.posted(2)
+    assert post.text.is_empty()
+    assert !post.composing
+    // Nothing to post when the text is empty.
+    assert post.begin() is .None
+}
+
+test "a status is marked seen only while visible and once" {
+    assert status_view_receipt(false, true, false) is .None
+    assert status_view_receipt(true, false, false) is .Some(false)
+    assert status_view_receipt(true, true, true) is .None
+    let (fetched, asked) = status_video_fetch([], "status-1", false)
+    assert fetched
+    assert asked == ["status-1"]
+    let (again, asked) = status_video_fetch(asked, "status-1", false)
+    assert !again
+    let (retried, _) = status_video_fetch(asked, "status-1", true)
+    assert retried
+}
+
+test "private replies need a visible sender and an accessible recipient" {
+    assert can_private_reply(false, false, true, false, false, false, false)
+    assert !can_private_reply(true, false, true, false, false, false, false)
+    assert !can_private_reply(false, true, true, false, false, false, false)
+    assert !can_private_reply(false, false, false, false, false, false, false)
+    assert !can_private_reply(false, false, true, true, false, false, false)
+    assert !can_private_reply(false, false, true, false, true, false, false)
+    assert can_private_reply(false, false, true, false, true, true, false)
+    assert !can_private_reply(false, false, true, false, false, false, true)
+    assert !private_reply_preview_visible(true, false)
+    assert private_reply_preview_visible(true, true)
+    assert !draft_visible_in_list(false, 0)
+    assert draft_visible_in_list(true, 0)
+    assert draft_visible_in_list(false, 1)
+    let quote = zapfast_ui.model.ReplyTarget {
+        id: "original",
+        chat: .Some("12345@g.us"),
+    }
+    let kept = remove_quote_draft(
+        [
+            ("left", quote.clone()),
+            ("other", quote.clone()),
+        ],
+        "left",
+    )
+    assert kept.len() == 1
+    assert kept[0].0 == "other"
+}
+
+test "mentions resolve to our name and preview tokens name known people" {
+    let dir = zapfast_ui.app_p1.NameDirectory {
+        me: .Some("15550001111@s.whatsapp.net"),
+        me_name: .Some("Carmine"),
+        contacts: [
+            zapfast_ui.model.Contact {
+                id: "1@s.whatsapp.net",
+                full_name: .Some("Ada Lovelace"),
+                push_name: .Some("Ada"),
+            },
+        ],
+    }
+    assert mention_name(dir.clone(), "15550001111@s.whatsapp.net") == "Carmine"
+    assert zapfast_ui.app_p1.display_name(
+        dir.clone(),
+        "15550001111@s.whatsapp.net",
+        .None,
+    ) == "You"
+    assert resolve_mention_tokens(
+        dir.clone(),
+        "palestra oggi? @15550001111 e @1 ?",
+    ) == "palestra oggi? @Carmine e @1 ?"
+
+    let message = zapfast_ui.model.Message {
+        id: "m",
+        chat: "1@s.whatsapp.net",
+        sender: "1@s.whatsapp.net",
+        content: zapfast_ui.model.Content.text("ciao @15550001111"),
+        mentions: [
+            zapfast_ui.model.MentionRef {
+                user: "15550001111",
+                id: "15550001111@s.whatsapp.net",
+            },
+        ],
+    }
+    assert message_text(dir.clone(), message) == "ciao @Carmine"
+
+    // A caption mentioning a privacy id is named through the message's
+    // mentions, in notifications and search results alike.
+    let photo = zapfast_ui.model.Message {
+        id: "p",
+        chat: "1@s.whatsapp.net",
+        sender: "1@s.whatsapp.net",
+        content: .Image {
+            caption: .Some("@987654321012345 looks sharp"),
+            media: zapfast_ui.model.Media { mime: "image/jpeg", size: 100 },
+            motion: .None,
+        },
+        mentions: [
+            zapfast_ui.model.MentionRef {
+                user: "987654321012345",
+                id: "15550001111@s.whatsapp.net",
+            },
+        ],
+    }
+    assert message_text(dir.clone(), photo.clone()) == "Photo: @Carmine looks sharp"
+    assert preview_line(dir, "@987654321012345 looks sharp", photo) == "@Carmine looks sharp"
+}
+
+test "unread chats, lock hints and voice speeds stay pure" {
+    let busy = zapfast_ui.model.Chat {
+        id: "1@s.whatsapp.net",
+        name: "Ada",
+        unread: 7,
+        kind: .Direct,
+    }
+    let quiet = zapfast_ui.model.Chat {
+        id: "2@s.whatsapp.net",
+        name: "Grace",
+        unread: 1,
+        kind: .Direct,
+    }
+    let archived = zapfast_ui.model.Chat {
+        id: "3@s.whatsapp.net",
+        name: "Old",
+        archived: true,
+        unread: 4,
+        kind: .Direct,
+    }
+    let muted = zapfast_ui.model.Chat {
+        id: "4@s.whatsapp.net",
+        name: "Loud",
+        muted_until: .Some(0),
+        unread: 9,
+        kind: .Direct,
+    }
+    let read = zapfast_ui.model.Chat {
+        id: "5@s.whatsapp.net",
+        name: "Done",
+        kind: .Direct,
+    }
+    assert unread_chat_count([busy, quiet, archived, muted, read], 0) == 2
+    assert should_show_chat_lock_hint(1, false, false)
+    assert !should_show_chat_lock_hint(0, false, false)
+    assert !should_show_chat_lock_hint(1, true, false)
+    assert !should_show_chat_lock_hint(1, false, true)
+    assert chat_visible_when_locked(true, false) == false
+    assert chat_visible_when_locked(true, true)
+    assert chat_visible_when_locked(false, false)
+    assert closes_on_lock(.Some("chat"), "chat", true)
+    assert !closes_on_lock(.Some("other"), "chat", true)
+    assert !restores_locked_chat(true)
+    assert restores_locked_chat(false)
+    assert voice_speed_in(.Some(1.5), 2.0) == 1.5
+    assert voice_speed_in(.None, 2.0) == 2.0
+    assert voice_speed_for(true, .Some(2.0), 2.0) == 1.0
+    assert voice_speed_for(false, .Some(1.5), 2.0) == 1.5
+}

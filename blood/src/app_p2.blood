@@ -1,0 +1,766 @@
+//! Pure application rules from the second 8,000 lines of `src/app.rs`
+//! (lines 8,000–16,000).
+//!
+//! This slice owns the action rules that need only their inputs: forwarding
+//! selections and their confirmation, the message-pin cap, the app-lock form
+//! mode rule, zoom clamping, pairing digits, proxy edits, status stepping,
+//! the notice prefix for hidden accounts, pin counting, typing deadlines,
+//! media quieting, the next voice message in a run, the speed a clip plays
+//! at, completion and mention insert rules, history-load decisions,
+//! message-page sizing, and the window-maximize retry state machine.
+//!
+//! Skipped, because they need egui, graphics, the platform, the runtime, the
+//! worker, the localization catalog or the filesystem:
+//! - `App::apply`'s host work: toast lists and announcements, dialogs,
+//!   account switching and lifecycle, backend commands, settings saves, file
+//!   exports and opens, camera and clipboard staging, picture editing,
+//!   voice/video playback plumbing, reaction-picker popup state and
+//!   follow/scroll bookkeeping;
+//! - the frame loop and platform integration (`apply_theme`, `apply_actions`,
+//!   `frame_ui`, `background_frame`, `window_logic`, `lock_app`,
+//!   `handle_power`, `tick_*`, `sync_*`, `save_state`, `shutdown`, tray, dock
+//!   and opener handling, wallpapers, custom theme scanning and the app-lock
+//!   worker threads);
+//! - the paste-key state machine (`PasteKeys`, which reads egui events),
+//!   `is_user_input` (which matches egui events), and the clipboard readers;
+//! - localized messages (`toast_error`, `group_created`,
+//!   `group_invite_link`, `group_members_added`, refusal texts and the
+//!   translation catalog);
+//! - helpers already ported in `zapfast_ui.app` (`compose_name`,
+//!   `contains_mention_token`, `find_named_mention`, `mention_refs`,
+//!   `notification_eligible`, `notification_sound`, `allowed_while_locked`,
+//!   `composer_char_range`, `composer_char_bytes`,
+//!   `composer_format_spans`);
+//! - call, status, community, poll and group-draft flows, label management
+//!   and the forward dialog's contents, which live in their own modules or
+//!   need the runtime.
+//!
+//! Time values are caller-supplied monotonic milliseconds, matching the
+//! `Instant` measurements in Rust. Vectors stand in for slices and sets.
+
+namespace zapfast_ui.app_p2
+
+/// How long after Ctrl/Cmd goes up a V release still completes the paste
+/// shortcut, in seconds.
+pub const PASTE_RELEASE_GRACE: f64 = 0.5
+/// How long a new window gets to show itself maximized, in milliseconds.
+pub const MAXIMIZE_SETTLE_MS: i64 = 2_000
+/// How often the maximize request is repeated meanwhile, in milliseconds.
+pub const MAXIMIZE_RETRY_MS: i64 = 250
+/// Padding past a typing deadline, so the strict check just after it fires.
+pub const TYPING_EXPIRY_PAST_MS: i64 = 5
+/// Delay after the last keystroke before clearing composing state, in ms.
+pub const COMPOSING_TIMEOUT_MS: i64 = 4 * 1000
+/// Typing-state timeout when no stop event arrives, in ms.
+pub const TYPING_TIMEOUT_MS: i64 = 12 * 1000
+/// Shortest pairing number accepted, in digits (a country code fits).
+pub const MIN_PAIRING_DIGITS: u64 = 7
+/// The smallest and largest zoom factors Settings accepts.
+pub const ZOOM_MIN: f32 = 0.6
+pub const ZOOM_MAX: f32 = 2.0
+/// Page rows before the message list has been measured.
+pub const PAGE_ROWS_FALLBACK: u64 = 8
+
+/// Whether an outgoing message is still pending.
+pub fn delivery_in_flight(delivery: zapfast_ui.model.Delivery) -> bool {
+    delivery == .Pending
+}
+
+/// Toggles `id` in a forward selection. A single-recipient message replaces
+/// the old choice, as a radio button would; otherwise choices join in order
+/// until the limit is reached.
+pub fn forward_toggle(selected: Vec<str>, id: str, limit: u64) -> Vec<str> {
+    let next: Vec<str> = []
+    if selected.contains(id.clone()) {
+        for recipient in selected {
+            if recipient != id {
+                next.push(recipient.clone())
+            }
+        }
+        return next
+    }
+    if limit == 1 {
+        next.push(id.clone())
+        return next
+    }
+    for recipient in selected {
+        next.push(recipient.clone())
+    }
+    if next.len() < limit {
+        next.push(id.clone())
+    }
+    next
+}
+
+/// Whether `ConfirmForward` may dispatch: one recipient goes at once;
+/// several only from their confirmation, and never over the limit.
+pub fn forward_confirmed(count: u64, reviewing: bool, limit: u64) -> bool {
+    if count == 0 || count > limit {
+        return false
+    }
+    if count == 1 {
+        return true
+    }
+    reviewing
+}
+
+/// Drops recipients that are no longer writable. The flag says whether the
+/// selection stayed whole, which is when forwarding may go ahead.
+pub fn forward_writable(recipients: Vec<str>, writable: Vec<str>) -> (Vec<str>, bool) {
+    let count = recipients.len()
+    let kept: Vec<str> = []
+    for id in recipients {
+        if writable.contains(id.clone()) {
+            kept.push(id.clone())
+        }
+    }
+    let intact = kept.len() == count
+    (kept, intact)
+}
+
+/// The active pins on a chat other than `message`, for the three-pin cap.
+pub fn active_pin_count(
+    rows: Vec<zapfast_ui.pins.PinRecord>,
+    now: i64,
+    message: str,
+) -> u64 {
+    let count: u64 = 0
+    for row in rows {
+        if row.expires_at > now && row.id != message {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Whether a fourth active pin must be refused.
+pub fn pin_limit_reached(active: u64) -> bool {
+    active >= zapfast_ui.pins.MAX_ACTIVE
+}
+
+/// Chats pinned to the top, counted the way WhatsApp limits them: archived
+/// chats do not use a slot.
+pub fn pinned_count(chats: Vec<zapfast_ui.model.Chat>) -> u64 {
+    let count: u64 = 0
+    for chat in chats {
+        if chat.pinned && !chat.archived {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Setting a password must not replace one without it, and changing or
+/// removing one needs one to exist.
+pub fn app_lock_form_fits(mode: zapfast_ui.app_lock.FormMode, has_stored_hash: bool) -> bool {
+    if mode == .Set {
+        !has_stored_hash
+    } else {
+        has_stored_hash
+    }
+}
+
+/// Changes the zoom factor by `delta`, keeping it in the accepted range.
+pub fn zoom_by(current: f32, delta: f32) -> f32 {
+    std.f32.clamp(current + delta, ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Keeps only the digits of a pairing phone number, when there are enough
+/// to include a country code.
+pub fn pairing_digits(phone: str) -> Option<str> {
+    let digits = ""
+    for character in phone.chars() {
+        if character >= '0' && character <= '9' {
+            digits.push_scalar(character)
+        }
+    }
+    if digits.len() < MIN_PAIRING_DIGITS {
+        return .None
+    }
+    .Some(digits)
+}
+
+/// The value to store for a proxy edit: `None` when unchanged, or an error
+/// when the address cannot be parsed.
+pub fn proxy_change(input: str, current: str) -> Result<Option<str>, str> {
+    let value = input.trim()
+    if value == current {
+        return .Ok(.None)
+    }
+    if !value.is_empty() {
+        let parsed = zapfast_ui.proxy.Proxy.parse(value.clone())
+        if parsed is .Err(error) {
+            return .Err(error)
+        }
+    }
+    .Ok(.Some(value))
+}
+
+/// Moves the status viewer forward, stopping at the last post in the run.
+pub fn next_status_index(index: u64, count: u64) -> u64 {
+    let last = if count > 0 { count - 1 } else { 0 }
+    let next = index + 1
+    if next > last { last } else { next }
+}
+
+/// Moves the status viewer back, stopping at the first post.
+pub fn previous_status_index(index: u64) -> u64 {
+    if index == 0 { 0 } else { index - 1 }
+}
+
+/// Where opening a chat lands: at its unread mention when the chat was not
+/// already open, else at the latest message.
+pub fn open_chat_mention(unread_mention: Option<str>, already_open: bool) -> Option<str> {
+    if already_open {
+        return .None
+    }
+    unread_mention.clone()
+}
+
+/// What a screen reader hears for a toast raised by an account off screen:
+/// the account's name, then what it announced, filled into `template`.
+pub fn toast_with_account(events_hidden: bool, account: str, message: str, template: str) -> str {
+    if !events_hidden {
+        return message.clone()
+    }
+    let parts = template.split("{}")
+    let first = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let second = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let third = if parts.len() > 2 { parts[2].clone() } else { "" }
+    "${first}${account}${second}${message}${third}"
+}
+
+/// How long until the next typing state runs out, in milliseconds, padding
+/// the deadline so the strict check just after it fires. `typing_since_ms`
+/// holds each contact's last update; our own composing state ends only with
+/// an open chat.
+pub fn typing_expiry(
+    composing: bool,
+    has_open_chat: bool,
+    last_keystroke_ms: Option<i64>,
+    typing_since_ms: Vec<i64>,
+    now_ms: i64,
+) -> Option<i64> {
+    let earliest: Option<i64> = .None
+    if composing && has_open_chat {
+        if last_keystroke_ms is .Some(last) {
+            earliest = .Some(last + COMPOSING_TIMEOUT_MS)
+        }
+    }
+    for since_ms in typing_since_ms {
+        let at = since_ms + TYPING_TIMEOUT_MS
+        if earliest is .Some(current) {
+            if at < current {
+                earliest = .Some(at)
+            }
+        } else {
+            earliest = .Some(at)
+        }
+    }
+    if earliest is .Some(at) {
+        let left = at - now_ms
+        let wait = if left > 0 { left } else { 0 }
+        return .Some(wait + TYPING_EXPIRY_PAST_MS)
+    }
+    .None
+}
+
+/// Whether recording or playback needs other apps' media paused now.
+pub fn wants_quiet(
+    pause_other_media: bool,
+    recording: bool,
+    call_live: bool,
+    playing_voice: bool,
+    fetching_next: bool,
+    video_active: bool,
+    video_muted: bool,
+) -> bool {
+    pause_other_media
+        && (recording
+            || call_live
+            || playing_voice
+            || fetching_next
+            || (video_active && !video_muted))
+}
+
+/// The next voice message after `finished` that the reader has not heard
+/// yet. The run goes through consecutive voice messages: the reader's own
+/// and those already played here are passed over, and anything else ends it.
+pub fn next_voice_after(
+    messages: Vec<zapfast_ui.model.Message>,
+    finished: str,
+    played_told: Vec<str>,
+) -> Option<str> {
+    let position: Option<u64> = .None
+    let i: u64 = 0
+    while i < messages.len() {
+        if messages[i].id == finished {
+            position = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(at) = position else { return .None }
+    if !is_voice_note(messages[at].clone()) {
+        return .None
+    }
+    let index = at + 1
+    while index < messages.len() {
+        let message = messages[index].clone()
+        if !is_voice_note(message.clone()) {
+            return .None
+        }
+        if !message.from_me
+            && message.status != .Played
+            && !played_told.contains(message.id.clone())
+        {
+            return .Some(message.id.clone())
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn is_voice_note(message: zapfast_ui.model.Message) -> bool {
+    match message.content {
+        .Audio { voice_note, .. } => voice_note,
+        _ => false,
+    }
+}
+
+/// Whether a message is an audio sticker.
+pub fn voice_is_sticker(message: zapfast_ui.model.Message) -> bool {
+    match message.content {
+        .Sticker { .. } => true,
+        _ => false,
+    }
+}
+
+/// The speed for a clip: an audio sticker plays as recorded; a voice message
+/// follows its chat's speed, else Settings'.
+pub fn voice_speed_for(
+    message_is_sticker: bool,
+    chat_speed: Option<f32>,
+    setting_speed: f32,
+) -> f32 {
+    if message_is_sticker {
+        return 1.0
+    }
+    if chat_speed is .Some(speed) {
+        return speed
+    }
+    setting_speed
+}
+
+/// A chat's own voice speed, snapped to a supported rate.
+pub fn chat_voice_speed(speed: Option<f32>) -> Option<f32> {
+    if speed is .Some(rate) {
+        return .Some(zapfast_ui.audio.supported_speed(rate))
+    }
+    .None
+}
+
+/// The byte range after a `marker` (`:` for emoji, `@` for a mention), when
+/// the composer text has the marker at `start` and both offsets fall on
+/// character boundaries. Leaving the marker in place replaces it and the
+/// typed name together.
+pub fn completion_range(text: str, start: u64, end: u64, marker: str) -> Option<(u64, u64)> {
+    if start > end || end > text.len() {
+        return .None
+    }
+    let marker_end = start + marker.len()
+    if marker_end > text.len() {
+        return .None
+    }
+    if text[start..marker_end] != marker {
+        return .None
+    }
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// Whether a mention may be inserted at `start..end`: the target is a member
+/// (or everyone, when the chat allows it), and the text has `@` at `start`.
+pub fn mention_insertable(
+    text: str,
+    start: u64,
+    end: u64,
+    everyone: bool,
+    member: bool,
+    can_mention_everyone: bool,
+) -> bool {
+    let allowed = member || (everyone && can_mention_everyone)
+    if !allowed {
+        return false
+    }
+    completion_range(text, start, end, "@") is .Some
+}
+
+/// The text a chosen mention inserts: `@all` for everyone, else `@name`,
+/// followed by a space.
+pub fn mention_text(everyone: bool, name: str, all_user: str) -> str {
+    if everyone {
+        "@${all_user} "
+    } else {
+        "@${name} "
+    }
+}
+
+/// The anchor to ask older history from when opening `target` in a chat: the
+/// oldest loaded message, when `target` is not loaded and no older page is
+/// already on its way.
+pub fn load_before_message(
+    messages: Vec<zapfast_ui.model.Message>,
+    target: str,
+    loading_older: bool,
+) -> Option<(i64, str)> {
+    if loading_older {
+        return .None
+    }
+    for message in messages.clone() {
+        if message.id == target {
+            return .None
+        }
+    }
+    if messages.len() == 0 {
+        return .None
+    }
+    let oldest = messages[0].clone()
+    .Some((oldest.timestamp, oldest.id))
+}
+
+/// About how many messages fill the open chat's view: its height over the
+/// median row height, at least one; 8 before any rows are measured.
+pub fn message_page_rows(viewport_height: Option<f32>, heights: Vec<f32>) -> u64 {
+    let rows: Vec<f32> = []
+    for height in heights {
+        if height > 0.0 {
+            rows.push(height)
+        }
+    }
+    if rows.len() == 0 {
+        return PAGE_ROWS_FALLBACK
+    }
+    // Insertion sort with `<`, matching `f32::total_cmp` for the finite
+    // positive heights the view reports.
+    let i: u64 = 1
+    while i < rows.len() {
+        let value = rows[i]
+        let j = i
+        while j > 0 && rows[j - 1] > value {
+            rows[j] = rows[j - 1]
+            j -= 1
+        }
+        rows[j] = value
+        i += 1
+    }
+    let median = rows[rows.len() / 2]
+    if viewport_height is .Some(viewport) {
+        if median > 0.0 {
+            let filled = std.f32.floor(viewport / median).to_u64()
+            if filled < 1 {
+                return 1
+            }
+            return filled
+        }
+    }
+    PAGE_ROWS_FALLBACK
+}
+
+/// What `PendingMaximize.step` wants done this frame.
+@derive(Copy, Eq)
+pub enum MaximizeStep {
+    /// The window shows its state, or will not: remember it from now on.
+    Done,
+    /// Ask the window manager to maximize the window.
+    Ask,
+    /// Look again after this many milliseconds, remembering nothing meanwhile.
+    Wait(i64),
+}
+
+/// A new window's remembered maximized state, until the window shows it.
+///
+/// The builder asks for it before the window exists, but eframe keeps a new
+/// window unmapped until its first frame is drawn, and an X11 window manager
+/// such as Muffin ignores a maximize request for a window it has not mapped:
+/// the window opened at its normal size, and folding that in forgot the
+/// maximized state for good (#1206). So the request is repeated once the
+/// window is on screen, and nothing is remembered until it shows maximized
+/// or [`MAXIMIZE_SETTLE_MS`] passes, after which a window manager that will
+/// not maximize it (a tiling one) is taken at its word.
+pub struct PendingMaximize {
+    pub since_ms: i64 = 0,
+    pub asked_ms: Option<i64> = .None,
+}
+
+/// Starts waiting at `now_ms`.
+pub fn PendingMaximize.new(now_ms: i64) -> PendingMaximize {
+    PendingMaximize {
+        since_ms: now_ms,
+        asked_ms: .None,
+    }
+}
+
+/// One frame: `maximized` as the window reports it, `shown` once its first
+/// frame was drawn (and eframe made it visible).
+pub fn PendingMaximize.step(
+    mut pending: PendingMaximize,
+    maximized: Option<bool>,
+    shown: bool,
+    now_ms: i64,
+) -> MaximizeStep {
+    if maximized is .None {
+        return .Done
+    }
+    let known = maximized ?? true
+    if known || now_ms - pending.since_ms >= MAXIMIZE_SETTLE_MS {
+        return .Done
+    }
+    if !shown {
+        return .Wait(0)
+    }
+    if pending.asked_ms is .Some(asked) {
+        let waited = now_ms - asked
+        if waited < MAXIMIZE_RETRY_MS {
+            return .Wait(MAXIMIZE_RETRY_MS - waited)
+        }
+    }
+    pending.asked_ms = .Some(now_ms)
+    .Ask
+}
+
+priv fn voice_message(id: str, voice_note: bool, from_me: bool, status: zapfast_ui.model.Delivery) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        from_me: from_me,
+        status: status,
+        content: .Audio {
+            media: zapfast_ui.model.Media {},
+            seconds: .Some(1),
+            voice_note: voice_note,
+            waveform: [],
+        },
+    }
+}
+
+test "delivery in flight only for pending messages" {
+    assert delivery_in_flight(.Pending)
+    assert !delivery_in_flight(.Sent)
+    assert !delivery_in_flight(.Played)
+    assert !delivery_in_flight(.Failed)
+}
+
+test "forward selection toggles, replaces single recipients and respects the limit" {
+    assert forward_toggle(["a"], "b", 5) == ["a", "b"]
+    assert forward_toggle(["a", "b"], "a", 5) == ["b"]
+    assert forward_toggle(["a"], "b", 1) == ["b"]
+    assert forward_toggle(["a", "b"], "c", 2) == ["a", "b"]
+    assert forward_confirmed(0, true, 5) == false
+    assert forward_confirmed(1, false, 5)
+    assert !forward_confirmed(2, false, 5)
+    assert forward_confirmed(2, true, 5)
+    assert !forward_confirmed(6, true, 5)
+    let (kept, intact) = forward_writable(["a", "b", "c"], ["a", "c"])
+    assert kept == ["a", "c"]
+    assert !intact
+    let (kept, intact) = forward_writable(["a", "b"], ["a", "b"])
+    assert kept == ["a", "b"]
+    assert intact
+}
+
+test "message pins stop at three active rows and ignore the message itself" {
+    let rows: Vec<zapfast_ui.pins.PinRecord> = [
+        zapfast_ui.pins.PinRecord { id: "old", expires_at: 10 },
+        zapfast_ui.pins.PinRecord { id: "a", expires_at: 50 },
+        zapfast_ui.pins.PinRecord { id: "target", expires_at: 50 },
+        zapfast_ui.pins.PinRecord { id: "b", expires_at: 50 },
+    ]
+    assert active_pin_count(rows, 20, "target") == 2
+    assert !pin_limit_reached(2)
+    assert pin_limit_reached(3)
+}
+
+test "pinned chats count only unarchived pins" {
+    let pinned = zapfast_ui.model.Chat { id: "1", pinned: true }
+    let archived = zapfast_ui.model.Chat { id: "2", pinned: true, archived: true }
+    let plain = zapfast_ui.model.Chat { id: "3" }
+    assert pinned_count([pinned.clone(), archived, plain]) == 1
+    let pinned_archived = zapfast_ui.model.Chat { id: "1", pinned: true, archived: true }
+    assert pinned_count([pinned_archived]) == 0
+}
+
+test "app lock form mode matches whether a password is stored" {
+    assert app_lock_form_fits(.Set, false)
+    assert !app_lock_form_fits(.Set, true)
+    assert app_lock_form_fits(.Change, true)
+    assert !app_lock_form_fits(.Change, false)
+    assert app_lock_form_fits(.TurnOff, true)
+    assert !app_lock_form_fits(.TurnOff, false)
+}
+
+test "zoom clamps and pairing keeps enough digits" {
+    assert zoom_by(1.0, 0.25) == 1.25
+    assert zoom_by(1.9, 0.5) == 2.0
+    assert zoom_by(0.7, -0.5) == 0.6
+    let digits = pairing_digits("+49 (170) 123-456")
+    assert digits is .Some("49170123456")
+    assert pairing_digits("12345") is .None
+    assert pairing_digits("no digits") is .None
+}
+
+test "proxy edits skip unchanged values and refuse unparsable addresses" {
+    let unchanged = proxy_change("http://127.0.0.1:8080", "http://127.0.0.1:8080")
+    if unchanged is .Ok(changed) {
+        assert changed is .None
+    } else {
+        assert false
+    }
+    let added = proxy_change("  http://127.0.0.1:8080  ", "")
+    if added is .Ok(changed) {
+        assert changed is .Some("http://127.0.0.1:8080")
+    } else {
+        assert false
+    }
+    let cleared = proxy_change("   ", "http://127.0.0.1:8080")
+    if cleared is .Ok(changed) {
+        assert changed is .Some("")
+    } else {
+        assert false
+    }
+    assert proxy_change("ftp://example.com", "") is .Err(_)
+}
+
+test "status stepping stops at either end of the run" {
+    assert next_status_index(0, 3) == 1
+    assert next_status_index(2, 3) == 2
+    assert next_status_index(0, 0) == 0
+    assert previous_status_index(0) == 0
+    assert previous_status_index(2) == 1
+}
+
+test "toast says the account first when it belongs off screen" {
+    assert toast_with_account(false, "Studio", "History loaded", "{}: {}") == "History loaded"
+    assert toast_with_account(true, "Studio", "History loaded", "{}: {}") == "Studio: History loaded"
+}
+
+test "typing expiry takes the soonest deadline plus its padding" {
+    assert typing_expiry(false, true, .Some(1_000), [], 1_000) is .None
+    assert typing_expiry(true, false, .Some(1_000), [], 1_000) is .None
+    assert typing_expiry(true, true, .Some(1_000), [], 1_000) == .Some(4_005)
+    assert typing_expiry(false, false, .None, [2_000], 2_000) == .Some(12_005)
+    assert typing_expiry(true, true, .Some(1_000), [100], 5_000) == .Some(5)
+    assert typing_expiry(true, true, .Some(1_000), [6_000], 2_000) == .Some(3_005)
+}
+
+test "media quiet follows recording, calls, playback and video sound" {
+    assert wants_quiet(true, true, false, false, false, false, false)
+    assert wants_quiet(true, false, false, false, true, false, false)
+    assert wants_quiet(true, false, false, false, false, true, false)
+    assert !wants_quiet(true, false, false, false, false, true, true)
+    assert !wants_quiet(false, true, true, true, true, true, false)
+    assert !wants_quiet(true, false, false, false, false, false, false)
+}
+
+test "next voice message runs through consecutive unheard voice notes" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        voice_message("m1", true, false, .Read),
+        voice_message("mine", true, true, .Read),
+        voice_message("heard", true, false, .Played),
+        voice_message("next", true, false, .Read),
+        zapfast_ui.model.Message { id: "doc", content: zapfast_ui.model.Content.text("x") },
+    ]
+    assert next_voice_after(messages.clone(), "m1", []) == .Some("next")
+    assert next_voice_after(messages.clone(), "m1", ["next"]) is .None
+    assert next_voice_after(messages.clone(), "doc", []) is .None
+    assert next_voice_after(messages.clone(), "missing", []) is .None
+    let audio_file: Vec<zapfast_ui.model.Message> = [
+        voice_message("file", false, false, .Read),
+        voice_message("after", true, false, .Read),
+    ]
+    assert next_voice_after(audio_file, "file", []) is .None
+}
+
+test "audio stickers play at record speed and voice clips at the chat's speed" {
+    let sticker = zapfast_ui.model.Message {
+        id: "s",
+        content: .Sticker {
+            media: zapfast_ui.model.Media {},
+            animated: true,
+            audio: .None,
+        },
+    }
+    assert voice_is_sticker(sticker)
+    assert !voice_is_sticker(voice_message("v", true, false, .None))
+    assert voice_speed_for(true, .Some(1.5), 2.0) == 1.0
+    assert voice_speed_for(false, .Some(1.5), 2.0) == 1.5
+    assert voice_speed_for(false, .None, 2.0) == 2.0
+    assert chat_voice_speed(.Some(1.3)) == .Some(1.25)
+    assert chat_voice_speed(.None) is .None
+}
+
+test "completion ranges and mention insertion follow markers and boundaries" {
+    assert completion_range("hi :smile", 3, 9, ":") is .Some((3, 9))
+    assert completion_range("hi :smile", 4, 9, ":") is .None
+    assert completion_range("hi @Ada", 3, 7, "@") is .Some((3, 7))
+    assert completion_range("hi @Ada", 4, 7, "@") is .None
+    assert completion_range("hi @Ada", 3, 100, "@") is .None
+    assert mention_insertable("hi @Ada", 3, 7, false, true, false)
+    assert !mention_insertable("hi @Ada", 3, 7, false, false, false)
+    assert !mention_insertable("hi @Ada", 3, 7, true, false, false)
+    assert mention_insertable("hi @Ada", 3, 7, true, false, true)
+    assert !mention_insertable("hi Ada", 3, 6, false, true, false)
+    assert mention_text(false, "Ada", "all") == "@Ada "
+    assert mention_text(true, "Ada", "all") == "@all "
+}
+
+test "opening a chat prefers its unread mention unless it is already open" {
+    assert open_chat_mention(.Some("m1"), false) == .Some("m1")
+    assert open_chat_mention(.Some("m1"), true) is .None
+    assert open_chat_mention(.None, false) is .None
+}
+
+test "history asks from the oldest message only when the target is missing" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "m1", timestamp: 100 },
+        zapfast_ui.model.Message { id: "m2", timestamp: 200 },
+    ]
+    assert load_before_message(messages.clone(), "m1", false) is .None
+    assert load_before_message(messages.clone(), "m3", true) is .None
+    let anchor = load_before_message(messages, "m3", false)
+    if anchor is .Some(pair) {
+        assert pair.0 == 100
+        assert pair.1 == "m1"
+    } else {
+        assert false
+    }
+    let empty: Vec<zapfast_ui.model.Message> = []
+    assert load_before_message(empty, "m1", false) is .None
+}
+
+test "message pages use the median row height and fall back to eight" {
+    assert message_page_rows(.Some(100.0), [10.0, 20.0, 30.0]) == 5
+    assert message_page_rows(.None, [10.0, 20.0, 30.0]) == 8
+    assert message_page_rows(.Some(5.0), [20.0]) == 1
+    assert message_page_rows(.Some(100.0), []) == 8
+    assert message_page_rows(.Some(100.0), [0.0]) == 8
+    assert message_page_rows(.Some(100.0), [0.0, 25.0]) == 4
+}
+
+test "pending maximize asks once shown, retries, and settles" {
+    let pending = PendingMaximize.new(0)
+    assert PendingMaximize.step(mut pending, .Some(true), true, 100) == .Done
+    assert PendingMaximize.step(mut pending, .None, true, 100) == .Done
+    assert PendingMaximize.step(mut pending, .Some(false), false, 100) == .Wait(0)
+    assert PendingMaximize.step(mut pending, .Some(false), true, 100) == .Ask
+    assert pending.asked_ms == .Some(100)
+    assert PendingMaximize.step(mut pending, .Some(false), true, 150) == .Wait(200)
+    assert PendingMaximize.step(mut pending, .Some(false), true, 400) == .Ask
+    assert pending.asked_ms == .Some(400)
+    assert PendingMaximize.step(mut pending, .Some(false), true, 2_000) == .Done
+}
+
+test "the paste release grace stays half a second" {
+    assert PASTE_RELEASE_GRACE == 0.5
+}

@@ -1,0 +1,1982 @@
+//! Pure logic from the second slice of `src/ui/conversation.rs`
+//! (lines 5200–10400): bubble layout and run decisions, quote/footer rules,
+//! delivery display, reaction and quick-reaction grouping, menu labels,
+//! action builders, revoke eligibility, vCard contact details, carousel row
+//! construction and interactive-button availability.
+//!
+//! Skipped, because they draw egui widgets, paint textures, mint egui ids,
+//! resolve `View`/`App` state, measure text with egui, or translate through
+//! the Rust catalogue:
+//!
+//! - `timer_notice`, `bubble`, `bubble_frame`, `speed_pill`, `speed_menu_row`,
+//!   `reply_card`, `quote_block`, `call_entry`, `mirrored_row`,
+//!   `forwarded_label`, `paint_forwarded_label`, `footer_over_picture`,
+//!   `footer`, `status_opens_info`, `reactions`, `summary_chip`,
+//!   `selection_menu`, `selection_delete_items`, `context_menu`,
+//!   `list_menu`, `button_entries`, `inner_entries`, `content`, `carousel`,
+//!   `carousel_arrow`, `album_content`, `album_tile`, `carousel_picture` and
+//!   `interactive_buttons`: they paint or push `Action`s from the live view;
+//! - `SelectionLeash`: an egui input-hook plugin;
+//! - the `_id` functions (`message_row_id`, `messages_list_id`,
+//!   `player_controls_id`, `bubble_id`, `speed_chip_id`, `speed_button_id`,
+//!   `footer_id`, `reactions_rect_id`, `reaction_chip_id`,
+//!   `reaction_list_emoji_id`, `menu_first_item_id`, `keys_menu_id`,
+//!   `context_link_id`, `right_clicked_link_id`, `album_tile_id`,
+//!   `album_tiles_id`): they need egui ids;
+//! - `settled_width`, `natural_text_width`, `reply_card_width`, `clock_width`,
+//!   `footer_width`, `menu_width` and `link_at_pos`: they lay out text or
+//!   hit-test a galley;
+//! - `transcript_row`, `selected_text` and `message_copy_row`: they read the
+//!   live `App`, the Rust transcript stamp (`util::copy_stamp`), and the
+//!   callback-based mention/name resolvers; [`message_marker`] keeps the
+//!   content marker rule alone;
+//! - `album_label`: it reads `View` mention names and the i18n catalogue
+//!   (the catalogue's `a11y::album_description` takes plain captions);
+//! - `quoted_sender_name`'s `names_or` callback is replaced by
+//!   [`quoted_sender_name`] taking the resolved contact name;
+//! - `call_menu` and `reply_on_double_click`: they draw and push `Action`s in
+//!   the live view; [`call_back_available`] keeps the menu's chat rule;
+//! - `shared_contact_number`: it formats an account through `util::phone`,
+//!   which the Blood `util` frontend leaves to libphonenumber metadata;
+//! - `mentions_of`, `mentions_named`, `quote_mentions`: they call the
+//!   `View`/`&dyn Fn` name resolvers (`markup::Mention` is the plain type).
+//!
+//! `RevokeBlocker`, `revoke_blocker`, `selection_can_revoke`, `can_reply`,
+//! `reaction_groups`, `own_reaction`, `reaction_choice`, `quick_reactions`
+//! and `edge_scroll` also exist in `zapfast_ui.ui_conversation`; they are
+//! repeated here so the slice stands on its own.
+
+namespace zapfast_ui.conv_p2
+
+/// Group-message avatar size.
+pub const SENDER_AVATAR: f32 = 28.0
+/// Message body text size, matching `widgets::MESSAGE_TEXT_SIZE`.
+pub const BODY_SIZE: f32 = 14.0
+/// How much of the transcript's width a bubble may take in the Messages
+/// style and in WhatsApp's.
+pub const MESSAGES_WIDTH_SHARE: f32 = 0.65
+pub const WHATSAPP_WIDTH_SHARE: f32 = 0.72
+/// Corner radius of a Messages bubble, matching `widgets::MESSAGES_BUBBLE_RADIUS`.
+pub const MESSAGES_BUBBLE_RADIUS: u8 = 15
+
+/// Shared card width for link previews and interactive cards.
+pub const CARD_WIDTH: f32 = 320.0
+/// One card of a carousel.
+pub const CAROUSEL_CARD_WIDTH: f32 = 280.0
+/// Location cards: a map preview across the top, then the details.
+pub const LOCATION_CARD_WIDTH: f32 = 300.0
+/// Gap between carousel cards.
+pub const CAROUSEL_GAP: f32 = 8.0
+/// Room between a loose reply's card and the quote inside it.
+pub const REPLY_CARD_PAD: f32 = 4.0
+/// Width of a quote's accent bar.
+pub const QUOTE_BAR: f32 = 4.0
+/// Corner radius of a quote.
+pub const QUOTE_RADIUS: u8 = 6
+
+/// Diameter of the tinted disc behind a call entry's glyph.
+pub const CALL_BADGE: f32 = 36.0
+/// Size of the glyph inside it.
+pub const CALL_GLYPH: f32 = 18.0
+/// Room between the disc and the words.
+pub const CALL_BADGE_GAP: f32 = 10.0
+/// Room between the title and the line under it.
+pub const CALL_LINE_GAP: f32 = 2.0
+/// Height of the time's line, as `footer` draws it.
+pub const FOOTER_HEIGHT: f32 = 15.0
+
+/// Size of the forwarded label's arrow.
+pub const FORWARDED_ICON: f32 = 14.0
+/// Gap between the forwarded label's arrow and its word.
+pub const FORWARDED_GAP: f32 = 4.0
+/// Height of the forwarded label's line.
+pub const FORWARDED_HEIGHT: f32 = 15.0
+
+/// Painted size of the star mark in the bubble footer.
+pub const FOOTER_MARK: f32 = 13.0
+/// One gap: time to the mark.
+pub const FOOTER_MARK_GAP: f32 = 8.0
+/// Room one visible mark keeps next to the clock.
+pub const FOOTER_MARK_SLOT: f32 = FOOTER_MARK + FOOTER_MARK_GAP
+/// The star mark's gold.
+pub const FOOTER_STAR: zapfast_ui.theme.Color32 =
+    zapfast_ui.theme.Color32 { red: 0xEA, green: 0xB3, blue: 0x08, alpha: 255 }
+
+/// Space between a picture's edges and the time drawn over it.
+pub const OVER_PICTURE_INSET_X: f32 = 10.0
+pub const OVER_PICTURE_INSET_Y: f32 = 6.0
+
+/// How far a member's reactions sit inside its album tile's corner.
+pub const TILE_REACTION_INSET: f32 = 6.0
+
+/// WhatsApp deletes our own messages for everyone within this window.
+pub const REVOKE_WINDOW_SECS: i64 = 2 * 24 * 60 * 60
+
+/// The default quick reactions.
+pub const QUICK_REACTIONS: [str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+
+/// A 2D point in window points, as `egui::Pos2`.
+@derive(Copy)
+pub struct Pos2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// A rectangle in window points, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Pos2 = Pos2 {}
+    pub max: Pos2 = Pos2 {}
+}
+
+pub fn Rect.from_min_max(min: Pos2, max: Pos2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.left(r: Rect) -> f32 {
+    r.min.x
+}
+
+pub fn Rect.right(r: Rect) -> f32 {
+    r.max.x
+}
+
+pub fn Rect.top(r: Rect) -> f32 {
+    r.min.y
+}
+
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.max.y
+}
+
+pub fn Rect.contains(r: Rect, pos: Pos2) -> bool {
+    pos.x >= r.min.x && pos.x <= r.max.x && pos.y >= r.min.y && pos.y <= r.max.y
+}
+
+/// Room around a bubble's contents, as `egui::Margin`.
+@derive(Copy, Eq)
+pub struct Margin {
+    pub left: i8 = 0
+    pub right: i8 = 0
+    pub top: i8 = 0
+    pub bottom: i8 = 0
+}
+
+pub const MARGIN_ZERO: Margin = Margin { left: 0, right: 0, top: 0, bottom: 0 }
+/// Room around a Messages bubble's contents.
+pub const MESSAGES_BUBBLE_MARGIN: Margin =
+    Margin { left: 13, right: 13, top: 8, bottom: 8 }
+
+/// Where a message sits in its sender's run: whether it names the sender,
+/// shows their picture, and carries the bubble's tail.
+@derive(Copy, Eq)
+pub struct RunPlace {
+    pub show_sender: bool = false,
+    pub show_avatar: bool = false,
+    pub tailed: bool = false,
+}
+
+/// How a quoted reply is coloured inside its bubble.
+@derive(Copy, Eq)
+pub struct QuoteColours {
+    pub fill: zapfast_ui.theme.Color32 = zapfast_ui.theme.Color32 {},
+    pub bar: zapfast_ui.theme.Color32 = zapfast_ui.theme.Color32 {},
+    pub name: zapfast_ui.theme.Color32 = zapfast_ui.theme.Color32 {},
+    pub text: zapfast_ui.theme.Color32 = zapfast_ui.theme.Color32 {},
+}
+
+/// Where a message menu was opened from.
+@derive(Copy, Eq)
+pub enum MenuOrigin {
+    Chat,
+    List,
+}
+
+/// How a left-list row's message is marked, for the menu's Star label.
+@derive(Copy, Eq)
+pub struct Marks {
+    pub starred: bool = false,
+}
+
+/// Why the message menu offers no "Delete for everyone" for a message.
+@derive(Copy, Eq)
+pub enum RevokeBlocker {
+    NotOurs,
+    Deleted,
+    TooOld,
+}
+
+/// Why a card's button is unavailable.
+@derive(Copy, Eq)
+pub enum ButtonBlocker {
+    Sending,
+    Offline,
+    ReadOnly,
+    OwnMessage,
+    Elsewhere,
+}
+
+/// One emoji of a message's reactions and everyone who sent it.
+@derive(Eq)
+pub struct ReactionGroup {
+    pub emoji: str = "",
+    pub people: Vec<zapfast_ui.model.Reaction> = [],
+}
+
+/// One menu entry for something inside a message.
+pub struct InnerEntry {
+    pub label: str = "",
+    pub icon: zapfast_ui.theme.Icon = .Info,
+    /// What choosing it does. `None` for an entry that has nothing to do.
+    pub action: Option<zapfast_ui.model.Action> = .None,
+    pub enabled: bool = false,
+    /// Why the entry is unavailable, shown on hover as in the bubble.
+    pub hint: Option<ButtonBlocker> = .None,
+}
+
+/// The first card of a shared contact, as the bubble uses it.
+@derive(Eq)
+pub struct SharedContact {
+    pub name: str = "",
+    /// The telephone number as the card writes it.
+    pub number: str = "",
+    /// The WhatsApp account behind the number, in digits: the `waid`
+    /// parameter WhatsApp adds, or a number written in international form.
+    pub account: Option<str> = .None,
+    /// The first name from the card's structured `N` property, middle names
+    /// included, for the contact editor; none when the card has none.
+    pub first_name: Option<str> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn utc_day(timestamp: i64) -> i64 {
+    let day = timestamp / 86400
+    if timestamp < 0 && timestamp % 86400 != 0 {
+        day - 1
+    } else {
+        day
+    }
+}
+
+priv fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(text.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(index) = at else {
+        return .None
+    }
+    .Some((
+        text[0..index].clone(),
+        text[index + sep.len()..text.len()].clone(),
+    ))
+}
+
+priv fn trim_quotes(value: str) -> str {
+    let start: u64 = 0
+    let end: u64 = value.len()
+    while start < end && value.byte(start) == 34u8 {
+        start += 1
+    }
+    while end > start && value.byte(end - 1) == 34u8 {
+        end -= 1
+    }
+    value[start..end].clone()
+}
+
+priv fn strip_trailing_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        line[0..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn is_ascii_digit_char(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn parse_u8(text: str) -> Option<u8> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 255 {
+            return .None
+        }
+    }
+    .Some(value.to_u8())
+}
+
+priv fn list_has(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clamp_f32(value: f32, low: f32, high: f32) -> f32 {
+    std.f32.max(low, std.f32.min(high, value))
+}
+
+// ---------------------------------------------------------------------------
+// Bubble and run decisions
+// ---------------------------------------------------------------------------
+
+/// The message the unread divider sits before: the `count`-th incoming row
+/// from the end. Rows ZapFast filed for itself (a call entry, a timer notice)
+/// are never counted as unread, so counting one here would put the divider on
+/// the wrong row.
+pub fn unread_divider_message(
+    messages: Vec<zapfast_ui.model.Message>,
+    count: u32,
+) -> Option<zapfast_ui.model.Message> {
+    let remaining: u64 = if count == 0 { 0 } else { count.to_u64() - 1 }
+    let seen: u64 = 0
+    let index = messages.len()
+    while index > 0 {
+        index -= 1
+        let message = messages[index].clone()
+        if !message.from_me && !zapfast_ui.model.local_message_id(message.id.clone()) {
+            if seen == remaining {
+                return .Some(message)
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// Clamps message-selection drags to the view while the pointer is outside it.
+pub fn clamp_into(pos: Pos2, view: Rect) -> Pos2 {
+    Pos2 {
+        x: clamp_f32(pos.x, view.left() + 2.0, view.right() - 18.0),
+        y: clamp_f32(pos.y, view.top() + 2.0, view.bottom() - 2.0),
+    }
+}
+
+/// Selection-scroll distance based on pointer proximity to the view edge.
+pub fn edge_scroll(pointer: f32, top: f32, bottom: f32) -> f32 {
+    let edge: f32 = 36.0
+    let pace: f32 = 0.3
+    if pointer < top + edge {
+        -std.f32.min(top + edge - pointer, edge * 1.5) * pace
+    } else if pointer > bottom - edge {
+        std.f32.min(pointer - (bottom - edge), edge * 1.5) * pace
+    } else {
+        0.0
+    }
+}
+
+/// Whether a chat's header offers to call it: a person's chat calls them, a
+/// group's starts a call in the group while group calls are on. Never the
+/// chat with ourselves, a channel or a broadcast list.
+pub fn callable(chat: zapfast_ui.model.Chat, me: Option<str>) -> bool {
+    match chat.kind {
+        .Direct => {
+            if me is .Some(id) {
+                id != chat.id
+            } else {
+                true
+            }
+        }
+        .Group => zapfast_ui.call_state.group_calls_enabled(),
+        _ => false,
+    }
+}
+
+/// Whether a call's menu offers calling back in a chat of this kind.
+pub fn call_back_available(chat: zapfast_ui.model.Chat, group_call: bool) -> bool {
+    match chat.kind {
+        .Group => zapfast_ui.call_state.group_calls_enabled(),
+        .Direct => !group_call,
+        _ => false,
+    }
+}
+
+/// Whether `message` draws without a bubble around it: stickers, round video
+/// messages, carousels, and in the Messages style a lone picture.
+pub fn bubbleless(
+    palette: zapfast_ui.theme.Palette,
+    message: zapfast_ui.model.Message,
+) -> bool {
+    match message.content {
+        .Sticker { .. } => return true,
+        .Video { note: true, .. } => return true,
+        .Interactive { card: .Some(card), .. } => {
+            if !card.carousel.is_empty() {
+                return true
+            }
+        }
+        _ => {}
+    }
+    bare_picture(palette, message)
+}
+
+/// Whether `next` continues the run `message` belongs to: the same side, and
+/// in a group the same sender. A disappearing-timer notice breaks runs.
+pub fn same_run(message: zapfast_ui.model.Message, next: zapfast_ui.model.Message) -> bool {
+    match message.content {
+        .DisappearingTimer { .. } => return false,
+        _ => {}
+    }
+    match next.content {
+        .DisappearingTimer { .. } => return false,
+        _ => {}
+    }
+    message.from_me == next.from_me && (message.from_me || message.sender == next.sender)
+}
+
+/// Whether `messages[index]` ends its run: the next message is from the other
+/// side, another sender, or another day.
+pub fn last_of_run(messages: Vec<zapfast_ui.model.Message>, index: u64) -> bool {
+    if index >= messages.len() {
+        return false
+    }
+    let message = messages[index].clone()
+    if index + 1 >= messages.len() {
+        return true
+    }
+    let next = messages[index + 1].clone()
+    !same_run(message.clone(), next.clone()) || utc_day(message.timestamp) != utc_day(next.timestamp)
+}
+
+/// Whether `messages[index]` is the last bubble of its run, which Messages
+/// tails: messages drawn without one after it, a lone photo or a sticker,
+/// leave the tail to it.
+pub fn last_bubble_of_run(
+    palette: zapfast_ui.theme.Palette,
+    messages: Vec<zapfast_ui.model.Message>,
+    index: u64,
+) -> bool {
+    if index >= messages.len() {
+        return false
+    }
+    let message = messages[index].clone()
+    let i = index + 1
+    while i < messages.len() {
+        let next = messages[i].clone()
+        if !(same_run(message.clone(), next.clone())
+            && utc_day(message.timestamp) == utc_day(next.timestamp))
+        {
+            break
+        }
+        if !bubbleless(palette.clone(), next.clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Room around a bubble's contents: none around a picture that stands
+/// without one, Messages' insets in its style, WhatsApp's otherwise.
+pub fn bubble_margin(
+    palette: zapfast_ui.theme.Palette,
+    message: zapfast_ui.model.Message,
+    over_picture: bool,
+) -> Margin {
+    if bare_picture(palette.clone(), message.clone()) {
+        MARGIN_ZERO
+    } else if over_picture && palette.bubbles != .Messages {
+        Margin { left: 10, right: 10, top: 6, bottom: 6 }
+    } else {
+        text_margin(palette)
+    }
+}
+
+/// Whether a bubble's contents begin with a box of their own: a quote, a
+/// link's card, or a file's row.
+pub fn opens_with_box(message: zapfast_ui.model.Message) -> bool {
+    if message.quoted is .Some(_) {
+        return true
+    }
+    match message.content {
+        .Text { preview, .. } => preview is .Some(_),
+        .Document { .. } => true,
+        .Video { note, .. } => !note && message.thumbnail is .None,
+        _ => false,
+    }
+}
+
+/// Room around a text bubble's words: Messages' insets in its style,
+/// WhatsApp's otherwise.
+pub fn text_margin(palette: zapfast_ui.theme.Palette) -> Margin {
+    if palette.bubbles == .Messages {
+        MESSAGES_BUBBLE_MARGIN
+    } else {
+        Margin { left: 10, right: 10, top: 5, bottom: 5 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quotes, media and footer rules
+// ---------------------------------------------------------------------------
+
+/// Width of the media a message draws loose, without a bubble around it,
+/// even when it replies: a sticker or a round video.
+pub fn loose_media_width(message: zapfast_ui.model.Message) -> Option<f32> {
+    match message.content {
+        .Sticker { media, .. } => {
+            let width = if media.width is .Some(value) {
+                value.to_f32()
+            } else {
+                180.0
+            }
+            let height = if media.height is .Some(value) {
+                value.to_f32()
+            } else {
+                180.0
+            }
+            .Some(zapfast_ui.conv_p3.fit_sticker(width, height).x)
+        }
+        .Video { note: true, .. } => .Some(220.0),
+        _ => .None,
+    }
+}
+
+/// Whether `message` is a sticker or round video replying to another: as in
+/// WhatsApp, the media stays loose and only its quote sits on a card in the
+/// bubble's colour, above it.
+pub fn loose_reply(message: zapfast_ui.model.Message) -> bool {
+    message.quoted is .Some(_) && loose_media_width(message) is .Some(_)
+}
+
+/// Whether a quote is of one of our own messages.
+pub fn quotes_me(me: Option<str>, quoted: zapfast_ui.model.Quoted) -> bool {
+    if me is .Some(id) {
+        id == quoted.sender
+    } else {
+        false
+    }
+}
+
+/// The name a quote's block draws for its sender, and the message label
+/// reads: `you` for our own message, otherwise the resolved name (saved
+/// contact first, then the quote's own sender name).
+pub fn quoted_sender_name(
+    me: Option<str>,
+    quoted: zapfast_ui.model.Quoted,
+    you: str,
+    resolved: Option<str>,
+) -> str {
+    if quotes_me(me, quoted.clone()) {
+        return you.clone()
+    }
+    if resolved is .Some(name) {
+        return name.clone()
+    }
+    if quoted.sender_name is .Some(name) {
+        return name.clone()
+    }
+    quoted.sender.clone()
+}
+
+/// The quote's colours. On your own Messages balloon, iMessage blue, it is
+/// all white; elsewhere the bar and name take `tint` over the window's.
+pub fn quote_colours(
+    palette: zapfast_ui.theme.Palette,
+    own: bool,
+    tint: zapfast_ui.theme.Color32,
+) -> QuoteColours {
+    if own && palette.bubbles == .Messages {
+        let white = zapfast_ui.theme.WHITE
+        return QuoteColours {
+            fill: white.gamma_multiply(0.15),
+            bar: white.gamma_multiply(0.6),
+            name: white,
+            text: white.gamma_multiply(0.6),
+        }
+    }
+    QuoteColours {
+        fill: palette.window.gamma_multiply(0.35),
+        bar: tint,
+        name: tint,
+        text: palette.secondary,
+    }
+}
+
+/// Whether the message's time and ticks sit over its picture rather than
+/// on a line of their own: a picture without a caption, as in WhatsApp.
+pub fn time_over_picture(message: zapfast_ui.model.Message) -> bool {
+    match message.content {
+        .Image { caption: .None, .. } => true,
+        _ => false,
+    }
+}
+
+/// A DM read receipt is not visible in WhatsApp when our account has read
+/// receipts off. Keep the archived status intact, but match that display here.
+pub fn display_delivery(
+    status: zapfast_ui.model.Delivery,
+    from_me: bool,
+    chat_kind: zapfast_ui.model.ChatKind,
+    account_receipts_off: bool,
+) -> zapfast_ui.model.Delivery {
+    if account_receipts_off
+        && chat_kind == .Direct
+        && from_me
+        && status == .Read
+    {
+        .Delivered
+    } else {
+        status
+    }
+}
+
+/// Whether a picture stands without a bubble, as Messages draws a photo
+/// with nothing else in its message: it takes the bubble's round shape
+/// itself. A quote or the forwarded label keeps the bubble around it.
+pub fn bare_picture(
+    palette: zapfast_ui.theme.Palette,
+    message: zapfast_ui.model.Message,
+) -> bool {
+    palette.bubbles == .Messages
+        && time_over_picture(message.clone())
+        && message.quoted is .None
+        && !message.forwarded
+}
+
+/// How round a picture's corners are: a bubble's, when it has none.
+pub fn picture_radius(
+    palette: zapfast_ui.theme.Palette,
+    message: zapfast_ui.model.Message,
+) -> f32 {
+    if bare_picture(palette, message) {
+        MESSAGES_BUBBLE_RADIUS.to_f32()
+    } else {
+        6.0
+    }
+}
+
+/// Whether "Message info" has receipts to show: our own sent message.
+pub fn has_message_info(message: zapfast_ui.model.Message) -> bool {
+    if !message.from_me {
+        return false
+    }
+    match message.content {
+        .Revoked => return false,
+        _ => {}
+    }
+    match message.status {
+        .None | .Pending | .Failed => false,
+        _ => true,
+    }
+}
+
+/// Whether a message is ours and failed to send.
+pub fn not_sent(message: zapfast_ui.model.Message) -> bool {
+    message.from_me && message.status == .Failed
+}
+
+// ---------------------------------------------------------------------------
+// Reactions and menus
+// ---------------------------------------------------------------------------
+
+/// Groups most-used emoji first; stable ties preserve their first-seen order.
+pub fn reaction_groups(message: zapfast_ui.model.Message) -> Vec<ReactionGroup> {
+    let groups: Vec<ReactionGroup> = []
+    for reaction in message.reactions {
+        let found: bool = false
+        for i in 0..groups.len() {
+            if groups[i].emoji == reaction.emoji {
+                groups[i].people.push(reaction.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            groups.push(ReactionGroup {
+                emoji: reaction.emoji.clone(),
+                people: [reaction.clone()],
+            })
+        }
+    }
+    groups.sort_by { a, b => b.people.len().cmp(a.people.len()) }
+    groups
+}
+
+/// Our existing reaction to a message.
+pub fn own_reaction(message: zapfast_ui.model.Message) -> Option<str> {
+    for reaction in message.reactions {
+        if reaction.from_me {
+            return .Some(reaction.emoji.clone())
+        }
+    }
+    .None
+}
+
+/// Emoji to send for a reaction choice: empty string removes our current one.
+pub fn reaction_choice(current: Option<str>, emoji: str) -> str {
+    if current is .Some(held) && held == emoji {
+        ""
+    } else {
+        emoji.clone()
+    }
+}
+
+/// Quick reactions plus our current reaction when needed.
+pub fn quick_reactions(
+    message: zapfast_ui.model.Message,
+    preferred: Vec<(str, u32)>,
+) -> Vec<str> {
+    let list: Vec<str> = []
+    for pair in preferred {
+        let emoji = pair.0
+        if list.len() == QUICK_REACTIONS.len() {
+            break
+        }
+        if zapfast_ui.emoji.lookup(emoji.clone()) is .Some(_)
+            && !list_has(list.clone(), emoji.clone())
+        {
+            list.push(emoji.clone())
+        }
+    }
+    for emoji in QUICK_REACTIONS {
+        if list.len() == QUICK_REACTIONS.len() {
+            break
+        }
+        if zapfast_ui.emoji.lookup(emoji.clone()) is .Some(_)
+            && !list_has(list.clone(), emoji.clone())
+        {
+            list.push(emoji.clone())
+        }
+    }
+    if own_reaction(message) is .Some(mine) {
+        if !list_has(list.clone(), mine.clone()) {
+            list.push(mine)
+        }
+    }
+    list
+}
+
+/// Every label the menu of a message other than a call can show, in `locale`.
+pub fn message_menu_labels(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> Vec<str> {
+    let labels: Vec<str> = []
+    for source in [
+        "Reply",
+        "Reply privately",
+        "Star",
+        "Unstar",
+        "Pin message",
+        "Unpin message",
+        "Forward",
+        "Open in the viewer",
+        "Select",
+        "Copy link",
+        "Copy text",
+        "Edit",
+        "Delete for everyone",
+        "Delete for me",
+        "Add to favorites",
+        "Open in system player",
+        "Open file",
+        "Copy image",
+        "Save as…",
+        "Show in folder",
+        "Downloading…",
+        "Download",
+        "Message info",
+        "Reload earlier messages",
+        "Copy message ID",
+    ] {
+        labels.push(zapfast_ui.i18n.gettext(catalog.clone(), locale, source))
+    }
+    labels
+}
+
+/// Width a message menu needs: its longest entry, or the quick-reaction row
+/// when that is wider.
+pub fn menu_width(
+    labels: Vec<str>,
+    reaction_count: u64,
+) -> f32 {
+    let quick = reaction_count.to_f32() + 1.0
+    let widest: u64 = 0
+    for label in labels {
+        if label.len() > widest {
+            widest = label.len()
+        }
+    }
+    std.f32.max(widest.to_f32() * 7.5, quick * 36.0 + 12.0)
+}
+
+/// The file the menu's viewer item would open, when the message has one to
+/// show. `file_exists` answers whether the recorded path is still there.
+pub fn viewer_file(message: zapfast_ui.model.Message, file_exists: bool) -> Option<str> {
+    if message.content.clone().gallery_kind() is .None {
+        return .None
+    }
+    if message.content.clone().media() is .Some(media) {
+        if media.path is .Some(path) {
+            if file_exists && zapfast_ui.ui_image_preview.can_view(path.clone()) {
+                return .Some(path.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The address copied by "Copy link". Phone links already have "Copy number";
+/// email links drop their `mailto:` scheme.
+pub fn copyable_link(url: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(url.clone())
+    if lower.starts_with("tel:") {
+        .None
+    } else if lower.starts_with("mailto:") {
+        .Some(url[7..url.len()].clone())
+    } else {
+        .Some(url.clone())
+    }
+}
+
+/// What clicking a group sender's name or picture does: their info.
+pub fn sender_info_action(message: zapfast_ui.model.Message) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.OpenInfo(message.sender.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Message actions
+// ---------------------------------------------------------------------------
+
+/// Whether the message menu offers Reply. A call in the chat is a record,
+/// with its own menu and no replies.
+pub fn can_reply(content: zapfast_ui.model.Content) -> bool {
+    match content {
+        .Revoked => false,
+        .Call { .. } => false,
+        _ => true,
+    }
+}
+
+/// The message menu's Forward: the forward dialog for this one message.
+pub fn forward_action(chat: str, message: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.Forward {
+        chat: chat.clone(),
+        messages: [message.clone()],
+    })
+}
+
+/// The message menu's "Delete for me": its confirmation, never the deletion.
+pub fn delete_for_me_action(chat: str, message: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.ConfirmDeleteMessage {
+        chat: chat.clone(),
+        message: message.clone(),
+        for_everyone: false,
+    })
+}
+
+/// The message menu's "Delete for everyone": its confirmation, never the
+/// deletion.
+pub fn delete_for_everyone_action(chat: str, message: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.ConfirmDeleteMessage {
+        chat: chat.clone(),
+        message: message.clone(),
+        for_everyone: true,
+    })
+}
+
+/// Why `message` cannot be deleted for everyone at `now`, or None when the
+/// message menu offers "Delete for everyone" for it.
+pub fn revoke_blocker(
+    message: zapfast_ui.model.Message,
+    now: i64,
+) -> Option<RevokeBlocker> {
+    if !message.from_me {
+        .Some(.NotOurs)
+    } else if message.content is .Revoked {
+        .Some(.Deleted)
+    } else if now - message.timestamp > REVOKE_WINDOW_SECS {
+        .Some(.TooOld)
+    } else {
+        .None
+    }
+}
+
+/// Checks every selected message's revoke eligibility with one scan of loaded
+/// history.
+pub fn selection_can_revoke(
+    messages: Vec<zapfast_ui.model.Message>,
+    selected: Vec<str>,
+    now: i64,
+) -> bool {
+    if selected.is_empty() {
+        return false
+    }
+    let remaining: Vec<str> = selected.clone()
+    let matched: u64 = 0
+    for message in messages {
+        let hit = false
+        for i in 0..remaining.len() {
+            if remaining[i] == message.id {
+                hit = true
+            }
+        }
+        if hit {
+            matched += 1
+            if !message.from_me
+                || message.content is .Revoked
+                || (match message.content {
+                    .DisappearingTimer { .. } => true,
+                    _ => false,
+                })
+                || now - message.timestamp > REVOKE_WINDOW_SECS
+            {
+                return false
+            }
+            if matched == selected.len() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The reason, translated, as Shift+Delete says it.
+pub fn RevokeBlocker.said(
+    blocker: RevokeBlocker,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    match blocker {
+        .NotOurs => zapfast_ui.i18n.gettext(catalog, locale, "Only messages you sent"),
+        .Deleted => zapfast_ui.i18n.gettext(catalog, locale, "This message was deleted"),
+        .TooOld => zapfast_ui.i18n.gettext(catalog, locale, "The time limit has passed"),
+    }
+}
+
+/// What Shift+Delete says on a message the menu offers no "Delete for
+/// everyone" for: the item's name and why, as the keyboard menu names an
+/// unavailable entry.
+pub fn revoke_refusal_said(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    blocker: RevokeBlocker,
+) -> str {
+    zapfast_ui.a11y.fill(
+        zapfast_ui.i18n.gettext(
+            catalog.clone(),
+            locale,
+            "{option}, unavailable: {reason}",
+        ),
+        [
+            (
+                "option",
+                zapfast_ui.i18n.gettext(catalog.clone(), locale, "Delete for everyone"),
+            ),
+            ("reason", blocker.said(catalog.clone(), locale)),
+        ],
+    )
+}
+
+/// What the menu's "Copy text" copies, before mentions are resolved: the
+/// text or caption, a location's coordinates or a contact's card.
+pub fn copyable_text(content: zapfast_ui.model.Content) -> Option<str> {
+    match content {
+        .Text { text, .. } => .Some(text.clone()),
+        .Interactive { text, .. } => .Some(text.clone()),
+        .Image { caption, .. } => caption.clone(),
+        .Video { caption, .. } => caption.clone(),
+        .Document { caption, .. } => caption.clone(),
+        .Location { latitude, longitude, .. } => .Some("${latitude},${longitude}"),
+        .LiveLocation { latitude, longitude, .. } => .Some("${latitude},${longitude}"),
+        .Contact { vcard, .. } => .Some(vcard.clone()),
+        _ => .None,
+    }
+}
+
+/// What C copies from the focused message: what the menu's first copy item
+/// copies, its text, or else a downloaded picture. "Copy message ID", a
+/// debugging aid, does not count; a message with neither copies nothing.
+/// `resolved_mentions` carries the mentions already resolved to display names.
+pub fn copy_key_action(
+    message: zapfast_ui.model.Message,
+    resolved_mentions: Vec<zapfast_ui.markup.Mention>,
+) -> Option<zapfast_ui.model.Action> {
+    if copyable_text(message.content.clone()) is .Some(text) {
+        let mentions = zapfast_ui.markup.plain(text.clone(), resolved_mentions)
+        return .Some(zapfast_ui.model.Action.CopyText(mentions))
+    }
+    match message.content {
+        .Image { media, .. } => {
+            if media.path is .Some(path) {
+                .Some(zapfast_ui.model.Action.CopyImage(path.clone()))
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// What clicking a quote does: the list moves to the replied message, which
+/// it brings into view, loading older history when needed. A private reply
+/// quotes a message of another chat, which opens at it.
+pub fn quote_jump_action(quoted: zapfast_ui.model.Quoted) -> zapfast_ui.model.Action {
+    if quoted.chat is .Some(chat) {
+        zapfast_ui.model.Action.OpenMessage {
+            chat: chat.clone(),
+            message: quoted.id.clone(),
+        }
+    } else {
+        zapfast_ui.model.Action.ScrollTo(quoted.id.clone())
+    }
+}
+
+/// The quote's jump from the keys: the same, except that in the same chat
+/// the list keeps its place until the replied message is there to move to.
+pub fn quote_key_action(quoted: zapfast_ui.model.Quoted) -> zapfast_ui.model.Action {
+    if quoted.chat is .Some(_) {
+        quote_jump_action(quoted)
+    } else {
+        zapfast_ui.model.Action.GoToReplied(quoted.id.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vCard shared contact
+// ---------------------------------------------------------------------------
+
+/// The preference rank of a TEL property, when it names one.
+pub fn vcard_tel_preference(property: str) -> Option<u8> {
+    let best: Option<u8> = .None
+    let parts = property.split(";")
+    let i: u64 = 1
+    while i < parts.len() {
+        let parameter = parts[i].clone()
+        let pair = split_once(parameter.clone(), "=")
+        let name = if pair is .Some(kv) { kv.0.clone() } else { "TYPE" }
+        let value = if pair is .Some(kv) { kv.1.clone() } else { parameter.clone() }
+        let value = trim_quotes(value)
+        let rank: Option<u8> = .None
+        if std.text.eq_ignore_ascii_case(name.clone(), "PREF") {
+            if parse_u8(value.clone()) is .Some(parsed) {
+                if parsed >= 1 && parsed <= 100 {
+                    rank = .Some(parsed)
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(name.clone(), "TYPE") {
+            let choices = value.split(",")
+            for choice in choices {
+                if std.text.eq_ignore_ascii_case(choice, "PREF") {
+                    rank = .Some(1)
+                }
+            }
+        }
+        if rank is .Some(ranked) {
+            best = if best is .Some(current) {
+                if current < ranked {
+                    .Some(current)
+                } else {
+                    .Some(ranked)
+                }
+            } else {
+                .Some(ranked)
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// The first name in a vCard `N` value
+/// (`family;given;additional;prefix;suffix`), middle names included.
+/// Components are split at unescaped semicolons only.
+pub fn vcard_first_name(value: str) -> Option<str> {
+    let parts: Vec<str> = [""]
+    let escaped = false
+    for character in value.chars() {
+        if escaped {
+            escaped = false
+            let last = parts.len() - 1
+            if character == 'n' || character == 'N' {
+                parts[last].push(" ")
+            } else {
+                parts[last].push_char(character)
+            }
+        } else if character == '\\' {
+            escaped = true
+        } else if character == ';' {
+            parts.push("")
+        } else {
+            let last = parts.len() - 1
+            parts[last].push_char(character)
+        }
+    }
+    let first = if 1 < parts.len() { parts[1].trim() } else { "" }
+    let middle = if 2 < parts.len() { parts[2].trim() } else { "" }
+    let joined = ""
+    if !first.is_empty() {
+        joined = first
+    }
+    if !middle.is_empty() {
+        if !joined.is_empty() {
+            joined = "${joined} ${middle}"
+        } else {
+            joined = middle
+        }
+    }
+    if joined.is_empty() {
+        .None
+    } else {
+        .Some(joined)
+    }
+}
+
+/// The WhatsApp account behind a TEL value, in digits: the `waid` parameter
+/// WhatsApp adds, or a number written in international form.
+pub fn vcard_tel_account(property: str, value: str) -> Option<str> {
+    let waid: Option<str> = .None
+    let parts = property.split(";")
+    let i: u64 = 1
+    while i < parts.len() {
+        let pair = split_once(parts[i].clone(), "=")
+        if pair is .Some(kv) {
+            if std.text.eq_ignore_ascii_case(kv.0.clone(), "WAID") {
+                let digits = digits_only(trim_quotes(kv.1.clone()))
+                waid = .Some(digits)
+                break
+            }
+        }
+        i += 1
+    }
+    let account: Option<str> = if waid is .Some(_) {
+        waid
+    } else if value.trim().starts_with("+") {
+        .Some(digits_only(value))
+    } else {
+        .None
+    }
+    if account is .Some(digits) {
+        if digits.len() >= 7 {
+            return .Some(digits)
+        }
+    }
+    .None
+}
+
+priv fn digits_only(text: str) -> str {
+    let out = ""
+    for character in text.chars() {
+        if is_ascii_digit_char(character) {
+            out.push_char(character)
+        }
+    }
+    out
+}
+
+/// The first card of a shared contact, with the phone number and account the
+/// card names. `fallback_name` stands in when the card has no `FN`.
+pub fn shared_contact_details(vcard: str, fallback_name: str) -> Option<SharedContact> {
+    let name: Option<str> = .None
+    let first_name: Option<str> = .None
+    let first_phone: Option<(str, Option<str>)> = .None
+    let preferred_phone: Option<(u8, (str, Option<str>))> = .None
+    let first_card: Vec<str> = []
+    for raw in vcard.lines() {
+        let line = strip_trailing_cr(raw)
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if first_card.len() > 0 {
+                let last = first_card.len() - 1
+                first_card[last].push(std.text.trim_start(line.clone()))
+            }
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(line.clone(), "END:VCARD") && !first_card.is_empty() {
+            break
+        }
+        if std.text.eq_ignore_ascii_case(line.clone(), "BEGIN:VCARD") {
+            if first_card.is_empty() {
+                first_card.push(line.clone())
+            }
+            continue
+        }
+        if !first_card.is_empty() {
+            first_card.push(line.clone())
+        }
+    }
+    if first_card.is_empty() {
+        for raw in vcard.lines() {
+            first_card.push(raw.clone())
+        }
+    }
+    for line in first_card {
+        let pair = split_once(line.clone(), ":")
+        let .Some((property, value)) = pair else {
+            continue
+        }
+        let raw_parts = property.split(";")
+        let raw_name = if raw_parts.len() > 0 {
+            raw_parts[0].clone()
+        } else {
+            property.clone()
+        }
+        let dotted = raw_name.split(".")
+        let property_name = if dotted.len() > 0 {
+            dotted[dotted.len() - 1].clone()
+        } else {
+            raw_name.clone()
+        }
+        if std.text.eq_ignore_ascii_case(property_name.clone(), "FN") {
+            name = .Some(value.trim())
+        } else if std.text.eq_ignore_ascii_case(property_name.clone(), "N") {
+            first_name = vcard_first_name(value.clone())
+        } else if std.text.eq_ignore_ascii_case(property_name.clone(), "TEL") {
+            let number = value.trim()
+            if digits_only(number.clone()).len() < 7 {
+                continue
+            }
+            let phone = (number.clone(), vcard_tel_account(property.clone(), value.clone()))
+            if vcard_tel_preference(property.clone()) is .Some(rank) {
+                let replace = if preferred_phone is .Some(best) {
+                    rank < best.0
+                } else {
+                    true
+                }
+                if replace {
+                    preferred_phone = .Some((rank, phone))
+                }
+            } else if first_phone is .None {
+                first_phone = .Some(phone)
+            }
+        }
+    }
+    let chosen: Option<(str, Option<str>)> = if preferred_phone is .Some(best) {
+        .Some(best.1)
+    } else {
+        first_phone
+    }
+    let .Some((number, account)) = chosen else {
+        return .None
+    }
+    let chosen_name = match name {
+        .Some(value) => {
+            if value.is_empty() {
+                fallback_name.clone()
+            } else {
+                value
+            }
+        }
+        .None => fallback_name.clone(),
+    }
+    .Some(SharedContact {
+        name: chosen_name,
+        number: number,
+        account: account,
+        first_name: first_name,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Carousel and interactive messages
+// ---------------------------------------------------------------------------
+
+/// Stands in for one carousel card when drawing its text and actions. Only the
+/// parent's identity is kept.
+pub fn carousel_row(
+    message: zapfast_ui.model.Message,
+    index: u64,
+    card: zapfast_ui.model.InteractiveCard,
+) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: "${message.id}-card-${index}",
+        chat: message.chat.clone(),
+        sender: message.sender.clone(),
+        sender_name: message.sender_name.clone(),
+        from_me: message.from_me,
+        timestamp: message.timestamp,
+        history_order: message.history_order,
+        content: zapfast_ui.model.Content.Interactive {
+            text: card.body.clone(),
+            card: .None,
+        },
+        status: message.status,
+        delivered_at: .None,
+        read_at: .None,
+        quoted: .None,
+        reactions: [],
+        edited: message.edited,
+        mentions: message.mentions.clone(),
+        forwarded: false,
+        thumbnail: .None,
+    }
+}
+
+/// Whether an interactive button can be used now: links and copy codes
+/// always, replies and lists only while connected, in a chat that takes
+/// messages, on a message from someone else that was not edited and is not
+/// already being answered.
+pub fn interactive_enabled(
+    message: zapfast_ui.model.Message,
+    chat: zapfast_ui.model.Chat,
+    button: zapfast_ui.model.InteractiveButton,
+    connected: bool,
+    pending: bool,
+) -> bool {
+    if button.url is .Some(_) {
+        return true
+    }
+    match button.action {
+        .Copy(_) => true,
+        .Reply | .Select(_) => {
+            connected && chat.can_send() && !message.from_me && !message.edited && !pending
+        }
+        .Unavailable => false,
+    }
+}
+
+/// Why [`interactive_enabled`] refuses a button.
+pub fn interactive_reason(
+    message: zapfast_ui.model.Message,
+    chat: zapfast_ui.model.Chat,
+    button: zapfast_ui.model.InteractiveButton,
+    connected: bool,
+    pending: bool,
+) -> ButtonBlocker {
+    let sends = match button.action {
+        .Reply | .Select(_) => true,
+        _ => false,
+    }
+    if sends && pending {
+        .Sending
+    } else if sends && !connected {
+        .Offline
+    } else if sends && !chat.can_send() {
+        .ReadOnly
+    } else if sends && message.from_me {
+        .OwnMessage
+    } else {
+        .Elsewhere
+    }
+}
+
+/// What using an interactive button does, for a click and for the message
+/// menu alike. `None` for a button with nothing to do here.
+pub fn interactive_action(
+    message: zapfast_ui.model.Message,
+    index: u64,
+    button: zapfast_ui.model.InteractiveButton,
+) -> Option<zapfast_ui.model.Action> {
+    if button.url is .Some(url) {
+        return .Some(zapfast_ui.model.Action.OpenUrl(url.clone()))
+    }
+    match button.action {
+        .Reply => .Some(zapfast_ui.model.Action.ReplyInteractive {
+            chat: message.chat.clone(),
+            message: message.id.clone(),
+            button: index,
+            choice: .None,
+        }),
+        .Copy(code) => .Some(zapfast_ui.model.Action.CopyText(code.clone())),
+        .Select(_) => .Some(zapfast_ui.model.Action.ShowDialog(
+            zapfast_ui.model.Dialog.InteractiveList {
+                chat: message.chat.clone(),
+                message: message.id.clone(),
+                button: index,
+            },
+        )),
+        .Unavailable => .None,
+    }
+}
+
+/// As the bubble's hover text shows it and the keyboard menu speaks it,
+/// translated.
+pub fn ButtonBlocker.said(
+    blocker: ButtonBlocker,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let source = match blocker {
+        .Sending => "Sending reply…",
+        .Offline => "Connect to WhatsApp to reply",
+        .ReadOnly => "This conversation is read-only",
+        .OwnMessage => "Reply options are for the recipient",
+        .Elsewhere => "Open this option in WhatsApp Web or on your phone",
+    }
+    zapfast_ui.i18n.gettext(catalog, locale, source)
+}
+
+/// The content marker a copied transcript gives a message, before the body.
+pub fn message_marker(content: zapfast_ui.model.Content) -> Option<str> {
+    match content {
+        .Image { .. } => .Some("[photo]"),
+        .Video { gif: true, .. } => .Some("[GIF]"),
+        .Video { .. } => .Some("[video]"),
+        .Audio { voice_note: true, seconds, .. } => {
+            if seconds is .Some(secs) {
+                .Some("[voice message, ${zapfast_ui.util.duration(secs.to_u64())}]")
+            } else {
+                .Some("[voice message]")
+            }
+        }
+        .Audio { .. } => .Some("[audio]"),
+        .Document { file_name, .. } => .Some("[document: ${file_name}]"),
+        .Sticker { .. } => .Some("[sticker]"),
+        .Location { .. } => .Some("[location]"),
+        .LiveLocation { ended, .. } => {
+            if ended {
+                .Some("[live location ended]")
+            } else {
+                .Some("[live location]")
+            }
+        }
+        .Contact { display_name, .. } => .Some("[contact: ${display_name}]"),
+        .StickerPack { name, .. } => .Some("[sticker pack: ${name}]"),
+        .Poll { question, .. } => .Some("[poll: ${question}]"),
+        .Interactive { card: .Some(card), .. } => {
+            let has_image = card.image is .Some(_)
+            for child in card.carousel {
+                if child.image is .Some(_) {
+                    has_image = true
+                }
+            }
+            if has_image {
+                .Some("[photo]")
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn message(id: str, from_me: bool, sender: str) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: "chat",
+        from_me: from_me,
+        sender: sender.clone(),
+    }
+}
+
+test "unread divider counts incoming rows from the end and skips own entries" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        message("m1", false, "alice"),
+        message("zapfast-call-1", false, "alice"),
+        message("m2", true, "me"),
+        message("m3", false, "alice"),
+    ]
+    let first = unread_divider_message(messages.clone(), 2)
+    assert first is .Some
+    assert (first ?? message("", false, "")).id == "m1"
+    let none = unread_divider_message(messages.clone(), 3)
+    assert none is .None
+    let zero = unread_divider_message(messages, 0)
+    assert (zero ?? message("", false, "")).id == "m3"
+}
+
+test "selection drags clamp to the view and edge scroll follows the pointer" {
+    let view = Rect.from_min_max(Pos2 { x: 10.0, y: 20.0 }, Pos2 { x: 200.0, y: 300.0 })
+    let top_left = clamp_into(Pos2 { x: 0.0, y: 0.0 }, view)
+    assert top_left.x == 12.0 && top_left.y == 22.0
+    let bottom_right = clamp_into(Pos2 { x: 500.0, y: 500.0 }, view)
+    assert bottom_right.x == 182.0 && bottom_right.y == 298.0
+    assert edge_scroll(50.0, 100.0, 400.0) < 0.0
+    assert edge_scroll(450.0, 100.0, 400.0) > 0.0
+    assert edge_scroll(250.0, 100.0, 400.0) == 0.0
+    assert (edge_scroll(0.0, 100.0, 400.0) + 54.0 * 0.3).abs() < 0.01
+    assert (edge_scroll(500.0, 100.0, 400.0) - 54.0 * 0.3).abs() < 0.01
+}
+
+test "callable chats follow direct, group and broadcast rules" {
+    let direct = zapfast_ui.model.Chat { id: "alice@s.whatsapp.net", kind: .Direct }
+    assert callable(direct.clone(), .None)
+    assert callable(direct.clone(), .Some("bob@s.whatsapp.net"))
+    assert !callable(direct.clone(), .Some("alice@s.whatsapp.net"))
+    let group = zapfast_ui.model.Chat { id: "g@g.us", kind: .Group }
+    assert callable(group, .None) == zapfast_ui.call_state.group_calls_enabled()
+    let channel = zapfast_ui.model.Chat { id: "n@newsletter", kind: .Broadcast }
+    assert !callable(channel, .None)
+    assert call_back_available(direct, false)
+    assert !call_back_available(zapfast_ui.model.Chat { kind: .Direct }, true)
+}
+
+test "bubble shape, runs and margins match the active style" {
+    let whatsapp = zapfast_ui.theme.Palette.dark()
+    let messages = zapfast_ui.theme.Palette.messages()
+    let sticker = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Sticker {
+            media: zapfast_ui.model.Media {},
+            animated: false,
+            audio: .None,
+        },
+    }
+    assert bubbleless(whatsapp.clone(), sticker.clone())
+    let photo = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Image {
+            caption: .None,
+            media: zapfast_ui.model.Media {},
+            motion: .None,
+        },
+    }
+    assert !bare_picture(whatsapp.clone(), photo.clone())
+    assert bare_picture(messages.clone(), photo.clone())
+    assert picture_radius(messages.clone(), photo.clone()) == MESSAGES_BUBBLE_RADIUS.to_f32()
+    assert picture_radius(whatsapp.clone(), photo.clone()) == 6.0
+    assert time_over_picture(photo.clone())
+    assert !time_over_picture(sticker.clone())
+    assert bubble_margin(messages.clone(), photo.clone(), false) == MARGIN_ZERO
+    assert bubble_margin(whatsapp.clone(), photo.clone(), true)
+        == Margin { left: 10, right: 10, top: 6, bottom: 6 }
+    assert text_margin(messages.clone()) == MESSAGES_BUBBLE_MARGIN
+    assert text_margin(whatsapp.clone()) == Margin { left: 10, right: 10, top: 5, bottom: 5 }
+}
+
+test "messages run together only on the same side, sender and day" {
+    let first = message("m1", false, "alice")
+    first.timestamp = 86400
+    let second = message("m2", false, "alice")
+    second.timestamp = 86400 + 60
+    let other = message("m3", false, "bob")
+    other.timestamp = 86400 + 120
+    assert same_run(first.clone(), second.clone())
+    assert !same_run(first.clone(), other.clone())
+    assert !last_of_run([first.clone(), second.clone()].to_vec(), 0)
+    assert last_of_run([first.clone(), second.clone()].to_vec(), 1)
+    let timer = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.DisappearingTimer { seconds: 60 },
+    }
+    assert !same_run(first.clone(), timer)
+    let whatsapp = zapfast_ui.theme.Palette.dark()
+    let sticker = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Sticker {
+            media: zapfast_ui.model.Media {},
+            animated: false,
+            audio: .None,
+        },
+    }
+    let dialogue = [first.clone(), sticker.clone(), second.clone()].to_vec()
+    assert last_bubble_of_run(whatsapp.clone(), dialogue.clone(), 0)
+    assert last_bubble_of_run(whatsapp.clone(), dialogue.clone(), 2)
+}
+
+test "quotes and loose media follow their own layout rules" {
+    let sticker = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Sticker {
+            media: zapfast_ui.model.Media { width: .Some(180), height: .Some(360) },
+            animated: false,
+            audio: .None,
+        },
+    }
+    assert ((loose_media_width(sticker.clone()) ?? 0.0) - 90.0).abs() < 0.01
+    let note = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Video {
+            caption: .None,
+            media: zapfast_ui.model.Media {},
+            seconds: .None,
+            gif: false,
+            note: true,
+        },
+    }
+    assert loose_media_width(note.clone()) == .Some(220.0)
+    let quoted = zapfast_ui.model.Quoted {
+        id: "q1",
+        sender: "alice@s.whatsapp.net",
+        sender_name: .Some("Alice"),
+        summary: "hi",
+    }
+    assert !loose_reply(sticker.clone())
+    let reply = zapfast_ui.model.Message {
+        content: sticker.content.clone(),
+        quoted: .Some(quoted.clone()),
+    }
+    assert loose_reply(reply)
+    assert quotes_me(.Some("alice@s.whatsapp.net"), quoted.clone())
+    assert !quotes_me(.Some("bob@s.whatsapp.net"), quoted.clone())
+    assert quoted_sender_name(
+        .Some("alice@s.whatsapp.net"),
+        quoted.clone(),
+        "You",
+        .Some("Contact Alice"),
+    ) == "You"
+    assert quoted_sender_name(
+        .Some("bob@s.whatsapp.net"),
+        quoted.clone(),
+        "You",
+        .Some("Contact Alice"),
+    ) == "Contact Alice"
+    assert quoted_sender_name(
+        .Some("bob@s.whatsapp.net"),
+        quoted.clone(),
+        "You",
+        .None,
+    ) == "Alice"
+    let muted_whatsapp = zapfast_ui.theme.Palette.dark()
+    let neutral = quote_colours(muted_whatsapp.clone(), false, zapfast_ui.theme.RED)
+    assert neutral.bar == zapfast_ui.theme.RED
+    assert neutral.text == muted_whatsapp.secondary
+    let own_messages = quote_colours(
+        zapfast_ui.theme.Palette.messages(),
+        true,
+        zapfast_ui.theme.RED,
+    )
+    assert own_messages.name == zapfast_ui.theme.WHITE
+}
+
+test "opening boxes, delivery display and message info" {
+    let preview = zapfast_ui.model.LinkPreview {}
+    let text = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Text {
+            text: "hi",
+            preview: .Some(preview),
+        },
+    }
+    assert opens_with_box(text.clone())
+    let plain = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Text { text: "hi", preview: .None },
+    }
+    assert !opens_with_box(plain)
+    let video = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Video {
+            caption: .None,
+            media: zapfast_ui.model.Media {},
+            seconds: .None,
+            gif: false,
+            note: false,
+        },
+    }
+    assert opens_with_box(video.clone())
+    assert display_delivery(.Read, true, .Direct, true) == .Delivered
+    assert display_delivery(.Read, true, .Direct, false) == .Read
+    assert display_delivery(.Read, true, .Group, true) == .Read
+    assert display_delivery(.Read, false, .Direct, true) == .Read
+    let sent = message("m1", true, "me")
+    sent.status = .Delivered
+    assert has_message_info(sent.clone())
+    assert !not_sent(sent.clone())
+    sent.status = .Failed
+    assert !has_message_info(sent.clone())
+    assert not_sent(sent.clone())
+    let revoked = message("m2", true, "me")
+    revoked.status = .Delivered
+    revoked.content = .Revoked
+    assert !has_message_info(revoked)
+}
+
+test "reaction groups sort by count and keep first-seen order" {
+    let msg = message("m1", false, "alice")
+    msg.reactions = [
+        zapfast_ui.model.Reaction { sender: "bob", emoji: "❤️" },
+        zapfast_ui.model.Reaction { sender: "carol", emoji: "😂" },
+        zapfast_ui.model.Reaction { sender: "alice", emoji: "❤️" },
+        zapfast_ui.model.Reaction { sender: "me", from_me: true, emoji: "👍" },
+    ]
+    let groups = reaction_groups(msg.clone())
+    assert groups.len() == 3
+    assert groups[0].emoji == "❤️" && groups[0].people.len() == 2
+    assert groups[1].emoji == "😂" && groups[2].emoji == "👍"
+    assert own_reaction(msg.clone()) == .Some("👍")
+    assert reaction_choice(.Some("👍"), "👍") == ""
+    assert reaction_choice(.Some("👍"), "❤️") == "❤️"
+    assert reaction_choice(.None, "❤️") == "❤️"
+    let quick = quick_reactions(msg, [("❤️", 5)])
+    assert quick.len() > 0
+    assert quick[0] == "❤️"
+    assert quick[quick.len() - 1] == "🙏"
+    assert list_has(quick, "👍")
+}
+
+test "menu labels, links, viewer files and copy actions" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let english = zapfast_ui.i18n.Locale.English
+    let labels = message_menu_labels(catalog.clone(), english)
+    assert labels.len() == 25
+    assert labels[0] == "Reply"
+    assert labels[24] == "Copy message ID"
+    assert menu_width(labels, 6) >= 6.0 * 36.0 + 12.0
+    assert copyable_link("tel:+123") is .None
+    assert copyable_link("mailto:a@b.c") == .Some("a@b.c")
+    assert copyable_link("https://example.com") == .Some("https://example.com")
+    let photo = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Image {
+            caption: .Some("look"),
+            media: zapfast_ui.model.Media {
+                path: .Some("/cache/photo.png"),
+            },
+            motion: .None,
+        },
+    }
+    assert viewer_file(photo.clone(), true) == .Some("/cache/photo.png")
+    assert viewer_file(photo.clone(), false) is .None
+    let gif = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Video {
+            caption: .None,
+            media: zapfast_ui.model.Media { path: .Some("/cache/anim.gif") },
+            seconds: .None,
+            gif: true,
+            note: false,
+        },
+    }
+    assert viewer_file(gif, true) is .None
+    assert copyable_text(photo.content.clone()) == .Some("look")
+    let loc = zapfast_ui.model.Content.Location {
+        latitude: 1.5,
+        longitude: -2.25,
+        name: .None,
+        address: .None,
+    }
+    assert copyable_text(loc.clone()) == .Some("1.5,-2.25")
+    match copy_key_action(photo.clone(), []) {
+        .Some(zapfast_ui.model.Action.CopyText(text)) => assert text == "look",
+        _ => assert false,
+    }
+    let bare_photo = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.Image {
+            caption: .None,
+            media: zapfast_ui.model.Media {
+                path: .Some("/cache/photo.png"),
+            },
+            motion: .None,
+        },
+    }
+    match copy_key_action(bare_photo, []) {
+        .Some(zapfast_ui.model.Action.CopyImage(path)) => assert path == "/cache/photo.png",
+        _ => assert false,
+    }
+    assert copy_key_action(zapfast_ui.model.Message { content: .Revoked }, []) is .None
+}
+
+test "message actions and revoke rules follow the menu" {
+    assert can_reply(zapfast_ui.model.Content.Text { text: "hi" })
+    assert !can_reply(.Revoked)
+    match forward_action("chat", "m1") {
+        zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.Forward {
+            chat,
+            messages,
+        }) => {
+            assert chat == "chat"
+            assert messages.len() == 1 && messages[0] == "m1"
+        }
+        _ => assert false,
+    }
+    match delete_for_me_action("chat", "m1") {
+        zapfast_ui.model.Action.ShowDialog(
+            zapfast_ui.model.Dialog.ConfirmDeleteMessage { for_everyone, .. },
+        ) => assert !for_everyone,
+        _ => assert false,
+    }
+    match delete_for_everyone_action("chat", "m1") {
+        zapfast_ui.model.Action.ShowDialog(
+            zapfast_ui.model.Dialog.ConfirmDeleteMessage { for_everyone, .. },
+        ) => assert for_everyone,
+        _ => assert false,
+    }
+    let quoted = zapfast_ui.model.Quoted { id: "q1", chat: .None }
+    match quote_jump_action(quoted.clone()) {
+        zapfast_ui.model.Action.ScrollTo(id) => assert id == "q1",
+        _ => assert false,
+    }
+    match quote_key_action(quoted.clone()) {
+        zapfast_ui.model.Action.GoToReplied(id) => assert id == "q1",
+        _ => assert false,
+    }
+    let other_chat = zapfast_ui.model.Quoted {
+        id: "q2",
+        chat: .Some("other"),
+    }
+    match quote_jump_action(other_chat.clone()) {
+        zapfast_ui.model.Action.OpenMessage { chat, message } => {
+            assert chat == "other" && message == "q2"
+        }
+        _ => assert false,
+    }
+    match quote_key_action(other_chat) {
+        zapfast_ui.model.Action.OpenMessage { chat, message } => {
+            assert chat == "other" && message == "q2"
+        }
+        _ => assert false,
+    }
+    let ours = message("mine", true, "me")
+    ours.timestamp = 1000
+    assert revoke_blocker(ours.clone(), 1000) is .None
+    assert revoke_blocker(ours.clone(), 1000 + REVOKE_WINDOW_SECS) is .None
+    assert revoke_blocker(ours.clone(), 1000 + REVOKE_WINDOW_SECS + 1) is .Some(.TooOld)
+    let theirs = message("theirs", false, "alice")
+    assert revoke_blocker(theirs, 1000) is .Some(.NotOurs)
+    let deleted = ours.clone()
+    deleted.content = .Revoked
+    assert revoke_blocker(deleted, 1000) is .Some(.Deleted)
+    assert selection_can_revoke([ours.clone()].to_vec(), ["mine"], 1000)
+    assert !selection_can_revoke([ours.clone()].to_vec(), ["missing"], 1000)
+    assert !selection_can_revoke([ours].to_vec(), ["mine"], 1000 + REVOKE_WINDOW_SECS + 1)
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert RevokeBlocker.TooOld.said(catalog.clone(), .English)
+        == "The time limit has passed"
+    assert revoke_refusal_said(catalog, .English, .NotOurs)
+        == "Delete for everyone, unavailable: Only messages you sent"
+}
+
+test "vCard helpers pick the preferred phone and first name" {
+    assert vcard_tel_preference("TEL;TYPE=CELL;PREF=2") == .Some(2)
+    assert vcard_tel_preference("TEL;TYPE=CELL,PREF") == .Some(1)
+    assert vcard_tel_preference("TEL;TYPE=CELL") is .None
+    assert vcard_first_name("Doe;John;Michael;;") == .Some("John Michael")
+    assert vcard_first_name("Doe;;;Dr;") is .None
+    assert vcard_first_name("Doe;Jean\\;Luc") == .Some("Jean;Luc")
+    assert vcard_tel_account("TEL;WAID=15551234567", "+1 555 123 4567")
+        == .Some("15551234567")
+    assert vcard_tel_account("TEL", "+44 20 7946 0958") == .Some("442079460958")
+    assert vcard_tel_account("TEL", "07946 0958") is .None
+    let card = "BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nN:Lovelace;Ada;Augusta;;\nTEL;TYPE=HOME:5550000000\nTEL;TYPE=CELL;PREF=1;WAID=447911123456:+44 7911 123456\nEND:VCARD"
+    let contact = shared_contact_details(card, "Fallback")
+    assert contact is .Some
+    let found = contact ?? SharedContact {}
+    assert found.name == "Ada Lovelace"
+    assert found.first_name == .Some("Ada Augusta")
+    assert found.account == .Some("447911123456")
+    assert found.number == "+44 7911 123456"
+    let unnamed = shared_contact_details(
+        "BEGIN:VCARD\nTEL:5551234567\nEND:VCARD",
+        "Fallback",
+    )
+    assert (unnamed ?? SharedContact {}).name == "Fallback"
+    assert shared_contact_details("BEGIN:VCARD\nFN:No Phone\nEND:VCARD", "Fallback") is .None
+}
+
+test "carousel rows keep the parent identity and card body" {
+    let parent = zapfast_ui.model.Message {
+        id: "m1",
+        chat: "g@g.us",
+        sender: "alice",
+        from_me: false,
+        timestamp: 42,
+        edited: true,
+        mentions: [zapfast_ui.model.MentionRef { user: "u", id: "bob" }],
+    }
+    let card = zapfast_ui.model.InteractiveCard {
+        body: "Pick one",
+        buttons: [zapfast_ui.model.InteractiveButton {
+            label: "Yes",
+            action: .Reply,
+        }],
+    }
+    let row = carousel_row(parent, 2, card)
+    assert row.id == "m1-card-2"
+    assert row.chat == "g@g.us"
+    assert row.sender == "alice"
+    assert row.timestamp == 42
+    assert row.edited
+    assert row.mentions.len() == 1
+    match row.content {
+        zapfast_ui.model.Content.Interactive { text, card } => {
+            assert text == "Pick one"
+            assert card is .None
+        }
+        _ => assert false,
+    }
+}
+
+test "interactive buttons decide availability, reason and action" {
+    let chat = zapfast_ui.model.Chat { id: "chat", kind: .Direct }
+    let message_in = message("m1", false, "alice")
+    let reply = zapfast_ui.model.InteractiveButton { label: "Yes", action: .Reply }
+    assert interactive_enabled(message_in.clone(), chat.clone(), reply.clone(), true, false)
+    assert !interactive_enabled(message_in.clone(), chat.clone(), reply.clone(), false, false)
+    assert !interactive_enabled(message_in.clone(), chat.clone(), reply.clone(), true, true)
+    let edited = message_in.clone()
+    edited.edited = true
+    assert !interactive_enabled(edited.clone(), chat.clone(), reply.clone(), true, false)
+    let ours = message("m2", true, "me")
+    assert !interactive_enabled(ours.clone(), chat.clone(), reply.clone(), true, false)
+    assert interactive_reason(message_in.clone(), chat.clone(), reply.clone(), true, true)
+        == .Sending
+    assert interactive_reason(message_in.clone(), chat.clone(), reply.clone(), false, false)
+        == .Offline
+    assert interactive_reason(ours.clone(), chat.clone(), reply.clone(), true, false)
+        == .OwnMessage
+    let read_only = zapfast_ui.model.Chat { id: "chat", kind: .Broadcast }
+    assert interactive_reason(message_in.clone(), read_only.clone(), reply.clone(), true, false)
+        == .ReadOnly
+    let copy = zapfast_ui.model.InteractiveButton { label: "Code", action: .Copy("ABC") }
+    assert interactive_enabled(ours.clone(), read_only.clone(), copy.clone(), false, true)
+    match interactive_action(ours.clone(), 1, copy) {
+        .Some(zapfast_ui.model.Action.CopyText(code)) => assert code == "ABC",
+        _ => assert false,
+    }
+    let url = zapfast_ui.model.InteractiveButton {
+        label: "Web",
+        url: .Some("https://example.com"),
+        action: .Unavailable,
+    }
+    match interactive_action(ours.clone(), 0, url) {
+        .Some(zapfast_ui.model.Action.OpenUrl(link)) => assert link == "https://example.com",
+        _ => assert false,
+    }
+    match interactive_action(ours.clone(), 2, reply.clone()) {
+        .Some(zapfast_ui.model.Action.ReplyInteractive { chat, message, button, choice }) => {
+            assert chat == "chat" && message == "m2" && button == 2 && choice is .None
+        }
+        _ => assert false,
+    }
+    let list = zapfast_ui.model.InteractiveButton {
+        label: "List",
+        action: .Select([]),
+    }
+    match interactive_action(ours.clone(), 3, list) {
+        .Some(zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.InteractiveList {
+            chat,
+            message,
+            button,
+        })) => {
+            assert chat == "chat" && message == "m2" && button == 3
+        }
+        _ => assert false,
+    }
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert ButtonBlocker.Offline.said(catalog, .English) == "Connect to WhatsApp to reply"
+}
+
+test "copy transcript markers name each media kind" {
+    let voice = zapfast_ui.model.Content.Audio {
+        media: zapfast_ui.model.Media {},
+        seconds: .Some(12),
+        voice_note: true,
+        waveform: [],
+    }
+    assert message_marker(voice.clone()) == .Some("[voice message, 0:12]")
+    let doc = zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media {},
+        file_name: "a.pdf",
+        caption: .None,
+        pages: .None,
+    }
+    assert message_marker(doc) == .Some("[document: a.pdf]")
+    let poll = zapfast_ui.model.Content.Poll {
+        question: "Lunch?",
+        options: ["Yes", "No"],
+        state: zapfast_ui.model.PollState {},
+    }
+    assert message_marker(poll) == .Some("[poll: Lunch?]")
+    assert message_marker(.Text { text: "hi" }) is .None
+    let card = zapfast_ui.model.Content.Interactive {
+        text: "",
+        card: .Some(zapfast_ui.model.InteractiveCard {
+            image: .Some(zapfast_ui.model.Media {}),
+        }),
+    }
+    assert message_marker(card) == .Some("[photo]")
+    let plain_card = zapfast_ui.model.Content.Interactive {
+        text: "",
+        card: .Some(zapfast_ui.model.InteractiveCard {}),
+    }
+    assert message_marker(plain_card) is .None
+}
