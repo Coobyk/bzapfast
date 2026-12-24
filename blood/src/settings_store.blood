@@ -1,0 +1,334 @@
+//! Settings persistence: the JSON files for the app settings, the per-account
+//! preferences and the account roster.
+//!
+//! Ported from the file layer of `src/zapfast_ui.settings.rs`. The data shapes, their
+//! defaults and the JSON migrations live in `zapfast_ui.settings`; this module
+//! adds load/save on the filesystem, the `Messages` theme's legacy file form,
+//! the `auto_download_images` account alias, and the roster's refusal to turn
+//! a broken file into the default roster.
+//!
+//! Skipped, because they need fastframe_file, the keyring, ring or the worker:
+//! - writing through `fastframe_file::Writer` (`save_to`) off the UI thread;
+//! - the PBKDF2 chat-lock verifier and the one-time rewrite of a legacy
+//!   `chat_lock_code` field;
+//! - logging warnings for an unreadable file, which falls back to defaults.
+//! Every save replaces the file atomically with `std.sys.Fs.write_atomic`.
+
+namespace zapfast_ui.settings_store
+
+
+/// The app settings as they enter the file: `Messages` is written as Follow
+/// system plus the legacy mark, so older releases still read the file, as
+/// `Settings::to_file` does.
+pub fn settings_file_text(value: zapfast_ui.settings.Settings) -> str {
+    let text = std.json.encode_pretty(value)
+    if value.theme == .messages {
+        return messages_mark(text)
+    }
+    text
+}
+
+/// Rewrites the theme field of an encoded settings object into the older
+/// two-field form. Kept separate so a compact encoder would work too.
+priv fn messages_mark(text: str) -> str {
+    let pretty = text.replace(
+        "\"theme\": \"messages\"",
+        "\"theme\": \"system\",\n  \"messages_theme\": true",
+    )
+    if pretty != text {
+        return pretty
+    }
+    text.replace(
+        "\"theme\":\"messages\"",
+        "\"theme\":\"system\",\"messages_theme\":true",
+    )
+}
+
+/// Reads the settings file, applying the version-1 and legacy media-pause
+/// migrations. A missing or unreadable file yields the defaults, as
+/// `Settings::load` does.
+pub fn load_settings(path: str) -> zapfast_ui.settings.Settings needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(json) {
+        if zapfast_ui.settings.decode_settings(json) is .Some(loaded) {
+            return loaded
+        }
+    }
+    zapfast_ui.settings.default_settings()
+}
+
+/// Replaces the settings file whole, never leaving it half written.
+pub fn save_settings(path: str, value: zapfast_ui.settings.Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(settings_file_text(value))
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Decodes per-account preferences, moving the legacy `auto_download_images`
+/// field into `auto_download` when the new field is absent.
+pub fn decode_account_settings(text: str) -> Option<zapfast_ui.settings.AccountSettings> {
+    let parsed = zapfast_ui.settings.decode_account_settings(text)
+    if parsed is .Some(account) {
+        let aliases: Option<AccountAliases> = try {
+            Option.Some(std.json.decode<AccountAliases>(text)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if aliases is .Some(legacy) {
+            if legacy.auto_download is .None {
+                if legacy.auto_download_images is .Some(value) {
+                    account.auto_download = value
+                }
+            }
+        }
+        .Some(account)
+    } else {
+        .None
+    }
+}
+
+@derive(std.Json)
+priv struct AccountAliases {
+    pub auto_download: Option<bool> = .None
+    pub auto_download_images: Option<bool> = .None
+}
+
+/// Reads one account's zapfast_ui.settings. A missing or unreadable file yields the
+/// account defaults.
+pub fn load_account_settings(path: str) -> zapfast_ui.settings.AccountSettings needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(json) {
+        if decode_account_settings(json) is .Some(loaded) {
+            return loaded
+        }
+    }
+    zapfast_ui.settings.default_account_settings()
+}
+
+/// Replaces one account's settings file whole.
+pub fn save_account_settings(
+    path: str,
+    value: zapfast_ui.settings.AccountSettings,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(std.json.encode_pretty(value))
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Reads the account roster. A missing file is the default roster; a broken
+/// file is an error so callers leave it untouched rather than replacing it.
+pub fn load_roster(
+    path: str,
+) -> zapfast_ui.settings.AccountRoster needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return zapfast_ui.settings.default_roster()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    if zapfast_ui.settings.decode_roster(text) is .Some(roster) {
+        return roster
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Replaces the roster file whole.
+pub fn save_roster(
+    path: str,
+    roster: zapfast_ui.settings.AccountRoster,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(std.json.encode_pretty(roster))
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Adds a new account id to the roster and makes it active.
+pub fn allocate_account(
+    mut roster: zapfast_ui.settings.AccountRoster,
+) -> zapfast_ui.model.AccountId {
+    roster.allocate()
+}
+
+test "missing and unreadable settings files use the defaults" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        let missing = load_settings("/config/zapfast_ui.settings.json")
+        assert missing.theme == .system
+        assert missing.enter_sends
+        assert missing.version == 1
+
+        std.sys.write_text("/config/empty.json", "{}")?
+        let empty = load_settings("/config/empty.json")
+        assert empty.theme == .system
+        assert empty.message_sound == .receive
+
+        std.sys.write_text("/config/broken.json", "{")?
+        let broken = load_settings("/config/broken.json")
+        assert broken.theme == .system
+        assert broken.zoom == 1.0
+    }
+}
+
+test "settings save and load round-trip the chosen values" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        let chosen = zapfast_ui.settings.Settings {
+            theme: .light,
+            font: .inter,
+            interface_language: .Some("de"),
+            zoom: 1.25,
+            enter_sends: false,
+            voice_speed: 1.5,
+            pause_other_media: false,
+            wallpaper_color: .cruise,
+            dark_wallpaper_color: .nordic,
+            recent_emoji: ["😀", "👍"],
+            app_lock_after: .one_hour,
+        }
+        save_settings("/config/zapfast_ui.settings.json", chosen)?
+        let back = load_settings("/config/zapfast_ui.settings.json")
+        assert back.theme == .light
+        assert back.font == .inter
+        assert back.interface_language == .Some("de")
+        assert back.zoom == 1.25
+        assert !back.enter_sends
+        assert back.voice_speed == 1.5
+        assert !back.pause_other_media
+        assert back.wallpaper_color == .cruise
+        assert back.dark_wallpaper_color == .nordic
+        assert back.recent_emoji.len() == 2
+        assert back.app_lock_after == .one_hour
+        let bytes = std.sys.Fs.read("/config/zapfast_ui.settings.json")?
+        let text = std.text.from_utf8(bytes)?
+        assert text.contains("\"theme\": \"light\"")
+    }
+}
+
+test "Messages is saved as Follow system with the legacy mark" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        let chosen = zapfast_ui.settings.Settings { theme: .messages }
+        let text = settings_file_text(chosen)
+        assert !text.contains("\"theme\": \"messages\"")
+        assert text.contains("\"theme\": \"system\"")
+        assert text.contains("\"messages_theme\": true")
+
+        save_settings("/config/zapfast_ui.settings.json", chosen)?
+        let back = load_settings("/config/zapfast_ui.settings.json")
+        assert back.theme == .messages
+    }
+}
+
+test "settings loading migrates old colours and media switches" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text(
+            "/config/old.json",
+            "{\"wallpaper_color\":\"beige\",\"dark_wallpaper_color\":\"black\",\"pause_media_while_recording\":false,\"pause_media_while_playing\":true}",
+        )?
+        let old = load_settings("/config/old.json")
+        assert old.wallpaper_color == .theme
+        assert old.dark_wallpaper_color == .theme
+        assert !old.pause_other_media
+        assert old.version == 1
+
+        // A file that already carries version 1 keeps a colour chosen again.
+        std.sys.write_text(
+            "/config/v1.json",
+            "{\"version\":1,\"wallpaper_color\":\"beige\",\"messages_theme\":true}",
+        )?
+        let kept = load_settings("/config/v1.json")
+        assert kept.wallpaper_color == .beige
+        assert kept.theme == .messages
+    }
+}
+
+test "account settings load, migrate the old download alias and save" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/accounts/1")?
+        let missing = load_account_settings("/accounts/1/zapfast_ui.settings.json")
+        assert missing.send_read_receipts
+        assert missing.notifications
+        assert missing.limit_notifications == .off
+
+        std.sys.write_text(
+            "/accounts/1/legacy.json",
+            "{\"send_read_receipts\":false,\"auto_download_images\":false,\"history_prefetch\":true}",
+        )?
+        let legacy = load_account_settings("/accounts/1/legacy.json")
+        assert !legacy.send_read_receipts
+        assert !legacy.auto_download
+        assert legacy.history_prefetch
+
+        let chosen = zapfast_ui.settings.AccountSettings {
+            limit_notifications: .group,
+            last_chat: .Some("alice@s.whatsapp.net"),
+            list_filter: .Some("groups"),
+        }
+        save_account_settings("/accounts/1/zapfast_ui.settings.json", chosen)?
+        let back = load_account_settings("/accounts/1/zapfast_ui.settings.json")
+        assert back.limit_notifications == .group
+        assert back.last_chat == .Some("alice@s.whatsapp.net")
+        assert back.list_filter == .Some("groups")
+        assert back.auto_download
+
+        std.sys.write_text("/accounts/1/broken.json", "{")?
+        let broken = load_account_settings("/accounts/1/broken.json")
+        assert broken.send_read_receipts
+    }
+}
+
+test "the roster loads defaults, sanitizes and round-trips" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        let missing = load_roster("/config/accounts.json")?
+        assert missing.next_id == 2
+        assert missing.active == "1"
+        assert missing.order == ["1"]
+
+        std.sys.write_text(
+            "/config/dirty.json",
+            "{\"next_id\":1,\"active\":\"../etc\",\"order\":[\"1\",\"..\",\"/tmp\",\"1\",\"2\"]}",
+        )?
+        let clean = load_roster("/config/dirty.json")?
+        assert clean.order == ["1", "2"]
+        assert clean.active == "1"
+        assert clean.next_id == 3
+
+        save_roster("/config/accounts.json", clean)?
+        let back = load_roster("/config/accounts.json")?
+        assert back.order == ["1", "2"]
+        assert back.active == "1"
+        assert back.next_id == 3
+    }
+}
+
+test "a broken roster is an error and stays untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text("/config/accounts.json", "{")?
+        let failed = try {
+            let _ = load_roster("/config/accounts.json")?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+        assert std.sys.Fs.read_text("/config/accounts.json")? == "{"
+    }
+}
+
+test "allocating an account advances the roster" {
+    let roster = zapfast_ui.settings.default_roster()
+    let second = allocate_account(mut roster)
+    assert second.as_str() == "2"
+    assert roster.next_id == 3
+    assert roster.active == "2"
+    assert roster.order == ["1", "2"]
+}

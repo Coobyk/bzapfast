@@ -1,0 +1,1056 @@
+//! WhatsApp outgoing message pipeline.
+//!
+//! Ports the shape of whatsapp-rust's `wacore::send` fan-out: a message is
+//! encoded once, then Signal-encrypted separately for every recipient device
+//! and every other linked device of our own, and the ciphertexts are wrapped
+//! in one `<message>` stanza as `<participants><to jid=".."><enc ..>..</enc>
+//! </to>...</participants>`. It also builds the pairwise retry stanza (which
+//! carries the retry count on its `<enc>` and never wraps it in
+//! `<participants>`) and the delivery/read/played `<receipt>` stanza, which
+//! names the acknowledged message ids.
+//!
+//! The Signal session itself is `zapfast_ui.signal`'s double ratchet; this
+//! module feeds each device's session its own plaintext and keeps the advanced
+//! session the caller persists. A recipient half that encrypts for nothing is
+//! an error, as in whatsapp-rust, because the server would ack a stanza that
+//! reached nobody.
+//!
+//! Skipped, because they belong to layers outside this module:
+//! - device-list resolution, prekey bundle fetches and session setup over the
+//!   network (`ensure_sessions_for_devices`): devices arrive with sessions
+//!   already established;
+//! - identity trust, X3DH and the identity-key store;
+//! - prekey (`pkmsg`) and sender-key (`skmsg`) ciphertext types: the session
+//!   here always produces a ratchet `msg`;
+//! - protobuf padding, reporting tokens, `message_context_info`, edit and
+//!   media metadata (the caller supplies the encoded plaintext and stanza
+//!   type);
+//! - the binary XML node encoder: `Node` is the stanza tree, which the
+//!   transport serialises.
+
+namespace zapfast_ui.wa_send
+
+/// `v` attribute of every `<enc>` node (Signal protocol version).
+pub const ENC_VERSION: str = "2"
+/// Message content type for a text message.
+pub const MSG_TYPE_TEXT: str = "text"
+/// Message content type for media.
+pub const MSG_TYPE_MEDIA: str = "media"
+/// Message content type for a reaction.
+pub const MSG_TYPE_REACTION: str = "reaction"
+/// Most retries WhatsApp honors for one message (matches WA Web MAX_RETRY).
+pub const MAX_RETRY_COUNT: u64 = 5
+/// First retry count whose receipt carries key material.
+pub const MIN_RETRY_COUNT_FOR_KEYS: u64 = 2
+/// `receipt` types.
+pub const RECEIPT_DELIVERY: str = "delivery"
+pub const RECEIPT_READ: str = "read"
+pub const RECEIPT_PLAYED: str = "played"
+pub const RECEIPT_PLAYED_SELF: str = "played-self"
+
+/// `Message.device_sent_message` field number.
+const MSG_DEVICE_SENT_MESSAGE: u32 = 31
+/// `DeviceSentMessage.destination_jid` and `.message`.
+const DSM_DESTINATION_JID: u32 = 1
+const DSM_MESSAGE: u32 = 2
+
+/// Length of the X25519 ratchet public key in a Signal message header.
+const DH_LEN: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Stanza node tree
+// ---------------------------------------------------------------------------
+
+/// One attribute of a stanza node.
+@derive(Eq)
+pub struct Attr {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// A node in a WhatsApp stanza: its tag, attributes, child nodes and optional
+/// raw byte payload.
+@derive(Eq)
+pub struct Node {
+    pub tag: str = ""
+    pub attrs: Vec<Attr> = []
+    pub children: Vec<Node> = []
+    pub bytes: Vec<u8> = []
+    pub has_bytes: bool = false
+}
+
+/// A node with the given tag and nothing else.
+pub fn node(tag: str) -> Node {
+    Node { tag: tag.clone() }
+}
+
+/// A copy of `node` with `key` set to `value`.
+pub fn Node.with_attr(node: Node, key: str, value: str) -> Node {
+    let out = node.clone()
+    out.attrs.push(Attr { key: key.clone(), value: value.clone() })
+    out
+}
+
+/// A copy of `node` with `child` appended.
+pub fn Node.with_child(node: Node, child: Node) -> Node {
+    let out = node.clone()
+    out.children.push(child.clone())
+    out
+}
+
+/// A copy of `node` with `children` appended.
+pub fn Node.with_children(node: Node, children: Vec<Node>) -> Node {
+    let out = node.clone()
+    for child in children {
+        out.children.push(child.clone())
+    }
+    out
+}
+
+/// A copy of `node` carrying `bytes` as its payload.
+pub fn Node.with_bytes(node: Node, bytes: Vec<u8>) -> Node {
+    let out = node.clone()
+    out.bytes = bytes.clone()
+    out.has_bytes = true
+    out
+}
+
+/// The value of `key` on `node`, if present.
+pub fn attr_value(node: Node, key: str) -> Option<str> {
+    for attr in node.attrs {
+        if attr.key == key {
+            return .Some(attr.value.clone())
+        }
+    }
+    .None
+}
+
+/// The value of `key` on `node` parsed as an unsigned integer.
+pub fn attr_u64(node: Node, key: str) -> Option<u64> {
+    if attr_value(node.clone(), key) is .Some(text) {
+        return parse_u64(text)
+    }
+    .None
+}
+
+/// The first child of `node` with the given tag.
+pub fn child_named(node: Node, tag: str) -> Option<Node> {
+    for child in node.children {
+        if child.tag == tag {
+            return .Some(child.clone())
+        }
+    }
+    .None
+}
+
+/// The child nodes of `node` with the given tag, in order.
+pub fn children_named(node: Node, tag: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for child in node.children {
+        if child.tag == tag {
+            out.push(child.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JIDs
+// ---------------------------------------------------------------------------
+
+/// A WhatsApp user JID split into its parts. The device suffix is `0` when the
+/// JID names the user's primary device (`<user>@<server>`).
+@derive(Eq)
+pub struct Jid {
+    pub user: str = ""
+    pub device: u64 = 0
+    pub server: str = ""
+}
+
+pub fn parse_jid(raw: str) -> Jid {
+    let parts = raw.split("@")
+    let server = ""
+    if parts.len() > 1 {
+        server = parts[1].clone()
+    }
+    let subs = parts[0].split(":")
+    let user = subs[0].clone()
+    let device: u64 = 0
+    if subs.len() > 1 {
+        if parse_u64(subs[1]) is .Some(value) {
+            device = value
+        }
+    }
+    Jid { user: user, device: device, server: server }
+}
+
+/// Formats a device JID; device 0 is written without the suffix, matching
+/// WhatsApp's primary-device form.
+pub fn format_jid(user: str, device: u64, server: str) -> str {
+    if device == 0 {
+        return "${user}@${server}"
+    }
+    "${user}:${device}@${server}"
+}
+
+/// Whether two JIDs name the same user (ignoring the device suffix).
+pub fn same_user(a: str, b: str) -> bool {
+    parse_jid(a).user == parse_jid(b).user
+}
+
+/// Whether two JIDs name the same user and device.
+pub fn same_device(a: str, b: str) -> bool {
+    let left = parse_jid(a.clone())
+    let right = parse_jid(b.clone())
+    left.user == right.user && left.device == right.device
+}
+
+/// Whether `jid` is the sending device itself: same user and device as our
+/// primary JID or our LID, either of which may be absent.
+pub fn is_exact_sender_device(jid: str, own_jid: str, own_lid: str) -> bool {
+    if !own_jid.is_empty() && same_device(jid.clone(), own_jid.clone()) {
+        return true
+    }
+    !own_lid.is_empty() && same_device(jid.clone(), own_lid.clone())
+}
+
+/// Whether `jid` belongs to our own user, on any device.
+pub fn is_own_user(jid: str, own_jid: str, own_lid: str) -> bool {
+    if !own_jid.is_empty() && same_user(jid.clone(), own_jid.clone()) {
+        return true
+    }
+    !own_lid.is_empty() && same_user(jid.clone(), own_lid.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Signal message bytes
+// ---------------------------------------------------------------------------
+
+/// Serialises one ratchet message: the 32-byte DH public key, the previous
+/// chain length and message number (each big-endian u64), then the ciphertext.
+pub fn encode_ratchet(message: zapfast_ui.signal.Message) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(message.header.dh)
+    out.push_u64_be(message.header.previous_chain)
+    out.push_u64_be(message.header.number)
+    out.push_bytes(message.ciphertext)
+    out
+}
+
+/// Parses the bytes `encode_ratchet` wrote.
+pub fn decode_ratchet(data: [u8]) -> Option<zapfast_ui.signal.Message> {
+    if data.len() < DH_LEN + 16 {
+        return .None
+    }
+    let dh: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < DH_LEN {
+        dh[i] = data[i]
+        i += 1
+    }
+    let previous_chain = read_u64_be(data, DH_LEN)
+    let number = read_u64_be(data, DH_LEN + 8)
+    let ciphertext: Vec<u8> = []
+    let at: u64 = DH_LEN + 16
+    while at < data.len() {
+        ciphertext.push(data[at])
+        at += 1
+    }
+    .Some(zapfast_ui.signal.Message {
+        header: zapfast_ui.signal.Header {
+            dh: dh,
+            previous_chain: previous_chain,
+            number: number,
+        },
+        ciphertext: ciphertext,
+    })
+}
+
+/// Signal's associated data: the sender's and receiver's identity keys, in
+/// that order.
+pub fn associated_data(sender_identity: [u8], receiver_identity: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(sender_identity)
+    out.push_bytes(receiver_identity)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Plaintexts
+// ---------------------------------------------------------------------------
+
+/// Encodes a `zapfast_ui.wa_proto.Message` as the plaintext bytes a device decrypts.
+pub fn encode_plaintext(message: zapfast_ui.wa_proto.Message) -> Vec<u8> {
+    zapfast_ui.wa_proto.encode_message(message)
+}
+
+/// Wraps `content` in a `DeviceSentMessage` carrying `destination_jid`, so our
+/// other linked devices know which chat the message belongs to.
+pub fn wrap_device_sent(destination_jid: str, content: [u8]) -> Vec<u8> {
+    let dsm: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut dsm, DSM_DESTINATION_JID, destination_jid)
+    zapfast_ui.wa_proto.write_bytes_field(mut dsm, DSM_MESSAGE, content)
+    let outer: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut outer, MSG_DEVICE_SENT_MESSAGE, dsm.view_of())
+    outer
+}
+
+/// A decoded `DeviceSentMessage`.
+@derive(Eq)
+pub struct DeviceSent {
+    pub destination_jid: str = ""
+    pub content: Vec<u8> = []
+}
+
+/// Reads the `DeviceSentMessage` wrapper `wrap_device_sent` wrote.
+pub fn unwrap_device_sent(data: [u8]) -> Option<DeviceSent> {
+    let outer = zapfast_ui.wa_proto.find_field(data, MSG_DEVICE_SENT_MESSAGE)?
+    if outer.wire != zapfast_ui.wa_proto.WIRE_LEN {
+        return .None
+    }
+    let destination = zapfast_ui.wa_proto.find_field(outer.bytes.view_of(), DSM_DESTINATION_JID)?
+    if destination.wire != zapfast_ui.wa_proto.WIRE_LEN {
+        return .None
+    }
+    let inner = zapfast_ui.wa_proto.find_field(outer.bytes.view_of(), DSM_MESSAGE)?
+    if inner.wire != zapfast_ui.wa_proto.WIRE_LEN {
+        return .None
+    }
+    .Some(DeviceSent {
+        destination_jid: bytes_str(destination.bytes.view_of())?,
+        content: inner.bytes.clone(),
+    })
+}
+
+/// Both plaintexts one direct message sends: the content for the recipient
+/// and the `DeviceSentMessage` for our own linked devices.
+pub fn dm_plaintexts(message: zapfast_ui.wa_proto.Message, to: str) -> (Vec<u8>, Vec<u8>) {
+    let content = encode_plaintext(message)
+    (content.clone(), wrap_device_sent(to, content.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Per-device fan-out
+// ---------------------------------------------------------------------------
+
+/// One target device and the double-ratchet session with it.
+pub struct DeviceSession {
+    pub jid: str = ""
+    pub session: zapfast_ui.signal.Session = zapfast_ui.signal.Session {}
+}
+
+/// The devices of a DM split into the recipient's and our own, with our
+/// sending device itself removed.
+pub struct Fanout {
+    pub recipient_devices: Vec<DeviceSession> = [],
+    pub own_devices: Vec<DeviceSession> = [],
+}
+
+/// Splits `devices` the way `partition_dm_devices` does in whatsapp-rust: the
+/// sending device is dropped, the recipient's devices come first and our other
+/// linked devices after.
+pub fn partition_devices(devices: Vec<DeviceSession>, own_jid: str, own_lid: str) -> Fanout {
+    let recipients: Vec<DeviceSession> = []
+    let own: Vec<DeviceSession> = []
+    for device in devices {
+        if is_exact_sender_device(device.jid.clone(), own_jid.clone(), own_lid.clone()) {
+            // Our own sending device never receives a copy.
+        } else if is_own_user(device.jid.clone(), own_jid.clone(), own_lid.clone()) {
+            own.push(device.clone())
+        } else {
+            recipients.push(device.clone())
+        }
+    }
+    Fanout { recipient_devices: recipients, own_devices: own }
+}
+
+/// What one fin-out half encrypted for.
+struct EncryptSummary {
+    pub addressed: u64 = 0,
+    pub encrypted: u64 = 0,
+}
+
+/// Encrypts `plaintext` for each device, appending one `<to>` participant node
+/// per ciphertext and the advanced sessions to the caller's lists.
+priv fn encrypt_devices(
+    devices: Vec<DeviceSession>,
+    plaintext: Vec<u8>,
+    associated: Vec<u8>,
+    mut nodes: Vec<Node>,
+    mut updated: Vec<DeviceSession>,
+    mut unreached: Vec<str>,
+) -> EncryptSummary {
+    let addressed: u64 = 0
+    let encrypted: u64 = 0
+    for device in devices {
+        addressed += 1
+        let encrypted_message = zapfast_ui.signal.encrypt(
+            device.session.clone(),
+            plaintext.clone(),
+            associated.clone(),
+        )
+        if encrypted_message is .Some(pair) {
+            let (next_session, message) = pair
+            updated.push(DeviceSession {
+                jid: device.jid.clone(),
+                session: next_session,
+            })
+            // This port's double ratchet has no prekey handshake, so every
+            // ciphertext is a ratchet `msg`.
+            let enc = enc_node(encode_ratchet(message), "msg", 0)
+            nodes.push(
+                node("to")
+                    .with_attr("jid", device.jid.clone())
+                    .with_child(enc),
+            )
+            encrypted += 1
+        } else {
+            updated.push(device.clone())
+            unreached.push(device.jid.clone())
+        }
+    }
+    EncryptSummary { addressed: addressed, encrypted: encrypted }
+}
+
+/// The `<to jid=".."><enc ..>..</enc></to>` participant node.
+pub fn participant_node(jid: str, ciphertext: Vec<u8>, enc_type: str, count: u64) -> Node {
+    node("to")
+        .with_attr("jid", jid.clone())
+        .with_child(enc_node(ciphertext, enc_type, count))
+}
+
+/// The `<enc>` node: the protocol version, the ciphertext type and, for a
+/// retry, the retry count.
+pub fn enc_node(ciphertext: Vec<u8>, enc_type: str, count: u64) -> Node {
+    let enc = node("enc")
+        .with_attr("v", ENC_VERSION)
+        .with_attr("type", enc_type.clone())
+    if count > 0 {
+        enc = enc.with_attr("count", "${count}")
+    }
+    enc.with_bytes(ciphertext)
+}
+
+// ---------------------------------------------------------------------------
+// Direct message stanza
+// ---------------------------------------------------------------------------
+
+/// The inputs to one direct (1:1) message send.
+pub struct MessageRequest {
+    pub own_jid: str = ""
+    pub own_lid: str = ""
+    pub to: str = ""
+    pub message_id: str = ""
+    pub stanza_type: str = "text"
+    pub timestamp: u64 = 0
+    pub recipient_plaintext: Vec<u8> = []
+    pub own_plaintext: Vec<u8> = []
+    pub associated: Vec<u8> = [],
+}
+
+/// The built stanza and what the fan-out reached.
+pub struct PreparedStanza {
+    pub node: Node = Node {}
+    pub recipient_addressed: u64 = 0,
+    pub recipient_encrypted: u64 = 0,
+    pub own_encrypted: u64 = 0,
+    pub unreached: Vec<str> = [],
+    pub sessions: Vec<DeviceSession> = [],
+    pub total_devices: u64 = 0,
+}
+
+/// Builds one direct message stanza and advances every addressed device's
+/// session. Returns `None` when the recipient's devices produced no ciphertext
+/// (a stanza the server would ack but deliver to nobody) or when there was no
+/// recipient device for a chat that is not our own.
+pub fn prepare_dm_stanza(
+    request: MessageRequest,
+    devices: Vec<DeviceSession>,
+) -> Option<PreparedStanza> {
+    if request.message_id.is_empty() || request.to.is_empty() {
+        return .None
+    }
+    let fanout = partition_devices(devices.clone(), request.own_jid.clone(), request.own_lid.clone())
+    let recipient_count = fanout.recipient_devices.len()
+    let self_chat = is_own_user(request.to.clone(), request.own_jid.clone(), request.own_lid.clone())
+    if recipient_count == 0 && !self_chat {
+        return .None
+    }
+
+    let recipient_nodes: Vec<Node> = []
+    let own_nodes: Vec<Node> = []
+    let updated: Vec<DeviceSession> = []
+    let unreached: Vec<str> = []
+
+    let recipient_summary = encrypt_devices(
+        fanout.recipient_devices.clone(),
+        request.recipient_plaintext.clone(),
+        request.associated.clone(),
+        mut recipient_nodes,
+        mut updated,
+        mut unreached,
+    )
+    if recipient_summary.encrypted == 0 && recipient_count > 0 {
+        return .None
+    }
+
+    let own_summary = encrypt_devices(
+        fanout.own_devices.clone(),
+        request.own_plaintext.clone(),
+        request.associated.clone(),
+        mut own_nodes,
+        mut updated,
+        mut unreached,
+    )
+
+    let participants: Vec<Node> = recipient_nodes.clone()
+    for own in own_nodes {
+        participants.push(own.clone())
+    }
+    if participants.len() == 0 {
+        return .None
+    }
+
+    let stanza = node("message")
+        .with_attr("to", request.to.clone())
+        .with_attr("id", request.message_id.clone())
+        .with_attr("type", request.stanza_type.clone())
+    if request.timestamp != 0 {
+        stanza = stanza.with_attr("t", "${request.timestamp}")
+    }
+    stanza = stanza.with_child(node("participants").with_children(participants))
+
+    .Some(PreparedStanza {
+        node: stanza,
+        recipient_addressed: recipient_summary.addressed,
+        recipient_encrypted: recipient_summary.encrypted,
+        own_encrypted: own_summary.encrypted,
+        unreached: unreached,
+        sessions: updated,
+        total_devices: devices.len(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pairwise retry stanza
+// ---------------------------------------------------------------------------
+
+/// The inputs to a pairwise retry (resend) of one message.
+pub struct RetryRequest {
+    pub to: str = ""
+    pub message_id: str = ""
+    pub retry_count: u64 = 0
+    pub stanza_type: str = "text"
+    /// The group member being retried; empty for a direct retry.
+    pub participant: str = ""
+    /// Group addressing mode (`lid` or `pn`), when `participant` is set.
+    pub addressing_mode: str = ""
+    /// The direct recipient JID for a LID-addressed chat; empty when unknown.
+    pub recipient: str = ""
+    pub edit: str = ""
+    pub ciphertext: Vec<u8> = [],
+}
+
+/// Builds a pairwise retry stanza. Its `<enc>` sits directly under `<message>`
+/// with `count`, never inside `<participants>`. Refuses an empty id or a retry
+/// count outside `1..MAX_RETRY_COUNT`.
+pub fn prepare_retry_stanza(request: RetryRequest) -> Option<Node> {
+    if request.message_id.is_empty() || request.to.is_empty() {
+        return .None
+    }
+    if request.retry_count == 0 || request.retry_count >= MAX_RETRY_COUNT {
+        return .None
+    }
+    let stanza = node("message")
+        .with_attr("to", request.to.clone())
+        .with_attr("id", request.message_id.clone())
+        .with_attr("type", request.stanza_type.clone())
+    if !request.participant.is_empty() {
+        stanza = stanza
+            .with_attr("participant", request.participant.clone())
+            .with_attr("addressing_mode", request.addressing_mode.clone())
+    } else if !request.recipient.is_empty() {
+        stanza = stanza.with_attr("recipient", request.recipient.clone())
+    }
+    if !request.edit.is_empty() {
+        stanza = stanza.with_attr("edit", request.edit.clone())
+    }
+    let enc = enc_node(request.ciphertext.clone(), "msg", request.retry_count)
+    .Some(stanza.with_child(enc))
+}
+
+// ---------------------------------------------------------------------------
+// Receipts
+// ---------------------------------------------------------------------------
+
+/// The inputs to one incoming-message receipt (delivery, read or played).
+pub struct ReceiptRequest {
+    pub to: str = ""
+    pub receipt_type: str = "delivery"
+    pub ids: Vec<str> = []
+    pub timestamp: u64 = 0
+    /// The message author, for a group/broadcast chat; empty for a DM.
+    pub participant: str = "",
+}
+
+/// Builds a `<receipt>` for one or more message ids. The first id sits on the
+/// stanza and the rest go in a `<list><item id=".."/></list>` child.
+pub fn build_receipt(request: ReceiptRequest) -> Option<Node> {
+    if request.to.is_empty() || request.receipt_type.is_empty() || request.ids.len() == 0 {
+        return .None
+    }
+    let first = request.ids[0].clone()
+    if first.is_empty() {
+        return .None
+    }
+    let receipt = node("receipt")
+        .with_attr("to", request.to.clone())
+        .with_attr("type", request.receipt_type.clone())
+        .with_attr("id", first)
+    if request.timestamp != 0 {
+        receipt = receipt.with_attr("t", "${request.timestamp}")
+    }
+    if !request.participant.is_empty() {
+        receipt = receipt.with_attr("participant", request.participant.clone())
+    }
+    if request.ids.len() > 1 {
+        let items: Vec<Node> = []
+        let at: u64 = 1
+        while at < request.ids.len() {
+            if !request.ids[at].is_empty() {
+                items.push(node("item").with_attr("id", request.ids[at].clone()))
+            }
+            at += 1
+        }
+        if items.len() > 0 {
+            receipt = receipt.with_child(node("list").with_children(items))
+        }
+    }
+    .Some(receipt)
+}
+
+/// The message ids a `<receipt>` acknowledges, in order.
+pub fn receipt_ids(receipt: Node) -> Vec<str> {
+    let ids: Vec<str> = []
+    if attr_value(receipt.clone(), "id") is .Some(id) {
+        if !id.is_empty() {
+            ids.push(id)
+        }
+    }
+    for child in receipt.children {
+        if child.tag == "list" {
+            for item in child.children {
+                if item.tag == "item" {
+                    if attr_value(item.clone(), "id") is .Some(id) {
+                        if !id.is_empty() {
+                            ids.push(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// The retry count named by an incoming retry stanza's `<enc>` node.
+pub fn enc_retry_count(message: Node) -> Option<u64> {
+    for child in message.children {
+        if child.tag == "enc" {
+            return attr_u64(child, "count")
+        }
+    }
+    .None
+}
+
+/// Whether a retry receipt at this count carries key material.
+pub fn retry_includes_keys(retry_count: u64) -> bool {
+    retry_count >= MIN_RETRY_COUNT_FOR_KEYS
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn read_u64_be(data: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        value = (value << 8) | data[at + i].to_u64()
+        i += 1
+    }
+    value
+}
+
+priv fn bytes_str(bytes: [u8]) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8(bytes.to_vec())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn fixed32(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let bytes = std.enc.hex_decode_vec(hex) ?? []
+    let i: u64 = 0
+    while i < 32 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+priv fn test_root() -> zapfast_ui.signal.RootKey {
+    zapfast_ui.signal.RootKey {
+        key: fixed32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+    }
+}
+
+test "JIDs parse device suffixes and compare by user" {
+    let primary = parse_jid("4917000000000@s.whatsapp.net")
+    assert primary.user == "4917000000000"
+    assert primary.device == 0
+    assert primary.server == "s.whatsapp.net"
+    let companion = parse_jid("4917000000000:2@s.whatsapp.net")
+    assert companion.device == 2
+    assert format_jid(companion.user.clone(), companion.device, companion.server.clone())
+        == "4917000000000:2@s.whatsapp.net"
+    assert format_jid(primary.user.clone(), 0, primary.server.clone())
+        == "4917000000000@s.whatsapp.net"
+    assert same_user("4917000000000@s.whatsapp.net", "4917000000000:2@s.whatsapp.net")
+    assert !same_device("4917000000000@s.whatsapp.net", "4917000000000:2@s.whatsapp.net")
+    assert same_device("4917:1@s.whatsapp.net", "4917:1@s.whatsapp.net")
+}
+
+test "ratchet message bytes round-trip" {
+    let message = zapfast_ui.signal.Message {
+        header: zapfast_ui.signal.Header {
+            dh: fixed32("1111111111111111111111111111111111111111111111111111111111111111"),
+            previous_chain: 7,
+            number: 42,
+        },
+        ciphertext: [1, 2, 3, 4, 5],
+    }
+    let encoded = encode_ratchet(message.clone())
+    let decoded = decode_ratchet(encoded.view_of()) ?? zapfast_ui.signal.Message {}
+    assert decoded.header.previous_chain == 7
+    assert decoded.header.number == 42
+    assert std.bytes.eq(decoded.header.dh, message.header.dh)
+    assert std.bytes.eq(decoded.ciphertext.view_of(), message.ciphertext.view_of())
+    let short: Vec<u8> = std.bytes.of_str("short")
+    assert decode_ratchet(short.view_of()).is_none()
+}
+
+test "device sent message wraps destination and content" {
+    let content = encode_plaintext(zapfast_ui.wa_proto.Message { conversation: "hello" })
+    let wrapped = wrap_device_sent("bob@s.whatsapp.net", content.view_of())
+    let decoded = unwrap_device_sent(wrapped.view_of()) ?? DeviceSent {}
+    assert decoded.destination_jid == "bob@s.whatsapp.net"
+    assert std.bytes.eq(decoded.content.view_of(), content.view_of())
+    let inner = zapfast_ui.wa_proto.decode_message(decoded.content.view_of()) ?? zapfast_ui.wa_proto.Message {}
+    assert inner.conversation == "hello"
+}
+
+test "device partition drops the sender and keeps own companions last" {
+    let root = test_root()
+    let me = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    ))
+    let bob = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    ))
+    let companion = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+    ))
+    let devices: Vec<DeviceSession> = [
+        DeviceSession {
+            jid: "4917:1@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), bob.public) ?? zapfast_ui.signal.Session {},
+        },
+        DeviceSession {
+            jid: "4917:2@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), bob.public) ?? zapfast_ui.signal.Session {},
+        },
+        DeviceSession {
+            jid: "5555:1@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), companion.public) ?? zapfast_ui.signal.Session {},
+        },
+        DeviceSession {
+            jid: "5555:2@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), companion.public) ?? zapfast_ui.signal.Session {},
+        },
+        DeviceSession {
+            jid: "5555:9@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), companion.public) ?? zapfast_ui.signal.Session {},
+        },
+    ]
+    // Device 1 is our sending device, device 9 our LID's primary and device 2
+    // our other companion; the two recipient devices come first.
+    let fanout = partition_devices(devices, "5555:1@s.whatsapp.net", "5555:9@lid")
+    assert fanout.recipient_devices.len() == 2
+    assert fanout.recipient_devices[0].jid == "4917:1@s.whatsapp.net"
+    assert fanout.recipient_devices[1].jid == "4917:2@s.whatsapp.net"
+    assert fanout.own_devices.len() == 1
+    assert fanout.own_devices[0].jid == "5555:2@s.whatsapp.net"
+}
+
+test "dm stanza fans out to each device and both sides decrypt" {
+    let root = test_root()
+    let me = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    ))
+    let bob = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    ))
+    let bob_next = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+    ))
+    let companion = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    ))
+    let companion_next = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    ))
+
+    let devices: Vec<DeviceSession> = [
+        DeviceSession {
+            jid: "5555:1@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), bob.public) ?? zapfast_ui.signal.Session {},
+        },
+        DeviceSession {
+            jid: "4917:1@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), bob.public) ?? zapfast_ui.signal.Session {},
+        },
+        DeviceSession {
+            jid: "5555:2@s.whatsapp.net",
+            session: zapfast_ui.signal.initiate(root.clone(), me.clone(), companion.public) ?? zapfast_ui.signal.Session {},
+        },
+    ]
+    let message = zapfast_ui.wa_proto.Message { conversation: "hi bob" }
+    let (recipient_plaintext, own_plaintext) = dm_plaintexts(message.clone(), "4917@s.whatsapp.net")
+    let request = MessageRequest {
+        own_jid: "5555:1@s.whatsapp.net",
+        to: "4917@s.whatsapp.net",
+        message_id: "3EB0TEST",
+        stanza_type: "text",
+        timestamp: 1_765_000_000_000,
+        recipient_plaintext: recipient_plaintext,
+        own_plaintext: own_plaintext,
+        associated: [],
+    }
+    let prepared = prepare_dm_stanza(request, devices) ?? PreparedStanza {}
+    assert prepared.recipient_addressed == 1
+    assert prepared.recipient_encrypted == 1
+    assert prepared.own_encrypted == 1
+    assert prepared.unreached.len() == 0
+    assert prepared.sessions.len() == 2
+
+    let stanza = prepared.node.clone()
+    assert stanza.tag == "message"
+    assert attr_value(stanza.clone(), "to") == .Some("4917@s.whatsapp.net")
+    assert attr_value(stanza.clone(), "id") == .Some("3EB0TEST")
+    assert attr_value(stanza.clone(), "type") == .Some("text")
+    assert attr_value(stanza.clone(), "t") == .Some("1765000000000")
+
+    let participants = child_named(stanza, "participants") ?? Node {}
+    assert participants.children.len() == 2
+    let to_recipient = participants.children[0].clone()
+    let to_own = participants.children[1].clone()
+    assert attr_value(to_recipient.clone(), "jid") == .Some("4917:1@s.whatsapp.net")
+    assert attr_value(to_own.clone(), "jid") == .Some("5555:2@s.whatsapp.net")
+
+    let enc_recipient = child_named(to_recipient, "enc") ?? Node {}
+    assert attr_value(enc_recipient.clone(), "v") == .Some("2")
+    assert attr_value(enc_recipient.clone(), "type") == .Some("msg")
+    assert attr_value(enc_recipient.clone(), "count") is .None
+    let ratchet = decode_ratchet(enc_recipient.bytes.view_of()) ?? zapfast_ui.signal.Message {}
+    let bob_session = zapfast_ui.signal.respond(root.clone(), bob)
+    let (_, plaintext) = zapfast_ui.signal.decrypt(bob_session, ratchet, [], bob_next.clone())
+        ?? (zapfast_ui.signal.Session {}, [])
+    let decrypted = zapfast_ui.wa_proto.decode_message(plaintext.view_of()) ?? zapfast_ui.wa_proto.Message {}
+    assert decrypted.conversation == "hi bob"
+
+    let enc_own = child_named(to_own, "enc") ?? Node {}
+    let own_ratchet = decode_ratchet(enc_own.bytes.view_of()) ?? zapfast_ui.signal.Message {}
+    let companion_session = zapfast_ui.signal.respond(root, companion)
+    let (_, own_decrypted) = zapfast_ui.signal.decrypt(companion_session, own_ratchet, [], companion_next)
+        ?? (zapfast_ui.signal.Session {}, [])
+    let sent = unwrap_device_sent(own_decrypted.view_of()) ?? DeviceSent {}
+    assert sent.destination_jid == "4917@s.whatsapp.net"
+    let inner = zapfast_ui.wa_proto.decode_message(sent.content.view_of()) ?? zapfast_ui.wa_proto.Message {}
+    assert inner.conversation == "hi bob"
+}
+
+test "a recipient half that encrypts for nothing sends no stanza" {
+    let root = test_root()
+    let me = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    ))
+    let bob = zapfast_ui.signal.DhKeyPair.from_private(fixed32(
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    ))
+    let devices: Vec<DeviceSession> = [
+        DeviceSession {
+            jid: "4917:1@s.whatsapp.net",
+            // A responder session has no sending chain until a message
+            // arrives, so encrypt fails without advancing anything.
+            session: zapfast_ui.signal.respond(root, bob),
+        },
+    ]
+    let request = MessageRequest {
+        own_jid: "5555:1@s.whatsapp.net",
+        to: "4917@s.whatsapp.net",
+        message_id: "3EB0FAIL",
+        recipient_plaintext: std.bytes.of_str("hi"),
+    }
+    assert prepare_dm_stanza(request, devices).is_none()
+
+    // With no recipient device at all for a non-self chat, nothing is built
+    // either.
+    let empty: Vec<DeviceSession> = []
+    let unresolved = MessageRequest {
+        own_jid: "5555:1@s.whatsapp.net",
+        to: "4917@s.whatsapp.net",
+        message_id: "3EB0NONE",
+        recipient_plaintext: std.bytes.of_str("hi"),
+    }
+    assert prepare_dm_stanza(unresolved, empty).is_none()
+
+    // A message with no id is refused before any fan-out.
+    let no_id = MessageRequest {
+        own_jid: "5555:1@s.whatsapp.net",
+        to: "4917@s.whatsapp.net",
+        message_id: "",
+        recipient_plaintext: std.bytes.of_str("hi"),
+    }
+    assert prepare_dm_stanza(no_id, []).is_none()
+}
+
+test "retry stanza carries its count under message with direct or group routing" {
+    let direct = prepare_retry_stanza(RetryRequest {
+        to: "4917@s.whatsapp.net",
+        message_id: "3EB0RETRY",
+        retry_count: 2,
+        stanza_type: "text",
+        recipient: "4917@s.whatsapp.net",
+        edit: "1",
+        ciphertext: [9, 8, 7],
+    }) ?? Node {}
+    assert direct.tag == "message"
+    assert attr_value(direct.clone(), "id") == .Some("3EB0RETRY")
+    assert attr_value(direct.clone(), "recipient") == .Some("4917@s.whatsapp.net")
+    assert attr_value(direct.clone(), "edit") == .Some("1")
+    assert child_named(direct.clone(), "participants") is .None
+    let enc = child_named(direct.clone(), "enc") ?? Node {}
+    assert attr_value(enc.clone(), "count") == .Some("2")
+    assert attr_value(enc.clone(), "v") == .Some("2")
+    assert std.bytes.eq(enc.bytes.view_of(), [9, 8, 7])
+    assert enc_retry_count(direct) == .Some(2)
+    assert retry_includes_keys(2)
+    assert !retry_includes_keys(1)
+
+    let group = prepare_retry_stanza(RetryRequest {
+        to: "120363000000000000@g.us",
+        message_id: "3EB0GROUP",
+        retry_count: 1,
+        participant: "4917:2@s.whatsapp.net",
+        addressing_mode: "lid",
+        ciphertext: [1],
+    }) ?? Node {}
+    assert attr_value(group.clone(), "participant") == .Some("4917:2@s.whatsapp.net")
+    assert attr_value(group.clone(), "addressing_mode") == .Some("lid")
+    assert attr_value(group.clone(), "recipient") is .None
+
+    assert prepare_retry_stanza(RetryRequest {
+        to: "4917@s.whatsapp.net",
+        message_id: "3EB0BAD",
+        retry_count: 0,
+    }).is_none()
+    assert prepare_retry_stanza(RetryRequest {
+        to: "4917@s.whatsapp.net",
+        message_id: "3EB0BAD",
+        retry_count: MAX_RETRY_COUNT,
+    }).is_none()
+    assert prepare_retry_stanza(RetryRequest {
+        to: "4917@s.whatsapp.net",
+        message_id: "",
+        retry_count: 1,
+    }).is_none()
+}
+
+test "receipt carries the first id and lists the rest" {
+    let receipt = build_receipt(ReceiptRequest {
+        to: "4917@s.whatsapp.net",
+        receipt_type: RECEIPT_READ,
+        ids: ["3EB0A", "3EB0B", "3EB0C"],
+        timestamp: 1_765_000_000_000,
+        participant: "",
+    }) ?? Node {}
+    assert receipt.tag == "receipt"
+    assert attr_value(receipt.clone(), "type") == .Some("read")
+    assert attr_value(receipt.clone(), "to") == .Some("4917@s.whatsapp.net")
+    assert attr_value(receipt.clone(), "id") == .Some("3EB0A")
+    assert attr_value(receipt.clone(), "t") == .Some("1765000000000")
+    assert attr_value(receipt.clone(), "participant") is .None
+    let ids = receipt_ids(receipt.clone())
+    assert ids.len() == 3
+    assert ids[0] == "3EB0A"
+    assert ids[1] == "3EB0B"
+    assert ids[2] == "3EB0C"
+
+    let group = build_receipt(ReceiptRequest {
+        to: "120363000000000000@g.us",
+        receipt_type: RECEIPT_DELIVERY,
+        ids: ["3EB0D"],
+        participant: "4917@s.whatsapp.net",
+    }) ?? Node {}
+    assert attr_value(group.clone(), "participant") == .Some("4917@s.whatsapp.net")
+    assert attr_value(group.clone(), "t") is .None
+    assert receipt_ids(group).len() == 1
+
+    assert build_receipt(ReceiptRequest {
+        to: "",
+        receipt_type: RECEIPT_DELIVERY,
+        ids: ["3EB0A"],
+    }).is_none()
+    assert build_receipt(ReceiptRequest {
+        to: "4917@s.whatsapp.net",
+        receipt_type: RECEIPT_DELIVERY,
+        ids: [],
+    }).is_none()
+}
+
+test "associated data concatenates the identity keys" {
+    let sender: [u8; 33] = [5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+    let receiver: [u8; 33] = [5, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    let ad = associated_data(sender, receiver)
+    assert ad.len() == 66
+    assert ad[0] == 5
+    assert ad[33] == 5
+    assert ad[34] == 32
+}

@@ -1,0 +1,585 @@
+//! WhatsApp Signal prekey bundles and X3DH.
+//!
+//! Ports the bundle side of whatsapp-rust's Signal protocol:
+//! `wacore/libsignal/src/protocol/records.rs` (`PreKeyBundle`, `PreKeyRecord`,
+//! `SignedPreKeyRecord`), `protocol/operations.rs` (`process_prekey_bundle`)
+//! and `engine/pairwise.rs` (`initialize_initiator`, `initialize_responder`),
+//! plus the bundle digest from `wacore/src/prekeys.rs`.
+//!
+//! An initiator turns the peer's `PreKeyBundle` — identity key, signed prekey
+//! and optional one-time prekey — into the initial X3DH root and chain keys
+//! (three or four X25519 agreements, then HKDF-SHA256 with the `"WhisperText"`
+//! info and a 32-byte 0xFF prefix). The responder derives the same pair from
+//! its own local signed prekey, its optional one-time prekey, and the
+//! initiator's identity and base keys carried in the prekey message. Both
+//! sides then feed `root` to `zapfast_ui.signal`'s double ratchet.
+//!
+//! Skipped, matching the rest of the Blood port:
+//! - XEdDSA signing and verification of the signed prekey signature:
+//!   `std.crypto` has no XEdDSA (Edwards conversion of a Montgomery key).
+//!   Record constructors validate the 64-byte signature length and carry the
+//!   bytes, but a real client must not trust a bundle until that check exists;
+//! - random key generation and registration ids (`std.sys.Random` or the
+//!   caller's RNG supplies the key pairs);
+//! - the device/identity stores and prekey watermarks, which decide when a
+//!   bundle is fetched, which one-time prekey to consume and when to delete
+//!   it;
+//! - the prekey message prototype wrapper: callers pass the initiator's
+//!   `base_key` and the responder's chosen one-time prekey explicitly.
+
+namespace zapfast_ui.wa_prekeys
+
+/// Length of an identity, signed prekey or one-time prekey public key.
+pub const KEY_LEN: u64 = 32
+/// Length of an XEdDSA signature carried beside a signed prekey.
+pub const SIGNATURE_LEN: u64 = 64
+/// Length of a key bundle digest (SHA-1).
+pub const DIGEST_LEN: u64 = 20
+/// The prekey `<type>` byte uploaded with a bundle of one-time keys.
+pub const PREKEY_BUNDLE_TYPE: u8 = 5
+/// The largest one-time prekey id (WA Web's 24-bit id space).
+pub const MAX_PREKEY_ID: u32 = 16_777_215
+
+const X3DH_INFO: str = "WhisperText"
+const X3DH_PREFIX: [u8; 32] = [0xFF; 32]
+const HKDF_LEN: u64 = 64
+
+/// An X25519 key pair (identity, signed prekey, base key or one-time prekey).
+@derive(Copy, Eq)
+pub struct KeyPair {
+    pub private: [u8; 32] = [0; 32]
+    pub public: [u8; 32] = [0; 32]
+}
+
+pub fn KeyPair.from_private(private: [u8; 32]) -> KeyPair {
+    let public = std.crypto.x25519_public(private)
+    KeyPair { private: private, public: public }
+}
+
+/// A peer's or our own 32-byte Curve25519 identity public key.
+@derive(Copy, Eq)
+pub struct IdentityKey {
+    pub public: [u8; 32] = [0; 32]
+}
+
+pub fn IdentityKey.from_bytes(bytes: [u8]) -> Option<IdentityKey> {
+    if bytes.len() != KEY_LEN {
+        return .None
+    }
+    .Some(IdentityKey { public: take32(bytes, 0) })
+}
+
+/// One one-time prekey in the local store: an id and its key pair.
+@derive(Copy, Eq)
+pub struct PreKeyRecord {
+    pub id: u32 = 0
+    pub key_pair: KeyPair = KeyPair {}
+}
+
+pub fn PreKeyRecord.new(id: u32, key_pair: KeyPair) -> PreKeyRecord {
+    PreKeyRecord { id: id, key_pair: key_pair }
+}
+
+/// A signed prekey in the local store: its id, creation timestamp, key pair
+/// and the 64-byte XEdDSA signature over its public key.
+@derive(Copy, Eq)
+pub struct SignedPreKeyRecord {
+    pub id: u32 = 0
+    pub timestamp: u64 = 0
+    pub key_pair: KeyPair = KeyPair {}
+    pub signature: [u8; 64] = [0; 64]
+}
+
+pub fn SignedPreKeyRecord.new(
+    id: u32,
+    timestamp: u64,
+    key_pair: KeyPair,
+    signature: [u8],
+) -> Option<SignedPreKeyRecord> {
+    if signature.len() != SIGNATURE_LEN {
+        return .None
+    }
+    .Some(SignedPreKeyRecord {
+        id: id,
+        timestamp: timestamp,
+        key_pair: key_pair,
+        signature: take64(signature, 0),
+    })
+}
+
+/// A peer device's prekey bundle as fetched from the server: the account's
+/// registration and device ids, identity key, signed prekey with its
+/// signature, and the optional one-time prekey.
+@derive(Eq)
+pub struct PreKeyBundle {
+    pub registration_id: u32 = 0
+    pub device_id: u32 = 0
+    pub pre_key: Option<(u32, [u8; 32])> = .None
+    pub signed_pre_key_id: u32 = 0
+    pub signed_pre_key_public: [u8; 32] = [0; 32]
+    pub signed_pre_key_signature: [u8; 64] = [0; 64]
+    pub identity_key: [u8; 32] = [0; 32]
+}
+
+pub fn PreKeyBundle.new(
+    registration_id: u32,
+    device_id: u32,
+    pre_key: Option<(u32, [u8; 32])>,
+    signed_pre_key_id: u32,
+    signed_pre_key_public: [u8; 32],
+    signed_pre_key_signature: [u8],
+    identity_key: [u8; 32],
+) -> Option<PreKeyBundle> {
+    if signed_pre_key_signature.len() != SIGNATURE_LEN {
+        return .None
+    }
+    .Some(PreKeyBundle {
+        registration_id: registration_id,
+        device_id: device_id,
+        pre_key: pre_key,
+        signed_pre_key_id: signed_pre_key_id,
+        signed_pre_key_public: signed_pre_key_public,
+        signed_pre_key_signature: take64(signed_pre_key_signature, 0),
+        identity_key: identity_key,
+    })
+}
+
+/// Builds the bundle this device advertises for other devices to consume.
+/// The one-time prekey is optional: WhatsApp hands out a bundle without one
+/// once its pool is empty, and X3DH then runs with three agreements.
+pub fn PreKeyBundle.from_local(
+    registration_id: u32,
+    device_id: u32,
+    identity_key: IdentityKey,
+    signed_pre_key: SignedPreKeyRecord,
+    one_time_pre_key: Option<PreKeyRecord>,
+) -> PreKeyBundle {
+    let pre_key: Option<(u32, [u8; 32])> = .None
+    if one_time_pre_key is .Some(record) {
+        pre_key = .Some((record.id, record.key_pair.public.clone()))
+    }
+    PreKeyBundle {
+        registration_id: registration_id,
+        device_id: device_id,
+        pre_key: pre_key,
+        signed_pre_key_id: signed_pre_key.id,
+        signed_pre_key_public: signed_pre_key.key_pair.public.clone(),
+        signed_pre_key_signature: signed_pre_key.signature.clone(),
+        identity_key: identity_key.public.clone(),
+    }
+}
+
+/// The prekey fields an initiating session keeps until its first reply
+/// arrives, so the first outgoing message wraps a prekey message.
+@derive(Copy, Eq)
+pub struct PendingPreKey {
+    pub pre_key_id: Option<u32> = .None
+    pub signed_pre_key_id: u32 = 0
+    pub base_key: [u8; 32] = [0; 32]
+}
+
+/// What consuming a peer's bundle yields: the initial X3DH root and chain keys
+/// and the pending prekey ids to wrap the first message with.
+@derive(Eq)
+pub struct InitiatorSecrets {
+    pub root: [u8; 32] = [0; 32]
+    pub chain: [u8; 32] = [0; 32]
+    pub local_registration_id: u32 = 0
+    pub remote_registration_id: u32 = 0
+    pub remote_identity_key: [u8; 32] = [0; 32]
+    pub pending_pre_key: PendingPreKey = PendingPreKey {}
+}
+
+/// What accepting a peer's prekey message yields: the initial X3DH root and
+/// chain keys, which seed the responder's sending chain.
+@derive(Eq)
+pub struct ResponderSecrets {
+    pub root: [u8; 32] = [0; 32]
+    pub chain: [u8; 32] = [0; 32]
+    pub local_registration_id: u32 = 0
+    pub remote_registration_id: u32 = 0
+    pub remote_identity_key: [u8; 32] = [0; 32]
+    pub signed_pre_key_public: [u8; 32] = [0; 32]
+}
+
+/// Initiator side of X3DH (`process_prekey_bundle`). `base_key` is the fresh
+/// ephemeral key pair whose public key travels in the prekey message.
+pub fn consume_bundle(
+    bundle: PreKeyBundle,
+    local_identity: KeyPair,
+    local_registration_id: u32,
+    base_key: KeyPair,
+) -> Option<InitiatorSecrets> {
+    let dh1 = dh_shared(local_identity.private, bundle.signed_pre_key_public)?
+    let dh2 = dh_shared(base_key.private, bundle.identity_key)?
+    let dh3 = dh_shared(base_key.private, bundle.signed_pre_key_public)?
+    let dh4: Option<[u8; 32]> = .None
+    let pre_key_id: Option<u32> = .None
+    if bundle.pre_key is .Some(pair) {
+        let (id, public) = pair
+        pre_key_id = .Some(id)
+        dh4 = .Some(dh_shared(base_key.private, public)?)
+    }
+    let (root, chain) = x3dh_secrets(dh1, dh2, dh3, dh4)?
+    .Some(InitiatorSecrets {
+        root: root,
+        chain: chain,
+        local_registration_id: local_registration_id,
+        remote_registration_id: bundle.registration_id,
+        remote_identity_key: bundle.identity_key.clone(),
+        pending_pre_key: PendingPreKey {
+            pre_key_id: pre_key_id,
+            signed_pre_key_id: bundle.signed_pre_key_id,
+            base_key: base_key.public.clone(),
+        },
+    })
+}
+
+/// Responder side of X3DH (`initialize_responder`). The caller selects the
+/// one-time prekey named by the prekey message (if any) and deletes it only
+/// after the received transition has been persisted.
+pub fn accept_pre_key(
+    local_identity: KeyPair,
+    local_registration_id: u32,
+    local_signed_pre_key: KeyPair,
+    local_one_time_pre_key: Option<KeyPair>,
+    remote_identity_key: [u8; 32],
+    remote_base_key: [u8; 32],
+    remote_registration_id: u32,
+) -> Option<ResponderSecrets> {
+    let dh1 = dh_shared(local_signed_pre_key.private, remote_identity_key)?
+    let dh2 = dh_shared(local_identity.private, remote_base_key)?
+    let dh3 = dh_shared(local_signed_pre_key.private, remote_base_key)?
+    let dh4: Option<[u8; 32]> = .None
+    if local_one_time_pre_key is .Some(key) {
+        dh4 = .Some(dh_shared(key.private, remote_base_key)?)
+    }
+    let (root, chain) = x3dh_secrets(dh1, dh2, dh3, dh4)?
+    .Some(ResponderSecrets {
+        root: root,
+        chain: chain,
+        local_registration_id: local_registration_id,
+        remote_registration_id: remote_registration_id,
+        remote_identity_key: remote_identity_key,
+        signed_pre_key_public: local_signed_pre_key.public,
+    })
+}
+
+/// SHA-1 of the bundle's public material, as WA Web's
+/// `validateLocalKeyBundle` compares it against the server's digest:
+/// identity || signed prekey || signature || one-time prekeys in order.
+pub fn compute_bundle_digest(
+    identity_pub_key: [u8],
+    signed_prekey_pub: [u8],
+    signed_prekey_signature: [u8],
+    prekey_pubkeys: Vec<Vec<u8>>,
+) -> [u8; 20] {
+    let joined: Vec<u8> = []
+    joined.push_bytes(identity_pub_key)
+    joined.push_bytes(signed_prekey_pub)
+    joined.push_bytes(signed_prekey_signature)
+    for key in prekey_pubkeys {
+        joined.push_bytes(key)
+    }
+    std.crypto.sha1(joined)
+}
+
+/// The X3DH key agreement: the four (or three) DH outputs feed HKDF-SHA256
+/// under a 32-byte 0xFF prefix and the `WhisperText` info, producing the
+/// initial root and chain keys. Any all-zero agreement is refused.
+priv fn x3dh_secrets(
+    dh1: [u8; 32],
+    dh2: [u8; 32],
+    dh3: [u8; 32],
+    dh4: Option<[u8; 32]>,
+) -> Option<([u8; 32], [u8; 32])> {
+    if is_zero32(dh1) || is_zero32(dh2) || is_zero32(dh3) {
+        return .None
+    }
+    if dh4 is .Some(fourth) && is_zero32(fourth) {
+        return .None
+    }
+    let transcript: Vec<u8> = []
+    transcript.push_bytes(X3DH_PREFIX)
+    transcript.push_bytes(dh1)
+    transcript.push_bytes(dh2)
+    transcript.push_bytes(dh3)
+    if dh4 is .Some(fourth) {
+        transcript.push_bytes(fourth)
+    }
+    let prk = std.crypto.hkdf_sha256_extract([], transcript)
+    let okm: [u8; 64] = [0; 64]
+    let expanded: Option<bool> = try {
+        std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str(X3DH_INFO), mut okm)?
+        Option.Some(true)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => Option.None
+    }
+    if expanded.is_none() {
+        return .None
+    }
+    .Some((take32(okm, 0), take32(okm, 32)))
+}
+
+/// X25519 agreement, refusing a low-order peer key.
+priv fn dh_shared(private: [u8; 32], public: [u8; 32]) -> Option<[u8; 32]> {
+    let shared: Option<[u8; 32]> = try {
+        Option.Some(std.crypto.x25519_shared(private, public)?)
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => Option.None
+    }
+    shared
+}
+
+priv fn is_zero32(value: [u8; 32]) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.bytes.eq(value, zero)
+}
+
+priv fn take32(bytes: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn take64(bytes: [u8], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 64 {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    out
+}
+
+// Test helpers: deterministic keys, so no RNG is involved in the tests.
+priv fn fixed32(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let bytes = std.enc.hex_decode_vec(hex) ?? []
+    let i: u64 = 0
+    while i < 32 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+test "identity keys and prekey records validate their fixed lengths" {
+    let identity_bytes = fixed32("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f")
+    let identity = IdentityKey.from_bytes(identity_bytes.clone()) ?? IdentityKey {}
+    assert std.bytes.eq(identity.public, identity_bytes)
+    assert IdentityKey.from_bytes([1, 2, 3]).is_none()
+
+    let pair = KeyPair.from_private(fixed32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    assert std.bytes.eq(pair.public, std.crypto.x25519_public(pair.private))
+
+    let record = PreKeyRecord.new(42, pair.clone())
+    assert record.id == 42
+    assert std.bytes.eq(record.key_pair.public, pair.public)
+
+    let too_short: [u8; 63] = [9; 63]
+    assert SignedPreKeyRecord.new(7, 1700000000, pair.clone(), too_short).is_none()
+    let signature: [u8; 64] = [9; 64]
+    let signed = SignedPreKeyRecord.new(7, 1700000000, pair, signature.clone()) ?? SignedPreKeyRecord {}
+    assert signed.id == 7
+    assert signed.timestamp == 1700000000
+    assert std.bytes.eq(signed.signature, signature)
+}
+
+test "a local bundle carries the signed prekey and optional one-time prekey" {
+    let identity = KeyPair.from_private(fixed32("1111111111111111111111111111111111111111111111111111111111111111"))
+    let signed_pair = KeyPair.from_private(fixed32("2222222222222222222222222222222222222222222222222222222222222222"))
+    let one_time_pair = KeyPair.from_private(fixed32("3333333333333333333333333333333333333333333333333333333333333333"))
+    let signature: [u8; 64] = [7; 64]
+    let signed = SignedPreKeyRecord.new(7, 1700000000, signed_pair.clone(), signature.clone()) ?? SignedPreKeyRecord {}
+    let one_time = PreKeyRecord.new(99, one_time_pair.clone())
+
+    let bundle = PreKeyBundle.from_local(
+        1234,
+        0,
+        IdentityKey { public: identity.public.clone() },
+        signed.clone(),
+        .Some(one_time.clone()),
+    )
+    assert bundle.registration_id == 1234
+    assert bundle.device_id == 0
+    assert bundle.signed_pre_key_id == 7
+    assert std.bytes.eq(bundle.signed_pre_key_public, signed_pair.public)
+    assert std.bytes.eq(bundle.signed_pre_key_signature, signature)
+    assert std.bytes.eq(bundle.identity_key, identity.public)
+    if bundle.pre_key is .Some(pair) {
+        let (id, public) = pair
+        assert id == 99
+        assert std.bytes.eq(public, one_time_pair.public)
+    } else {
+        assert false
+    }
+
+    let without = PreKeyBundle.from_local(
+        1234,
+        0,
+        IdentityKey { public: identity.public.clone() },
+        signed,
+        .None,
+    )
+    assert without.pre_key is .None
+
+    let rebuilt = PreKeyBundle.new(
+        1234,
+        0,
+        .Some((99, one_time_pair.public.clone())),
+        7,
+        signed_pair.public.clone(),
+        signature,
+        identity.public.clone(),
+    ) ?? PreKeyBundle {}
+    assert rebuilt == bundle
+    let short_signature: [u8; 63] = [7; 63]
+    assert PreKeyBundle.new(
+        1234,
+        0,
+        .None,
+        7,
+        signed_pair.public.clone(),
+        short_signature,
+        identity.public,
+    ).is_none()
+}
+
+test "initiator and responder derive the same X3DH root and chain" {
+    let alice_identity = KeyPair.from_private(fixed32("1010101010101010101010101010101010101010101010101010101010101010"))
+    let alice_base = KeyPair.from_private(fixed32("2020202020202020202020202020202020202020202020202020202020202020"))
+    let bob_identity = KeyPair.from_private(fixed32("3030303030303030303030303030303030303030303030303030303030303030"))
+    let bob_signed = KeyPair.from_private(fixed32("4040404040404040404040404040404040404040404040404040404040404040"))
+    let bob_one_time = KeyPair.from_private(fixed32("5050505050505050505050505050505050505050505050505050505050505050"))
+    let signature: [u8; 64] = [1; 64]
+    let signed_record = SignedPreKeyRecord.new(7, 1700000000, bob_signed.clone(), signature) ?? SignedPreKeyRecord {}
+    let bundle = PreKeyBundle.from_local(
+        222,
+        1,
+        IdentityKey { public: bob_identity.public.clone() },
+        signed_record,
+        .Some(PreKeyRecord.new(42, bob_one_time.clone())),
+    )
+
+    let initiator = consume_bundle(bundle.clone(), alice_identity.clone(), 111, alice_base.clone()) ?? InitiatorSecrets {}
+    let responder = accept_pre_key(
+        bob_identity.clone(),
+        222,
+        bob_signed.clone(),
+        .Some(bob_one_time.clone()),
+        alice_identity.public.clone(),
+        alice_base.public.clone(),
+        111,
+    ) ?? ResponderSecrets {}
+
+    assert std.bytes.eq(initiator.root, responder.root)
+    assert std.bytes.eq(initiator.chain, responder.chain)
+    assert initiator.local_registration_id == 111
+    assert initiator.remote_registration_id == 222
+    assert std.bytes.eq(initiator.remote_identity_key, bob_identity.public)
+    assert responder.local_registration_id == 222
+    assert responder.remote_registration_id == 111
+    assert std.bytes.eq(responder.remote_identity_key, alice_identity.public)
+    assert std.bytes.eq(responder.signed_pre_key_public, bob_signed.public)
+    assert std.bytes.eq(initiator.pending_pre_key.base_key, alice_base.public)
+    assert initiator.pending_pre_key.signed_pre_key_id == 7
+    if initiator.pending_pre_key.pre_key_id is .Some(id) {
+        assert id == 42
+    } else {
+        assert false
+    }
+
+    // A different ephemeral base key changes the derived secrets.
+    let other_base = KeyPair.from_private(fixed32("6060606060606060606060606060606060606060606060606060606060606060"))
+    let other = consume_bundle(bundle, alice_identity, 111, other_base) ?? InitiatorSecrets {}
+    assert !std.bytes.eq(other.root, responder.root)
+}
+
+test "a bundle without a one-time prekey still agrees" {
+    let alice_identity = KeyPair.from_private(fixed32("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"))
+    let alice_base = KeyPair.from_private(fixed32("1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"))
+    let bob_identity = KeyPair.from_private(fixed32("2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c"))
+    let bob_signed = KeyPair.from_private(fixed32("3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d"))
+    let signature: [u8; 64] = [2; 64]
+    let signed_record = SignedPreKeyRecord.new(8, 1700000001, bob_signed.clone(), signature) ?? SignedPreKeyRecord {}
+    let bundle = PreKeyBundle.from_local(
+        222,
+        0,
+        IdentityKey { public: bob_identity.public.clone() },
+        signed_record,
+        .None,
+    )
+
+    let initiator = consume_bundle(bundle.clone(), alice_identity.clone(), 111, alice_base.clone()) ?? InitiatorSecrets {}
+    let responder = accept_pre_key(
+        bob_identity,
+        222,
+        bob_signed,
+        .None,
+        alice_identity.public.clone(),
+        alice_base.public.clone(),
+        111,
+    ) ?? ResponderSecrets {}
+    assert std.bytes.eq(initiator.root, responder.root)
+    assert std.bytes.eq(initiator.chain, responder.chain)
+    assert initiator.pending_pre_key.pre_key_id is .None
+
+    // If only one side uses a one-time prekey, the shared secrets differ.
+    let bob_one_time = KeyPair.from_private(fixed32("4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e"))
+    let mismatched = accept_pre_key(
+        KeyPair.from_private(fixed32("2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c")),
+        222,
+        bob_signed,
+        .Some(bob_one_time),
+        alice_identity.public,
+        alice_base.public,
+        111,
+    ) ?? ResponderSecrets {}
+    assert !std.bytes.eq(mismatched.root, initiator.root)
+}
+
+test "a zero or low-order key is refused while consuming a bundle" {
+    let alice_identity = KeyPair.from_private(fixed32("7070707070707070707070707070707070707070707070707070707070707070"))
+    let alice_base = KeyPair.from_private(fixed32("8080808080808080808080808080808080808080808080808080808080808080"))
+    let zero: [u8; 32] = [0; 32]
+    let signature: [u8; 64] = [3; 64]
+    let bundle = PreKeyBundle.new(
+        222,
+        0,
+        .None,
+        7,
+        fixed32("9090909090909090909090909090909090909090909090909090909090909090"),
+        signature,
+        zero,
+    ) ?? PreKeyBundle {}
+    assert consume_bundle(bundle, alice_identity, 111, alice_base).is_none()
+}
+
+test "the bundle digest hashes identity, signed prekey, signature and prekeys in order" {
+    let identity: [u8; 32] = [0x11; 32]
+    let signed: [u8; 32] = [0x22; 32]
+    let signature: [u8; 64] = [0x33; 64]
+    let one_time: [u8; 32] = [0x44; 32]
+    let prekeys: Vec<Vec<u8>> = []
+    prekeys.push(one_time.to_vec())
+    let digest = compute_bundle_digest(identity, signed, signature, prekeys.clone())
+    assert std.enc.hex_str(digest) == "09dd29dd73eb976080c1991b1fafc95321bbac33"
+
+    // Reordering the one-time prekeys changes the digest.
+    let two: [u8; 32] = [0x55; 32]
+    let ordered: Vec<Vec<u8>> = []
+    ordered.push(one_time.to_vec())
+    ordered.push(two.to_vec())
+    let swapped: Vec<Vec<u8>> = []
+    swapped.push(two.to_vec())
+    swapped.push(one_time.to_vec())
+    assert !std.bytes.eq(
+        compute_bundle_digest(identity, signed, signature, ordered),
+        compute_bundle_digest(identity, signed, signature, swapped),
+    )
+}

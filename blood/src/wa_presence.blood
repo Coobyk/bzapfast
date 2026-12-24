@@ -1,0 +1,1317 @@
+//! WhatsApp presence, typing and receipt handling.
+//!
+//! Ports the pure rules behind the `<presence>`, `<chatstate>` and `<receipt>`
+//! stanzas:
+//!
+//! - presence status and last-seen parsing, and the online state the interface
+//!   displays (`whatsapp-rust` `src/handlers/presence.rs`,
+//!   `wacore/src/types/presence.rs`);
+//! - the chatstate wire projection (`composing`, `composing media="audio"`,
+//!   `paused`), self-echo rejection, and who appears as typing
+//!   (`wacore/src/iq/chatstate.rs`, `src/handlers/chatstate.rs`);
+//! - our own availability announcement: the offline linger, one request in
+//!   flight, the generation that discards stale answers, and the re-announce
+//!   after a push-name sync or reconnect (`src/backend/worker.rs`);
+//! - per-contact presence subscriptions, waiting for the connection and
+//!   retrying a failed request (`src/backend/worker.rs`), and the privacy-id
+//!   target choice (`presence_target`);
+//! - receipt wire types, the `lid`/`feature-incapable` downgrade to `sent`,
+//!   message-id collection and aggregation chunks, WhatsApp Web's receipt
+//!   addressing, delivery-receipt gating, and the read/played receipt type
+//!   choice (`wacore/src/stanza/receipt.rs`, `src/receipt.rs`).
+//!
+//! Skipped, because they need the network, event bus, SQLite archive or
+//! worker channels:
+//! - the `Client`, `Presence`, `PresencePolicy` feature handle, stanza
+//!   sending, tctoken lookups, presence re-subscribe windows and the automatic
+//!   available presence;
+//! - `Worker` fields, spawned tasks, event emission, logging, and the archive
+//!   settlement of receipts (`zapfast_ui.receipts`, `src/archive/receipts.rs`);
+//! - the account read-receipts privacy fetch (`receipt_goes` and account
+//!   privacy are in `zapfast_ui.worker`);
+//! - `parse_participants` and the raw node encoder, which live with the
+//!   binary stanza codec.
+
+namespace zapfast_ui.wa_presence
+
+/// How long leaving the window waits before going unavailable, so a quick
+/// switch to another window does not flap.
+pub const PRESENCE_LINGER_SECS: i64 = 10
+
+/// Message ids per aggregate read or played receipt stanza.
+pub const MAX_RECEIPT_IDS_PER_STANZA: u64 = 256
+
+/// Presence re-subscriptions in flight at once after a reconnect.
+pub const RESUBSCRIBE_WINDOW: u64 = 8
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+/// Splits an address into its user and server, or nothing when it is not one.
+pub fn jid_parts(address: str) -> Option<(str, str)> {
+    let parts = address.split("@")
+    if parts.len() == 2 {
+        let user = parts[0].clone()
+        let server = parts[1].clone()
+        if !user.is_empty() && !server.is_empty() {
+            return .Some((user, server))
+        }
+    }
+    .None
+}
+
+/// An address without its device suffix (`user:4@server` becomes
+/// `user@server`), or the address unchanged when it is not an address.
+pub fn non_ad(address: str) -> str {
+    let parts = address.split("@")
+    if parts.len() == 2 {
+        let server = parts[1].clone()
+        let head = parts[0].clone()
+        let head_parts = head.split(":")
+        if head_parts.len() == 2 {
+            return "${head_parts[0]}@${server}"
+        }
+    }
+    address.clone()
+}
+
+pub fn is_group_jid(address: str) -> bool {
+    if jid_parts(address) is .Some(parts) {
+        return parts.1 == "g.us"
+    }
+    false
+}
+
+pub fn is_status_broadcast(address: str) -> bool {
+    if jid_parts(address) is .Some(parts) {
+        return parts.0 == "status" && parts.1 == "broadcast"
+    }
+    false
+}
+
+pub fn is_broadcast_list(address: str) -> bool {
+    if jid_parts(address) is .Some(parts) {
+        return parts.1 == "broadcast" && parts.0 != "status"
+    }
+    false
+}
+
+pub fn is_newsletter(address: str) -> bool {
+    if jid_parts(address) is .Some(parts) {
+        return parts.1 == "newsletter"
+    }
+    false
+}
+
+pub fn is_lid_jid(address: str) -> bool {
+    if jid_parts(address) is .Some(parts) {
+        return parts.1 == "lid"
+    }
+    false
+}
+
+/// A direct thread that is not a status or a newsletter.
+pub fn is_peer_thread(address: str) -> bool {
+    !is_group_jid(address.clone())
+        && !is_status_broadcast(address.clone())
+        && !is_newsletter(address)
+}
+
+/// Whether an address names a person (phone number or privacy id), as a
+/// receipt's `participant`/`recipient` attribute must.
+pub fn is_receipt_user(address: str) -> bool {
+    if jid_parts(address) is .Some(parts) {
+        let server = parts.1.clone()
+        return !parts.0.is_empty()
+            && (server == "s.whatsapp.net" || server == "c.us" || server == "lid")
+    }
+    false
+}
+
+priv fn parse_i64(text: str) -> Option<i64> {
+    if text.is_empty() {
+        return .None
+    }
+    let negative = text.byte(0) == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start == text.len() {
+        return .None
+    }
+    let value: i64 = 0
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    if negative {
+        .Some(-value)
+    } else {
+        .Some(value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Presence
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum PresenceStatus {
+    Available,
+    Unavailable,
+}
+
+/// The availability described by a `<presence>` stanza.
+@derive(Eq)
+pub struct PresenceUpdate {
+    pub from: str = "",
+    pub status: PresenceStatus = .Available,
+    pub last_seen: Option<i64> = .None,
+}
+
+/// Reads the presence status from the stanza's `type` attribute: only
+/// `unavailable` is offline, including unknown future values.
+pub fn presence_status(wire: Option<str>) -> PresenceStatus {
+    if wire is .Some(kind) {
+        if kind == "unavailable" {
+            return .Unavailable
+        }
+    }
+    .Available
+}
+
+/// Parses a `<presence>` stanza's attributes. A missing or invalid `from` is
+/// ignored, as the handler does; `last` is kept only when it parses.
+pub fn parse_presence(
+    from: Option<str>,
+    wire_type: Option<str>,
+    last_seen: Option<str>,
+) -> Option<PresenceUpdate> {
+    if from is .Some(address) {
+        if jid_parts(address.clone()) is .Some(_) {
+            let seen: Option<i64> = .None
+            if last_seen is .Some(raw) {
+                if parse_i64(raw.clone()) is .Some(at) {
+                    seen = .Some(at)
+                }
+            }
+            return .Some(PresenceUpdate {
+                from: address.clone(),
+                status: presence_status(wire_type),
+                last_seen: seen,
+            })
+        }
+    }
+    .None
+}
+
+/// Whether a presence update shows the contact as online.
+pub fn presence_online(update: PresenceUpdate) -> bool {
+    update.status != .Unavailable
+}
+
+/// The id a contact's presence is asked for under: the privacy id when
+/// known. WhatsApp files the answer under the privacy id, and a request
+/// addressed to the number can go unanswered.
+pub fn presence_target(chat: str, known_lid: Option<str>) -> str {
+    let bare = non_ad(chat.clone())
+    if is_lid_jid(bare.clone()) {
+        return bare
+    }
+    if known_lid is .Some(lid) {
+        if !lid.is_empty() {
+            if is_lid_jid(lid.clone()) {
+                return lid.clone()
+            }
+            return "${lid}@lid"
+        }
+    }
+    bare
+}
+
+// ---------------------------------------------------------------------------
+// Our own availability
+// ---------------------------------------------------------------------------
+
+/// Own presence as the worker remembers it, plus the one gate around sending.
+///
+/// Methods return `Some(online)` when the caller should send a `<presence>`
+/// stanza right now: `true` marks available, `false` unavailable. A send
+/// answer comes back through `presence_sent`, keyed by the generation it was
+/// started under.
+pub struct PresenceAnnouncer {
+    pub online_wanted: bool = false
+    pub online_changed_at: i64 = 0
+    pub online_sent: Option<bool> = .None
+    pub in_flight: bool = false
+    pub refresh_pending: bool = false
+    pub generation: u64 = 0
+    pub connected: bool = false,
+    pub has_client: bool = false,
+}
+
+pub fn PresenceAnnouncer.start(now: i64) -> PresenceAnnouncer {
+    PresenceAnnouncer { online_changed_at: now }
+}
+
+/// Whether a presence change should be sent: connected with a client,
+/// nothing in flight, and the state differs from the last confirmation.
+priv fn PresenceAnnouncer.announce(mut p: PresenceAnnouncer, online: bool) -> Option<bool> {
+    if !p.connected || !p.has_client || p.in_flight {
+        return .None
+    }
+    if p.online_sent is .Some(sent) {
+        if sent == online {
+            return .None
+        }
+    }
+    p.in_flight = true
+    .Some(online)
+}
+
+/// Whether the offline linger elapsed and availability should be taken back.
+pub fn PresenceAnnouncer.unavailable_due(p: PresenceAnnouncer, now: i64) -> bool {
+    if p.online_wanted {
+        return false
+    }
+    if p.online_sent is .Some(false) {
+        return false
+    }
+    now - p.online_changed_at >= PRESENCE_LINGER_SECS
+}
+
+/// Sets the window's wanted state. Coming back is announced at once; leaving
+/// waits out the linger, so a quick switch to another window does not flap.
+pub fn PresenceAnnouncer.set_online(
+    mut p: PresenceAnnouncer,
+    online: bool,
+    now: i64,
+) -> Option<bool> {
+    if p.online_wanted != online {
+        p.online_wanted = online
+        p.online_changed_at = now
+    }
+    if online || p.unavailable_due(now) {
+        p.announce(online)
+    } else {
+        .None
+    }
+}
+
+/// Announces the current state once the offline linger has elapsed.
+pub fn PresenceAnnouncer.settle(mut p: PresenceAnnouncer, now: i64) -> Option<bool> {
+    if p.online_wanted || p.unavailable_due(now) {
+        p.announce(p.online_wanted)
+    } else {
+        .None
+    }
+}
+
+/// Records the answer to an announcement. An answer from an older generation
+/// is ignored; a failure records nothing so the next window change retries.
+/// A push-name sync that overlapped the request re-announces at once.
+pub fn PresenceAnnouncer.presence_sent(
+    mut p: PresenceAnnouncer,
+    generation: u64,
+    online: bool,
+    succeeded: bool,
+    now: i64,
+) -> Option<bool> {
+    if generation != p.generation {
+        return .None
+    }
+    p.in_flight = false
+    if p.refresh_pending {
+        p.refresh_pending = false
+        p.online_sent = .None
+        return p.announce(p.online_wanted)
+    }
+    if succeeded {
+        p.online_sent = .Some(online)
+        return p.settle(now)
+    }
+    .None
+}
+
+/// A push-name sync removed the confirmation the server had: announce again,
+/// or once the overlapping request answers.
+pub fn PresenceAnnouncer.push_name_synced(mut p: PresenceAnnouncer) -> Option<bool> {
+    p.online_sent = .None
+    if p.in_flight {
+        p.refresh_pending = true
+        .None
+    } else {
+        p.announce(p.online_wanted)
+    }
+}
+
+/// A new connection invalidates every answer in flight and re-announces the
+/// wanted state on it.
+pub fn PresenceAnnouncer.reconnected(mut p: PresenceAnnouncer) -> Option<bool> {
+    p.generation = p.generation + 1
+    p.online_sent = .None
+    p.in_flight = false
+    p.refresh_pending = false
+    let wanted = p.online_wanted
+    p.announce(wanted)
+}
+
+pub fn PresenceAnnouncer.set_connection(
+    mut p: PresenceAnnouncer,
+    connected: bool,
+    has_client: bool,
+) {
+    p.connected = connected
+    p.has_client = has_client
+}
+
+// ---------------------------------------------------------------------------
+// Presence subscriptions
+// ---------------------------------------------------------------------------
+
+/// Direct chats whose contact presence was asked for, and those waiting for
+/// the connection.
+pub struct Subscriptions {
+    pub subscribed: Vec<str> = [],
+    pub waiting: Vec<str> = [],
+}
+
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    for item in names {
+        if item == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn without_name(names: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in names {
+        if item != name {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Starts a subscription once per contact. Before the connection it waits
+/// for one; once connected it returns true when the caller should ask.
+pub fn Subscriptions.subscribe(
+    mut s: Subscriptions,
+    chat: str,
+    connected: bool,
+) -> bool {
+    if !connected {
+        if !has_name(s.waiting.clone(), chat.clone()) {
+            s.waiting.push(chat.clone())
+        }
+        return false
+    }
+    if has_name(s.subscribed.clone(), chat.clone()) {
+        return false
+    }
+    s.subscribed.push(chat.clone())
+    true
+}
+
+/// A failed subscription request waits for the next connection.
+pub fn Subscriptions.not_subscribed(mut s: Subscriptions, chat: str) -> bool {
+    if !has_name(s.subscribed.clone(), chat.clone()) {
+        return false
+    }
+    s.subscribed = without_name(s.subscribed.clone(), chat.clone())
+    if !has_name(s.waiting.clone(), chat.clone()) {
+        s.waiting.push(chat.clone())
+    }
+    true
+}
+
+/// After connecting, asks again for every chat that waited. Returns the
+/// chats the caller should now subscribe to.
+pub fn Subscriptions.resend_waiting(mut s: Subscriptions) -> Vec<str> {
+    let chats: Vec<str> = []
+    let pending = s.waiting.clone()
+    s.waiting.clear()
+    for chat in pending {
+        if !has_name(s.subscribed.clone(), chat.clone()) {
+            s.subscribed.push(chat.clone())
+            chats.push(chat.clone())
+        }
+    }
+    chats
+}
+
+/// Forgets every subscription, as stopping the account does.
+pub fn Subscriptions.clear(mut s: Subscriptions) {
+    s.subscribed.clear()
+    s.waiting.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Typing (chatstate)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ChatActivity {
+    Typing,
+    RecordingAudio,
+    Idle,
+}
+
+@derive(Copy, Eq)
+pub enum ChatstateError {
+    WrongTag,
+    SelfEcho,
+    MissingFrom,
+}
+
+/// A parsed `<chatstate>`: the chat, the participant in a group, and the
+/// activity.
+@derive(Eq)
+pub struct Chatstate {
+    pub chat: str = ""
+    pub participant: Option<str> = .None,
+    pub state: ChatActivity = .Idle,
+}
+
+/// The activity a chatstate child carries: `<composing/>` is typing,
+/// `<composing media="audio"/>` is a voice note, `<paused/>` and unknown
+/// children are idle. Unknown media on composing stays typing.
+pub fn chat_activity_from_child(tag: Option<str>, media: Option<str>) -> ChatActivity {
+    if tag is .Some(name) {
+        if name == "composing" {
+            if media is .Some(kind) {
+                if kind == "audio" {
+                    return .RecordingAudio
+                }
+            }
+            return .Typing
+        }
+    }
+    .Idle
+}
+
+/// The child tag and optional `media` attribute for an outgoing chatstate.
+pub fn chat_activity_child(activity: ChatActivity) -> (str, Option<str>) {
+    match activity {
+        .Typing => ("composing", .None),
+        .RecordingAudio => ("composing", .Some("audio")),
+        .Idle => ("paused", .None),
+    }
+}
+
+/// Parses a `<chatstate>` stanza from its attributes and first child.
+/// A stanza carrying `to` but no `from` is our own multi-device echo.
+pub fn parse_chatstate(
+    tag: str,
+    from: Option<str>,
+    to: Option<str>,
+    participant: Option<str>,
+    child_tag: Option<str>,
+    child_media: Option<str>,
+) -> Result<Chatstate, ChatstateError> {
+    if tag != "chatstate" {
+        return .Err(.WrongTag)
+    }
+    let chat = ""
+    let found_from = false
+    if from is .Some(address) {
+        if jid_parts(address.clone()) is .Some(_) {
+            chat = address.clone()
+            found_from = true
+        }
+    }
+    if !found_from {
+        let has_to = false
+        if to is .Some(address) {
+            if jid_parts(address.clone()) is .Some(_) {
+                has_to = true
+            }
+        }
+        if has_to {
+            return .Err(.SelfEcho)
+        }
+        return .Err(.MissingFrom)
+    }
+    let sender: Option<str> = .None
+    if participant is .Some(address) {
+        if jid_parts(address.clone()) is .Some(_) {
+            sender = .Some(address.clone())
+        }
+    }
+    .Ok(Chatstate {
+        chat: chat.clone(),
+        participant: sender,
+        state: chat_activity_from_child(child_tag, child_media),
+    })
+}
+
+/// Whether a presence sender is this account (phone number or privacy id,
+/// including a linked-device suffix).
+pub fn is_own_sender(sender: str, me: str, me_lid: str) -> bool {
+    let clean = non_ad(sender.clone())
+    if !me.is_empty() && clean == non_ad(me.clone()) {
+        return true
+    }
+    if !me_lid.is_empty() && clean == non_ad(me_lid.clone()) {
+        return true
+    }
+    false
+}
+
+/// Only another participant's chatstate appears as typing, matching WhatsApp,
+/// including when our own arrives from a linked device.
+pub fn typing_visible(sender: str, me: str, me_lid: str) -> bool {
+    !is_own_sender(sender, me, me_lid)
+}
+
+/// The interface activity for a chatstate, or nothing for idle.
+pub fn model_activity(activity: ChatActivity) -> Option<zapfast_ui.model.ChatActivity> {
+    match activity {
+        .Typing => .Some(.Typing),
+        .RecordingAudio => .Some(.RecordingAudio),
+        .Idle => .None,
+    }
+}
+
+/// The typing event the interface gets for a chatstate, or nothing when the
+/// sender is this account.
+@derive(Eq)
+pub struct TypingEvent {
+    pub chat: str = "",
+    pub sender: str = "",
+    pub activity: Option<zapfast_ui.model.ChatActivity> = .None,
+}
+
+pub fn typing_event(
+    stanza: Chatstate,
+    me: str,
+    me_lid: str,
+) -> Option<TypingEvent> {
+    let sender = if stanza.participant is .Some(participant) {
+        participant.clone()
+    } else {
+        stanza.chat.clone()
+    }
+    if !typing_visible(sender.clone(), me.clone(), me_lid.clone()) {
+        return .None
+    }
+    .Some(TypingEvent {
+        chat: stanza.chat.clone(),
+        sender: sender.clone(),
+        activity: model_activity(stanza.state),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Receipts
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ReceiptType {
+    Delivered,
+    Sent,
+    Sender,
+    Retry,
+    EncRekeyRetry,
+    Read,
+    ReadSelf,
+    Played,
+    PlayedSelf,
+    ServerError,
+    Inactive,
+    PeerMsg,
+    HistorySync,
+    Other,
+}
+
+/// Maps a receipt stanza's wire `type` (its serde name) to the semantic type.
+pub fn receipt_type_from_wire(wire: str) -> ReceiptType {
+    if wire.is_empty() || wire == "delivery" {
+        return .Delivered
+    }
+    if wire == "sent" {
+        return .Sent
+    }
+    if wire == "sender" {
+        return .Sender
+    }
+    if wire == "retry" {
+        return .Retry
+    }
+    if wire == "enc_rekey_retry" {
+        return .EncRekeyRetry
+    }
+    if wire == "read" {
+        return .Read
+    }
+    if wire == "read-self" {
+        return .ReadSelf
+    }
+    if wire == "played" {
+        return .Played
+    }
+    if wire == "played-self" {
+        return .PlayedSelf
+    }
+    if wire == "server-error" {
+        return .ServerError
+    }
+    if wire == "inactive" {
+        return .Inactive
+    }
+    if wire == "peer_msg" {
+        return .PeerMsg
+    }
+    if wire == "hist_sync" {
+        return .HistorySync
+    }
+    .Other
+}
+
+pub fn receipt_type_wire(kind: ReceiptType) -> str {
+    match kind {
+        .Delivered => "delivery",
+        .Sent => "sent",
+        .Sender => "sender",
+        .Retry => "retry",
+        .EncRekeyRetry => "enc_rekey_retry",
+        .Read => "read",
+        .ReadSelf => "read-self",
+        .Played => "played",
+        .PlayedSelf => "played-self",
+        .ServerError => "server-error",
+        .Inactive => "inactive",
+        .PeerMsg => "peer_msg",
+        .HistorySync => "hist_sync",
+        .Other => "other",
+    }
+}
+
+/// A delivery ack carrying `<error reason="lid" type="feature-incapable"/>`
+/// means the privacy-id peer never received it, so WhatsApp Web downgrades it
+/// to `sent`. Only `Delivered` downgrades, so retries keep their routing.
+pub fn downgrade_for_feature_incapable(
+    kind: ReceiptType,
+    reason: Option<str>,
+    error_type: Option<str>,
+) -> ReceiptType {
+    if kind != .Delivered {
+        return kind
+    }
+    if reason is .Some(why) {
+        if why == "lid" {
+            if error_type is .Some(kind_name) {
+                if kind_name == "feature-incapable" {
+                    return .Sent
+                }
+            }
+        }
+    }
+    kind
+}
+
+/// Collects a simple receipt's message ids: the `<list>` items, then the
+/// stanza id for every receipt but a view receipt (a status view's items use
+/// `server_id` and the stanza id is not appended).
+pub fn collect_receipt_ids(
+    stanza_id: str,
+    list_ids: Vec<str>,
+    is_view: bool,
+) -> Vec<str> {
+    let ids: Vec<str> = []
+    for id in list_ids {
+        ids.push(id.clone())
+    }
+    if !is_view {
+        ids.push(stanza_id.clone())
+    }
+    ids
+}
+
+/// Splits message ids into aggregate receipt stanzas of at most 256, as
+/// WhatsApp Web's `sendAggregateReceipts` does.
+pub fn split_receipt_ids(ids: Vec<str>) -> Vec<Vec<str>> {
+    let chunks: Vec<Vec<str>> = []
+    let current: Vec<str> = []
+    for id in ids {
+        if current.len() == MAX_RECEIPT_IDS_PER_STANZA {
+            chunks.push(current.clone())
+            current.clear()
+        }
+        current.push(id.clone())
+    }
+    if current.len() > 0 {
+        chunks.push(current.clone())
+    }
+    chunks
+}
+
+/// A simple receipt addressed the way WhatsApp Web's
+/// `handleChatSimpleReceipt`/`handleGroupSimpleReceipt` do once the author is
+/// known: `is_from_me` is `!is_sender && is_me_account(author)`.
+@derive(Eq)
+pub struct ReceiptAddressing {
+    pub chat: str = "",
+    pub recipient: Option<str> = .None,
+    pub is_from_me: bool = false,
+    pub receipt_type: ReceiptType = .Delivered,
+}
+
+priv fn as_received(from: str, kind: ReceiptType) -> ReceiptAddressing {
+    ReceiptAddressing {
+        chat: from.clone(),
+        recipient: .None,
+        is_from_me: false,
+        receipt_type: kind,
+    }
+}
+
+/// Classifies a simple receipt's thread and author.
+pub fn address_receipt(
+    from: str,
+    recipient: Option<str>,
+    kind: ReceiptType,
+    is_group: bool,
+    author_is_own_account: bool,
+) -> ReceiptAddressing {
+    // A status receipt keeps the status conversation and uses `recipient` as
+    // the post author; our own read/play becomes the self form.
+    if is_status_broadcast(from.clone()) {
+        let effective = if author_is_own_account {
+            match kind {
+                .Read => ReceiptType.ReadSelf,
+                .Played => ReceiptType.PlayedSelf,
+                other => other,
+            }
+        } else {
+            kind
+        }
+        let kept: Option<str> = .None
+        if recipient is .Some(peer) {
+            if is_receipt_user(peer.clone()) {
+                kept = .Some(peer.clone())
+            }
+        }
+        return ReceiptAddressing {
+            chat: from.clone(),
+            recipient: kept,
+            is_from_me: author_is_own_account,
+            receipt_type: effective,
+        }
+    }
+    if !author_is_own_account {
+        return as_received(from, kind)
+    }
+    // Only a read or a play is actionable when we authored it. A delivery we
+    // authored is our own device receiving it, and a retry's target is
+    // re-derived from the wire `from` by the retry pipeline.
+    let actionable = match kind {
+        .Read | .ReadSelf | .Played | .PlayedSelf => true,
+        _ => false,
+    }
+    if !actionable {
+        return as_received(from, kind)
+    }
+    // On a DM the thread is the peer named by `recipient`; on a group the
+    // thread is already `from`, and `recipient` names the author, not a
+    // recipient to carry.
+    let chat = ""
+    let kept: Option<str> = .None
+    if is_group {
+        chat = from.clone()
+    } else {
+        if recipient is .Some(peer) {
+            if is_peer_thread(peer.clone()) {
+                chat = non_ad(peer.clone())
+                kept = .Some(peer.clone())
+            } else {
+                return as_received(from, kind)
+            }
+        } else {
+            return as_received(from, kind)
+        }
+    }
+    // `read` and `read-self` fold onto one ack: the author, not the wire type,
+    // carries self-ness.
+    let folded: ReceiptType = match kind {
+        .Read => .ReadSelf,
+        .Played => .PlayedSelf,
+        other => other,
+    }
+    ReceiptAddressing {
+        chat: chat,
+        recipient: kept,
+        is_from_me: true,
+        receipt_type: folded,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MessageCategory {
+    Default,
+    Peer,
+}
+
+/// What delivery-receipt decisions read from a message.
+@derive(Eq)
+pub struct MessageInfo {
+    pub id: str = "",
+    pub chat: str = "",
+    pub is_group: bool = false,
+    pub is_from_me: bool = false,
+    pub has_recipient: bool = false,
+    pub category: MessageCategory = .Default,
+    /// A group status carries the status receipt class as well.
+    pub group_status: bool = false,
+}
+
+/// Own outgoing DM with a recipient: an account fanout, which WhatsApp
+/// acknowledges with a `sender` receipt.
+pub fn is_self_fanout(info: MessageInfo) -> bool {
+    info.is_from_me
+        && info.has_recipient
+        && !info.is_group
+        && !is_group_jid(info.chat.clone())
+        && !is_status_broadcast(info.chat.clone())
+        && !is_newsletter(info.chat.clone())
+}
+
+/// Whether a delivery receipt goes out for a message. Status broadcasts,
+/// newsletters and other own outgoing messages are skipped; self-synced peer
+/// messages and own-account fanouts ask for a receipt.
+pub fn should_send_delivery_receipt(info: MessageInfo) -> bool {
+    if info.id.is_empty() {
+        return false
+    }
+    if is_status_broadcast(info.chat.clone()) || is_newsletter(info.chat.clone()) {
+        return false
+    }
+    if info.category == .Peer {
+        return true
+    }
+    if !info.is_from_me {
+        return true
+    }
+    is_self_fanout(info.clone())
+}
+
+/// The `type` attribute a delivery receipt carries, or nothing for a plain
+/// delivered receipt.
+pub fn delivery_receipt_type(info: MessageInfo, active: bool) -> Option<str> {
+    let is_status = is_status_broadcast(info.chat.clone()) || info.group_status
+    if info.category == .Peer {
+        return .Some("peer_msg")
+    }
+    if is_self_fanout(info.clone()) {
+        return .Some("sender")
+    }
+    if !active && !is_status {
+        return .Some("inactive")
+    }
+    .None
+}
+
+/// The type an outgoing read or played receipt carries. A newsletter, or a
+/// private DM when the account hides read receipts, uses the self form so the
+/// sender is not notified; a group, status or broadcast list keeps the visible
+/// form.
+pub fn outgoing_receipt_type(
+    chat: str,
+    played: bool,
+    read_receipts_disabled: bool,
+) -> ReceiptType {
+    let is_private_dm = !is_group_jid(chat.clone())
+        && !is_status_broadcast(chat.clone())
+        && !is_broadcast_list(chat.clone())
+    let hidden = is_newsletter(chat.clone())
+        || (read_receipts_disabled && is_private_dm)
+    if played {
+        if hidden {
+            return .PlayedSelf
+        }
+        return .Played
+    }
+    if hidden {
+        return .ReadSelf
+    }
+    .Read
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "presence stanzas parse availability and last seen" {
+    let online = parse_presence(.Some("15550001111@s.whatsapp.net"), .None, .Some("1700000000"))
+    assert online is .Some
+    let update = online ?? PresenceUpdate {}
+    assert update.from == "15550001111@s.whatsapp.net"
+    assert update.status == .Available
+    assert update.last_seen == .Some(1_700_000_000)
+    assert presence_online(update)
+
+    let gone = parse_presence(.Some("15550001111@s.whatsapp.net"), .Some("unavailable"), .None)
+    assert gone is .Some
+    let away = gone ?? PresenceUpdate {}
+    assert away.status == .Unavailable
+    assert away.last_seen is .None
+    assert !presence_online(away)
+
+    // Unknown future wire types stay available, as the handler does.
+    let future = parse_presence(.Some("15550001111@s.whatsapp.net"), .Some("busy"), .None)
+    assert (future ?? PresenceUpdate {}).status == .Available
+
+    // Missing or malformed sender is ignored; a bad last-seen is dropped.
+    assert parse_presence(.None, .None, .None) is .None
+    assert parse_presence(.Some("not-a-jid"), .None, .None) is .None
+    let bad_seen = parse_presence(.Some("15550001111@s.whatsapp.net"), .None, .Some("soon"))
+    assert (bad_seen ?? PresenceUpdate {}).last_seen is .None
+
+    // The privacy id is preferred for a known mapping; already-lid ids stay.
+    assert presence_target("15550001111@s.whatsapp.net", .Some("9000001")) == "9000001@lid"
+    assert presence_target("9000001@lid", .Some("9000001")) == "9000001@lid"
+    assert presence_target("15550001111@s.whatsapp.net", .None) == "15550001111@s.whatsapp.net"
+    assert presence_target("15550001111:3@s.whatsapp.net", .None) == "15550001111@s.whatsapp.net"
+}
+
+test "presence lingers before leaving and retries failed sends" {
+    let p = PresenceAnnouncer.start(1_000)
+    p.set_connection(true, true)
+    assert p.set_online(true, 1_000) is .Some
+    assert p.in_flight
+    assert p.presence_sent(0, true, false, 1_000) is .None
+    assert p.online_sent is .None
+    assert !p.in_flight
+
+    // Repeating the wanted state retries an unsuccessful announcement.
+    assert p.set_online(true, 1_001) is .Some
+    assert p.presence_sent(0, true, true, 1_002) is .None
+    assert p.online_sent == .Some(true)
+
+    // A push-name sync re-announces, even while a request is in flight.
+    assert p.push_name_synced() is .Some
+    assert p.in_flight
+    assert p.push_name_synced() is .None
+    assert p.refresh_pending
+    assert p.presence_sent(0, true, true, 1_003) is .Some
+    assert !p.refresh_pending
+    assert (p.presence_sent(0, true, true, 1_004)) is .None
+    assert !p.in_flight
+
+    // Leaving waits the linger, then goes unavailable once.
+    assert p.set_online(false, 2_000) is .None
+    assert !p.unavailable_due(2_009)
+    assert p.unavailable_due(2_010)
+    assert p.settle(2_010) is .Some
+    assert p.presence_sent(0, false, true, 2_010) is .None
+    assert p.online_sent == .Some(false)
+    assert p.settle(2_020) is .None
+
+    // An answer from an older connection generation is ignored.
+    assert p.set_online(true, 3_000) is .Some
+    let reconnected = p.reconnected()
+    assert p.generation == 1
+    assert p.in_flight
+    assert reconnected is .Some
+    assert p.presence_sent(0, true, true, 3_001) is .None
+    assert p.in_flight
+    assert p.presence_sent(1, true, true, 3_002) is .None
+    assert !p.in_flight
+    assert p.online_sent == .Some(true)
+}
+
+test "presence subscriptions wait for the connection" {
+    let s = Subscriptions {}
+    assert !s.subscribe("alice", false)
+    assert s.waiting.len() == 1
+    assert !s.subscribe("alice", false)
+    assert s.waiting.len() == 1
+
+    let first = s.resend_waiting()
+    assert first.len() == 1
+    assert first[0] == "alice"
+    assert s.subscribed.len() == 1
+    assert s.waiting.len() == 0
+    assert !s.subscribe("alice", true)
+
+    // A failed request waits for the next connection.
+    assert s.not_subscribed("alice")
+    assert s.subscribed.len() == 0
+    assert s.waiting.len() == 1
+    let again = s.resend_waiting()
+    assert again.len() == 1
+    assert again[0] == "alice"
+    assert !s.not_subscribed("bob")
+
+    s.clear()
+    assert s.subscribed.len() == 0
+    assert s.waiting.len() == 0
+}
+
+test "chatstate parses typing, recording and idle and rejects echoes" {
+    assert chat_activity_from_child(.Some("composing"), .None) == .Typing
+    assert chat_activity_from_child(.Some("composing"), .Some("audio")) == .RecordingAudio
+    assert chat_activity_from_child(.Some("composing"), .Some("video")) == .Typing
+    assert chat_activity_from_child(.Some("paused"), .Some("audio")) == .Idle
+    assert chat_activity_from_child(.Some("unknown"), .None) == .Idle
+    assert chat_activity_from_child(.None, .None) == .Idle
+
+    assert chat_activity_child(.Typing) == ("composing", .None)
+    assert chat_activity_child(.RecordingAudio) == ("composing", .Some("audio"))
+    assert chat_activity_child(.Idle) == ("paused", .None)
+
+    let user = parse_chatstate(
+        "chatstate",
+        .Some("15550002222@s.whatsapp.net"),
+        .None,
+        .None,
+        .Some("composing"),
+        .None,
+    )
+    assert user is .Ok
+    let stanza = match user {
+        .Ok(parsed) => parsed.clone(),
+        .Err(_) => Chatstate {},
+    }
+    assert stanza.chat == "15550002222@s.whatsapp.net"
+    assert stanza.participant is .None
+    assert stanza.state == .Typing
+
+    let group = parse_chatstate(
+        "chatstate",
+        .Some("123-456@g.us"),
+        .None,
+        .Some("15550002222@s.whatsapp.net"),
+        .Some("composing"),
+        .Some("audio"),
+    )
+    assert group is .Ok
+    let grouped = match group {
+        .Ok(parsed) => parsed.clone(),
+        .Err(_) => Chatstate {},
+    }
+    assert grouped.participant == .Some("15550002222@s.whatsapp.net")
+    assert grouped.state == .RecordingAudio
+
+    assert parse_chatstate("message", .Some("a@s.whatsapp.net"), .None, .None, .None, .None) is .Err
+    assert parse_chatstate("chatstate", .None, .Some("a@s.whatsapp.net"), .None, .None, .None) is .Err
+    assert parse_chatstate("chatstate", .None, .None, .None, .None, .None) is .Err
+}
+
+test "own typing is hidden and recording stays distinct" {
+    let me = "15550001111@s.whatsapp.net"
+    let me_lid = "9000001@lid"
+    assert !typing_visible(me, me, me_lid)
+    assert !typing_visible("15550001111:2@s.whatsapp.net", me, me_lid)
+    assert !typing_visible(me_lid, me, me_lid)
+    assert typing_visible("15550002222@s.whatsapp.net", me, me_lid)
+
+    let peer = Chatstate {
+        chat: "15550002222@s.whatsapp.net",
+        state: .Typing,
+    }
+    let event = typing_event(peer, me.clone(), me_lid.clone())
+    assert event is .Some
+    let typed = event ?? TypingEvent {}
+    assert typed.activity == .Some(.Typing)
+    assert typed.sender == "15550002222@s.whatsapp.net"
+
+    let own = Chatstate {
+        chat: me.clone(),
+        state: .Typing,
+    }
+    assert typing_event(own, me.clone(), me_lid.clone()) is .None
+
+    let group = Chatstate {
+        chat: "123-456@g.us",
+        participant: .Some("15550001111:3@s.whatsapp.net"),
+        state: .Idle,
+    }
+    assert typing_event(group, me, me_lid) is .None
+}
+
+test "receipt types map to wire names and feature-incapable deliveries downgrade" {
+    for wire in [
+        "",
+        "delivery",
+        "sent",
+        "sender",
+        "retry",
+        "enc_rekey_retry",
+        "read",
+        "read-self",
+        "played",
+        "played-self",
+        "server-error",
+        "inactive",
+        "peer_msg",
+        "hist_sync",
+    ] {
+        let kind = receipt_type_from_wire(wire.clone())
+        assert receipt_type_wire(kind) == if wire.is_empty() { "delivery" } else { wire.clone() }
+    }
+    assert receipt_type_from_wire("future") == .Other
+
+    assert downgrade_for_feature_incapable(.Delivered, .Some("lid"), .Some("feature-incapable"))
+        == .Sent
+    assert downgrade_for_feature_incapable(.Delivered, .Some("lid"), .Some("other"))
+        == .Delivered
+    assert downgrade_for_feature_incapable(.Delivered, .None, .None) == .Delivered
+    assert downgrade_for_feature_incapable(.Read, .Some("lid"), .Some("feature-incapable"))
+        == .Read
+    assert downgrade_for_feature_incapable(.Retry, .Some("lid"), .Some("feature-incapable"))
+        == .Retry
+}
+
+test "receipt addressing follows WhatsApp Web for own devices and status" {
+    let peer = "15550002222@s.whatsapp.net"
+    let me = "15550001111@s.whatsapp.net"
+
+    // Our own read from another device is filed on the peer's thread.
+    let own_read = address_receipt(me.clone(), .Some(peer.clone()), .Read, false, true)
+    assert own_read.chat == peer
+    assert own_read.recipient == .Some(peer.clone())
+    assert own_read.is_from_me
+    assert own_read.receipt_type == .ReadSelf
+
+    // The same read in a group stays on the group, without a recipient.
+    let own_group = address_receipt("123-456@g.us", .Some(peer.clone()), .Played, true, true)
+    assert own_group.chat == "123-456@g.us"
+    assert own_group.recipient is .None
+    assert own_group.is_from_me
+    assert own_group.receipt_type == .PlayedSelf
+
+    // A delivery we authored is our own device receiving it, not the peer.
+    let own_delivery = address_receipt(me.clone(), .Some(peer.clone()), .Delivered, false, true)
+    assert !own_delivery.is_from_me
+    assert own_delivery.chat == me
+    assert own_delivery.receipt_type == .Delivered
+
+    // A self receipt naming no peer or naming a status stays unclassified.
+    let no_peer = address_receipt(me.clone(), .None, .Read, false, true)
+    assert !no_peer.is_from_me
+    assert no_peer.chat == me
+    let bad_peer = address_receipt(me.clone(), .Some("status@broadcast"), .Read, false, true)
+    assert !bad_peer.is_from_me
+
+    // A peer's receipt is unchanged.
+    let peer_read = address_receipt(peer.clone(), .None, .Read, false, false)
+    assert peer_read.chat == peer
+    assert !peer_read.is_from_me
+    assert peer_read.receipt_type == .Read
+
+    // A status receipt keeps the status chat; our own post maps to self forms.
+    let status = address_receipt(
+        "status@broadcast",
+        .Some(peer.clone()),
+        .Read,
+        false,
+        true,
+    )
+    assert status.chat == "status@broadcast"
+    assert status.recipient == .Some(peer.clone())
+    assert status.is_from_me
+    assert status.receipt_type == .ReadSelf
+    let played = address_receipt("status@broadcast", .None, .Played, false, true)
+    assert played.receipt_type == .PlayedSelf
+}
+
+test "delivery receipts skip status, newsletters and own outgoing messages" {
+    let base = MessageInfo {
+        id: "m1",
+        chat: "15550002222@s.whatsapp.net",
+    }
+    assert should_send_delivery_receipt(base.clone())
+    assert should_send_delivery_receipt(MessageInfo { id: "", ..base.clone() }) == false
+    assert should_send_delivery_receipt(MessageInfo {
+        chat: "status@broadcast",
+        ..base.clone()
+    }) == false
+    assert should_send_delivery_receipt(MessageInfo {
+        chat: "123@newsletter",
+        ..base.clone()
+    }) == false
+    assert should_send_delivery_receipt(MessageInfo {
+        is_from_me: true,
+        ..base.clone()
+    }) == false
+    assert should_send_delivery_receipt(MessageInfo {
+        is_from_me: true,
+        has_recipient: true,
+        ..base.clone()
+    })
+    assert should_send_delivery_receipt(MessageInfo {
+        category: .Peer,
+        is_from_me: true,
+        ..base.clone()
+    })
+
+    let self_fanout = MessageInfo {
+        is_from_me: true,
+        has_recipient: true,
+        ..base.clone()
+    }
+    assert delivery_receipt_type(self_fanout.clone(), true) == .Some("sender")
+    assert delivery_receipt_type(MessageInfo {
+        category: .Peer,
+        is_from_me: true,
+        ..base.clone()
+    }, true) == .Some("peer_msg")
+    assert delivery_receipt_type(base.clone(), true) is .None
+    assert delivery_receipt_type(base.clone(), false) == .Some("inactive")
+    assert delivery_receipt_type(MessageInfo {
+        group_status: true,
+        ..base.clone()
+    }, false) is .None
+}
+
+test "outgoing read and played receipts choose the hidden form" {
+    let peer = "15550002222@s.whatsapp.net"
+    assert outgoing_receipt_type(peer.clone(), false, false) == .Read
+    assert outgoing_receipt_type(peer.clone(), true, false) == .Played
+    assert outgoing_receipt_type(peer.clone(), false, true) == .ReadSelf
+    assert outgoing_receipt_type(peer.clone(), true, true) == .PlayedSelf
+    assert outgoing_receipt_type("123-456@g.us", false, true) == .Read
+    assert outgoing_receipt_type("123-456@g.us", true, true) == .Played
+    assert outgoing_receipt_type("status@broadcast", false, true) == .Read
+    assert outgoing_receipt_type("123@broadcast", false, true) == .Read
+    assert outgoing_receipt_type("123@newsletter", false, false) == .ReadSelf
+    assert outgoing_receipt_type("123@newsletter", true, false) == .PlayedSelf
+}
+
+test "receipt ids collect, aggregate and chunk at 256" {
+    let view = collect_receipt_ids("stanza", ["s1".clone()], true)
+    assert view.len() == 1
+    assert view[0] == "s1"
+    let simple = collect_receipt_ids("stanza", ["i1".clone()], false)
+    assert simple.len() == 2
+    assert simple[0] == "i1"
+    assert simple[1] == "stanza"
+
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < 257 {
+        ids.push("m${i}")
+        i += 1
+    }
+    let chunks = split_receipt_ids(ids)
+    assert chunks.len() == 2
+    assert chunks[0].len() == 256
+    assert chunks[1].len() == 1
+    assert chunks[1][0] == "m256"
+
+    let exact: Vec<str> = []
+    let j: u64 = 0
+    while j < 256 {
+        exact.push("m${j}")
+        j += 1
+    }
+    assert split_receipt_ids(exact).len() == 1
+    assert split_receipt_ids([]).len() == 0
+}

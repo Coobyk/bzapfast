@@ -1,0 +1,2310 @@
+//! WhatsApp's incoming message pipeline.
+//!
+//! Ports the pure parts of whatsapp-rust's receive path
+//! (`wacore::message_processing`, `src/message/receive.rs`,
+//! `src/message/dispatch.rs`, `src/message.rs` and `wacore::messages`) and
+//! ZapFast's `classify` / `base_message` rules:
+//!
+//! - `<enc>` node categorisation: session (`pkmsg`/`msg`), group (`skmsg`),
+//!   bot secret (`msmsg`) and unknown types, plus the wiring rule that a
+//!   `skmsg` before a session `<enc>` is an ordering violation;
+//! - dispatch deduplication keyed by chat, message id, group participant and
+//!   `from_me`, with the PN/LID alias key that makes the two spellings of one
+//!   message count as the same delivery;
+//! - per-sender Signal session storage and decryption: Signal message wire
+//!   parsing, pre-key envelopes that carry a Signal message, and the
+//!   double-ratchet step through `zapfast_ui.signal`;
+//! - plaintext unpadding and protobuf content parsing: conversation and
+//!   extended text, image, video/video note, audio/voice note, document,
+//!   sticker (animated/lottie/audio), location/live location, contact and
+//!   contact arrays, polls, reactions, revokes, disappearing timers, call
+//!   logs, placeholders, the wrapper peel (`deviceSent`, `ephemeral`,
+//!   `viewOnce`, `documentWithCaption`, `edited`, `lottieSticker`, ...), and
+//!   the internal/unsupported split;
+//! - ordering of an incoming batch: timestamp, then the phone's history
+//!   order (missing last), then arrival order, matching the archive's
+//!   `MessagePosition` rule.
+//!
+//! Skipped, because they need the socket, the archive, the key store or the
+//! async worker:
+//! - the `<message>` node tree, stanza attributes and the classification
+//!   preconditions (`parse_message_info`, status/newsletter validation,
+//!   `<unavailable>` handling and NACKs);
+//! - X3DH pre-key session establishment, signed-pre-key/identity trust and
+//!   the libsignal store adapters (callers install sessions in
+//!   `SessionStore` before decrypting);
+//! - sender-key distribution and group decryption (`skmsg`), bot
+//!   message-secret decryption (`msmsg`), media key/secret handling, and
+//!   history-sync inline payload detachment;
+//! - dispatch side effects (acks, receipts, retry scheduling, PDO), archive
+//!   writes, LID-PN cache lookups and UI events;
+//! - rich content shaping beyond the parsed kind (preview sanitisation,
+//!   album/HD/motion-photo associations, interactive/list payloads and
+//!   localized summaries).
+
+namespace zapfast_ui.wa_recv
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Default padding version WhatsApp uses when the `<enc>` node omits `v`.
+pub const DEFAULT_PADDING_VERSION: u8 = 2
+/// The padding version that carries no padding at all.
+pub const NO_PADDING_VERSION: u8 = 3
+/// Most dispatch keys the bounded dedupe cache retains.
+pub const MAX_SEEN: u64 = 1_024
+/// The archive's `COALESCE(history_order, ...)` sentinel: a message without a
+/// phone history order sorts after one with it.
+pub const MAX_HISTORY_ORDER: i64 = 9_223_372_036_854_775_807
+
+/// `Message` field numbers for the content kinds this module parses.
+const MSG_CONVERSATION: u32 = 1
+const MSG_SENDER_KEY_DISTRIBUTION: u32 = 2
+const MSG_IMAGE: u32 = 3
+const MSG_CONTACT: u32 = 4
+const MSG_LOCATION: u32 = 5
+const MSG_EXTENDED_TEXT: u32 = 6
+const MSG_DOCUMENT: u32 = 7
+const MSG_AUDIO: u32 = 8
+const MSG_VIDEO: u32 = 9
+const MSG_PROTOCOL: u32 = 12
+const MSG_CONTACTS_ARRAY: u32 = 13
+const MSG_FAST_RATCHET_SKDM: u32 = 15
+const MSG_LIVE_LOCATION: u32 = 18
+const MSG_STICKER: u32 = 26
+const MSG_DEVICE_SENT: u32 = 31
+const MSG_CONTEXT_INFO: u32 = 35
+const MSG_VIEW_ONCE: u32 = 37
+const MSG_EPHEMERAL: u32 = 40
+const MSG_REACTION: u32 = 46
+const MSG_STICKER_SYNC_RMR: u32 = 47
+const MSG_POLL_CREATION: u32 = 49
+const MSG_POLL_UPDATE: u32 = 50
+const MSG_KEEP_IN_CHAT: u32 = 51
+const MSG_DOCUMENT_WITH_CAPTION: u32 = 53
+const MSG_VIEW_ONCE_V2: u32 = 55
+const MSG_ENC_REACTION: u32 = 56
+const MSG_EDITED: u32 = 58
+const MSG_VIEW_ONCE_V2_EXTENSION: u32 = 59
+const MSG_POLL_CREATION_V2: u32 = 60
+const MSG_GROUP_MENTIONED: u32 = 62
+const MSG_PIN_IN_CHAT: u32 = 63
+const MSG_POLL_CREATION_V3: u32 = 64
+const MSG_PTV: u32 = 66
+const MSG_BOT_INVOKE: u32 = 67
+const MSG_CALL_LOG: u32 = 69
+const MSG_MESSAGE_HISTORY_BUNDLE: u32 = 70
+const MSG_LOTTIE_STICKER: u32 = 74
+const MSG_PLACEHOLDER: u32 = 80
+const MSG_SECRET_ENCRYPTED: u32 = 82
+const MSG_ALBUM: u32 = 83
+const MSG_STATUS_MENTION: u32 = 87
+const MSG_ASSOCIATED_CHILD: u32 = 91
+const MSG_POLL_CREATION_V4: u32 = 93
+const MSG_MESSAGE_HISTORY_NOTICE: u32 = 102
+const MSG_POLL_CREATION_V5: u32 = 111
+const MSG_POLL_CREATION_V6: u32 = 119
+
+/// `FutureProofMessage.message`.
+const FUTURE_PROOF_MESSAGE: u32 = 1
+/// `DeviceSentMessage.message`.
+const DEVICE_SENT_MESSAGE: u32 = 2
+
+/// `ProtocolMessage` fields and the two types this parser surfaces.
+const PROTOCOL_KEY: u32 = 1
+const PROTOCOL_TYPE: u32 = 2
+const PROTOCOL_EPHEMERAL_EXPIRATION: u32 = 4
+const PROTOCOL_TYPE_REVOKE: u64 = 0
+const PROTOCOL_TYPE_EPHEMERAL_SETTING: u64 = 3
+const PROTOCOL_TYPE_MESSAGE_EDIT: u64 = 14
+
+/// `MessageKey.id`.
+const KEY_ID: u32 = 3
+
+/// Signal's `SignalMessage` wire fields.
+const SIG_RATCHET_KEY: u32 = 1
+const SIG_COUNTER: u32 = 2
+const SIG_PREVIOUS_COUNTER: u32 = 3
+const SIG_CIPHERTEXT: u32 = 4
+
+/// Signal's `PreKeySignalMessage` wire fields.
+const PREKEY_BASE_KEY: u32 = 2
+const PREKEY_IDENTITY_KEY: u32 = 3
+const PREKEY_MESSAGE: u32 = 4
+
+// ---------------------------------------------------------------------------
+// Enc node categorisation
+// ---------------------------------------------------------------------------
+
+/// How an `<enc>` node's `type` attribute encrypts the payload.
+@derive(Copy, Eq)
+pub enum EncType {
+    /// `pkmsg`: a PreKeySignalMessage that can establish a session.
+    PreKeyMessage
+    /// `msg`: a SignalMessage on an established session.
+    Message
+    /// `skmsg`: group sender-key encryption.
+    SenderKey
+    /// `msmsg`: a message-secret (bot) envelope.
+    MessageSecret
+}
+
+/// Parses an `<enc type="...">` wire value, or `None` when it is unknown.
+pub fn enc_type_from_wire(value: str) -> Option<EncType> {
+    if value == "pkmsg" {
+        return .Some(.PreKeyMessage)
+    }
+    if value == "msg" {
+        return .Some(.Message)
+    }
+    if value == "skmsg" {
+        return .Some(.SenderKey)
+    }
+    if value == "msmsg" {
+        return .Some(.MessageSecret)
+    }
+    .None
+}
+
+/// The wire spelling of an encryption type.
+pub fn enc_type_wire(kind: EncType) -> str {
+    if kind is .PreKeyMessage {
+        return "pkmsg"
+    }
+    if kind is .Message {
+        return "msg"
+    }
+    if kind is .SenderKey {
+        return "skmsg"
+    }
+    "msmsg".clone()
+}
+
+/// Whether the type uses a 1:1 Signal session (and must be processed before
+/// group sender-key messages).
+pub fn enc_type_is_session(kind: EncType) -> bool {
+    if kind is .PreKeyMessage {
+        return true
+    }
+    kind is .Message
+}
+
+/// Whether the type is the bot message-secret envelope.
+pub fn enc_type_is_bot_secret(kind: EncType) -> bool {
+    kind is .MessageSecret
+}
+
+/// One `<enc>` node's extracted payload, as the receive loop hands it to the
+/// categoriser.
+@derive(Eq)
+pub struct RawEnc {
+    /// The `type` attribute: `pkmsg`, `msg`, `skmsg` or `msmsg`.
+    pub wire_type: str = ""
+    pub ciphertext: Vec<u8> = []
+    /// The `v` attribute, defaulting to 2.
+    pub padding_version: u8 = DEFAULT_PADDING_VERSION
+    /// The `count` attribute: the peer's retry number.
+    pub retry_count: u8 = 0
+}
+
+/// The `<enc>` nodes split into their processing buckets.
+pub struct CategorizedEnc {
+    /// 1:1 session messages, processed before group payloads.
+    pub session: Vec<RawEnc> = []
+    /// Group sender-key messages.
+    pub group: Vec<RawEnc> = []
+    /// Bot message-secret messages.
+    pub bot: Vec<RawEnc> = []
+    /// Wire types this pipeline does not recognise.
+    pub unknown: Vec<str> = []
+    /// The largest retry count across every node.
+    pub max_retry_count: u8 = 0
+    /// True when a mixed stanza puts an `skmsg` before a session `<enc>`.
+    pub ordering_violation: bool = false
+}
+
+/// Splits a stanza's `<enc>` nodes into session, group and bot buckets.
+/// Nodes without a type or without ciphertext are ignored, as the receive
+/// loop ignores malformed children.
+pub fn categorize(encs: Vec<RawEnc>) -> CategorizedEnc {
+    let out = CategorizedEnc {}
+    let first_wire = if encs.len() > 0 {
+        encs[0].wire_type.clone()
+    } else {
+        "".clone()
+    }
+    for enc in encs {
+        if enc.wire_type.is_empty() || enc.ciphertext.is_empty() {
+            continue
+        }
+        if enc.retry_count > out.max_retry_count {
+            out.max_retry_count = enc.retry_count
+        }
+        let kind = enc_type_from_wire(enc.wire_type.clone())
+        if kind is .None {
+            out.unknown.push(enc.wire_type.clone())
+            continue
+        }
+        let parsed = kind ?? .Message
+        if enc_type_is_session(parsed) {
+            out.session.push(enc.clone())
+        } else if parsed is .SenderKey {
+            out.group.push(enc.clone())
+        } else if enc_type_is_bot_secret(parsed) {
+            out.bot.push(enc.clone())
+        }
+    }
+    if out.session.len() > 0 && out.group.len() > 0 && first_wire == "skmsg" {
+        out.ordering_violation = true
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JID helpers and dispatch deduplication
+// ---------------------------------------------------------------------------
+
+/// The server part of a JID (everything after the last `@`), or empty.
+pub fn jid_server(jid: str) -> str {
+    let at: Option<u64> = try {
+        Option.Some(jid.find("@")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if at is .Some(index) {
+        return jid[index + 1..jid.len()].clone()
+    }
+    "".clone()
+}
+
+/// Drops a device suffix from a JID: `123:4@s.whatsapp.net` becomes
+/// `123@s.whatsapp.net`. Inputs without an `@` or `:` stay as they are.
+pub fn non_ad(jid: str) -> str {
+    let at: Option<u64> = try {
+        Option.Some(jid.find("@")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if at is .None {
+        return jid.clone()
+    }
+    let index = at ?? 0
+    let user: view str = jid[0..index]
+    let colon: Option<u64> = try {
+        Option.Some(user.find(":")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if colon is .Some(device_at) {
+        let bare: view str = user[0..device_at]
+        let server: view str = jid[index..jid.len()]
+        return "${bare}${server}".clone()
+    }
+    jid.clone()
+}
+
+/// Whether a JID is a phone-number (PN) address.
+pub fn is_pn_jid(jid: str) -> bool {
+    let server = jid_server(jid.clone())
+    server == "s.whatsapp.net" || server == "c.us"
+}
+
+/// Whether a JID is a privacy (LID) address.
+pub fn is_lid_jid(jid: str) -> bool {
+    jid_server(jid.clone()) == "lid"
+}
+
+priv fn pn_lid_pair(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    (is_pn_jid(a.clone()) && is_lid_jid(b.clone()))
+        || (is_lid_jid(a.clone()) && is_pn_jid(b.clone()))
+}
+
+/// The identity fields dedupe and ordering look at.
+@derive(Eq)
+pub struct MessageIdentity {
+    pub id: str = ""
+    /// The chat the message is filed in.
+    pub chat: str = ""
+    /// The author in a group or broadcast; empty in a direct chat.
+    pub participant: str = ""
+    /// The sender JID as the stanza carried it.
+    pub sender: str = ""
+    pub from_me: bool = false
+    /// The alternate PN/LID spelling of `sender`, when the stanza had one.
+    pub sender_alt: str = ""
+    /// The alternate PN/LID spelling of our recipient, when `from_me`.
+    pub recipient_alt: str = ""
+}
+
+priv fn key_string(chat: str, id: str, participant: str, from_me: bool) -> str {
+    let flag = "0"
+    if from_me {
+        flag = "1"
+    }
+    "${non_ad(chat)}|${id}|${participant}|${flag}".clone()
+}
+
+/// The primary dispatch key: chat, message id, group participant and sender
+/// direction.
+pub fn dispatch_key(identity: MessageIdentity) -> str {
+    let participant = non_ad(identity.participant.clone())
+    key_string(identity.chat.clone(), identity.id.clone(), participant, identity.from_me)
+}
+
+/// The same message under its alternate PN/LID spelling, if the stanza
+/// carried one. Substituting the alternate spelling turns the later check
+/// into one plain key comparison, as whatsapp-rust's `dispatch_alias` does.
+pub fn dispatch_alias(identity: MessageIdentity) -> Option<str> {
+    if !identity.participant.is_empty() {
+        let primary = non_ad(identity.participant.clone())
+        let alternate = non_ad(identity.sender_alt.clone())
+        if pn_lid_pair(primary, alternate.clone()) {
+            return .Some(key_string(
+                identity.chat.clone(),
+                identity.id.clone(),
+                alternate,
+                identity.from_me,
+            ))
+        }
+        return .None
+    }
+    if identity.from_me {
+        let alternate = non_ad(identity.recipient_alt.clone())
+        if pn_lid_pair(non_ad(identity.chat.clone()), alternate.clone()) {
+            return .Some(key_string(alternate, identity.id.clone(), "", true))
+        }
+        return .None
+    }
+    let sender = non_ad(identity.sender.clone())
+    if sender != non_ad(identity.chat.clone()) {
+        return .None
+    }
+    let alternate = non_ad(identity.sender_alt.clone())
+    if pn_lid_pair(non_ad(identity.chat.clone()), alternate.clone()) {
+        return .Some(key_string(alternate, identity.id.clone(), "", false))
+    }
+    .None
+}
+
+/// Bounded memory of recently dispatched messages. A redelivery (including
+/// the alternate PN/LID spelling) is reported as a duplicate instead of being
+/// dispatched again.
+pub struct DispatchCache {
+    pub seen: Map<str, bool> = Map.new()
+    pub order: Vec<str> = []
+    pub limit: u64 = MAX_SEEN
+}
+
+pub fn DispatchCache.new(limit: u64) -> DispatchCache {
+    let bounded = limit
+    if bounded == 0 {
+        bounded = 1
+    }
+    DispatchCache { limit: bounded }
+}
+
+/// Records one delivery and returns `(cache, is_new)`. `is_new` is false when
+/// the primary or alias key was already seen.
+pub fn admit(cache: DispatchCache, identity: MessageIdentity) -> (DispatchCache, bool) {
+    let out = cache.clone()
+    let primary = dispatch_key(identity.clone())
+    if out.seen.contains(primary.clone()) {
+        return (out, false)
+    }
+    let alias = dispatch_alias(identity.clone())
+    if alias is .Some(value) {
+        if out.seen.contains(value.clone()) {
+            return (out, false)
+        }
+    }
+    let keys: Vec<str> = []
+    keys.push(primary.clone())
+    if alias is .Some(value) {
+        keys.push(value)
+    }
+    for key in keys {
+        if out.order.len() >= out.limit {
+            let oldest = out.order.remove(0) ?? ""
+            let _ = out.seen.remove(oldest)
+        }
+        out.seen.insert(key.clone(), true)
+        out.order.push(key.clone())
+    }
+    (out, true)
+}
+
+/// Whether the identity is already in the cache, without recording it.
+pub fn is_seen(cache: DispatchCache, identity: MessageIdentity) -> bool {
+    let primary = dispatch_key(identity.clone())
+    if cache.seen.contains(primary) {
+        return true
+    }
+    if dispatch_alias(identity) is .Some(alias) {
+        if cache.seen.contains(alias) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Signal message envelopes and per-sender sessions
+// ---------------------------------------------------------------------------
+
+/// A decoded `SignalMessage`: the ratchet header and ciphertext.
+@derive(Eq)
+pub struct PreKeyEnvelope {
+    pub base_key: Vec<u8> = []
+    pub identity_key: Vec<u8> = []
+    pub message: zapfast_ui.signal.Message = zapfast_ui.signal.Message {}
+}
+
+priv fn take32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+/// Decodes a Signal `SignalMessage` protobuf into the ratchet message the
+/// `signal` module consumes.
+pub fn decode_signal_message(data: [u8]) -> Option<zapfast_ui.signal.Message> {
+    let ratchet: Option<Vec<u8>> = .None
+    let ciphertext: Option<Vec<u8>> = .None
+    let counter: u64 = 0
+    let previous: u64 = 0
+    let list = zapfast_ui.wa_proto.field_list(data)?
+    for field in list {
+        if field.number == SIG_RATCHET_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            ratchet = .Some(field.bytes.clone())
+        } else if field.number == SIG_COUNTER && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            counter = field.varint
+        } else if field.number == SIG_PREVIOUS_COUNTER
+            && field.wire == zapfast_ui.wa_proto.WIRE_VARINT
+        {
+            previous = field.varint
+        } else if field.number == SIG_CIPHERTEXT && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            ciphertext = .Some(field.bytes.clone())
+        }
+    }
+    if ratchet is .None || ciphertext is .None {
+        return .None
+    }
+    let key = ratchet ?? []
+    if key.len() != 32 {
+        return .None
+    }
+    let body = ciphertext ?? []
+    if body.len() == 0 {
+        return .None
+    }
+    .Some(zapfast_ui.signal.Message {
+        header: zapfast_ui.signal.Header {
+            dh: take32(key.view_of()),
+            previous_chain: previous,
+            number: counter,
+        },
+        ciphertext: body,
+    })
+}
+
+/// Encodes a ratchet message in Signal's `SignalMessage` wire shape.
+pub fn encode_signal_message(message: zapfast_ui.signal.Message) -> Vec<u8> {
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(
+        mut out,
+        SIG_RATCHET_KEY,
+        message.header.dh,
+    )
+    zapfast_ui.wa_proto.write_varint_field(mut out, SIG_COUNTER, message.header.number)
+    zapfast_ui.wa_proto.write_varint_field(
+        mut out,
+        SIG_PREVIOUS_COUNTER,
+        message.header.previous_chain,
+    )
+    zapfast_ui.wa_proto.write_bytes_field(
+        mut out,
+        SIG_CIPHERTEXT,
+        message.ciphertext.view_of(),
+    )
+    out
+}
+
+/// Decodes a `PreKeySignalMessage`: the inner Signal message plus the pre-key
+/// base and identity keys, which a caller uses to establish the session.
+pub fn decode_prekey_message(data: [u8]) -> Option<PreKeyEnvelope> {
+    let list = zapfast_ui.wa_proto.field_list(data)?
+    let out = PreKeyEnvelope {}
+    let inner: Option<zapfast_ui.signal.Message> = .None
+    for field in list {
+        if field.number == PREKEY_BASE_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            out.base_key = field.bytes.clone()
+        } else if field.number == PREKEY_IDENTITY_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            out.identity_key = field.bytes.clone()
+        } else if field.number == PREKEY_MESSAGE && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            inner = decode_signal_message(field.bytes.view_of())
+        }
+    }
+    if inner is .None {
+        return .None
+    }
+    out.message = inner ?? zapfast_ui.signal.Message {}
+    .Some(out)
+}
+
+/// Encodes a `PreKeySignalMessage` around a Signal message.
+pub fn encode_prekey_message(
+    base_key: [u8],
+    identity_key: [u8],
+    message: zapfast_ui.signal.Message,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let inner = encode_signal_message(message)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_BASE_KEY, base_key)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_IDENTITY_KEY, identity_key)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_MESSAGE, inner.view_of())
+    out
+}
+
+/// Signal sessions keyed by the peer's address (device suffix removed).
+pub struct SessionStore {
+    pub sessions: Map<str, zapfast_ui.signal.Session> = Map.new()
+}
+
+pub fn SessionStore.new() -> SessionStore {
+    SessionStore {}
+}
+
+/// Installs `session` for `address`, replacing an older session there.
+pub fn set_session(
+    store: SessionStore,
+    address: str,
+    session: zapfast_ui.signal.Session,
+) -> SessionStore {
+    let out = store.clone()
+    out.sessions.insert(non_ad(address), session.clone())
+    out
+}
+
+/// The session for `address`, if one is established.
+pub fn session_for(store: SessionStore, address: str) -> Option<zapfast_ui.signal.Session> {
+    store.sessions.lookup(non_ad(address))
+}
+
+/// What one session decrypt did.
+pub struct SessionOutcome {
+    pub store: SessionStore = SessionStore {}
+    pub plaintext: Option<Vec<u8>> = .None
+    pub failure: DecryptFailure = .None
+}
+
+/// Decrypts one incoming ratchet message with the sender's session, updating
+/// the store only on success. The caller supplies the fresh local DH pair
+/// for the reply chain, as `signal.decrypt` takes it.
+pub fn decrypt_session(
+    store: SessionStore,
+    address: str,
+    message: zapfast_ui.signal.Message,
+    associated: [u8],
+    next_local: zapfast_ui.signal.DhKeyPair,
+) -> SessionOutcome {
+    let key = non_ad(address)
+    let existing = store.sessions.lookup(key.clone())
+    if existing is .None {
+        return SessionOutcome { store: store.clone(), plaintext: .None, failure: .NoSession }
+    }
+    let session = existing ?? zapfast_ui.signal.Session {}
+    let decrypted = zapfast_ui.signal.decrypt(
+        session.clone(),
+        message,
+        associated,
+        next_local,
+    )
+    if decrypted is .None {
+        return SessionOutcome { store: store.clone(), plaintext: .None, failure: .Crypto }
+    }
+    let (next_session, plaintext) = decrypted ?? (zapfast_ui.signal.Session {}, [])
+    let next_store = store.clone()
+    next_store.sessions.insert(key, next_session)
+    SessionOutcome { store: next_store, plaintext: .Some(plaintext), failure: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Plaintext unpadding
+// ---------------------------------------------------------------------------
+
+/// Strips WhatsApp's plaintext padding. Version 3 carries none; every other
+/// version ends with `N` copies of `N`, and the payload is everything before
+/// that run.
+pub fn unpad(plaintext: [u8], version: u8) -> Option<Vec<u8>> {
+    if version == NO_PADDING_VERSION {
+        return .Some(plaintext.to_vec())
+    }
+    if plaintext.len() == 0 {
+        return .None
+    }
+    let pad_len = plaintext[plaintext.len() - 1].to_u64()
+    if pad_len == 0 || pad_len > plaintext.len() {
+        return .None
+    }
+    let start = plaintext.len() - pad_len
+    let i: u64 = start
+    while i < plaintext.len() {
+        if plaintext[i].to_u64() != pad_len {
+            return .None
+        }
+        i += 1
+    }
+    .Some(plaintext[0..start].to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf content parsing
+// ---------------------------------------------------------------------------
+
+/// The user-visible or protocol-level kind of a parsed message.
+pub enum Content {
+    Text {
+        text: str,
+        preview_title: str,
+        preview_url: str,
+    }
+    Image {
+        caption: str,
+        mimetype: str,
+        size: u64,
+        width: u64,
+        height: u64,
+    }
+    Video {
+        caption: str,
+        mimetype: str,
+        size: u64,
+        seconds: u64,
+        gif: bool,
+        note: bool,
+    }
+    Audio {
+        mimetype: str,
+        size: u64,
+        seconds: u64,
+        voice_note: bool,
+        waveform: Vec<u8>,
+    }
+    Document {
+        caption: str,
+        file_name: str,
+        mimetype: str,
+        size: u64,
+        pages: u64,
+    }
+    Sticker {
+        mimetype: str,
+        size: u64,
+        animated: bool,
+        lottie: bool,
+        has_audio: bool,
+    }
+    Location {
+        latitude: f64,
+        longitude: f64,
+        name: str,
+        address: str,
+    }
+    LiveLocation {
+        latitude: f64,
+        longitude: f64,
+        sequence: u64,
+        caption: str,
+    }
+    Contact {
+        display_name: str,
+        vcard: str,
+    }
+    Contacts {
+        display_name: str,
+        vcards: Vec<str>,
+    }
+    Poll {
+        question: str,
+        options: Vec<str>,
+        selectable: u64,
+        hide_voters: bool,
+    }
+    Reaction {
+        text: str,
+        target: str,
+    }
+    Revoked {
+        target: str,
+    }
+    DisappearingTimer {
+        seconds: u64,
+    }
+    Placeholder {
+        view_once: bool,
+    }
+    Call {
+        video: bool,
+        missed: bool,
+        duration: u64,
+    }
+    Unsupported {
+        what: str,
+    }
+    /// Internal traffic (sender keys, app state, edits, history metadata) or
+    /// a message with nothing user-visible in it.
+    Internal
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8(bytes.to_vec())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    out
+}
+
+priv fn len_field(data: [u8], number: u32) -> Option<Vec<u8>> {
+    let list = zapfast_ui.wa_proto.field_list(data)?
+    for field in list {
+        if field.number == number && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            return .Some(field.bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn str_field(data: [u8], number: u32) -> Option<str> {
+    let raw = len_field(data, number)?
+    bytes_to_str(raw.view_of())
+}
+
+priv fn varint_field(data: [u8], number: u32) -> Option<u64> {
+    let list = zapfast_ui.wa_proto.field_list(data)?
+    for field in list {
+        if field.number == number && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            return .Some(field.varint)
+        }
+    }
+    .None
+}
+
+priv fn bool_field(data: [u8], number: u32) -> bool {
+    if varint_field(data, number) is .Some(value) {
+        return value != 0
+    }
+    false
+}
+
+priv fn coord_field(data: [u8], number: u32) -> f64 {
+    let list = zapfast_ui.wa_proto.field_list(data) ?? []
+    for field in list {
+        if field.number == number && field.wire == zapfast_ui.wa_proto.WIRE_FIXED64 {
+            return std.f64.from_bits(field.fixed64)
+        }
+    }
+    0.0
+}
+
+priv struct Peeled {
+    pub base: Vec<u8> = []
+    pub view_once: bool = false
+    pub device_sent: bool = false
+    pub lottie: bool = false
+}
+
+priv fn inner_message(field: zapfast_ui.wa_proto.Field, number: u32) -> Option<Vec<u8>> {
+    if field.wire != zapfast_ui.wa_proto.WIRE_LEN {
+        return .None
+    }
+    len_field(field.bytes.view_of(), number)
+}
+
+/// Peels the wrappers that only carry another copy of a message, following
+/// ZapFast's `base_message` order (`deviceSent`, `ephemeral`, `viewOnce`,
+/// `documentWithCaption`, `edited`), with the other one-field wrappers the
+/// receive path meets. `view_once` and `lottie` remember wrapper facts the
+/// inner message no longer carries.
+priv fn peel(data: [u8]) -> Peeled {
+    let out = Peeled { base: data.to_vec() }
+    let rounds: u64 = 0
+    while rounds < 16 {
+        let list: Option<Vec<zapfast_ui.wa_proto.Field>> =
+            zapfast_ui.wa_proto.field_list(out.base.view_of())
+        if list is .None {
+            break
+        }
+        let fields = list ?? []
+        let found = false
+        for field in fields {
+            if found || field.wire != zapfast_ui.wa_proto.WIRE_LEN {
+                continue
+            }
+            if field.number == MSG_DEVICE_SENT {
+                if inner_message(field.clone(), DEVICE_SENT_MESSAGE) is .Some(inner) {
+                    out.base = inner
+                    out.device_sent = true
+                    found = true
+                }
+            } else if field.number == MSG_VIEW_ONCE
+                || field.number == MSG_VIEW_ONCE_V2
+                || field.number == MSG_VIEW_ONCE_V2_EXTENSION
+            {
+                if inner_message(field.clone(), FUTURE_PROOF_MESSAGE) is .Some(inner) {
+                    out.base = inner
+                    out.view_once = true
+                    found = true
+                }
+            } else if field.number == MSG_LOTTIE_STICKER {
+                if inner_message(field.clone(), FUTURE_PROOF_MESSAGE) is .Some(inner) {
+                    out.base = inner
+                    out.lottie = true
+                    found = true
+                }
+            } else if field.number == MSG_EPHEMERAL
+                || field.number == MSG_DOCUMENT_WITH_CAPTION
+                || field.number == MSG_EDITED
+                || field.number == MSG_ASSOCIATED_CHILD
+                || field.number == MSG_BOT_INVOKE
+                || field.number == MSG_GROUP_MENTIONED
+                || field.number == MSG_STATUS_MENTION
+                || field.number == MSG_POLL_CREATION_V4
+            {
+                if inner_message(field.clone(), FUTURE_PROOF_MESSAGE) is .Some(inner) {
+                    out.base = inner
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        rounds += 1
+    }
+    out
+}
+
+priv fn is_media(content: Content) -> bool {
+    match content {
+        .Image { .. } => true
+        .Video { .. } => true
+        .Audio { .. } => true
+        .Document { .. } => true
+        .Sticker { .. } => true
+        _ => false
+    }
+}
+
+/// Decodes one decrypted WhatsApp `Message` into its content kind. Wrapper
+/// fields are peeled first; a view-once media message becomes a placeholder,
+/// as WhatsApp keeps that media for the phone.
+pub fn decode_content(data: [u8]) -> Option<Content> {
+    let peeled = peel(data.clone())
+    let base = peeled.base.clone()
+    let content = decode_base(base.view_of(), peeled.lottie)?
+    if peeled.view_once && is_media(content.clone()) {
+        return .Some(Content.Placeholder { view_once: true })
+    }
+    .Some(content)
+}
+
+priv fn decode_base(data: [u8], lottie_wrapper: bool) -> Option<Content> {
+    // The fields are one-of-like; the order matches ZapFast's classification
+    // priority.
+    if len_field(data, MSG_CONVERSATION) is .Some(raw) {
+        let text = bytes_to_str(raw.view_of())?
+        return .Some(Content.Text {
+            text: text,
+            preview_title: "",
+            preview_url: "",
+        })
+    }
+    if len_field(data, MSG_EXTENDED_TEXT) is .Some(raw) {
+        return .Some(decode_extended_text(raw.view_of()))
+    }
+    if len_field(data, MSG_IMAGE) is .Some(raw) {
+        return .Some(decode_image(raw.view_of()))
+    }
+    if len_field(data, MSG_VIDEO) is .Some(raw) {
+        return .Some(decode_video(raw.view_of(), false))
+    }
+    if len_field(data, MSG_PTV) is .Some(raw) {
+        return .Some(decode_video(raw.view_of(), true))
+    }
+    if len_field(data, MSG_AUDIO) is .Some(raw) {
+        return .Some(decode_audio(raw.view_of()))
+    }
+    if len_field(data, MSG_DOCUMENT) is .Some(raw) {
+        return .Some(decode_document(raw.view_of()))
+    }
+    if len_field(data, MSG_STICKER) is .Some(raw) {
+        return .Some(decode_sticker(raw.view_of(), lottie_wrapper))
+    }
+    if len_field(data, MSG_LOCATION) is .Some(raw) {
+        return .Some(decode_location(raw.view_of()))
+    }
+    if len_field(data, MSG_LIVE_LOCATION) is .Some(raw) {
+        return .Some(decode_live_location(raw.view_of()))
+    }
+    if len_field(data, MSG_CONTACT) is .Some(raw) {
+        return .Some(decode_contact(raw.view_of()))
+    }
+    if len_field(data, MSG_CONTACTS_ARRAY) is .Some(raw) {
+        return .Some(decode_contacts_array(raw.view_of()))
+    }
+    if len_field(data, MSG_POLL_CREATION) is .Some(raw) {
+        return .Some(decode_poll(raw.view_of()))
+    }
+    if len_field(data, MSG_POLL_CREATION_V2) is .Some(raw) {
+        return .Some(decode_poll(raw.view_of()))
+    }
+    if len_field(data, MSG_POLL_CREATION_V3) is .Some(raw) {
+        return .Some(decode_poll(raw.view_of()))
+    }
+    if len_field(data, MSG_POLL_CREATION_V5) is .Some(raw) {
+        return .Some(decode_poll(raw.view_of()))
+    }
+    if len_field(data, MSG_POLL_CREATION_V6) is .Some(raw) {
+        return .Some(decode_poll(raw.view_of()))
+    }
+    if len_field(data, MSG_PLACEHOLDER) is .Some(raw) {
+        return .Some(Content.Placeholder { view_once: false })
+    }
+    if len_field(data, MSG_REACTION) is .Some(raw) {
+        return .Some(decode_reaction(raw.view_of()))
+    }
+    if len_field(data, MSG_PROTOCOL) is .Some(raw) {
+        return .Some(decode_protocol(raw.view_of()))
+    }
+    if len_field(data, MSG_CALL_LOG) is .Some(raw) {
+        return .Some(decode_call_log(raw.view_of()))
+    }
+
+    let list = zapfast_ui.wa_proto.field_list(data)?
+    let unsupported = false
+    for field in list {
+        if !is_internal_field(field.number) {
+            unsupported = true
+        }
+    }
+    if unsupported {
+        return .Some(Content.Unsupported { what: "message" })
+    }
+    .Some(Content.Internal)
+}
+
+priv fn is_internal_field(number: u32) -> bool {
+    number == MSG_SENDER_KEY_DISTRIBUTION
+        || number == MSG_FAST_RATCHET_SKDM
+        || number == MSG_CONTEXT_INFO
+        || number == MSG_STICKER_SYNC_RMR
+        || number == MSG_POLL_UPDATE
+        || number == MSG_KEEP_IN_CHAT
+        || number == MSG_ENC_REACTION
+        || number == MSG_PIN_IN_CHAT
+        || number == MSG_MESSAGE_HISTORY_BUNDLE
+        || number == MSG_SECRET_ENCRYPTED
+        || number == MSG_ALBUM
+        || number == MSG_MESSAGE_HISTORY_NOTICE
+}
+
+priv fn decode_extended_text(data: [u8]) -> Content {
+    let text = str_field(data, 1) ?? ""
+    let matched = str_field(data, 2) ?? ""
+    let canonical = str_field(data, 3) ?? ""
+    let title = str_field(data, 5) ?? ""
+    let url = if !canonical.is_empty() { canonical } else { matched }
+    Content.Text {
+        text: text,
+        preview_title: title,
+        preview_url: url,
+    }
+}
+
+priv fn decode_image(data: [u8]) -> Content {
+    Content.Image {
+        caption: str_field(data, 3) ?? "",
+        mimetype: str_field(data, 2) ?? "",
+        size: varint_field(data, 5) ?? 0,
+        width: varint_field(data, 7) ?? 0,
+        height: varint_field(data, 6) ?? 0,
+    }
+}
+
+priv fn decode_video(data: [u8], note: bool) -> Content {
+    Content.Video {
+        caption: str_field(data, 7) ?? "",
+        mimetype: str_field(data, 2) ?? "",
+        size: varint_field(data, 4) ?? 0,
+        seconds: varint_field(data, 5) ?? 0,
+        gif: bool_field(data, 8),
+        note: note,
+    }
+}
+
+priv fn decode_audio(data: [u8]) -> Content {
+    Content.Audio {
+        mimetype: str_field(data, 2) ?? "",
+        size: varint_field(data, 4) ?? 0,
+        seconds: varint_field(data, 5) ?? 0,
+        voice_note: bool_field(data, 6),
+        waveform: len_field(data, 19) ?? [],
+    }
+}
+
+priv fn decode_document(data: [u8]) -> Content {
+    let file_name = str_field(data, 8) ?? ""
+    let title = str_field(data, 3) ?? ""
+    let name = if !file_name.is_empty() {
+        file_name
+    } else if !title.is_empty() {
+        title
+    } else {
+        "Document".clone()
+    }
+    Content.Document {
+        caption: str_field(data, 20) ?? "",
+        file_name: name,
+        mimetype: str_field(data, 2) ?? "",
+        size: varint_field(data, 5) ?? 0,
+        pages: varint_field(data, 6) ?? 0,
+    }
+}
+
+priv fn decode_sticker(data: [u8], lottie_wrapper: bool) -> Content {
+    let mimetype = str_field(data, 5) ?? ""
+    let is_lottie = bool_field(data, 21) || lottie_wrapper || mimetype == "application/was"
+    let animated = bool_field(data, 13) || is_lottie
+    let has_audio = len_field(data, 26) is .Some
+    Content.Sticker {
+        mimetype: mimetype,
+        size: varint_field(data, 9) ?? 0,
+        animated: animated,
+        lottie: is_lottie,
+        has_audio: has_audio,
+    }
+}
+
+priv fn decode_location(data: [u8]) -> Content {
+    let latitude = coord_field(data, 1)
+    let longitude = coord_field(data, 2)
+    if bool_field(data, 6) {
+        return Content.LiveLocation {
+            latitude: latitude,
+            longitude: longitude,
+            sequence: 0,
+            caption: "",
+        }
+    }
+    Content.Location {
+        latitude: latitude,
+        longitude: longitude,
+        name: str_field(data, 3) ?? "",
+        address: str_field(data, 4) ?? "",
+    }
+}
+
+priv fn decode_live_location(data: [u8]) -> Content {
+    Content.LiveLocation {
+        latitude: coord_field(data, 1),
+        longitude: coord_field(data, 2),
+        sequence: varint_field(data, 7) ?? 0,
+        caption: str_field(data, 6) ?? "",
+    }
+}
+
+priv fn decode_contact(data: [u8]) -> Content {
+    Content.Contact {
+        display_name: str_field(data, 1) ?? "",
+        vcard: str_field(data, 16) ?? "",
+    }
+}
+
+priv fn decode_contacts_array(data: [u8]) -> Content {
+    let vcards: Vec<str> = []
+    let list = zapfast_ui.wa_proto.field_list(data) ?? []
+    for field in list {
+        if field.number == 2 && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            if str_field(field.bytes.view_of(), 16) is .Some(vcard) {
+                vcards.push(vcard)
+            }
+        }
+    }
+    Content.Contacts {
+        display_name: str_field(data, 1) ?? "",
+        vcards: vcards,
+    }
+}
+
+priv fn decode_poll(data: [u8]) -> Content {
+    let options: Vec<str> = []
+    let list = zapfast_ui.wa_proto.field_list(data) ?? []
+    for field in list {
+        if field.number == 3 && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            let name = str_field(field.bytes.view_of(), 1) ?? ""
+            options.push(name)
+        }
+    }
+    Content.Poll {
+        question: str_field(data, 2) ?? "",
+        options: options,
+        selectable: varint_field(data, 4) ?? 0,
+        hide_voters: bool_field(data, 10),
+    }
+}
+
+priv fn message_target(data: [u8], key_field: u32) -> str {
+    if len_field(data, key_field) is .Some(key_bytes) {
+        return str_field(key_bytes.view_of(), KEY_ID) ?? ""
+    }
+    "".clone()
+}
+
+priv fn decode_reaction(data: [u8]) -> Content {
+    Content.Reaction {
+        text: str_field(data, 2) ?? "",
+        target: message_target(data.clone(), 1),
+    }
+}
+
+priv fn decode_protocol(data: [u8]) -> Content {
+    let protocol_type = varint_field(data, PROTOCOL_TYPE) ?? 999
+    if protocol_type == PROTOCOL_TYPE_REVOKE {
+        return Content.Revoked {
+            target: message_target(data.clone(), PROTOCOL_KEY),
+        }
+    }
+    if protocol_type == PROTOCOL_TYPE_EPHEMERAL_SETTING {
+        return Content.DisappearingTimer {
+            seconds: varint_field(data, PROTOCOL_EPHEMERAL_EXPIRATION) ?? 0,
+        }
+    }
+    if protocol_type == PROTOCOL_TYPE_MESSAGE_EDIT {
+        return Content.Unsupported { what: "edit" }
+    }
+    Content.Internal
+}
+
+priv fn decode_call_log(data: [u8]) -> Content {
+    let outcome = varint_field(data, 2) ?? 0
+    Content.Call {
+        video: bool_field(data, 1),
+        missed: outcome == 1,
+        duration: varint_field(data, 3) ?? 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incoming batch ordering
+// ---------------------------------------------------------------------------
+
+/// One incoming stanza before the pipeline touches it.
+pub struct Inbound {
+    pub identity: MessageIdentity = MessageIdentity {}
+    pub timestamp: i64 = 0
+    pub history_order: Option<i64> = .None
+    /// The JID whose Signal session decrypts this message; empty falls back
+    /// to the group participant, or the sender in a direct chat.
+    pub encryption_jid: str = ""
+    pub encs: Vec<RawEnc> = []
+}
+
+/// Whether a batch item is accepted, a duplicate, or failed to decrypt.
+@derive(Copy, Eq)
+pub enum DecryptFailure {
+    None
+    NoSession
+    Malformed
+    Crypto
+    Unsupported
+    NoEnc
+}
+
+/// What the pipeline did with one incoming stanza.
+pub struct Received {
+    pub cache: DispatchCache = DispatchCache {}
+    pub sessions: SessionStore = SessionStore {}
+    pub accepted: bool = false
+    pub duplicate: bool = false
+    pub failure: DecryptFailure = .None,
+    pub content: Content = .Internal,
+    pub id: str = ""
+    pub sender: str = ""
+    pub timestamp: i64 = 0
+    pub history_order: Option<i64> = .None,
+}
+
+priv fn session_address(inbound: Inbound) -> str {
+    if !inbound.encryption_jid.is_empty() {
+        return non_ad(inbound.encryption_jid.clone())
+    }
+    if !inbound.identity.participant.is_empty() {
+        return non_ad(inbound.identity.participant.clone())
+    }
+    non_ad(inbound.identity.sender.clone())
+}
+
+/// Runs one incoming stanza through the pipeline: categorise its `<enc>`
+/// nodes, decrypt the first session message with the sender's session, unpad
+/// and parse the plaintext, then dispatch-dedupe the result.
+///
+/// Deduplication happens after a successful decrypt so a delivery that failed
+/// to decrypt can still be retried; a redelivery that decrypts again under a
+/// fresh session (recovery or a PN/LID spelling) is the duplicate this cache
+/// catches.
+pub fn receive(
+    cache: DispatchCache,
+    sessions: SessionStore,
+    inbound: Inbound,
+    associated: [u8],
+    next_local: zapfast_ui.signal.DhKeyPair,
+) -> Received {
+    let out = Received {
+        cache: cache.clone(),
+        sessions: sessions.clone(),
+        id: inbound.identity.id.clone(),
+        sender: inbound.identity.sender.clone(),
+        timestamp: inbound.timestamp,
+        history_order: inbound.history_order.clone(),
+    }
+    let categorized = categorize(inbound.encs.clone())
+    if categorized.session.is_empty() {
+        if !categorized.group.is_empty() || !categorized.bot.is_empty() {
+            out.failure = .Unsupported
+        } else {
+            out.failure = .NoEnc
+        }
+        return out
+    }
+
+    let enc = categorized.session[0].clone()
+    let inner: Option<zapfast_ui.signal.Message> = if enc.wire_type == "pkmsg" {
+        if decode_prekey_message(enc.ciphertext.view_of()) is .Some(prekey) {
+            Option.Some(prekey.message.clone())
+        } else {
+            Option.None
+        }
+    } else {
+        decode_signal_message(enc.ciphertext.view_of())
+    }
+    if inner is .None {
+        out.failure = .Malformed
+        return out
+    }
+
+    let outcome = decrypt_session(
+        out.sessions.clone(),
+        session_address(inbound.clone()),
+        inner ?? zapfast_ui.signal.Message {},
+        associated,
+        next_local,
+    )
+    out.sessions = outcome.store
+    if outcome.plaintext is .None {
+        out.failure = outcome.failure
+        return out
+    }
+
+    let padded = outcome.plaintext ?? []
+    let stripped = unpad(padded.view_of(), enc.padding_version)
+    if stripped is .None {
+        out.failure = .Malformed
+        return out
+    }
+    let parsed = decode_content((stripped ?? []).view_of())
+    if parsed is .None {
+        out.failure = .Malformed
+        return out
+    }
+    out.content = parsed ?? .Internal
+
+    let admitted = admit(out.cache.clone(), inbound.identity.clone())
+    out.cache = admitted.0
+    if !admitted.1 {
+        out.duplicate = true
+        return out
+    }
+    out.accepted = true
+    out
+}
+
+priv fn history_key(order: Option<i64>) -> i64 {
+    if order is .Some(value) {
+        value
+    } else {
+        MAX_HISTORY_ORDER
+    }
+}
+
+/// The position an incoming message sorts at: timestamp, then the phone's
+/// history order (missing last), then arrival order within the batch.
+@derive(Copy, Eq)
+pub struct IncomingPosition {
+    pub timestamp: i64 = 0
+    pub history_order: Option<i64> = .None
+    pub arrival: u64 = 0
+}
+
+/// Compares two incoming positions the way the archive compares
+/// `MessagePosition`s.
+pub fn incoming_order(a: IncomingPosition, b: IncomingPosition) -> std.Ordering {
+    match a.timestamp.cmp(b.timestamp) {
+        .Equal => match history_key(a.history_order.clone()).cmp(history_key(b.history_order.clone())) {
+            .Equal => a.arrival.cmp(b.arrival),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+priv struct OrderSlot {
+    pub arrival: u64 = 0
+    pub message: Inbound = Inbound {}
+}
+
+priv fn slot_order(a: OrderSlot, b: OrderSlot) -> std.Ordering {
+    incoming_order(
+        IncomingPosition {
+            timestamp: a.message.timestamp,
+            history_order: a.message.history_order.clone(),
+            arrival: a.arrival,
+        },
+        IncomingPosition {
+            timestamp: b.message.timestamp,
+            history_order: b.message.history_order.clone(),
+            arrival: b.arrival,
+        },
+    )
+}
+
+/// Sorts an incoming batch by timestamp, history order (missing last) and
+/// arrival order, so a message that arrived late lands in its place.
+pub fn order_incoming(messages: Vec<Inbound>) -> Vec<Inbound> {
+    let slots: Vec<OrderSlot> = []
+    let arrival: u64 = 0
+    for message in messages {
+        slots.push(OrderSlot { arrival: arrival, message: message.clone() })
+        arrival += 1
+    }
+    slots.sort_by { a, b => slot_order(a, b) }
+    let out: Vec<Inbound> = []
+    for slot in slots {
+        out.push(slot.message.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn fixed32(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let bytes = std.enc.hex_decode_vec(hex) ?? []
+    let i: u64 = 0
+    while i < 32 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+priv fn write_double(mut out: Vec<u8>, field: u32, value: f64) {
+    zapfast_ui.wa_proto.write_tag(mut out, field, zapfast_ui.wa_proto.WIRE_FIXED64)
+    zapfast_ui.wa_proto.write_fixed64(mut out, std.f64.to_bits(value))
+}
+
+priv fn text_proto(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut out, MSG_CONVERSATION, text)
+    out
+}
+
+priv fn pad_v2(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    let remainder = out.len() % 16
+    let pad = 16 - remainder
+    let i: u64 = 0
+    while i < pad {
+        out.push(pad.to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn session_pair() -> (
+    zapfast_ui.signal.Session,
+    zapfast_ui.signal.Session,
+    zapfast_ui.signal.DhKeyPair,
+    zapfast_ui.signal.DhKeyPair,
+) {
+    let root = zapfast_ui.signal.RootKey {
+        key: fixed32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+    }
+    let alice = zapfast_ui.signal.DhKeyPair.from_private(
+        fixed32("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"),
+    )
+    let bob = zapfast_ui.signal.DhKeyPair.from_private(
+        fixed32("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"),
+    )
+    let bob_next = zapfast_ui.signal.DhKeyPair.from_private(
+        fixed32("303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"),
+    )
+    let alice_next = zapfast_ui.signal.DhKeyPair.from_private(
+        fixed32("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"),
+    )
+    let alice_session = zapfast_ui.signal.initiate(
+        root.clone(),
+        alice.clone(),
+        bob.public,
+    ) ?? zapfast_ui.signal.Session {}
+    let bob_session = zapfast_ui.signal.respond(root.clone(), bob)
+    (alice_session, bob_session, bob_next, alice_next)
+}
+
+priv fn inbound_with_enc(
+    chat: str,
+    sender: str,
+    id: str,
+    wire_type: str,
+    ciphertext: Vec<u8>,
+    timestamp: i64,
+) -> Inbound {
+    let encs: Vec<RawEnc> = []
+    encs.push(RawEnc {
+        wire_type: wire_type.clone(),
+        ciphertext: ciphertext.clone(),
+        padding_version: 2,
+        retry_count: 0,
+    })
+    Inbound {
+        identity: MessageIdentity {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: sender.clone(),
+        },
+        timestamp: timestamp,
+        encs: encs,
+    }
+}
+
+test "unpad strips version 2 padding and leaves version 3 alone" {
+    let raw: Vec<u8> = [1, 2, 3]
+    assert unpad(raw.view_of(), 3) is .Some
+    assert std.bytes.eq((unpad(raw.view_of(), 3) ?? []).view_of(), [1, 2, 3])
+
+    let padded: Vec<u8> = [1, 2, 3, 3, 3, 3]
+    let stripped = unpad(padded.view_of(), 2)
+    assert stripped is .Some
+    assert std.bytes.eq((stripped ?? []).view_of(), [1, 2, 3])
+
+    let empty: Vec<u8> = []
+    assert unpad(empty.view_of(), 2) is .None
+    let zero: Vec<u8> = [1, 0]
+    assert unpad(zero.view_of(), 2) is .None
+    let too_long: Vec<u8> = [9, 9]
+    assert unpad(too_long.view_of(), 2) is .None
+    let mismatch: Vec<u8> = [1, 2, 2, 3]
+    assert unpad(mismatch.view_of(), 2) is .None
+}
+
+test "enc nodes are split into session, group, bot and unknown buckets" {
+    let encs: Vec<RawEnc> = [
+        RawEnc { wire_type: "pkmsg", ciphertext: [1], retry_count: 1 },
+        RawEnc { wire_type: "msg", ciphertext: [2], retry_count: 3 },
+        RawEnc { wire_type: "skmsg", ciphertext: [3], retry_count: 0 },
+        RawEnc { wire_type: "msmsg", ciphertext: [4], retry_count: 0 },
+        RawEnc { wire_type: "other", ciphertext: [5], retry_count: 0 },
+        RawEnc { wire_type: "", ciphertext: [6], retry_count: 7 },
+        RawEnc { wire_type: "msg", ciphertext: [], retry_count: 8 },
+    ]
+    let result = categorize(encs)
+    assert result.session.len() == 2
+    assert result.group.len() == 1
+    assert result.bot.len() == 1
+    assert result.unknown.len() == 1
+    assert result.max_retry_count == 3
+    assert enc_type_is_session(.PreKeyMessage)
+    assert enc_type_is_session(.Message)
+    assert !enc_type_is_session(.SenderKey)
+    assert enc_type_is_bot_secret(.MessageSecret)
+    assert enc_type_wire(.MessageSecret) == "msmsg"
+    assert enc_type_from_wire("bogus") is .None
+}
+
+test "a group enc before a session enc is an ordering violation" {
+    let ordered: Vec<RawEnc> = [
+        RawEnc { wire_type: "pkmsg", ciphertext: [1] },
+        RawEnc { wire_type: "skmsg", ciphertext: [2] },
+    ]
+    let good = categorize(ordered)
+    assert !good.ordering_violation
+
+    let reversed: Vec<RawEnc> = [
+        RawEnc { wire_type: "skmsg", ciphertext: [1] },
+        RawEnc { wire_type: "msg", ciphertext: [2] },
+    ]
+    let bad = categorize(reversed)
+    assert bad.ordering_violation
+
+    let group_only: Vec<RawEnc> = [RawEnc { wire_type: "skmsg", ciphertext: [1] }]
+    assert !categorize(group_only).ordering_violation
+}
+
+test "dispatch keys drop devices and alias PN and LID spellings" {
+    assert non_ad("123:4@s.whatsapp.net") == "123@s.whatsapp.net"
+    assert non_ad("123@s.whatsapp.net") == "123@s.whatsapp.net"
+    assert non_ad("plain") == "plain"
+    assert is_pn_jid("123@s.whatsapp.net")
+    assert is_lid_jid("abc@lid")
+
+    let direct = MessageIdentity {
+        id: "M1",
+        chat: "123@s.whatsapp.net",
+        sender: "123@s.whatsapp.net",
+        sender_alt: "abc@lid",
+    }
+    let first = dispatch_key(direct.clone())
+    assert dispatch_alias(direct.clone()) is .Some
+    assert (dispatch_alias(direct) ?? "") == "abc@lid|M1||0"
+
+    let mirrored = MessageIdentity {
+        id: "M1",
+        chat: "abc@lid",
+        sender: "abc@lid",
+        sender_alt: "123@s.whatsapp.net",
+    }
+    assert dispatch_alias(mirrored.clone()) == .Some(first.clone())
+
+    let group = MessageIdentity {
+        id: "M2",
+        chat: "group@g.us",
+        participant: "456@s.whatsapp.net",
+        sender: "456@s.whatsapp.net",
+        sender_alt: "def@lid",
+    }
+    assert dispatch_alias(group.clone()) is .Some
+    assert (dispatch_alias(group) ?? "") == "group@g.us|M2|def@lid|0"
+
+    let plain = MessageIdentity { id: "M3", chat: "123@s.whatsapp.net", sender: "999@s.whatsapp.net" }
+    assert dispatch_alias(plain) is .None
+}
+
+test "the dispatch cache rejects duplicate and alias deliveries" {
+    let cache = DispatchCache.new(8)
+    let identity = MessageIdentity {
+        id: "M1",
+        chat: "123@s.whatsapp.net",
+        sender: "123@s.whatsapp.net",
+        sender_alt: "abc@lid",
+    }
+    let (cache, accepted) = admit(cache, identity.clone())
+    assert accepted
+    assert is_seen(cache.clone(), identity.clone())
+
+    let (cache, second) = admit(cache, identity)
+    assert !second
+
+    let mirror = MessageIdentity {
+        id: "M1",
+        chat: "abc@lid",
+        sender: "abc@lid",
+        sender_alt: "123@s.whatsapp.net",
+    }
+    let (cache, aliased) = admit(cache, mirror)
+    assert !aliased
+
+    let other = MessageIdentity { id: "M2", chat: "123@s.whatsapp.net", sender: "123@s.whatsapp.net" }
+    let (cache, fresh) = admit(cache, other)
+    assert fresh
+    assert cache.order.len() == 3
+}
+
+test "the dispatch cache evicts its oldest entry at the limit" {
+    let cache = DispatchCache.new(2)
+    let a = MessageIdentity { id: "A", chat: "123@s.whatsapp.net", sender: "123@s.whatsapp.net" }
+    let b = MessageIdentity { id: "B", chat: "123@s.whatsapp.net", sender: "123@s.whatsapp.net" }
+    let c = MessageIdentity { id: "C", chat: "123@s.whatsapp.net", sender: "123@s.whatsapp.net" }
+    let (cache, first) = admit(cache, a.clone())
+    assert first
+    let (cache, second) = admit(cache, b)
+    assert second
+    let (cache, third) = admit(cache, c)
+    assert third
+    assert cache.order.len() == 2
+    let (cache, again) = admit(cache, a.clone())
+    assert again
+    assert cache.order.len() == 2
+    assert !is_seen(cache, b)
+}
+
+test "signal message wire encoding round-trips" {
+    let header = zapfast_ui.signal.Header {
+        dh: fixed32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"),
+        previous_chain: 4,
+        number: 7,
+    }
+    let message = zapfast_ui.signal.Message {
+        header: header,
+        ciphertext: [9, 8, 7],
+    }
+    let encoded = encode_signal_message(message.clone())
+    let decoded = decode_signal_message(encoded.view_of())
+    assert decoded is .Some
+    assert (decoded ?? zapfast_ui.signal.Message {}) == message
+}
+
+test "signal message decoding rejects malformed envelopes" {
+    let empty: Vec<u8> = []
+    assert decode_signal_message(empty.view_of()) is .None
+
+    let short_key: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut short_key, SIG_RATCHET_KEY, [1, 2, 3])
+    zapfast_ui.wa_proto.write_bytes_field(mut short_key, SIG_CIPHERTEXT, [9])
+    assert decode_signal_message(short_key.view_of()) is .None
+
+    let no_body: Vec<u8> = []
+    let key: [u8; 32] = [7; 32]
+    zapfast_ui.wa_proto.write_bytes_field(mut no_body, SIG_RATCHET_KEY, key)
+    zapfast_ui.wa_proto.write_bytes_field(mut no_body, SIG_CIPHERTEXT, [])
+    assert decode_signal_message(no_body.view_of()) is .None
+}
+
+test "a pre-key envelope carries the inner signal message" {
+    let header = zapfast_ui.signal.Header {
+        dh: fixed32("0202030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"),
+        previous_chain: 0,
+        number: 1,
+    }
+    let message = zapfast_ui.signal.Message { header: header, ciphertext: [1, 1, 1] }
+    let encoded = encode_prekey_message([3, 3, 3], [4, 4, 4], message.clone())
+    let decoded = decode_prekey_message(encoded.view_of())
+    assert decoded is .Some
+    let envelope = decoded ?? PreKeyEnvelope {}
+    assert std.bytes.eq(envelope.base_key.view_of(), [3, 3, 3])
+    assert std.bytes.eq(envelope.identity_key.view_of(), [4, 4, 4])
+    assert envelope.message == message
+}
+
+test "receive decrypts a text message with the sender's session" {
+    let (alice_session, bob_session, bob_next, _) = session_pair()
+    let associated = std.bytes.of_str("alice@s.whatsapp.net")
+    let padded = pad_v2(text_proto("hello").view_of())
+    let (alice_next, outgoing) = zapfast_ui.signal.encrypt(
+        alice_session.clone(),
+        padded.view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let wire = encode_signal_message(outgoing)
+    let inbound = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M1",
+        "msg",
+        wire,
+        100,
+    )
+    let store = set_session(SessionStore.new(), "alice@s.whatsapp.net", bob_session.clone())
+    let result = receive(
+        DispatchCache.new(8),
+        store,
+        inbound,
+        associated.view_of(),
+        bob_next.clone(),
+    )
+    assert result.accepted
+    assert !result.duplicate
+    assert result.failure is .None
+    assert result.id == "M1"
+    assert result.sender == "alice@s.whatsapp.net"
+    assert result.timestamp == 100
+    if result.content is .Text { text, .. } {
+        assert text == "hello"
+    }
+
+    // The updated session decrypts the next message from the same sender.
+    let padded_two = pad_v2(text_proto("again").view_of())
+    let (_, outgoing_two) = zapfast_ui.signal.encrypt(
+        alice_next,
+        padded_two.view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let inbound_two = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M2",
+        "msg",
+        encode_signal_message(outgoing_two),
+        101,
+    )
+    let second = receive(
+        result.cache,
+        result.sessions,
+        inbound_two,
+        associated.view_of(),
+        bob_next,
+    )
+    assert second.accepted
+    if second.content is .Text { text, .. } {
+        assert text == "again"
+    }
+}
+
+test "receive handles a pre-key envelope with an established session" {
+    let (alice_session, bob_session, bob_next, _) = session_pair()
+    let associated = std.bytes.of_str("alice@s.whatsapp.net")
+    let padded = pad_v2(text_proto("wrapped").view_of())
+    let (_, outgoing) = zapfast_ui.signal.encrypt(
+        alice_session,
+        padded.view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let prekey = encode_prekey_message([1, 2], [3, 4], outgoing)
+    let inbound = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M1",
+        "pkmsg",
+        prekey,
+        10,
+    )
+    let store = set_session(SessionStore.new(), "alice@s.whatsapp.net", bob_session)
+    let result = receive(
+        DispatchCache.new(8),
+        store,
+        inbound,
+        associated.view_of(),
+        bob_next,
+    )
+    assert result.accepted
+    if result.content is .Text { text, .. } {
+        assert text == "wrapped"
+    }
+}
+
+test "receive reports missing sessions, malformed envelopes and bad padding" {
+    let (_, bob_session, bob_next, _) = session_pair()
+    let associated = std.bytes.of_str("alice@s.whatsapp.net")
+    let inbound = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M1",
+        "msg",
+        [1, 2, 3],
+        10,
+    )
+    let missing = receive(
+        DispatchCache.new(8),
+        SessionStore.new(),
+        inbound.clone(),
+        associated.view_of(),
+        bob_next.clone(),
+    )
+    assert missing.failure is .Malformed
+
+    // A malformed envelope never reaches the session lookup.
+    let bad_bytes: Vec<u8> = [1, 2, 3]
+    let bad = decode_signal_message(bad_bytes.view_of())
+    assert bad is .None
+
+    let stored = set_session(SessionStore.new(), "alice@s.whatsapp.net", bob_session.clone())
+    let no_such_session = receive(
+        DispatchCache.new(8),
+        stored,
+        inbound,
+        associated.view_of(),
+        bob_next.clone(),
+    )
+    assert no_such_session.failure is .Malformed
+
+    let (alice_session, _, _, _) = session_pair()
+    let unpadded_bytes = text_proto("no padding")
+    let (_, outgoing) = zapfast_ui.signal.encrypt(
+        alice_session,
+        unpadded_bytes.view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let no_padding = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M2",
+        "msg",
+        encode_signal_message(outgoing),
+        11,
+    )
+    let padded_failure = receive(
+        DispatchCache.new(8),
+        stored,
+        no_padding,
+        associated.view_of(),
+        bob_next,
+    )
+    assert padded_failure.failure is .Malformed
+}
+
+test "receive uses the participant session in a group and rejects unsupported kinds" {
+    let (alice_session, bob_session, bob_next, _) = session_pair()
+    let associated = std.bytes.of_str("alice@s.whatsapp.net")
+    let padded = pad_v2(text_proto("group text").view_of())
+    let (_, outgoing) = zapfast_ui.signal.encrypt(
+        alice_session,
+        padded.view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let group = Inbound {
+        identity: MessageIdentity {
+            id: "M1",
+            chat: "group@g.us",
+            participant: "alice@s.whatsapp.net",
+            sender: "alice@s.whatsapp.net",
+        },
+        timestamp: 20,
+        encs: [RawEnc {
+            wire_type: "msg",
+            ciphertext: encode_signal_message(outgoing),
+            padding_version: 2,
+            retry_count: 0,
+        }],
+    }
+    let store = set_session(SessionStore.new(), "alice@s.whatsapp.net", bob_session)
+    let result = receive(
+        DispatchCache.new(8),
+        store,
+        group,
+        associated.view_of(),
+        bob_next,
+    )
+    assert result.accepted
+    if result.content is .Text { text, .. } {
+        assert text == "group text"
+    }
+
+    let group_only = inbound_with_enc(
+        "group@g.us",
+        "alice@s.whatsapp.net",
+        "M2",
+        "skmsg",
+        [1, 2, 3],
+        21,
+    )
+    let unsupported = receive(
+        DispatchCache.new(8),
+        SessionStore.new(),
+        group_only,
+        associated.view_of(),
+        bob_next,
+    )
+    assert unsupported.failure is .Unsupported
+
+    let no_enc = Inbound {
+        identity: MessageIdentity { id: "M3", chat: "alice@s.whatsapp.net", sender: "alice@s.whatsapp.net" },
+        timestamp: 22,
+    }
+    let empty = receive(
+        DispatchCache.new(8),
+        SessionStore.new(),
+        no_enc,
+        associated.view_of(),
+        bob_next,
+    )
+    assert empty.failure is .NoEnc
+}
+
+test "receive marks a redelivered identity as a duplicate after decrypting" {
+    let (alice_session, bob_session, bob_next, alice_next) = session_pair()
+    let associated = std.bytes.of_str("alice@s.whatsapp.net")
+    let (alice_after, first) = zapfast_ui.signal.encrypt(
+        alice_session,
+        pad_v2(text_proto("once").view_of()).view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let inbound = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M1",
+        "msg",
+        encode_signal_message(first),
+        30,
+    )
+    let store = set_session(SessionStore.new(), "alice@s.whatsapp.net", bob_session)
+    let result = receive(
+        DispatchCache.new(8),
+        store,
+        inbound,
+        associated.view_of(),
+        bob_next.clone(),
+    )
+    assert result.accepted
+
+    // A valid second signal message with the same message identity is
+    // dispatched only once.
+    let (_, second) = zapfast_ui.signal.encrypt(
+        alice_after,
+        pad_v2(text_proto("twice").view_of()).view_of(),
+        associated.view_of(),
+    ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
+    let _ = alice_next
+    let repeat = inbound_with_enc(
+        "alice@s.whatsapp.net",
+        "alice@s.whatsapp.net",
+        "M1",
+        "msg",
+        encode_signal_message(second),
+        31,
+    )
+    let duplicate = receive(
+        result.cache,
+        result.sessions,
+        repeat,
+        associated.view_of(),
+        bob_next,
+    )
+    assert !duplicate.accepted
+    assert duplicate.duplicate
+    assert duplicate.failure is .None
+}
+
+test "content parsing handles text, extended text and media" {
+    let plain = text_proto("hi")
+    let text = decode_content(plain.view_of())
+    if text is .Some(Content.Text { text, .. }) {
+        assert text == "hi"
+    }
+
+    let extended: Vec<u8> = []
+    let inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut inner, 1, "look https://a.b")
+    zapfast_ui.wa_proto.write_string_field(mut inner, 2, "a.b")
+    zapfast_ui.wa_proto.write_string_field(mut inner, 5, "Title")
+    zapfast_ui.wa_proto.write_bytes_field(mut extended, MSG_EXTENDED_TEXT, inner.view_of())
+    if decode_content(extended.view_of()) is .Some(Content.Text { text, preview_title, preview_url }) {
+        assert text == "look https://a.b"
+        assert preview_title == "Title"
+        assert preview_url == "a.b"
+    }
+
+    let image_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut image_inner, 2, "image/jpeg")
+    zapfast_ui.wa_proto.write_string_field(mut image_inner, 3, "caption")
+    zapfast_ui.wa_proto.write_varint_field(mut image_inner, 5, 1234)
+    zapfast_ui.wa_proto.write_varint_field(mut image_inner, 6, 480)
+    zapfast_ui.wa_proto.write_varint_field(mut image_inner, 7, 640)
+    let image: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut image, MSG_IMAGE, image_inner.view_of())
+    if decode_content(image.view_of()) is .Some(Content.Image { caption, mimetype, size, width, height }) {
+        assert caption == "caption"
+        assert mimetype == "image/jpeg"
+        assert size == 1234
+        assert width == 640
+        assert height == 480
+    }
+
+    let video_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut video_inner, 2, "video/mp4")
+    zapfast_ui.wa_proto.write_varint_field(mut video_inner, 4, 999)
+    zapfast_ui.wa_proto.write_varint_field(mut video_inner, 5, 12)
+    zapfast_ui.wa_proto.write_varint_field(mut video_inner, 8, 1)
+    let video: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut video, MSG_VIDEO, video_inner.view_of())
+    if decode_content(video.view_of()) is .Some(Content.Video { size, seconds, gif, note, .. }) {
+        assert size == 999
+        assert seconds == 12
+        assert gif
+        assert !note
+    }
+    let ptv: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut ptv, MSG_PTV, video_inner.view_of())
+    if decode_content(ptv.view_of()) is .Some(Content.Video { note, .. }) {
+        assert note
+    }
+
+    let audio_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut audio_inner, 2, "audio/ogg")
+    zapfast_ui.wa_proto.write_varint_field(mut audio_inner, 4, 50)
+    zapfast_ui.wa_proto.write_varint_field(mut audio_inner, 5, 4)
+    zapfast_ui.wa_proto.write_varint_field(mut audio_inner, 6, 1)
+    zapfast_ui.wa_proto.write_bytes_field(mut audio_inner, 19, [1, 2, 3])
+    let audio: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut audio, MSG_AUDIO, audio_inner.view_of())
+    if decode_content(audio.view_of()) is .Some(Content.Audio { seconds, voice_note, waveform, .. }) {
+        assert seconds == 4
+        assert voice_note
+        assert std.bytes.eq(waveform.view_of(), [1, 2, 3])
+    }
+
+    let doc_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 2, "application/pdf")
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 8, "report.pdf")
+    zapfast_ui.wa_proto.write_varint_field(mut doc_inner, 5, 2048)
+    zapfast_ui.wa_proto.write_varint_field(mut doc_inner, 6, 3)
+    let doc: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut doc, MSG_DOCUMENT, doc_inner.view_of())
+    if decode_content(doc.view_of()) is .Some(Content.Document { file_name, size, pages, .. }) {
+        assert file_name == "report.pdf"
+        assert size == 2048
+        assert pages == 3
+    }
+
+    let sticker_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut sticker_inner, 5, "image/webp")
+    zapfast_ui.wa_proto.write_varint_field(mut sticker_inner, 13, 1)
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker_inner, 26, [1])
+    let sticker: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker, MSG_STICKER, sticker_inner.view_of())
+    if decode_content(sticker.view_of()) is .Some(Content.Sticker { animated, lottie, has_audio, .. }) {
+        assert animated
+        assert !lottie
+        assert has_audio
+    }
+}
+
+test "content parsing handles location, contacts, polls, reactions and protocol" {
+    let location: Vec<u8> = []
+    let inner: Vec<u8> = []
+    write_double(mut inner, 1, 52.52)
+    write_double(mut inner, 2, 13.405)
+    zapfast_ui.wa_proto.write_string_field(mut inner, 3, "Home")
+    zapfast_ui.wa_proto.write_string_field(mut inner, 4, "Street 1")
+    zapfast_ui.wa_proto.write_bytes_field(mut location, MSG_LOCATION, inner.view_of())
+    if decode_content(location.view_of()) is .Some(Content.Location { latitude, longitude, name, address }) {
+        assert latitude == 52.52
+        assert longitude == 13.405
+        assert name == "Home"
+        assert address == "Street 1"
+    }
+
+    let live: Vec<u8> = []
+    let live_inner: Vec<u8> = []
+    write_double(mut live_inner, 1, 1.5)
+    write_double(mut live_inner, 2, 2.5)
+    zapfast_ui.wa_proto.write_string_field(mut live_inner, 6, "moving")
+    zapfast_ui.wa_proto.write_varint_field(mut live_inner, 7, 9)
+    zapfast_ui.wa_proto.write_bytes_field(mut live, MSG_LIVE_LOCATION, live_inner.view_of())
+    if decode_content(live.view_of()) is .Some(Content.LiveLocation { sequence, caption, .. }) {
+        assert sequence == 9
+        assert caption == "moving"
+    }
+
+    let contact_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut contact_inner, 1, "Alice")
+    zapfast_ui.wa_proto.write_string_field(mut contact_inner, 16, "BEGIN:VCARD")
+    let contact: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut contact, MSG_CONTACT, contact_inner.view_of())
+    if decode_content(contact.view_of()) is .Some(Content.Contact { display_name, vcard }) {
+        assert display_name == "Alice"
+        assert vcard == "BEGIN:VCARD"
+    }
+
+    let contacts: Vec<u8> = []
+    let array_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut array_inner, 1, "Two")
+    let first_contact: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut first_contact, 16, "CARD1")
+    let second_contact: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut second_contact, 16, "CARD2")
+    zapfast_ui.wa_proto.write_bytes_field(mut array_inner, 2, first_contact.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut array_inner, 2, second_contact.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut contacts, MSG_CONTACTS_ARRAY, array_inner.view_of())
+    if decode_content(contacts.view_of()) is .Some(Content.Contacts { display_name, vcards }) {
+        assert display_name == "Two"
+        assert vcards.len() == 2
+        assert vcards[0] == "CARD1"
+        assert vcards[1] == "CARD2"
+    }
+
+    let poll_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut poll_inner, 2, "Question?")
+    let option_a: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut option_a, 1, "Yes")
+    let option_b: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut option_b, 1, "No")
+    zapfast_ui.wa_proto.write_bytes_field(mut poll_inner, 3, option_a.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut poll_inner, 3, option_b.view_of())
+    zapfast_ui.wa_proto.write_varint_field(mut poll_inner, 4, 1)
+    zapfast_ui.wa_proto.write_varint_field(mut poll_inner, 10, 1)
+    let poll: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut poll, MSG_POLL_CREATION, poll_inner.view_of())
+    if decode_content(poll.view_of()) is .Some(Content.Poll { question, options, selectable, hide_voters }) {
+        assert question == "Question?"
+        assert options.len() == 2
+        assert options[0] == "Yes"
+        assert options[1] == "No"
+        assert selectable == 1
+        assert hide_voters
+    }
+
+    let reaction_inner: Vec<u8> = []
+    let key_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut key_inner, 3, "TARGET")
+    zapfast_ui.wa_proto.write_bytes_field(mut reaction_inner, 1, key_inner.view_of())
+    zapfast_ui.wa_proto.write_string_field(mut reaction_inner, 2, "👍")
+    let reaction: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut reaction, MSG_REACTION, reaction_inner.view_of())
+    if decode_content(reaction.view_of()) is .Some(Content.Reaction { text, target }) {
+        assert text == "👍"
+        assert target == "TARGET"
+    }
+
+    let revoke_inner: Vec<u8> = []
+    let revoke_key: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut revoke_key, 3, "GONE")
+    zapfast_ui.wa_proto.write_bytes_field(mut revoke_inner, 1, revoke_key.view_of())
+    zapfast_ui.wa_proto.write_varint_field(mut revoke_inner, 2, 0)
+    let revoke: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut revoke, MSG_PROTOCOL, revoke_inner.view_of())
+    if decode_content(revoke.view_of()) is .Some(Content.Revoked { target }) {
+        assert target == "GONE"
+    }
+
+    let timer_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_varint_field(mut timer_inner, 2, 3)
+    zapfast_ui.wa_proto.write_varint_field(mut timer_inner, 4, 86400)
+    let timer: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut timer, MSG_PROTOCOL, timer_inner.view_of())
+    if decode_content(timer.view_of()) is .Some(Content.DisappearingTimer { seconds }) {
+        assert seconds == 86400
+    }
+
+    let call_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_varint_field(mut call_inner, 1, 1)
+    zapfast_ui.wa_proto.write_varint_field(mut call_inner, 2, 1)
+    zapfast_ui.wa_proto.write_varint_field(mut call_inner, 3, 120)
+    let call: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut call, MSG_CALL_LOG, call_inner.view_of())
+    if decode_content(call.view_of()) is .Some(Content.Call { video, missed, duration }) {
+        assert video
+        assert missed
+        assert duration == 120
+    }
+}
+
+test "content parsing peels wrappers and keeps view-once media a placeholder" {
+    let inner = text_proto("inner")
+    let device_sent: Vec<u8> = []
+    let dsm: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut dsm, 2, inner.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut device_sent, MSG_DEVICE_SENT, dsm.view_of())
+    if decode_content(device_sent.view_of()) is .Some(Content.Text { text, .. }) {
+        assert text == "inner"
+    }
+
+    let ephemeral: Vec<u8> = []
+    let wrapper: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut wrapper, 1, inner.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut ephemeral, MSG_EPHEMERAL, wrapper.view_of())
+    if decode_content(ephemeral.view_of()) is .Some(Content.Text { text, .. }) {
+        assert text == "inner"
+    }
+
+    let image_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut image_inner, 2, "image/jpeg")
+    let image: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut image, MSG_IMAGE, image_inner.view_of())
+    let view_once_wrapper: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut view_once_wrapper, 1, image.view_of())
+    let view_once: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut view_once, MSG_VIEW_ONCE_V2, view_once_wrapper.view_of())
+    if decode_content(view_once.view_of()) is .Some(Content.Placeholder { view_once }) {
+        assert view_once
+    }
+
+    let sticker_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut sticker_inner, 5, "image/webp")
+    let sticker: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker, MSG_STICKER, sticker_inner.view_of())
+    let lottie_wrapper: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut lottie_wrapper, 1, sticker.view_of())
+    let lottie: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut lottie, MSG_LOTTIE_STICKER, lottie_wrapper.view_of())
+    if decode_content(lottie.view_of()) is .Some(Content.Sticker { animated, lottie, .. }) {
+        assert animated
+        assert lottie
+    }
+
+    let plain = text_proto("edited body")
+    let edited_wrapper: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut edited_wrapper, 1, plain.view_of())
+    let edited: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut edited, MSG_EDITED, edited_wrapper.view_of())
+    if decode_content(edited.view_of()) is .Some(Content.Text { text, .. }) {
+        assert text == "edited body"
+    }
+}
+
+test "content parsing separates internal traffic from unsupported content" {
+    let context_only: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut context_only, MSG_CONTEXT_INFO, [1, 2])
+    if decode_content(context_only.view_of()) is .Some(Content.Internal) {
+        assert true
+    } else {
+        assert false
+    }
+
+    let skdm: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut skdm, MSG_SENDER_KEY_DISTRIBUTION, [1, 2])
+    if decode_content(skdm.view_of()) is .Some(Content.Internal) {
+        assert true
+    } else {
+        assert false
+    }
+
+    let product: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut product, 30, [1, 2])
+    if decode_content(product.view_of()) is .Some(Content.Unsupported { what }) {
+        assert what == "message"
+    } else {
+        assert false
+    }
+
+    let placeholder: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut placeholder, MSG_PLACEHOLDER, [1])
+    if decode_content(placeholder.view_of()) is .Some(Content.Placeholder { view_once }) {
+        assert !view_once
+    } else {
+        assert false
+    }
+}
+
+test "incoming batches sort by timestamp, history order and arrival" {
+    let a = Inbound {
+        identity: MessageIdentity { id: "A", chat: "c", sender: "s" },
+        timestamp: 100,
+    }
+    let b = Inbound {
+        identity: MessageIdentity { id: "B", chat: "c", sender: "s" },
+        timestamp: 90,
+    }
+    let c = Inbound {
+        identity: MessageIdentity { id: "C", chat: "c", sender: "s" },
+        timestamp: 100,
+        history_order: .Some(1),
+    }
+    let d = Inbound {
+        identity: MessageIdentity { id: "D", chat: "c", sender: "s" },
+        timestamp: 100,
+    }
+    let sorted = order_incoming([a, b, c, d])
+    assert sorted.len() == 4
+    assert sorted[0].identity.id == "B"
+    assert sorted[1].identity.id == "C"
+    assert sorted[2].identity.id == "A"
+    assert sorted[3].identity.id == "D"
+
+    let pos_early = IncomingPosition { timestamp: 1, history_order: .None, arrival: 0 }
+    let pos_late = IncomingPosition { timestamp: 1, history_order: .Some(1), arrival: 1 }
+    assert incoming_order(pos_early, pos_late) is .Greater
+    assert incoming_order(pos_late.clone(), pos_late.clone()) is .Equal
+    let first = IncomingPosition { timestamp: 1, history_order: .Some(1), arrival: 0 }
+    let second = IncomingPosition { timestamp: 1, history_order: .Some(1), arrival: 1 }
+    assert incoming_order(first, second) is .Less
+}
