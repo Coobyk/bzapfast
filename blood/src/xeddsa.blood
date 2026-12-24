@@ -1,0 +1,472 @@
+//! XEdDSA over Curve25519 keys.
+//!
+//! WhatsApp (and libsignal) sign with the Montgomery identity key rather than
+//! an Ed25519 seed: the clamped Montgomery scalar is used directly as the
+//! Edwards scalar and the signature's top bit carries the Edwards public
+//! point's sign. `std.crypto` only offers X25519 and Ed25519, so the Edwards
+//! arithmetic here is a small BigInt implementation; signatures are rare, so
+//! clarity wins over speed.
+
+namespace zapfast_ui.xeddsa
+
+priv fn big(value: str) -> std.bigint.BigInt {
+    let parsed: std.bigint.BigInt = try {
+        std.bigint.BigInt.parse_radix(value, 16)?
+    } catch {
+        _ => std.bigint.BigInt.zero()
+    }
+    parsed
+}
+
+priv fn p_val() -> std.bigint.BigInt {
+    big("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")
+}
+
+priv fn l_val() -> std.bigint.BigInt {
+    big("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed")
+}
+
+priv fn d_val() -> std.bigint.BigInt {
+    big("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3")
+}
+
+priv fn base_x() -> std.bigint.BigInt {
+    big("216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a")
+}
+
+priv fn base_y() -> std.bigint.BigInt {
+    big("6666666666666666666666666666666666666666666666666666666666666658")
+}
+
+priv fn one() -> std.bigint.BigInt {
+    std.bigint.BigInt.one()
+}
+
+priv fn zero() -> std.bigint.BigInt {
+    std.bigint.BigInt.zero()
+}
+
+priv fn eq(a: std.bigint.BigInt, b: std.bigint.BigInt) -> bool {
+    std.bigint.BigInt.is_zero(std.bigint.BigInt.sub(a, b))
+}
+
+priv fn is_odd(a: std.bigint.BigInt) -> bool {
+    !std.bigint.BigInt.is_zero(std.bigint.BigInt.bit_and(a, one()))
+}
+
+priv fn remp(value: std.bigint.BigInt) -> std.bigint.BigInt {
+    let (_, found) = std.bigint.BigInt.div_rem(value, p_val()) ?? (zero(), zero())
+    if std.bigint.BigInt.is_neg(found) {
+        return addp(found, p_val())
+    }
+    found
+}
+
+priv fn addp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    remp(std.bigint.BigInt.add(a, b))
+}
+
+priv fn subp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    remp(std.bigint.BigInt.sub(a, b))
+}
+
+priv fn mulp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    remp(std.bigint.BigInt.mul(a, b))
+}
+
+priv fn powp(base: std.bigint.BigInt, exp: std.bigint.BigInt) -> std.bigint.BigInt {
+    let result = one()
+    let factor = base.clone()
+    let power = exp.clone()
+    while !std.bigint.BigInt.is_zero(power) {
+        if is_odd(power) {
+            result = mulp(result, factor)
+        }
+        factor = mulp(factor, factor)
+        power = std.bigint.BigInt.shr(power, 1)
+    }
+    result
+}
+
+priv fn invp(a: std.bigint.BigInt) -> std.bigint.BigInt {
+    powp(a, std.bigint.BigInt.sub(p_val(), big("2")))
+}
+
+priv fn sqrtp(value: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    let exponent = std.bigint.BigInt.shr(
+        std.bigint.BigInt.add(p_val(), big("3")),
+        3,
+    )
+    let root = powp(value, exponent)
+    if !eq(mulp(root, root), value) {
+        let sqrt_minus_one = powp(big("2"), std.bigint.BigInt.shr(
+            std.bigint.BigInt.sub(p_val(), one()),
+            2,
+        ))
+        let other = mulp(root, sqrt_minus_one)
+        if !eq(mulp(other, other), value) {
+            return Option.None
+        }
+        return Option.Some(other)
+    }
+    Option.Some(root)
+}
+
+priv fn from_le(bytes: [u8]) -> std.bigint.BigInt {
+    let value = zero()
+    let i: u64 = bytes.len()
+    while i > 0 {
+        i -= 1
+        value = std.bigint.BigInt.add(
+            std.bigint.BigInt.mul(value, big("100")),
+            std.bigint.BigInt.from_u64(bytes[i].to_u64()),
+        )
+    }
+    value
+}
+
+priv fn to_le(value: std.bigint.BigInt, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let remaining = value.clone()
+    let i: u64 = 0
+    while i < len {
+        let (quotient, remainder) = std.bigint.BigInt.div_rem(remaining, big("100"))
+            ?? (zero(), zero())
+        let byte: u64 = std.bigint.BigInt.to_u64_checked(remainder) ?? 0
+        out.push(byte.to_u8())
+        remaining = quotient
+        i += 1
+    }
+    out
+}
+
+priv fn to_le32(value: std.bigint.BigInt) -> [u8; 32] {
+    let bytes = to_le(value, 32)
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+priv fn modl(value: std.bigint.BigInt) -> std.bigint.BigInt {
+    let (_, reduced) = std.bigint.BigInt.div_rem(value, l_val()) ?? (zero(), zero())
+    reduced
+}
+
+priv fn scalar_from_bytes(bytes: [u8]) -> std.bigint.BigInt {
+    let (_, reduced) = std.bigint.BigInt.div_rem(from_le(bytes), l_val()) ?? (zero(), zero())
+    reduced
+}
+
+/// Extended Edwards coordinates: x = X/Z, y = Y/Z, xy = T/Z.
+struct Point {
+    pub x: std.bigint.BigInt = std.bigint.BigInt.zero()
+    pub y: std.bigint.BigInt = std.bigint.BigInt.zero()
+    pub z: std.bigint.BigInt = std.bigint.BigInt.zero()
+    pub t: std.bigint.BigInt = std.bigint.BigInt.zero()
+}
+
+priv fn identity() -> Point {
+    Point { x: zero(), y: one(), z: one(), t: zero() }
+}
+
+priv fn base_point() -> Point {
+    Point {
+        x: base_x(),
+        y: base_y(),
+        z: one(),
+        t: mulp(base_x(), base_y()),
+    }
+}
+
+priv fn point_add(a: Point, b: Point) -> Point {
+    let left = mulp(subp(a.y, a.x), subp(b.y, b.x))
+    let right = mulp(addp(a.y, a.x), addp(b.y, b.x))
+    let d2 = addp(d_val(), d_val())
+    let c = mulp(mulp(a.t, d2), b.t)
+    let d = mulp(addp(a.z, a.z), b.z)
+    let e = subp(right, left)
+    let f = subp(d, c)
+    let g = addp(d, c)
+    let h = addp(right, left)
+    Point {
+        x: mulp(e, f),
+        y: mulp(g, h),
+        z: mulp(f, g),
+        t: mulp(e, h),
+    }
+}
+
+priv fn point_double(a: Point) -> Point {
+    point_add(a, a)
+}
+
+priv fn mul_scalar(point: Point, scalar: std.bigint.BigInt) -> Point {
+    let result = identity()
+    let base = point.clone()
+    let remaining = scalar.clone()
+    while !std.bigint.BigInt.is_zero(remaining) {
+        if is_odd(remaining) {
+            result = point_add(result, base)
+        }
+        base = point_double(base)
+        remaining = std.bigint.BigInt.shr(remaining, 1)
+    }
+    result
+}
+
+priv fn mul_base(scalar: std.bigint.BigInt) -> Point {
+    mul_scalar(base_point(), scalar)
+}
+
+priv fn affine_x(point: Point) -> std.bigint.BigInt {
+    mulp(point.x, invp(point.z))
+}
+
+priv fn affine_y(point: Point) -> std.bigint.BigInt {
+    mulp(point.y, invp(point.z))
+}
+
+priv fn compress(point: Point) -> [u8; 32] {
+    let x = affine_x(point)
+    let y = affine_y(point)
+    let encoded = to_le32(y)
+    if is_odd(x) {
+        encoded[31] = encoded[31] | 128
+    }
+    encoded
+}
+
+priv fn decompress(encoded: [u8]) -> Option<Point> {
+    if encoded.len() < 32 {
+        return Option.None
+    }
+    let sign = (encoded[31] >> 7) & 1
+    let masked: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        masked[i] = encoded[i]
+        i += 1
+    }
+    masked[31] = masked[31] & 127
+    let y = from_le(masked)
+    if eq(y, p_val()) || !std.bigint.BigInt.is_pos(subp(p_val(), y)) {
+        return Option.None
+    }
+    let y2 = mulp(y, y)
+    let numerator = subp(y2, one())
+    let denominator = addp(mulp(d_val(), y2), one())
+    if std.bigint.BigInt.is_zero(denominator) {
+        return Option.None
+    }
+    let x2 = mulp(numerator, invp(denominator))
+    if sqrtp(x2) is .Some(root) {
+        let x = if is_odd(root) != (sign != 0) { subp(p_val(), root) } else { root }
+        return Option.Some(Point {
+            x: x,
+            y: y,
+            z: one(),
+            t: mulp(x, y),
+        })
+    }
+    Option.None
+}
+
+/// Maps a Montgomery u-coordinate to its Edwards point with the requested x
+/// parity (`sign` 0 or 1).
+priv fn montgomery_to_edwards(u_bytes: [u8], sign: u8) -> Option<Point> {
+    if u_bytes.len() < 32 {
+        return Option.None
+    }
+    let u = from_le(u_bytes)
+    if eq(u, subp(p_val(), one())) {
+        return Option.None
+    }
+    let y = mulp(subp(u, one()), invp(addp(u, one())))
+    let y2 = mulp(y, y)
+    let numerator = subp(y2, one())
+    let denominator = addp(mulp(d_val(), y2), one())
+    if std.bigint.BigInt.is_zero(denominator) {
+        return Option.None
+    }
+    let x2 = mulp(numerator, invp(denominator))
+    if sqrtp(x2) is .Some(root) {
+        let x = if is_odd(root) != (sign != 0) { subp(p_val(), root) } else { root }
+        return Option.Some(Point {
+            x: x,
+            y: y,
+            z: one(),
+            t: mulp(x, y),
+        })
+    }
+    Option.None
+}
+
+/// Signs `message` with a Montgomery private key, using 64 bytes of caller
+/// randomness for the nonce, as libsignal does.
+pub fn sign(
+    private: [u8; 32],
+    message: [u8],
+    randomness: [u8],
+) -> Option<[u8; 64]> {
+    if randomness.len() != 64 {
+        return Option.None
+    }
+    let raw: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        raw[i] = private[i]
+        i += 1
+    }
+    raw[0] = raw[0] & 248
+    raw[31] = (raw[31] & 127) | 64
+    let scalar = scalar_from_bytes(raw)
+    let point = mul_base(scalar)
+    let public = compress(point)
+    if (public[31] & 128) != 0 {
+        scalar = std.bigint.BigInt.sub(l_val(), scalar)
+        public[31] = public[31] & 127
+    }
+    let domain: [u8; 32] = [
+        254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    ]
+    let nonce_input: Vec<u8> = []
+    nonce_input.push_bytes(domain)
+    nonce_input.push_bytes(to_le32(scalar))
+    nonce_input.push_bytes(message)
+    nonce_input.push_bytes(randomness)
+    let nonce = scalar_from_bytes(std.crypto.sha512(nonce_input.view_of()))
+    let r = compress(mul_base(nonce))
+    let challenge_input: Vec<u8> = []
+    challenge_input.push_bytes(r)
+    challenge_input.push_bytes(public)
+    challenge_input.push_bytes(message)
+    let challenge = scalar_from_bytes(std.crypto.sha512(challenge_input.view_of()))
+    let s = modl(std.bigint.BigInt.add(
+        std.bigint.BigInt.mul(challenge, scalar),
+        nonce,
+    ))
+    let signature: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 32 {
+        signature[i] = r[i]
+        i += 1
+    }
+    let s_bytes = to_le32(s)
+    let j: u64 = 0
+    while j < 32 {
+        signature[32 + j] = s_bytes[j]
+        j += 1
+    }
+    Option.Some(signature)
+}
+
+/// Verifies an XEdDSA signature under a Montgomery public key.
+pub fn verify(public: [u8; 32], message: [u8], signature: [u8]) -> bool {
+    if signature.len() != 64 {
+        return false
+    }
+    let sign_byte = (signature[63] >> 7) & 1
+    let s_raw: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        s_raw[i] = signature[32 + i]
+        i += 1
+    }
+    s_raw[31] = s_raw[31] & 127
+    let s_int = from_le(s_raw)
+    if !std.bigint.BigInt.is_pos(std.bigint.BigInt.sub(l_val(), s_int)) {
+        return false
+    }
+    let s = s_int
+    let r_bytes: Vec<u8> = []
+    let j: u64 = 0
+    while j < 32 {
+        r_bytes.push(signature[j])
+        j += 1
+    }
+    if decompress(r_bytes.view_of()) is .None {
+        return false
+    }
+    if montgomery_to_edwards(public.to_vec(), sign_byte) is .None {
+        return false
+    }
+    let a_point = montgomery_to_edwards(public.to_vec(), sign_byte) ?? identity()
+    let encoding = compress(a_point)
+    let challenge_input: Vec<u8> = []
+    challenge_input.push_bytes(r_bytes.view_of())
+    challenge_input.push_bytes(encoding)
+    challenge_input.push_bytes(message)
+    let challenge = scalar_from_bytes(std.crypto.sha512(challenge_input.view_of()))
+    let lhs = compress(mul_base(s))
+    let rhs = compress(point_add(
+        mul_scalar(a_point, challenge),
+        decompress(r_bytes.view_of()) ?? identity(),
+    ))
+    std.bytes.eq(lhs, rhs)
+}
+
+test "xeddsa matches the independent python vector" {
+    let private = std.enc.hex_decode_vec(
+        "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186",
+    ) ?? []
+    let public = std.enc.hex_decode_vec(
+        "5e9d342b7ca9dd7483c1617c8d07c3e99bff21c855a89951e548c85df975b94d",
+    ) ?? []
+    let randomness = std.enc.hex_decode_vec(
+        "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b38",
+    ) ?? []
+    let expected = std.enc.hex_decode_vec(
+        "78758aa50edbbe94ecfa5ed67606f6a109a62252053351dd8b435d5aec398765f7395e560a7c99f13219ebea71bf2f9ece6eb5d2f04c449a4b11b1a1683bc40f",
+    ) ?? []
+    let key: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        key[i] = private[i]
+        i += 1
+    }
+    let message = std.bytes.of_str("hello xeddsa")
+    if sign(key, message.view_of(), randomness.view_of()) is .Some(signature) {
+        assert std.bytes.eq(signature, expected.view_of())
+        let key32: [u8; 32] = [0; 32]
+        let j: u64 = 0
+        while j < 32 {
+            key32[j] = public[j]
+            j += 1
+        }
+        assert verify(key32, message.view_of(), signature.to_vec())
+    } else {
+        assert false
+    }
+}
+
+test "xeddsa signs and verifies a message" {
+    let private: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        private[i] = (i * 37 + 11).to_u8()
+        i += 1
+    }
+    let public = std.crypto.x25519_public(private)
+    let randomness: [u8; 64] = [0; 64]
+    let j: u64 = 0
+    while j < 64 {
+        randomness[j] = (j * 13 + 5).to_u8()
+        j += 1
+    }
+    let message = std.bytes.of_str("hello xeddsa")
+    if sign(private, message.view_of(), randomness) is .Some(signature) {
+        assert verify(public, message.view_of(), signature.to_vec())
+        let changed: Vec<u8> = signature.to_vec()
+        changed[0] = changed[0] ^ 1
+        assert !verify(public, message.view_of(), changed.view_of())
+        let other = std.bytes.of_str("hello xeddsa!")
+        assert !verify(public, other.view_of(), signature.to_vec())
+    } else {
+        assert false
+    }
+}

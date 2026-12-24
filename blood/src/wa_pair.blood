@@ -1,0 +1,303 @@
+//! Pairing crypto and the `<pair-device-sign>` response.
+//!
+//! Ports the companion half of whatsapp-rust's `PairUtils::do_pair_crypto`
+//! and `build_pair_success_response`: verify the HMAC the server's
+//! `pair-success` carries over `ADVSignedDeviceIdentity`, check the primary
+//! device's account signature, sign the identity with our own XEdDSA key and
+//! return the re-encoded identity and key index for the response IQ.
+
+namespace zapfast_ui.wa_pair
+
+/// `ADVSignedDeviceIdentity` fields.
+const SI_DETAILS: u32 = 1
+const SI_ACCOUNT_SIGNATURE_KEY: u32 = 2
+const SI_ACCOUNT_SIGNATURE: u32 = 3
+const SI_DEVICE_SIGNATURE: u32 = 4
+
+/// `ADVSignedDeviceIdentityHMAC` fields.
+const HM_DETAILS: u32 = 1
+const HM_HMAC: u32 = 2
+const HM_ACCOUNT_TYPE: u32 = 3
+
+/// `ADVDeviceIdentity` fields.
+const DI_KEY_INDEX: u32 = 3
+const DI_DEVICE_TYPE: u32 = 5
+
+pub const ADV_PREFIX_ACCOUNT: [u8; 2] = [6, 0]
+pub const ADV_PREFIX_DEVICE: [u8; 2] = [6, 1]
+pub const ADV_HOSTED_PREFIX_ACCOUNT: [u8; 2] = [6, 5]
+pub const ADV_HOSTED_PREFIX_DEVICE: [u8; 2] = [6, 6]
+
+pub struct SignedIdentity {
+    pub details: Vec<u8> = []
+    pub account_signature_key: Vec<u8> = []
+    pub account_signature: Vec<u8> = []
+    pub device_signature: Vec<u8> = []
+}
+
+pub struct HmacContainer {
+    pub details: Vec<u8> = []
+    pub hmac: Vec<u8> = []
+    pub account_type: u64 = 0
+}
+
+fn bytes_field(data: Vec<zapfast_ui.wa_proto.Field>, number: u32) -> Option<Vec<u8>> {
+    for field in data {
+        if field.number == number {
+            return Option.Some(field.bytes.clone())
+        }
+    }
+    Option.None
+}
+
+fn varint_field(data: Vec<zapfast_ui.wa_proto.Field>, number: u32) -> Option<u64> {
+    for field in data {
+        if field.number == number {
+            return Option.Some(field.varint)
+        }
+    }
+    Option.None
+}
+
+pub fn decode_signed_identity(bytes: [u8]) -> Option<SignedIdentity> {
+    let fields = zapfast_ui.wa_proto.field_list(bytes)?
+    Option.Some(SignedIdentity {
+        details: bytes_field(fields.clone(), SI_DETAILS) ?? [],
+        account_signature_key: bytes_field(fields.clone(), SI_ACCOUNT_SIGNATURE_KEY) ?? [],
+        account_signature: bytes_field(fields.clone(), SI_ACCOUNT_SIGNATURE) ?? [],
+        device_signature: bytes_field(fields, SI_DEVICE_SIGNATURE) ?? [],
+    })
+}
+
+pub fn encode_signed_identity(identity: SignedIdentity) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if identity.details.len() > 0 {
+        zapfast_ui.wa_proto.write_bytes_field(mut out, SI_DETAILS, identity.details.clone())
+    }
+    if identity.account_signature_key.len() > 0 {
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut out,
+            SI_ACCOUNT_SIGNATURE_KEY,
+            identity.account_signature_key.clone(),
+        )
+    }
+    if identity.account_signature.len() > 0 {
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut out,
+            SI_ACCOUNT_SIGNATURE,
+            identity.account_signature.clone(),
+        )
+    }
+    if identity.device_signature.len() > 0 {
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut out,
+            SI_DEVICE_SIGNATURE,
+            identity.device_signature.clone(),
+        )
+    }
+    out
+}
+
+pub fn decode_hmac_container(bytes: [u8]) -> Option<HmacContainer> {
+    let fields = zapfast_ui.wa_proto.field_list(bytes)?
+    Option.Some(HmacContainer {
+        details: bytes_field(fields.clone(), HM_DETAILS) ?? [],
+        hmac: bytes_field(fields.clone(), HM_HMAC) ?? [],
+        account_type: varint_field(fields, HM_ACCOUNT_TYPE) ?? 0,
+    })
+}
+
+fn account_prefix(hosted: bool) -> [u8; 2] {
+    if hosted {
+        return ADV_HOSTED_PREFIX_ACCOUNT
+    }
+    ADV_PREFIX_ACCOUNT
+}
+
+fn device_prefix(hosted: bool) -> [u8; 2] {
+    if hosted {
+        return ADV_HOSTED_PREFIX_DEVICE
+    }
+    ADV_PREFIX_DEVICE
+}
+
+fn verify_hmac(adv_secret: [u8; 32], details: [u8], hmac: [u8]) -> bool {
+    if hmac.len() != 32 {
+        return false
+    }
+    let expected = std.crypto.hmac_sha256(adv_secret.to_vec(), details)
+    std.bytes.eq(expected, hmac)
+}
+
+/// Runs the companion side of `pair-success`: the HMAC is checked with the
+/// shared ADV secret, the account signature is verified with XEdDSA and our
+/// identity key signs the device identity. Returns the self-signed identity
+/// bytes and the key index for `<pair-device-sign>`.
+pub fn pair_crypto(
+    identity_private: [u8; 32],
+    adv_secret: [u8; 32],
+    device_identity_bytes: [u8],
+    randomness: [u8],
+) -> Option<(Vec<u8>, u32)> {
+    let container = decode_hmac_container(device_identity_bytes)?
+    let hosted = container.account_type == 1
+    let hmac_input: Vec<u8> = []
+    if hosted {
+        hmac_input.push_bytes(ADV_HOSTED_PREFIX_ACCOUNT)
+    }
+    hmac_input.push_bytes(container.details.clone())
+    if !verify_hmac(adv_secret, hmac_input.view_of(), container.hmac.view_of()) {
+        return Option.None
+    }
+    let identity = decode_signed_identity(container.details.view_of())?
+    let inner_fields = zapfast_ui.wa_proto.field_list(identity.details.view_of())?
+    let data = inner_fields
+    let key_index = varint_field(data.clone(), DI_KEY_INDEX)?
+    let device_type = varint_field(data, DI_DEVICE_TYPE) ?? 0
+    let hosted_account = device_type == 1
+    let identity_public = std.crypto.x25519_public(identity_private)
+    let account_prefix = account_prefix(hosted_account)
+    let msg_to_verify: Vec<u8> = []
+    msg_to_verify.push_bytes(account_prefix)
+    msg_to_verify.push_bytes(identity.details.clone())
+    msg_to_verify.push_bytes(identity_public)
+    if identity.account_signature_key.len() != 32 {
+        return Option.None
+    }
+    let account_key: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        account_key[i] = identity.account_signature_key[i]
+        i += 1
+    }
+    if !zapfast_ui.xeddsa.verify(
+        account_key,
+        msg_to_verify.view_of(),
+        identity.account_signature.clone(),
+    ) {
+        return Option.None
+    }
+    let device_msg: Vec<u8> = []
+    device_msg.push_bytes(device_prefix(hosted_account))
+    device_msg.push_bytes(identity.details.clone())
+    device_msg.push_bytes(identity_public)
+    device_msg.push_bytes(identity.account_signature_key.clone())
+    let signature = zapfast_ui.xeddsa.sign(
+        identity_private,
+        device_msg.view_of(),
+        randomness,
+    )?
+    let signed = SignedIdentity {
+        details: identity.details.clone(),
+        account_signature_key: identity.account_signature_key.clone(),
+        account_signature: identity.account_signature.clone(),
+        device_signature: signature.to_vec(),
+    }
+    Option.Some((encode_signed_identity(signed), key_index.to_u32()))
+}
+
+/// Builds the `pair-device-sign` response IQ.
+pub fn build_pair_success_response(
+    req_id: str,
+    identity_bytes: Vec<u8>,
+    key_index: u32,
+) -> zapfast_ui.wa_binary.Node {
+    let device_identity = zapfast_ui.wa_binary.Node {
+        tag: "device-identity",
+        attrs: [zapfast_ui.wa_binary.Attr {
+            key: "key-index",
+            value: "${key_index}",
+        }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(identity_bytes.clone())),
+    }
+    let sign = zapfast_ui.wa_binary.Node {
+        tag: "pair-device-sign",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([device_identity])),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: req_id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "result" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([sign])),
+    }
+}
+
+/// Builds a `pair-error` response IQ carrying the pairing failure.
+pub fn build_pair_error(req_id: str, code: u32, text: str) -> zapfast_ui.wa_binary.Node {
+    let error = zapfast_ui.wa_binary.Node {
+        tag: "pair-error",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "code", value: "${code}" },
+            zapfast_ui.wa_binary.Attr { key: "text", value: text.clone() },
+        ],
+        content: .None,
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: req_id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "error" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([error])),
+    }
+}
+
+test "pair crypto verifies the account signature and signs the identity" {
+    let device_private: [u8; 32] = [0; 32]
+    let account_private: [u8; 32] = [0; 32]
+    let adv_secret: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        device_private[i] = (i * 7 + 3).to_u8()
+        account_private[i] = (i * 11 + 5).to_u8()
+        adv_secret[i] = (i * 13 + 1).to_u8()
+        i += 1
+    }
+    let device_public = std.crypto.x25519_public(device_private)
+    let account_public = std.crypto.x25519_public(account_private)
+    let inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_varint_field(mut inner, DI_KEY_INDEX, 5)
+    let msg_to_verify: Vec<u8> = []
+    msg_to_verify.push_bytes(ADV_PREFIX_ACCOUNT)
+    msg_to_verify.push_bytes(inner.clone())
+    msg_to_verify.push_bytes(device_public)
+    let randomness: [u8; 64] = [9; 64]
+    let account_signature = zapfast_ui.xeddsa.sign(
+        account_private,
+        msg_to_verify.view_of(),
+        randomness.to_vec(),
+    ) ?? [0; 64]
+    let signed = SignedIdentity {
+        details: inner.clone(),
+        account_signature_key: account_public.to_vec(),
+        account_signature: account_signature.to_vec(),
+        device_signature: [],
+    }
+    let signed_bytes = encode_signed_identity(signed)
+    let hmac = std.crypto.hmac_sha256(adv_secret.to_vec(), signed_bytes.view_of())
+    let container: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut container, HM_DETAILS, signed_bytes.clone())
+    zapfast_ui.wa_proto.write_bytes_field(mut container, HM_HMAC, hmac.to_vec())
+    if pair_crypto(device_private, adv_secret, container.view_of(), randomness.to_vec()) is .Some(result) {
+        let (self_signed, key_index) = result
+        assert key_index == 5
+        let decoded = decode_signed_identity(self_signed.view_of()) ?? SignedIdentity {}
+        let device_msg: Vec<u8> = []
+        device_msg.push_bytes(ADV_PREFIX_DEVICE)
+        device_msg.push_bytes(inner.clone())
+        device_msg.push_bytes(device_public)
+        device_msg.push_bytes(account_public.to_vec())
+        assert zapfast_ui.xeddsa.verify(
+            device_public,
+            device_msg.view_of(),
+            decoded.device_signature.clone(),
+        )
+    } else {
+        assert false
+    }
+}

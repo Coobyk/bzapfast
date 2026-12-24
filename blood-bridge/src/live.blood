@@ -1,0 +1,577 @@
+//! The live WhatsApp connection for the bridge's real-account path.
+//!
+//! Dials the WhatsApp WebSocket endpoint, runs the Noise XX handshake with
+//! the companion registration payload, and drives the pairing exchange over
+//! the encrypted transport: the server's `pair-device` gives the refs the QR
+//! payload is built from, and `<pair-success>` carries the linked identity.
+//!
+//! The cryptographic primitives are the `zapfast_ui.*` modules; this file
+//! only wires them to the socket and the NDJSON bridge.
+
+namespace zapfast_bridge.live
+
+pub const URL: str = "wss://web.whatsapp.com/ws/chat"
+
+/// The Web client type suffix of a QR payload (Chrome).
+const QR_CLIENT_TYPE: str = "1"
+
+const APP_VERSION_PRIMARY: u32 = 2
+const APP_VERSION_SECONDARY: u32 = 3000
+const APP_VERSION_TERTIARY: u32 = 1054751086
+
+/// The account's persisted device state: long-term keys and registration.
+@derive(std.Json)
+struct StoredDevice {
+    pub identity: Vec<u8> = []
+    pub noise: Vec<u8> = []
+    pub adv: Vec<u8> = []
+    pub registration_id: u32 = 0
+    pub signed_prekey_id: u32 = 0
+    pub signed_prekey: Vec<u8> = []
+}
+
+fn dir() -> str needs { std.sys.Env } {
+    std.os.env("ZAPFAST_BRIDGE_DIR") ?? "/tmp/zapfast-blood"
+}
+
+fn events_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "events.ndjson")
+}
+
+fn commands_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "commands.ndjson")
+}
+
+fn device_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "device.json")
+}
+
+fn prepare() -> bool needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir())?
+        std.sys.Fs.write(events_path(), Vec.new<u8>())?
+        std.sys.Fs.write(commands_path(), Vec.new<u8>())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn emit_event(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte(10)
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(events_path(), std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if move opened is .Some(fd) {
+        let _ = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { .. } => Vec.new<u8>()
+    }
+    while out.len() < n {
+        out.push(0)
+    }
+    out
+}
+
+fn array32(data: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < data.len() {
+        out[i] = data[i]
+        i += 1
+    }
+    out
+}
+
+fn new_device() -> StoredDevice needs { std.sys.Random } {
+    let identity = random_bytes(32)
+    let noise = random_bytes(32)
+    let adv = random_bytes(32)
+    let prekey = random_bytes(32)
+    let reg = random_bytes(4)
+    let registration_id = reg[0].to_u32() * 16_777_216
+        + reg[1].to_u32() * 65_536
+        + reg[2].to_u32() * 256
+        + reg[3].to_u32()
+    StoredDevice {
+        identity: identity,
+        noise: noise,
+        adv: adv,
+        registration_id: registration_id,
+        signed_prekey_id: 1,
+        signed_prekey: prekey,
+    }
+}
+
+fn load_device() -> StoredDevice needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let path = device_path()
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(json) {
+        let decoded: Option<StoredDevice> = try {
+            Option.Some(std.json.decode<StoredDevice>(json)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if decoded is .Some(device) {
+            if device.identity.len() == 32
+                && device.noise.len() == 32
+                && device.adv.len() == 32
+                && device.signed_prekey.len() == 32 {
+                return device
+            }
+        }
+    }
+    let fresh = new_device()
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(fresh.clone())))?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    fresh
+}
+
+fn client_payload(device: StoredDevice) -> Vec<u8> needs { std.sys.Random } {
+    let version = zapfast_ui.wa_register.AppVersion {
+        primary: APP_VERSION_PRIMARY,
+        secondary: APP_VERSION_SECONDARY,
+        tertiary: APP_VERSION_TERTIARY,
+    }
+    let agent = zapfast_ui.wa_register.UserAgent {
+        platform: .Web,
+        app_version: version.clone(),
+        mcc: "000",
+        mnc: "000",
+        os_version: "0.1.0",
+        manufacturer: "",
+        device: "Desktop",
+        os_build_number: "0.1.0",
+        phone_id: "",
+        release_channel: .Release,
+        locale_language: "en",
+        locale_country: "US",
+    }
+    let identity_private = array32(device.identity.clone())
+    let identity = zapfast_ui.wa_handshake.KeyPair.from_private(identity_private)
+    let prekey = zapfast_ui.wa_handshake.KeyPair.from_private(
+        array32(device.signed_prekey.clone()),
+    )
+    let prekey_signature = zapfast_ui.xeddsa.sign(
+        identity_private,
+        prekey.public.to_vec(),
+        random_bytes(64),
+    ) ?? [0u8; 64]
+    let registration = zapfast_ui.wa_register.RegistrationData {
+        registration_id: device.registration_id,
+        key_type: 5,
+        identity_key: identity.public.to_vec(),
+        signed_pre_key_id: device.signed_prekey_id,
+        signed_pre_key: prekey.public.to_vec(),
+        signed_pre_key_signature: prekey_signature.to_vec(),
+        build_hash: zapfast_ui.wa_register.build_hash(version.clone()),
+        device_props: zapfast_ui.wa_register.default_device_props(),
+    }
+    let payload = zapfast_ui.wa_register.registration_payload(
+        agent,
+        .Some(.WebBrowser),
+        registration,
+        "",
+    )
+    zapfast_ui.wa_register.encode_client_payload(payload)
+}
+
+fn dial() -> Option<http.WsConn>
+    needs {
+        std.sys.Stdio,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+    } {
+    let config = http.WsDialConfig {
+        connect_timeout_ms: 20_000,
+        client: http.WsClientConfig {
+            max_frame_bytes: 16_777_216,
+            max_message_bytes: 16_777_216,
+        },
+    }
+    let result: Option<http.WsConn> = try {
+        Option.Some(http.WsConn.connect(URL, [], Option.None, config)?)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("zapfast-bridge: dial failed: ${err}")
+            Option.None
+        }
+    }
+    result
+}
+
+struct Client {
+    pub ws: http.WsConn,
+    pub decoder: zapfast_bridge.conn.FrameDecoder = zapfast_bridge.conn.FrameDecoder.new()
+    pub write: zapfast_ui.wa_handshake.NoiseCipher = zapfast_ui.wa_handshake.NoiseCipher {}
+    pub read: zapfast_ui.wa_handshake.NoiseCipher = zapfast_ui.wa_handshake.NoiseCipher {}
+    pub write_counter: u32 = 0
+    pub read_counter: u32 = 0
+}
+
+fn Client.new(move ws: http.WsConn) -> Client {
+    Client {
+        ws: ws,
+        decoder: zapfast_bridge.conn.FrameDecoder.new(),
+        write: zapfast_ui.wa_handshake.NoiseCipher {},
+        read: zapfast_ui.wa_handshake.NoiseCipher {},
+        write_counter: 0,
+        read_counter: 0,
+    }
+}
+
+fn Client.send_frame(mut c: Client, data: [u8], deadline: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        c.ws.send_binary(data, deadline)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("zapfast-bridge: send failed: ${err}")
+            false
+        }
+    }
+}
+
+fn Client.next_event(mut c: Client, deadline: u64) -> Option<http.WsEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        c.ws.next_event(deadline)?
+    } catch {
+        _ => Option.None
+    }
+}
+
+fn Client.recv_raw(mut c: Client, deadline: u64) -> Option<Vec<u8>>
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        if zapfast_bridge.conn.FrameDecoder.decode(mut c.decoder) is .Some(frame) {
+            return Option.Some(frame)
+        }
+        if c.next_event(deadline) is .Some(ev) {
+            match ev {
+                http.WsEvent.Message(http.WsMessage.Binary(data)) => {
+                    std.sys.Stdio.eprintln("zapfast-bridge: binary ${data.len()}")
+                    zapfast_bridge.conn.FrameDecoder.feed(mut c.decoder, data)
+                }
+                http.WsEvent.Closed(reason) => {
+                    std.sys.Stdio.eprintln("zapfast-bridge: closed ${reason}")
+                    return Option.None
+                }
+                other => {
+                    std.sys.Stdio.eprintln("zapfast-bridge: event ${other}")
+                }
+            }
+        } else {
+            return Option.None
+        }
+    }
+}
+
+fn Client.send_node(mut c: Client, node: zapfast_ui.wa_binary.Node, deadline: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if zapfast_ui.wa_binary.marshal(node) is .Some(plain) {
+        if zapfast_ui.wa_handshake.NoiseCipher.encrypt_with_counter(
+            c.write,
+            c.write_counter,
+            plain,
+        ) is .Some(ciphertext) {
+            c.write_counter += 1
+            if zapfast_bridge.conn.encode_frame(ciphertext, []) is .Some(frame) {
+                return c.send_frame(frame, deadline)
+            }
+        }
+    }
+    false
+}
+
+fn Client.recv_node(mut c: Client, deadline: u64) -> Option<zapfast_ui.wa_binary.Node>
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if c.recv_raw(deadline) is .Some(ciphertext) {
+        if zapfast_ui.wa_handshake.NoiseCipher.decrypt_with_counter(
+            c.read,
+            c.read_counter,
+            ciphertext,
+        ) is .Some(plain) {
+            c.read_counter += 1
+            return zapfast_ui.wa_binary.unmarshal(plain)
+        }
+    }
+    Option.None
+}
+
+fn node_attr(node: zapfast_ui.wa_binary.Node, key: str) -> Option<str> {
+    for attr in node.attrs.clone() {
+        if attr.key == key {
+            return Option.Some(attr.value.clone())
+        }
+    }
+    Option.None
+}
+
+fn child_by_tag(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn children_of(node: zapfast_ui.wa_binary.Node) -> Vec<zapfast_ui.wa_binary.Node> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => return children,
+            _ => (),
+        }
+    }
+    Vec.new<zapfast_ui.wa_binary.Node>()
+}
+
+fn text_content(node: zapfast_ui.wa_binary.Node) -> Option<str> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.String(text) => return Option.Some(text),
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => {
+                let decoded: Option<str> = try {
+                    Option.Some(std.text.from_utf8(bytes)?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                return decoded
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn bytes_content(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return Option.Some(bytes),
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn ack_iq(request: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
+    let to = node_attr(request.clone(), "from")?
+    let id = node_attr(request, "id")?
+    let attrs: Vec<zapfast_ui.wa_binary.Attr> = [
+        zapfast_ui.wa_binary.Attr { key: "to", value: to },
+        zapfast_ui.wa_binary.Attr { key: "id", value: id },
+        zapfast_ui.wa_binary.Attr { key: "type", value: "result" },
+    ]
+    Option.Some(zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: attrs,
+        content: .None,
+    })
+}
+
+fn qr_payload(device: StoredDevice, ref_string: str) -> str {
+    let identity = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.identity.clone()))
+    let noise = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
+    let adv = std.enc.base64_str(device.adv.clone(), .Standard)
+    let id_b64 = std.enc.base64_str(identity.public.to_vec(), .Standard)
+    let noise_b64 = std.enc.base64_str(noise.public.to_vec(), .Standard)
+    "${ref_string},${noise_b64},${id_b64},${adv},${QR_CLIENT_TYPE}"
+}
+
+fn next_deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + ms * 1_000_000
+}
+
+/// Handles one decoded node. Returns an event line to emit, if any.
+fn handle_node(
+    mut c: Client,
+    device: StoredDevice,
+    node: zapfast_ui.wa_binary.Node,
+    deadline: u64,
+) -> Option<str>
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let children = children_of(node.clone())
+    for child in children {
+        if child.tag == "pair-device" {
+            if ack_iq(node.clone()) is .Some(ack) {
+                let _ = c.send_node(ack, deadline)
+            }
+            let refs = children_of(child.clone())
+            for reference in refs {
+                if reference.tag == "ref" {
+                    if text_content(reference) is .Some(ref_string) {
+                        return Option.Some(zapfast_ui.protocol.login_event("qr", qr_payload(device.clone(), ref_string)))
+                    }
+                }
+            }
+        } else if child.tag == "pair-success" {
+            if ack_iq(node.clone()) is .Some(ack) {
+                let _ = c.send_node(ack, deadline)
+            }
+            let jid: str = ""
+            if child_by_tag(child.clone(), "device") is .Some(dev) {
+                if node_attr(dev, "jid") is .Some(value) {
+                    jid = value
+                }
+            }
+            return Option.Some(zapfast_ui.protocol.login_event("linked", jid))
+        } else if child.tag == "failure" {
+            let reason = node_attr(child.clone(), "reason") ?? "pair-failure"
+            return Option.Some(zapfast_ui.protocol.login_event("failed", reason))
+        }
+    }
+    Option.None
+}
+
+/// Runs the live bridge: connect, handshake, show the QR login and keep
+/// reading commands until shutdown.
+pub fn run() -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+    } {
+    if !prepare() {
+        return 1
+    }
+    emit_event(zapfast_ui.protocol.link_event("starting"))
+    emit_event(zapfast_ui.protocol.login_event("waiting", ""))
+    let device = load_device()
+    let static_key = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
+    let ephemeral = zapfast_ui.wa_handshake.KeyPair.from_private(array32(random_bytes(32)))
+    let payload = client_payload(device.clone())
+    let handshake = zapfast_ui.wa_handshake.XxHandshake.new(
+        static_key,
+        ephemeral,
+        payload,
+        zapfast_ui.wa_handshake.WA_CONN_HEADER,
+        .Strict,
+    )
+    let hello = handshake.client_hello()
+    let hello_frame = zapfast_ui.wa_handshake.encode_frame(
+        hello,
+        .Some(zapfast_ui.wa_handshake.WA_CONN_HEADER.to_vec()),
+    ) ?? []
+    if dial() is .Some(ws) {
+        let client = Client.new(ws)
+        std.sys.Stdio.eprintln("zapfast-bridge: dialed")
+        let started = next_deadline(20_000)
+        if client.send_frame(hello_frame, started) {
+            std.sys.Stdio.eprintln("zapfast-bridge: sent hello ${hello_frame.len()}")
+            if client.recv_raw(started) is .Some(server_hello) {
+                std.sys.Stdio.eprintln("zapfast-bridge: got reply ${server_hello.len()}")
+                if handshake.read_server_hello(server_hello) is .Some(pair) {
+                    std.sys.Stdio.eprintln("zapfast-bridge: read server hello")
+                    let next_hs = pair.0
+                    let finish = pair.1
+                    if zapfast_ui.wa_handshake.encode_frame(finish, Option.None) is .Some(finish_frame) {
+                        let _ = client.send_frame(finish_frame, next_deadline(20_000))
+                        std.sys.Stdio.eprintln("zapfast-bridge: sent finish")
+                        if next_hs.finish() is .Some(result) {
+                            std.sys.Stdio.eprintln("zapfast-bridge: handshake split")
+                            client.write = result.write
+                            client.read = result.read
+                            return serve(client, device)
+                        }
+                    }
+                }
+            }
+        }
+        client.ws.abort()
+    } else {
+        std.sys.Stdio.eprintln("zapfast-bridge: dial returned none")
+    }
+    emit_event(zapfast_ui.protocol.login_event("failed", "handshake"))
+    1
+}
+
+fn serve(move c: Client, device: StoredDevice) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+    } {
+    let offset: u64 = 0
+    loop {
+        let deadline = next_deadline(50)
+        let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
+        if bytes.len() > offset {
+            let fresh = bytes.slice(offset, bytes.len())
+            offset = bytes.len()
+            let text = std.text.from_utf8_lossy(fresh.view_of())
+            for line in std.text.split(text, "\n") {
+                if line.trim().is_empty() {
+                    continue
+                }
+                let command: Option<zapfast_ui.protocol.Envelope> = try {
+                    Option.Some(zapfast_ui.protocol.decode(line.clone())?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                if command is .Some(env) {
+                    if env.cmd == "shutdown" {
+                        c.ws.abort()
+                        return 0
+                    }
+                }
+            }
+        }
+        if c.recv_node(deadline) is .Some(node) {
+            if handle_node(mut c, device.clone(), node.clone(), deadline) is .Some(event) {
+                emit_event(event)
+            }
+        }
+    }
+}
+
