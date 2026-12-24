@@ -1,0 +1,360 @@
+//! Poll controls: the results dialog's state and rows, the ballot's status
+//! lines, and which option a click selects.
+//!
+//! Ported from the pure logic of the Rust `src/ui/polls.rs`. The dialog's
+//! rows keep the poll's option order; each option keeps the order of the
+//! latest votes (already sorted by time by the worker) and its count comes
+//! from `counts` when present, else zero.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - `create`: the poll composition form (question and answer fields, the
+//!   removable answers list, the multiple-choice switch, the validation
+//!   error line, Send poll/Cancel and their `Action::CreatePoll`/
+//!   `Action::CloseDialog` pushes);
+//! - `ballot`: the option rows, radio/check circles, count labels, progress
+//!   bars, the click hit boxes and the `Action::VotePoll` /
+//!   `Action::RefreshPoll` pushes (the ballot emits refresh only while
+//!   `refresh_needed` and not `refreshing`, and only while its rect is
+//!   visible);
+//! - `results_button`: the hover rectangle, divider, "Show votes" label and
+//!   the `Action::ShowDialog(Dialog::PollResults { .. })` push; it is
+//!   enabled exactly when the poll has voters ([`show_results`]);
+//! - `results`' drawing: the header, close button, scroll area, avatars,
+//!   timestamps and the `Action::CloseDialog` push. Its message lookup is
+//!   [`lookup`], and the rows it draws are [`results`];
+//! - resolving the locale and calling `gettext`/`ngettext`, which the Blood
+//!   view does through `zapfast_ui.i18n`; the constants here are the source
+//!   strings, and [`votes_label`] fills the count into the plural source;
+//! - `util::moment_stamp`, `app.avatar` and `widgets::dialog_scroll_height`,
+//!   which the caller supplies.
+//!
+//! The click selection helper lives in `zapfast_ui.archive_polls`
+//! (`selection_after_click`); this module re-exports the same rule in
+//! [`selection_after_click`].
+
+namespace zapfast_ui.ui_polls
+
+// Source strings. The view translates them through the active locale.
+pub const SHOW_VOTES: str = "Show votes"
+pub const POLL_RESULTS: str = "Poll results"
+pub const CLOSE: str = "Close"
+pub const POLL_GONE: str = "This poll is no longer available."
+pub const HISTORY_INCOMPLETE: str =
+    "Earlier votes may still be missing. Results update as they arrive."
+pub const VOTE_ONE: str = "{} vote"
+pub const VOTE_MANY: str = "{} votes"
+pub const DETAILS_UNAVAILABLE: str = "Participant details are not available yet"
+pub const SELECT_ONE: str = "Select one answer"
+pub const SELECT_ANSWERS: str = "Select answers"
+pub const SENDING_VOTE: str = "Sending vote…"
+pub const VOTES_MISSING: str =
+    "Waiting for your phone · earlier votes may be missing"
+pub const LOADING_VOTES: str = "Loading earlier votes from your phone…"
+pub const VOTES_NOT_LOADED: str = "Earlier votes have not been loaded yet"
+pub const VOTER_ONE: str = "{} voter"
+pub const VOTER_MANY: str = "{} voters"
+pub const KEY_UNAVAILABLE: str = "Voting key unavailable · use your phone"
+pub const RECONNECT_TO_VOTE: str = "Reconnect to vote"
+
+/// Which poll results dialog is open: the chat and message it names.
+@derive(Eq)
+pub struct Dialog {
+    pub chat: str = ""
+    pub message: str = ""
+}
+
+/// A poll message the results dialog can read, as the caller finds it.
+@derive(Eq)
+pub struct PollMessage {
+    pub chat: str = ""
+    pub id: str = ""
+    pub question: str = ""
+    pub options: Vec<str> = []
+    pub state: zapfast_ui.model.PollState = zapfast_ui.model.PollState {}
+}
+
+/// One option's row in the results dialog.
+pub struct ResultRow {
+    pub index: u64 = 0
+    pub option: str = ""
+    pub count: u64 = 0
+    /// The latest votes naming this option, in vote order.
+    pub voters: Vec<zapfast_ui.model.PollVoter> = []
+    /// Whether the count exceeds the voters whose names we have, and the
+    /// poll does not hide names, so the dialog explains the gap.
+    pub missing_details: bool = false,
+}
+
+/// Everything the results dialog draws for one poll message.
+pub struct Results {
+    pub question: str = ""
+    pub history_complete: bool = true,
+    pub rows: Vec<ResultRow> = []
+}
+
+/// The results dialog's state for a chat's message, or `.None` when the poll
+/// is gone. Non-poll messages are equally unavailable to the dialog.
+pub fn lookup(messages: Vec<PollMessage>, chat: str, id: str) -> Option<PollMessage> {
+    for message in messages {
+        if message.chat == chat && message.id == id {
+            return .Some(message.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a poll offers "Show votes": only once someone has voted.
+pub fn show_results(state: zapfast_ui.model.PollState) -> bool {
+    state.voters > 0
+}
+
+/// The results rows for a poll, one per option in option order, with each
+/// option's votes in the order given.
+pub fn results(
+    question: str,
+    options: Vec<str>,
+    state: zapfast_ui.model.PollState,
+) -> Results {
+    let rows: Vec<ResultRow> = []
+    let index: u64 = 0
+    for option in options {
+        let count = if index < state.counts.len() {
+            state.counts[index]
+        } else {
+            0
+        }
+        let voters: Vec<zapfast_ui.model.PollVoter> = []
+        for vote in state.votes {
+            if vote.choices.contains(index) {
+                voters.push(vote.clone())
+            }
+        }
+        let missing_details =
+            !state.hide_voter_names && voters.len() < count
+        rows.push(ResultRow {
+            index: index,
+            option: option.clone(),
+            count: count,
+            voters: voters,
+            missing_details: missing_details,
+        })
+        index = index + 1
+    }
+    Results {
+        question: question.clone(),
+        history_complete: state.history_complete,
+        rows: rows,
+    }
+}
+
+/// The results dialog's content for a looked-up poll message.
+pub fn dialog_results(message: PollMessage) -> Results {
+    results(message.question.clone(), message.options.clone(), message.state.clone())
+}
+
+/// The ballot's hint under the question.
+pub fn select_hint(selectable: u64) -> str {
+    if selectable == 1 {
+        return SELECT_ONE
+    }
+    SELECT_ANSWERS
+}
+
+/// The detail line under the ballot, in the order the Rust code chooses it.
+pub fn ballot_detail(
+    state: zapfast_ui.model.PollState,
+    pending: bool,
+) -> str {
+    if pending {
+        return SENDING_VOTE
+    }
+    if state.refresh_failed {
+        return VOTES_MISSING
+    }
+    if state.refreshing && !state.history_complete {
+        return LOADING_VOTES
+    }
+    if !state.history_complete {
+        return VOTES_NOT_LOADED
+    }
+    votes_label(state.voters)
+}
+
+/// The count string for a poll's voters, using the plural source that
+/// matches `count`.
+pub fn votes_label(count: u64) -> str {
+    let template = if count == 1 { VOTE_ONE } else { VOTE_MANY }
+    template.replace("{}", std.text.show(count))
+}
+
+/// The results dialog's line for an option's vote count.
+pub fn option_votes_label(count: u64) -> str {
+    votes_label(count)
+}
+
+/// The note the ballot shows when voting is unavailable: a missing key
+/// first, else being offline.
+pub fn unavailable(state: zapfast_ui.model.PollState, enabled: bool) -> Option<str> {
+    if !state.can_vote {
+        return .Some(KEY_UNAVAILABLE.clone())
+    }
+    if !enabled {
+        return .Some(RECONNECT_TO_VOTE.clone())
+    }
+    .None
+}
+
+/// Whether the ballot should ask the worker to refresh this poll: nothing
+/// is pending, nothing is refreshing, and a refresh is needed.
+pub fn wants_refresh(state: zapfast_ui.model.PollState, pending: bool) -> bool {
+    state.refresh_needed && !state.refreshing && !pending
+}
+
+/// Selection after clicking an option: re-exported from the archive's rule
+/// so both sides of the window share it.
+pub fn selection_after_click(
+    selectable: u64,
+    selected: Vec<u64>,
+    index: u64,
+) -> Option<Vec<u64>> {
+    zapfast_ui.archive_polls.selection_after_click(selectable, selected, index)
+}
+
+test "results keep option order and filter votes per option" {
+    let state = zapfast_ui.model.PollState {
+        selectable: 1,
+        counts: [1, 2],
+        voters: 3,
+        votes: [
+            zapfast_ui.model.PollVoter {
+                id: "b", name: "Bob", timestamp: 20, choices: [1],
+            },
+            zapfast_ui.model.PollVoter {
+                id: "a", name: "Alice", timestamp: 10, choices: [0, 1],
+            },
+        ],
+    }
+    let r = results("Lunch?", ["Pizza", "Pasta"], state)
+    assert r.rows.len() == 2
+    assert r.rows[0].index == 0
+    assert r.rows[0].option == "Pizza"
+    assert r.rows[0].count == 1
+    assert r.rows[0].voters.len() == 1
+    assert r.rows[0].voters[0].name == "Alice"
+    assert r.rows[1].option == "Pasta"
+    assert r.rows[1].count == 2
+    assert r.rows[1].voters.len() == 2
+    assert r.rows[1].voters[0].name == "Bob"
+    assert r.rows[1].voters[1].name == "Alice"
+}
+
+test "a missing count is zero and a short voter list explains itself" {
+    let state = zapfast_ui.model.PollState {
+        counts: [1],
+        voters: 2,
+        votes: [],
+    }
+    let r = results("Lunch?", ["Pizza", "Pasta"], state)
+    assert r.rows[0].count == 1
+    assert r.rows[0].missing_details
+    assert r.rows[1].count == 0
+    assert !r.rows[1].missing_details
+}
+
+test "hidden voter names never show the missing-details note" {
+    let state = zapfast_ui.model.PollState {
+        counts: [3],
+        voters: 3,
+        hide_voter_names: true,
+        votes: [],
+    }
+    let r = results("Lunch?", ["Pizza"], state)
+    assert r.rows[0].count == 3
+    assert !r.rows[0].missing_details
+}
+
+test "results dialog looks up its poll and reports history state" {
+    let messages: Vec<PollMessage> = [
+        PollMessage {
+            chat: "alice", id: "p1", question: "Lunch?", options: ["Pizza", "Pasta"],
+            state: zapfast_ui.model.PollState {
+                counts: [1, 0], voters: 1, history_complete: false,
+                votes: [zapfast_ui.model.PollVoter {
+                    id: "bob", name: "Bob", choices: [0],
+                }],
+            },
+        },
+    ]
+    assert lookup(messages.clone(), "bob", "p1") is .None
+    let found = lookup(messages, "alice", "p1")
+    assert found is .Some
+    let message = found ?? PollMessage {}
+    assert message.question == "Lunch?"
+    let r = dialog_results(message)
+    assert !r.history_complete
+    assert r.rows.len() == 2
+    assert r.rows[0].voters[0].name == "Bob"
+}
+
+test "show votes needs a voter and refresh only when asked" {
+    assert !show_results(zapfast_ui.model.PollState {})
+    assert show_results(zapfast_ui.model.PollState { voters: 1 })
+    let needed = zapfast_ui.model.PollState { refresh_needed: true }
+    assert wants_refresh(needed.clone(), false)
+    assert !wants_refresh(needed.clone(), true)
+    assert !wants_refresh(zapfast_ui.model.PollState {
+        refresh_needed: true, refreshing: true,
+    }, false)
+}
+
+test "ballot details and hints follow the Rust precedence" {
+    let plain = zapfast_ui.model.PollState {
+        voters: 2, history_complete: true,
+    }
+    assert ballot_detail(plain.clone(), false) == "2 votes"
+    assert ballot_detail(plain.clone(), true) == SENDING_VOTE
+    assert ballot_detail(zapfast_ui.model.PollState {
+        voters: 1, history_complete: true,
+    }, false) == "1 vote"
+    assert ballot_detail(zapfast_ui.model.PollState {
+        history_complete: false, refreshing: true,
+    }, false) == LOADING_VOTES
+    assert ballot_detail(zapfast_ui.model.PollState {
+        history_complete: false, refresh_failed: true, refreshing: true,
+    }, false) == VOTES_MISSING
+    assert ballot_detail(zapfast_ui.model.PollState {
+        history_complete: false,
+    }, false) == VOTES_NOT_LOADED
+    assert select_hint(1) == SELECT_ONE
+    assert select_hint(2) == SELECT_ANSWERS
+}
+
+test "voting is unavailable for a missing key before being offline" {
+    let ok = zapfast_ui.model.PollState { can_vote: true }
+    assert unavailable(ok.clone(), true) is .None
+    if unavailable(ok, false) is .Some(line) {
+        assert line == RECONNECT_TO_VOTE
+    } else {
+        assert false
+    }
+    let no_key = zapfast_ui.model.PollState { can_vote: false }
+    if unavailable(no_key.clone(), false) is .Some(line) {
+        assert line == KEY_UNAVAILABLE
+    } else {
+        assert false
+    }
+    if unavailable(no_key, true) is .Some(line) {
+        assert line == KEY_UNAVAILABLE
+    } else {
+        assert false
+    }
+}
+
+test "click selection follows the shared archive rule" {
+    assert selection_after_click(1, [], 1) == .Some([1])
+    assert selection_after_click(1, [0], 1) == .Some([1])
+    assert selection_after_click(1, [1], 1) == .Some([])
+    assert selection_after_click(2, [0], 2) == .Some([0, 2])
+    assert selection_after_click(2, [0, 2], 1) is .None
+}

@@ -1,0 +1,130 @@
+//! Frosted-glass blur parameters.
+//!
+//! Ported from the pure computation of the Rust `src/ui/glass.rs`: the
+//! downscaled blur target's size, the fade's pixel height and uniform value,
+//! the blur step per axis, and whether cached GL objects belong to the
+//! current context.
+//!
+//! Skipped, because they draw with egui/glow:
+//! - the paint callback (`shape`), program compilation (`program`),
+//!   render targets (`Target`), framebuffer blits and draws (`Glass::frost`);
+//! - the shaders' own arithmetic (`BLUR`, `COMPOSE`, including the
+//!   `smoothstep` frost curve and saturation mix) and the `Glass` cache.
+//!
+//! The context check is modelled by an identity token: callers pass the
+//! same token only for the same context.
+
+namespace zapfast_ui.ui_glass
+
+/// How much smaller the blurred copy is than the area.
+pub const DOWNSCALE: i32 = 2
+/// Horizontal and vertical passes over the small copy. Each widens the blur.
+pub const PASSES: u64 = 1
+/// How much more saturated the blur is than what it covers, as glass that
+/// gathers the colours behind it.
+pub const SATURATION: f32 = 1.3
+
+/// A pixel width and height.
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+/// Everything the blur/compose passes take from the area and the fade.
+@derive(Copy)
+pub struct Params {
+    /// The area copied from the bound framebuffer, in pixels.
+    pub area: Size = Size {}
+    /// The downscaled target the blur passes run on.
+    pub small: Size = Size {}
+    /// The fade height in physical pixels, rounded as the callback does.
+    pub fade_px: i32 = 0
+    /// The fade height as the `u_fade` uniform: `fade_px / area.height`.
+    pub fade: f32 = 0.0
+    /// The horizontal blur pass's `u_step` x component.
+    pub horizontal_step: f32 = 0.0
+    /// The vertical blur pass's `u_step` y component.
+    pub vertical_step: f32 = 0.0
+}
+
+/// Whether objects made for `made_for` cannot be used with `context`.
+/// `None` means nothing has been made yet; the same token is the same
+/// context, and another token (even one with equal fields) is not.
+pub fn is_stale(made_for: Option<u64>, context: u64) -> bool {
+    if made_for is .Some(token) {
+        return token != context
+    }
+    true
+}
+
+/// The fade height in physical pixels: points scaled by the pixels-per-point
+/// ratio and rounded, as the callback scales `fade` before blitting.
+pub fn fade_px(fade: f32, pixels_per_point: f32) -> i32 {
+    std.f32.round(fade * pixels_per_point).to_i32()
+}
+
+/// The downscaled blur target's size for a area, or `None` when the
+/// area has no area and is skipped.
+pub fn small_size(area: Size) -> Option<Size> {
+    if area.width <= 0 || area.height <= 0 {
+        return .None
+    }
+    .Some(Size {
+        width: std.num.max(area.width / DOWNSCALE, 1),
+        height: std.num.max(area.height / DOWNSCALE, 1),
+    })
+}
+
+/// Computes the blur parameters for an area and header fade, or `None`
+/// when there is nothing to frost.
+pub fn params(area: Size, fade: f32, pixels_per_point: f32) -> Option<Params> {
+    let .Some(small) = small_size(area) else { return .None }
+    let fade_px = fade_px(fade, pixels_per_point)
+    .Some(Params {
+        area: area,
+        small: small,
+        fade_px: fade_px,
+        fade: fade_px.to_f32() / area.height.to_f32(),
+        horizontal_step: 1.0 / small.width.to_f32(),
+        vertical_step: 1.0 / small.height.to_f32(),
+    })
+}
+
+test "cached objects belong to the context they were made for" {
+    assert is_stale(.None, 1)
+    assert !is_stale(.Some(1), 1)
+    assert is_stale(.Some(1), 2)
+}
+
+test "a area with no area is skipped" {
+    assert small_size(Size {}) is .None
+    assert small_size(Size { width: 10, height: 0 }) is .None
+    assert small_size(Size { width: -4, height: 8 }) is .None
+    assert params(Size { width: 0, height: 20 }, 8.0, 1.0) is .None
+}
+
+test "the fade scales to physical pixels and rounds" {
+    assert fade_px(8.0, 1.0) == 8
+    assert fade_px(8.0, 1.5) == 12
+    assert fade_px(1.0, 1.5) == 2
+    assert fade_px(2.0, 1.25) == 3
+}
+
+test "small target and blur steps follow the area" {
+    let area = Size { width: 100, height: 40 }
+    let p = params(area, 10.0, 1.0) ?? Params {}
+    assert p.small == Size { width: 50, height: 20 }
+    assert p.fade_px == 10
+    assert p.fade == 0.25
+    assert p.horizontal_step == 0.02
+    assert p.vertical_step == 0.05
+}
+
+test "a tiny area still gets a one-pixel blur target" {
+    let p = params(Size { width: 1, height: 1 }, 1.0, 1.0) ?? Params {}
+    assert p.small == Size { width: 1, height: 1 }
+    assert p.fade == 1.0
+    assert p.horizontal_step == 1.0
+    assert p.vertical_step == 1.0
+}

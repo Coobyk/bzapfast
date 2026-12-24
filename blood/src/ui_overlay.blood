@@ -1,0 +1,760 @@
+//! Focus for the overlays a reader opens from the keys or with a screen
+//! reader attached: the dialogs, the media viewer, the sticker view, the
+//! picture cropper and the emoji and reaction pickers.
+//!
+//! Ported from the pure logic of the Rust `src/ui/overlay.rs`: which overlay
+//! is on top, which overlays give focus back to their opener when closed,
+//! whether an overlay opened or closed in this pass follows focus, and the
+//! two per-pass decisions (`settle`, `finish`) that note the opened overlay
+//! and move focus into it.
+//!
+//! Skipped, since they draw egui widgets or query the app:
+//!
+//! - `Overlay.layer` (the modal or area `egui::Id`) and `Overlay.entry` (the
+//!   cropper's "Keep this crop" temp id); the view filters the drawn widgets
+//!   to the open overlay's layer and hands the entry control's id in
+//!   [`Pass.entry`];
+//! - `followed`'s egui reads (`crate::theme::keyboard_focus_id`, the
+//!   pointer's press/click state) and `super::keys::keyboard_or_reader`'s
+//!   AccessKit check; the view supplies them as [`Pass`] flags and the rule
+//!   itself is [`followed`];
+//! - `hand_back`'s and `settle`'s egui calls: storing `Opened` and the
+//!   returned and handed-back ids in egui's temp data, requesting focus,
+//!   reading the focused widget and this pass's drawn widget rects,
+//!   `ctx.request_discard`, and clearing `App::focus_composer`; [`Focus`]
+//!   keeps the remembered state and [`Request`] carries what to do;
+//! - `finish`'s `WidgetRect` reads (`enabled`, `visible`, `sense`) and the
+//!   `ctx.memory` / `ctx.viewport` queries, handed in as [`Widget`] and
+//!   [`Pass`] values.
+//!
+//! Widget and opener ids are opaque `u64` tokens standing in for `egui::Id`.
+
+namespace zapfast_ui.ui_overlay
+
+/// Which overlay is open: each dialog counts as one of its own, so a dialog
+/// that opens another, of any kind, takes focus again.
+@derive(Eq)
+pub enum Overlay {
+    Dialog(zapfast_ui.model.Dialog),
+    Viewer,
+    Editor,
+    Sticker,
+    Reactions,
+    Picker,
+}
+
+/// An overlay open now, and what to do about its focus.
+@derive(Eq)
+pub struct Opened {
+    pub overlay: Overlay = .Dialog(zapfast_ui.model.Dialog.Shortcuts)
+    /// Whether it follows focus: opened from the keys or with a screen
+    /// reader attached.
+    pub followed: bool = false
+    /// What had focus when it opened.
+    pub opener: Option<u64> = .None
+    /// Where the opener was: a chat or page changed since has moved on.
+    pub chat: Option<str> = .None
+    pub page: zapfast_ui.model.Page = .Chats
+    /// Whether focus has gone into the overlay.
+    pub entered: bool = false
+}
+
+/// A menu the keys opened closed on its chosen item.
+@derive(Eq)
+pub struct HandedBack {
+    pub list: u64
+    pub item: Option<u64> = .None
+}
+
+/// The focus state remembered between passes, in place of egui's temp data
+/// and `App::picture_edit_followed`.
+pub struct Focus {
+    /// The overlay open now and what to do about its focus.
+    pub opened: Option<Opened> = .None
+    /// Where a menu the keys opened hands focus back as it closes, and what
+    /// had focus in it: noted for an overlay its item opens.
+    pub handed_back: Option<HandedBack> = .None
+    /// The opener focus went back to as its overlay closed, taken again in
+    /// the pass after.
+    pub returned: Option<u64> = .None
+    /// The app's `picture_edit_followed` flag: a file opens the cropper
+    /// frames later, once its size is read, with no key or click in that
+    /// frame, and says whether it follows focus. Taken by the pass that
+    /// opens the cropper.
+    pub picture_edit_followed: Option<bool> = .None
+}
+
+/// Which overlays and page the app has open this pass (`App`'s fields).
+pub struct Scene {
+    pub picture_edit: bool = false
+    pub image_preview: bool = false
+    pub sticker_view: bool = false
+    pub dialog: Option<zapfast_ui.model.Dialog> = .None
+    pub reaction_target: bool = false
+    pub picker: bool = false
+    /// The chat on screen (`App::open_chat`), when one is open.
+    pub open_chat: Option<str> = .None
+    pub page: zapfast_ui.model.Page = .Chats
+}
+
+/// A widget drawn in this pass, as much of it as the focus rules read.
+@derive(Eq)
+pub struct Widget {
+    pub id: u64
+    pub enabled: bool = true
+    pub visible: bool = true
+    pub focusable: bool = true
+}
+
+/// What one pass of the window read from egui and the app.
+pub struct Pass {
+    /// Keyboard navigation happened (`crate::theme::keyboard_focus_id`).
+    pub keyboard: bool = false
+    /// A screen reader is attached (`super::keys::keyboard_or_reader`).
+    pub keyboard_or_reader: bool = false
+    /// A pointer button went down or clicked this pass.
+    pub pointer: bool = false
+    /// The focused widget (`ctx.memory(|memory| memory.focused())`).
+    pub focused: Option<u64> = .None
+    /// Every widget drawn this pass (`this_pass.widgets.contains`).
+    pub widgets: Vec<u64> = []
+    /// The control focus prefers when the overlay names one: the cropper's
+    /// "Keep this crop".
+    pub entry: Option<u64> = .None
+    /// The widgets drawn in the open overlay's layer, in draw order.
+    pub drawn: Vec<Widget> = []
+    /// egui's pass index for this frame.
+    pub pass_index: u64 = 0
+}
+
+/// What the pass asks the window to do.
+@derive(Eq)
+pub struct Request {
+    /// Ask egui to focus this control, when it has a value.
+    pub focus: Option<u64> = .None
+    /// Clear `App::focus_composer`.
+    pub clear_composer: bool = false
+    /// Ask egui to discard the pass and draw it again.
+    pub discard: bool = false
+}
+
+/// Whether an overlay opened or closed in this pass follows focus: after
+/// keyboard navigation, or with a screen reader attached when no pointer
+/// button went down or clicked in this pass. A screen reader's own
+/// activation (NVDA+Enter, or Space on a control) reaches egui as an
+/// AccessKit action, which egui turns into a click without any pointer
+/// event; a mouse click is a pointer event, and keeps upstream's behaviour
+/// even with a screen reader or another UIA client, such as Magnifier,
+/// attached.
+pub fn followed(keyboard: bool, keyboard_or_reader: bool, pointer: bool) -> bool {
+    keyboard || (keyboard_or_reader && !pointer)
+}
+
+/// The overlay on screen now. The cropper covers everything, and takes the
+/// keys first.
+pub fn current(scene: Scene) -> Option<Overlay> {
+    if scene.picture_edit {
+        return .Some(.Editor)
+    }
+    if scene.image_preview {
+        return .Some(.Viewer)
+    }
+    if scene.sticker_view {
+        return .Some(.Sticker)
+    }
+    if scene.dialog is .Some(dialog) {
+        return .Some(.Dialog(dialog.clone()))
+    }
+    if scene.reaction_target {
+        return .Some(.Reactions)
+    }
+    if scene.picker {
+        return .Some(.Picker)
+    }
+    .None
+}
+
+/// Whether closing the overlay gives focus back to its opener. The emoji
+/// picker leaves the reader in the message field its emoji went to, and the
+/// reaction picker on its message, as they always did.
+pub fn Overlay.returns(overlay: Overlay) -> bool {
+    if overlay is .Reactions {
+        return false
+    }
+    if overlay is .Picker {
+        return false
+    }
+    true
+}
+
+/// A menu the keys opened closed on its chosen item, handing focus back to
+/// `list`, from its item `item`. Should the item open an overlay, focus
+/// stays on the item until the overlay takes it (`settle`), and `list` is
+/// where the overlay gives it back: going by way of the list, the reader
+/// would hear it before the overlay.
+pub fn hand_back(mut focus: Focus, list: u64, item: Option<u64>) -> Request {
+    focus.handed_back = .Some(HandedBack { list: list, item: item })
+    Request { focus: .Some(list), clear_composer: false, discard: false }
+}
+
+/// After the pass's actions, which open and close overlays: notes an overlay
+/// that opened and what had focus then, and gives focus back to that opener
+/// when it closed, in this pass, while the opener is still drawn and the
+/// reader has not moved on to another chat or page. egui drops focus on
+/// Escape before anything is drawn, and the message field would take the
+/// focus a closing overlay asks for it: a reader would hear the window, then
+/// the field.
+pub fn settle(mut focus: Focus, scene: Scene, pass: Pass) -> Request {
+    let now = current(scene.clone())
+    let before = focus.opened.clone()
+    let handed_back = focus.handed_back.clone()
+    focus.handed_back = .None
+    let request = Request {}
+    let same = if before is .Some(prev) {
+        if now is .Some(now_overlay) {
+            prev.overlay == now_overlay
+        } else {
+            false
+        }
+    } else {
+        now is .None
+    }
+    if same {
+        return request
+    }
+    let follows_now = followed(pass.keyboard, pass.keyboard_or_reader, pass.pointer)
+    if before is .Some(prev) && now is .None {
+        if prev.followed
+            && follows_now
+            && Overlay.returns(prev.overlay.clone())
+            && prev.chat == scene.open_chat
+            && prev.page == scene.page
+        {
+            if prev.opener is .Some(opener) {
+                if widget_present(pass.widgets.clone(), opener.clone()) {
+                    request.clear_composer = true
+                    request.focus = .Some(opener.clone())
+                    focus.returned = .Some(opener.clone())
+                }
+            }
+        }
+    }
+    // The cropper follows focus as it was asked for: a file opens it frames
+    // later, once its size is read, with no key or click in that frame.
+    focus.opened = .None
+    if now is .Some(overlay) {
+        let saved: Option<bool> = focus.picture_edit_followed
+        let follows = if overlay is .Editor {
+            focus.picture_edit_followed = .None
+            saved ?? follows_now
+        } else {
+            follows_now
+        }
+        // One overlay in place of another keeps the first one's opener, and
+        // where it was, but follows focus as the move that opened it does: a
+        // viewer opened from the keys over a dialog the pointer opened takes
+        // focus.
+        if before is .Some(prev) {
+            focus.opened = .Some(Opened {
+                followed: follows
+                overlay: overlay.clone()
+                entered: false
+                ..prev.clone()
+            })
+        } else {
+            let opener = pass.focused
+            // Opened by a menu's item: focus stays on the item, drawn in this
+            // pass, and the menu's list is what focus comes back to.
+            if handed_back is .Some(handed) {
+                if handed.item is .Some(item) {
+                    if opener == .Some(handed.list)
+                        && widget_present(pass.widgets.clone(), item.clone())
+                    {
+                        request.focus = .Some(item)
+                    }
+                }
+            }
+            focus.opened = .Some(Opened {
+                followed: follows
+                overlay: overlay.clone()
+                opener: opener
+                chat: scene.open_chat.clone()
+                page: scene.page.clone()
+                entered: false
+            })
+        }
+    }
+    request
+}
+
+/// After the overlays are drawn. An opener focus went back to keeps it:
+/// drawn under the closed overlay's modal layer one pass more, it lost it as
+/// it was drawn. Only when nothing else took focus meanwhile, such as a key
+/// in the same frame. An open overlay takes focus in the first pass that
+/// shows it, on its first control, unless focus is already in it. A pass
+/// that draws it hidden, as egui's first pass of a new overlay does, gives
+/// no control focus; the pass that shows it is asked for at once, in the
+/// same frame, and focus stays where it was until then.
+pub fn finish(mut focus: Focus, pass: Pass) -> Request {
+    let request = Request {}
+    if focus.returned is .Some(opener) {
+        focus.returned = .None
+        if pass.focused is .None && widget_present(pass.widgets.clone(), opener.clone()) {
+            request.focus = .Some(opener)
+        }
+        return request
+    }
+    if focus.opened is .Some(current) {
+        let opened = current.clone()
+        // Entered once, it is entered again only when focus is gone, such as
+        // after the lock screen, whose field this pass no longer draws, or
+        // when the control focus was on went away.
+        let focused: Option<u64> = if pass.focused is .Some(id) {
+            if widget_present(pass.widgets.clone(), id.clone()) {
+                .Some(id)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let done = !opened.followed || (opened.entered && focused is .Some(_))
+        if !done {
+            let drawn = pass.drawn.clone()
+            if !drawn.is_empty() {
+                let first = first_focusable(drawn.clone(), pass.entry)
+                let inside = if focused is .Some(id) {
+                    widget_visible(drawn.clone(), id.clone())
+                } else {
+                    false
+                }
+                if inside {
+                    opened.entered = true
+                } else if first is .Some(target) {
+                    request.focus = .Some(target)
+                    opened.entered = true
+                } else if all_hidden(drawn.clone()) {
+                    if pass.pass_index == 0 {
+                        request.discard = true
+                    }
+                } else {
+                    // Shown, with nothing to focus: it is not tried again
+                    // every frame.
+                    opened.entered = true
+                }
+                focus.opened = .Some(opened)
+            }
+        }
+    }
+    request
+}
+
+/// The control focus enters on: the overlay's entry control when it is drawn
+/// and can take focus, else the first that can.
+priv fn first_focusable(drawn: Vec<Widget>, entry: Option<u64>) -> Option<u64> {
+    if entry is .Some(wanted) {
+        for widget in drawn.clone() {
+            if can_focus(widget.clone()) && widget.id == wanted {
+                return .Some(widget.id)
+            }
+        }
+    }
+    for widget in drawn {
+        if can_focus(widget.clone()) {
+            return .Some(widget.id)
+        }
+    }
+    .None
+}
+
+priv fn can_focus(widget: Widget) -> bool {
+    widget.enabled && widget.visible && widget.focusable
+}
+
+priv fn widget_present(widgets: Vec<u64>, id: u64) -> bool {
+    for widget in widgets {
+        if widget == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn widget_visible(drawn: Vec<Widget>, id: u64) -> bool {
+    for widget in drawn {
+        if widget.id == id && widget.visible {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_hidden(drawn: Vec<Widget>) -> bool {
+    for widget in drawn {
+        if widget.visible {
+            return false
+        }
+    }
+    true
+}
+
+test "the overlay on top is the cropper, then the viewer, sticker, dialog, reactions, picker" {
+    assert current(Scene {}) is .None
+    assert current(Scene { picker: true }) is .Some(.Picker)
+    assert current(Scene { picker: true, reaction_target: true }) is .Some(.Reactions)
+    assert current(Scene { picker: true, reaction_target: true, dialog: .Some(.About) })
+        is .Some(.Dialog(.About))
+    assert current(Scene { picker: true, sticker_view: true }) is .Some(.Sticker)
+    assert current(Scene { image_preview: true, sticker_view: true }) is .Some(.Viewer)
+    assert current(Scene { picture_edit: true, image_preview: true }) is .Some(.Editor)
+}
+
+test "only the pickers keep their own way back" {
+    assert Overlay.returns(.Dialog(.About))
+    assert Overlay.returns(.Viewer)
+    assert Overlay.returns(.Editor)
+    assert Overlay.returns(.Sticker)
+    assert !Overlay.returns(.Reactions)
+    assert !Overlay.returns(.Picker)
+}
+
+test "an overlay follows focus from the keys or a screen reader without a pointer" {
+    assert followed(true, false, false)
+    assert followed(true, false, true)
+    assert followed(false, true, false)
+    assert !followed(false, true, true)
+    assert !followed(false, false, false)
+    assert !followed(false, false, true)
+}
+
+test "opening an overlay notes what had focus and where it was" {
+    let focus = Focus {}
+    let request = settle(
+        mut focus,
+        Scene { dialog: .Some(.About), open_chat: .Some("alice"), page: zapfast_ui.model.Page.Calls },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    assert request.focus is .None
+    assert !request.clear_composer
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert opened.overlay == .Dialog(.About)
+    assert opened.followed
+    assert opened.opener == .Some(7)
+    assert opened.chat == .Some("alice")
+    assert opened.page == zapfast_ui.model.Page.Calls
+    assert !opened.entered
+}
+
+test "closing gives focus back to the opener in the same chat and page" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About), open_chat: .Some("alice") },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let returned = settle(
+        mut focus,
+        Scene { open_chat: .Some("alice") },
+        Pass { keyboard: true, widgets: [7] },
+    )
+    assert returned.focus == .Some(7)
+    assert returned.clear_composer
+    assert focus.returned == .Some(7)
+    assert focus.opened is .None
+    // The pass after puts focus back on the opener while it is drawn.
+    let restored = finish(mut focus, Pass { widgets: [7] })
+    assert restored.focus == .Some(7)
+    assert focus.returned is .None
+}
+
+test "a pointer close and a move to another chat or page leave focus alone" {
+    let focus = Focus {}
+    settle(mut focus, Scene { dialog: .Some(.About) }, Pass { focused: .Some(7) })
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert !opened.followed
+    let closed = settle(mut focus, Scene {}, Pass { pointer: true, widgets: [7] })
+    assert closed.focus is .None
+    assert !closed.clear_composer
+    assert focus.returned is .None
+
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About), open_chat: .Some("alice") },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let moved = settle(
+        mut focus,
+        Scene { open_chat: .Some("bob") },
+        Pass { keyboard: true, widgets: [7] },
+    )
+    assert moved.focus is .None
+    assert !moved.clear_composer
+    assert focus.returned is .None
+
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About), page: zapfast_ui.model.Page.Chats },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let elsewhere = settle(
+        mut focus,
+        Scene { page: zapfast_ui.model.Page.Settings },
+        Pass { keyboard: true, widgets: [7] },
+    )
+    assert elsewhere.focus is .None
+
+    // The opener is no longer drawn, so focus cannot go back to it.
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let gone = settle(mut focus, Scene {}, Pass { keyboard: true })
+    assert gone.focus is .None
+    assert !gone.clear_composer
+}
+
+test "the pickers keep their own way back when they close" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { picker: true, open_chat: .Some("alice") },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let closed = settle(
+        mut focus,
+        Scene { open_chat: .Some("alice") },
+        Pass { keyboard: true, widgets: [7] },
+    )
+    assert closed.focus is .None
+    assert !closed.clear_composer
+    assert focus.returned is .None
+}
+
+test "one overlay in place of another keeps the first opener" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About), open_chat: .Some("alice") },
+        Pass { pointer: true, focused: .Some(7) },
+    )
+    let request = settle(
+        mut focus,
+        Scene { image_preview: true, open_chat: .Some("alice") },
+        Pass { keyboard: true, focused: .Some(9) },
+    )
+    assert request.focus is .None
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert opened.overlay == .Viewer
+    assert opened.opener == .Some(7)
+    assert opened.chat == .Some("alice")
+    assert opened.followed
+    assert !opened.entered
+}
+
+test "the same overlay keeps its entered focus" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    finish(
+        mut focus,
+        Pass { widgets: [20], drawn: [Widget { id: 20 }] },
+    )
+    assert focus.opened is .Some(_)
+    let entered = focus.opened ?? Opened {}
+    assert entered.entered
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .None },
+    )
+    assert focus.opened is .Some(_)
+    let still = focus.opened ?? Opened {}
+    assert still.entered
+    assert still.opener == .Some(7)
+}
+
+test "a menu item that opens an overlay keeps focus until the overlay takes it" {
+    let focus = Focus {}
+    let hand = hand_back(mut focus, 5, .Some(8))
+    assert hand.focus == .Some(5)
+    assert focus.handed_back is .Some(_)
+    let handed = focus.handed_back ?? HandedBack { list: 0 }
+    assert handed.list == 5
+    assert handed.item == .Some(8)
+    let request = settle(
+        mut focus,
+        Scene { dialog: .Some(.NewChat) },
+        Pass { focused: .Some(5), widgets: [5, 8] },
+    )
+    assert request.focus == .Some(8)
+    assert focus.handed_back is .None
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert opened.opener == .Some(5)
+
+    // An item that is not drawn leaves focus alone.
+    hand_back(mut focus, 5, .Some(8))
+    let kept = settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { focused: .Some(5), widgets: [5] },
+    )
+    assert kept.focus is .None
+}
+
+test "the cropper follows focus as it was asked for" {
+    let focus = Focus { picture_edit_followed: .Some(true) }
+    settle(
+        mut focus,
+        Scene { picture_edit: true },
+        Pass { focused: .Some(7) },
+    )
+    assert focus.picture_edit_followed is .None
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert opened.followed
+
+    let plain = Focus {}
+    settle(mut plain, Scene { picture_edit: true }, Pass { focused: .Some(7) })
+    assert plain.opened is .Some(_)
+    let other = plain.opened ?? Opened {}
+    assert !other.followed
+}
+
+test "an overlay takes focus on its first control once it is drawn" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let hidden = finish(
+        mut focus,
+        Pass {
+            widgets: [20, 21],
+            drawn: [Widget { id: 20, visible: false }, Widget { id: 21, visible: false }],
+            pass_index: 0,
+        },
+    )
+    assert hidden.focus is .None
+    assert hidden.discard
+    assert focus.opened is .Some(_)
+    let waiting = focus.opened ?? Opened {}
+    assert !waiting.entered
+
+    // A hidden pass that is not the first draws no discard.
+    let later = finish(
+        mut focus,
+        Pass {
+            widgets: [20, 21],
+            drawn: [Widget { id: 20, visible: false }, Widget { id: 21, visible: false }],
+            pass_index: 1,
+        },
+    )
+    assert later.focus is .None
+    assert !later.discard
+
+    let shown = finish(
+        mut focus,
+        Pass {
+            widgets: [20, 21],
+            drawn: [Widget { id: 20, enabled: false }, Widget { id: 21 }],
+            pass_index: 1,
+        },
+    )
+    assert shown.focus == .Some(21)
+    assert !shown.discard
+    assert focus.opened is .Some(_)
+    let entered = focus.opened ?? Opened {}
+    assert entered.entered
+}
+
+test "the cropper's entry control is preferred when drawn" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { picture_edit: true },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let request = finish(
+        mut focus,
+        Pass {
+            widgets: [20, 21, 22],
+            entry: .Some(21),
+            drawn: [Widget { id: 20 }, Widget { id: 21 }, Widget { id: 22 }],
+        },
+    )
+    assert request.focus == .Some(21)
+}
+
+test "focus already in the overlay stays where it is" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let request = finish(
+        mut focus,
+        Pass {
+            focused: .Some(7),
+            widgets: [20, 7],
+            drawn: [Widget { id: 20 }, Widget { id: 7 }],
+        },
+    )
+    assert request.focus is .None
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert opened.entered
+}
+
+test "a shown overlay with nothing to focus is entered without a discard" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    let request = finish(
+        mut focus,
+        Pass {
+            widgets: [20],
+            drawn: [Widget { id: 20, enabled: false }],
+        },
+    )
+    assert request.focus is .None
+    assert !request.discard
+    assert focus.opened is .Some(_)
+    let opened = focus.opened ?? Opened {}
+    assert opened.entered
+    // Focus was on that control and has gone away, so it is entered again.
+    let again = finish(
+        mut focus,
+        Pass {
+            widgets: [21],
+            drawn: [Widget { id: 21 }],
+        },
+    )
+    assert again.focus == .Some(21)
+}
+
+test "the returned opener takes focus again only when nothing else did" {
+    let focus = Focus {}
+    settle(
+        mut focus,
+        Scene { dialog: .Some(.About) },
+        Pass { keyboard: true, focused: .Some(7) },
+    )
+    settle(mut focus, Scene {}, Pass { keyboard: true, widgets: [7] })
+    assert focus.returned == .Some(7)
+    let taken = finish(mut focus, Pass { focused: .Some(9), widgets: [7, 9] })
+    assert taken.focus is .None
+    assert focus.returned is .None
+}

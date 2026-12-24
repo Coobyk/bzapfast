@@ -1,0 +1,406 @@
+//! The account switcher: the list of accounts linked here, in the order the
+//! app keeps them, and the pure decisions around that list.
+//!
+//! Ported from the pure logic of the Rust `src/ui/accounts.rs`: the menu's
+//! geometry, each account's entry (its display name, detail line, picture,
+//! unread count, current mark and mute flag), the list ordering, which account
+//! the unread dot on our avatar counts, the wheel step that cycles accounts,
+//! what a row or bell click does, and the row and bell labels for screen
+//! readers.
+//!
+//! Skipped, since they draw egui widgets or query the app:
+//!
+//! - `avatar_button`, `menu`, `account_row`, `single_line` and `corner`: the
+//!   egui buttons, menu popup, painting, hover, tooltips, focus names and
+//!   `Action` pushes; the caller applies the actions returned by
+//!   [`row_action`];
+//! - `button_id`: it returns an `egui::Id`;
+//! - `wheel_step`'s egui input reading (the pointer's wheel events, the
+//!   trackpad flag and the scroll route); the caller passes the delta and
+//!   flags into [`wheel_step`];
+//! - `entries`' live reads (`Account::avatar` and its fetch, `is_linked`,
+//!   `phone`, `unread_chat_count` and `Serialized` settings); the caller
+//!   supplies an [`Account`] per account;
+//! - `gettext` lookups, which the view does through `zapfast_ui.i18n`; the
+//!   constants here are the source strings;
+//! - `login_choices` and `corner`: the linking screen's buttons and corner
+//!   switcher, which belong to the login view.
+
+namespace zapfast_ui.ui_accounts
+
+/// Width of the switcher menu.
+pub const MENU_WIDTH: f64 = 280.0
+/// Height of one account row in it.
+pub const ROW: f64 = 48.0
+/// Avatar size in an account row.
+pub const ROW_AVATAR: f64 = 32.0
+/// Side of the notifications button at the end of an account row.
+pub const BELL: f64 = 28.0
+
+/// Source strings shown by the switcher. The view translates them through the
+/// active locale's catalog.
+pub const NOT_LINKED: str = "Not linked"
+pub const ACCOUNT_NAME: str = "Account {id}"
+pub const MUTE_NOTIFICATIONS: str = "Mute notifications"
+pub const UNMUTE_NOTIFICATIONS: str = "Unmute notifications"
+pub const UNREAD_CHATS: str = "{count} unread chats"
+pub const NOTIFICATIONS_MUTED: str = "notifications muted"
+
+/// What the switcher needs to know about one account. The caller reads these
+/// from the live `Account` and passes them in.
+pub struct Account {
+    pub id: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    /// The profile name WhatsApp gave us, if any.
+    pub me_name: str = ""
+    /// Our own WhatsApp id, empty until linked.
+    pub me: str = ""
+    /// Our formatted number, once known.
+    pub phone: Option<str> = .None
+    /// Whether the account is linked (or reconnecting).
+    pub linked: bool = false
+    /// The cached avatar path, if one was looked up.
+    pub picture: Option<str> = .None
+    /// Unread chats as this account counts them.
+    pub unread: u64 = 0
+    /// Whether this account's desktop notifications are on.
+    pub notifications: bool = true
+}
+
+/// One account as the switcher lists it.
+pub struct Entry {
+    pub id: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub name: str = ""
+    pub detail: str = ""
+    pub me: str = ""
+    pub picture: Option<str> = .None
+    pub unread: u64 = 0
+    pub current: bool = false
+    /// Whether this account's desktop notifications are off.
+    pub muted: bool = false
+}
+
+/// What was clicked in an account row.
+pub enum RowClick {
+    /// The row itself, which shows the account.
+    Row,
+    /// Its bell, which turns the account's notifications off or on.
+    Bell,
+}
+
+/// The account switcher appears once more than one number is linked.
+pub fn has_several_accounts(accounts: Vec<Account>) -> bool {
+    accounts.len() >= 2
+}
+
+/// The name the switcher shows: the profile name, else the number, else
+/// "Account" and its id here.
+pub fn display_label(account: Account) -> str {
+    let name = account.me_name.trim()
+    if !name.is_empty() {
+        return name.clone()
+    }
+    if account.phone is .Some(phone) {
+        return phone.clone()
+    }
+    ACCOUNT_NAME.replace("{id}", account.id.as_str())
+}
+
+/// The switcher's entries, in the order the accounts are kept. The account at
+/// `active` is marked current.
+pub fn entries(accounts: Vec<Account>, active: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let index: u64 = 0
+    for account in accounts {
+        let me = account.me.clone()
+        let name = display_label(account.clone())
+        let detail = if account.linked {
+            if account.phone is .Some(phone) && phone != name {
+                phone.clone()
+            } else {
+                ""
+            }
+        } else {
+            NOT_LINKED
+        }
+        // A picture is only looked up when we have our own id to look it up
+        // by.
+        let picture: Option<str> = if !me.is_empty() {
+            account.picture.clone()
+        } else {
+            .None
+        }
+        out.push(Entry {
+            id: account.id.clone(),
+            name: name,
+            detail: detail,
+            me: me,
+            picture: picture,
+            unread: account.unread,
+            current: index == active,
+            muted: !account.notifications,
+        })
+        index += 1
+    }
+    out
+}
+
+/// Unread chats in the accounts that are not on screen and not muted, for the
+/// mark on our avatar.
+pub fn unread_elsewhere(accounts: Vec<Account>, active: u64) -> u64 {
+    let total: u64 = 0
+    let index: u64 = 0
+    for account in accounts {
+        if index != active && account.notifications {
+            total = total.saturating_add(account.unread)
+        }
+        index += 1
+    }
+    total
+}
+
+/// Which way the wheel asks to move among the accounts while the pointer is
+/// on our avatar. A negative delta (scroll down) moves forward. A touchpad
+/// gesture, a scroll that began over a pane, a busy route, a single account
+/// or a pointer elsewhere asks for nothing.
+pub fn wheel_step(
+    delta: f64,
+    has_several: bool,
+    hovered: bool,
+    from_trackpad: bool,
+    scroll_busy: bool,
+) -> Option<i8> {
+    if !has_several || !hovered || from_trackpad || scroll_busy {
+        return .None
+    }
+    if delta == 0.0 {
+        return .None
+    }
+    if delta < 0.0 {
+        .Some(1)
+    } else {
+        .Some(-1)
+    }
+}
+
+/// What a click on an account row was, if any. The bell takes precedence over
+/// the row beneath it, since it is registered after the row.
+pub fn row_click(bell_clicked: bool, row_clicked: bool) -> Option<RowClick> {
+    if bell_clicked {
+        return .Some(.Bell)
+    }
+    if row_clicked {
+        return .Some(.Row)
+    }
+    .None
+}
+
+/// The action a click on an account row queues. A row that is already on
+/// screen only closes the menu; a bell toggles that account's notifications
+/// using its current mute state.
+pub fn row_action(entry: Entry, click: RowClick) -> Option<zapfast_ui.model.Action> {
+    match click {
+        .Bell => .Some(zapfast_ui.model.Action.SetAccountNotifications(
+            entry.id.clone(),
+            entry.muted,
+        )),
+        .Row => {
+            if entry.current {
+                .None
+            } else {
+                .Some(zapfast_ui.model.Action.SwitchAccount(entry.id.clone()))
+            }
+        }
+    }
+}
+
+/// What the bell of an account row says it does when clicked.
+pub fn bell_label(entry: Entry) -> str {
+    if entry.muted {
+        UNMUTE_NOTIFICATIONS
+    } else {
+        MUTE_NOTIFICATIONS
+    }
+}
+
+/// What a screen reader says for an account row.
+pub fn row_label(entry: Entry) -> str {
+    let label = entry.name.clone()
+    if !entry.detail.is_empty() {
+        label = "${label}, ${entry.detail}"
+    }
+    if entry.unread > 0 {
+        let unread = UNREAD_CHATS.replace("{count}", "${entry.unread}")
+        label = "${label}, ${unread}"
+    }
+    if entry.muted {
+        label = "${label}, ${NOTIFICATIONS_MUTED}"
+    }
+    label
+}
+
+test "entries keep the account order and mark the current one" {
+    let accounts: Vec<Account> = [
+        Account {
+            id: zapfast_ui.model.AccountId { value: "1" },
+            me_name: "  Alice  ",
+            me: "111@s.whatsapp.net",
+            phone: .Some("+49 111"),
+            linked: true,
+            unread: 2,
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "2" },
+            phone: .Some("+49 222"),
+            linked: true,
+            unread: 1,
+            notifications: false,
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "3" },
+            linked: false,
+        },
+    ]
+    let list = entries(accounts, 1)
+    assert list.len() == 3
+    assert list[0].id.as_str() == "1"
+    assert list[1].id.as_str() == "2"
+    assert list[2].id.as_str() == "3"
+    assert list[0].name == "Alice"
+    assert list[0].detail == "+49 111"
+    assert !list[0].current
+    assert !list[0].muted
+    assert list[1].name == "+49 222"
+    assert list[1].detail.is_empty()
+    assert list[1].current
+    assert list[1].muted
+    assert list[1].unread == 1
+    assert list[2].name == "Account 3"
+    assert list[2].detail == "Not linked"
+}
+
+test "profile name hides a phone equal to it and a missing id hides the picture" {
+    let accounts: Vec<Account> = [
+        Account {
+            id: zapfast_ui.model.AccountId { value: "1" },
+            me_name: "Alice",
+            me: "111@s.whatsapp.net",
+            phone: .Some("Alice"),
+            linked: true,
+            picture: .Some("/tmp/avatar.png".clone()),
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "2" },
+            me_name: "Bob",
+            phone: .Some("Bob"),
+            linked: true,
+            picture: .Some("/tmp/bob.png".clone()),
+        },
+    ]
+    let list = entries(accounts, 0)
+    assert list[0].detail.is_empty()
+    assert list[0].picture is .Some
+    let path = list[0].picture ?? ""
+    assert path == "/tmp/avatar.png"
+    assert list[1].detail.is_empty()
+    assert list[1].picture is .None
+}
+
+test "the unread dot counts other accounts that are not muted" {
+    let accounts: Vec<Account> = [
+        Account {
+            id: zapfast_ui.model.AccountId { value: "1" },
+            unread: 5,
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "2" },
+            unread: 2,
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "3" },
+            unread: 4,
+            notifications: false,
+        },
+    ]
+    assert has_several_accounts(accounts.clone())
+    assert unread_elsewhere(accounts.clone(), 0) == 2
+    assert unread_elsewhere(accounts, 1) == 5
+    assert !has_several_accounts([Account {}])
+}
+
+test "the wheel steps among accounts only on a clean vertical delta" {
+    assert wheel_step(-1.0, true, true, false, false) is .Some(1)
+    assert wheel_step(2.0, true, true, false, false) is .Some(-1)
+    assert wheel_step(0.0, true, true, false, false) is .None
+    assert wheel_step(-1.0, false, true, false, false) is .None
+    assert wheel_step(-1.0, true, false, false, false) is .None
+    assert wheel_step(-1.0, true, true, true, false) is .None
+    assert wheel_step(-1.0, true, true, false, true) is .None
+}
+
+test "bell clicks win over row clicks and queue the right actions" {
+    match row_click(true, true) {
+        .Some(.Bell) => assert true,
+        _ => assert false,
+    }
+    match row_click(false, true) {
+        .Some(.Row) => assert true,
+        _ => assert false,
+    }
+    assert row_click(false, false) is .None
+
+    let accounts: Vec<Account> = [
+        Account {
+            id: zapfast_ui.model.AccountId { value: "1" },
+            me_name: "Alice",
+            linked: true,
+            unread: 3,
+            notifications: false,
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "2" },
+            me_name: "Bob",
+            linked: true,
+        },
+    ]
+    let list = entries(accounts, 0)
+    let current = list[0].clone()
+    let other = list[1].clone()
+    assert row_action(current.clone(), .Row) is .None
+    match row_action(other, .Row) {
+        .Some(.SwitchAccount(id)) => assert id.as_str() == "2",
+        _ => assert false,
+    }
+    match row_action(current, .Bell) {
+        .Some(.SetAccountNotifications(id, muted)) => {
+            assert id.as_str() == "1"
+            assert muted
+        }
+        _ => assert false,
+    }
+}
+
+test "row and bell labels describe the account and its state" {
+    let accounts: Vec<Account> = [
+        Account {
+            id: zapfast_ui.model.AccountId { value: "1" },
+            me_name: "Alice",
+            phone: .Some("+49 111"),
+            linked: true,
+            unread: 3,
+            notifications: false,
+        },
+        Account {
+            id: zapfast_ui.model.AccountId { value: "2" },
+            me_name: "Bob",
+            linked: true,
+        },
+    ]
+    let list = entries(accounts, 1)
+    let muted = list[0].clone()
+    let current = list[1].clone()
+    assert row_label(muted.clone())
+        == "Alice, +49 111, 3 unread chats, notifications muted"
+    assert row_label(current.clone()) == "Bob"
+    assert bell_label(muted) == "Unmute notifications"
+    assert bell_label(current) == "Mute notifications"
+}

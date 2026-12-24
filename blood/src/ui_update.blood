@@ -1,0 +1,372 @@
+//! Update banner state and version formatting.
+//!
+//! Ported from the pure logic of `src/ui/update.rs`: whether the banner is
+//! open, the version change line, the download progress and status text, the
+//! primary button's label and action, and the release-link label.
+//!
+//! Skipped, since they draw egui widgets, translate strings or run the update
+//! worker:
+//!
+//! - `show` itself: the egui window, frame, title bar, close button, progress
+//!   bar, spinner, hyperlink and message labels;
+//! - resolving the locale and mixing in `gettext`, which the Blood view does
+//!   through `zapfast_ui.i18n`;
+//! - the app's `show_update`, `update`, `update_download`, `update_support`
+//!   and `actions` fields, which the Blood view reads and pushes itself;
+//! - the network and installation side (`fastframe-update`, `Updater`,
+//!   `Prepared`, `Installation`), which stays in Rust behind the bridge.
+
+namespace zapfast_ui.ui_update
+
+/// Source strings shown by the banner. The view translates them through the
+/// active locale's catalog.
+pub const TITLE: str = "Update ZapFast"
+pub const CLOSE: str = "Close update"
+pub const CHECKING: str = "Checking download…"
+pub const DOWNLOADING: str = "Downloading update…"
+pub const READY: str = "Ready to install"
+pub const READY_NOTE: str = "Finish any unsent messages or recordings before restarting. ZapFast will briefly disconnect, then reconnect automatically."
+pub const PREPARING: str = "Preparing to restart…"
+pub const RESTART: str = "Restart to update"
+pub const RELEASE_NOTES: str = "Release notes"
+pub const DOWNLOAD_FROM_GITHUB: str = "Download from GitHub"
+pub const RETRY: str = "Retry download"
+pub const DOWNLOAD: str = "Download update"
+/// The download progress line's source form; [`progress_line`] fills the
+/// placeholders with megabytes at one decimal place.
+pub const PROGRESS: str = "{received} of {total} MB"
+
+/// A newer release offered by the update check.
+pub struct Release {
+    pub version: str = ""
+    pub url: str = ""
+}
+
+/// The running download's status, mirroring `fastframe_update::DownloadState`.
+/// `Ready` and `Installing` carry no payload here: the banner draws the same
+/// text for every prepared update.
+pub enum DownloadState {
+    Idle,
+    Downloading {
+        received: u64,
+        total: u64,
+    },
+    Ready,
+    Installing,
+    Failed(str),
+}
+
+/// What the update check found about installing on this build, mirroring the
+/// app's `Option<Result<Installation, String>>`.
+pub enum Support {
+    Inspecting,
+    Available,
+    Unsupported(str),
+}
+
+/// Whether the banner should draw at all.
+pub enum Phase {
+    /// The banner is closed.
+    Hidden,
+    /// The banner was asked to show but has no release: close it.
+    Close,
+    /// The banner draws its release.
+    Offer,
+}
+
+/// The progress bar and its label for a download whose total is known.
+pub struct Progress {
+    pub fraction: f32 = 0.0
+    pub text: str = ""
+}
+
+/// The primary button: its label and the action it emits.
+pub struct Button {
+    pub label: str = ""
+    pub action: zapfast_ui.model.Action = zapfast_ui.model.Action.CloseUpdate
+}
+
+/// The banner's input state.
+pub struct State {
+    pub show: bool = false
+    pub release: Option<Release> = .None
+    pub download: DownloadState = .Idle,
+    pub support: Support = .Inspecting,
+}
+
+/// Whether the banner is open, asks to close, or offers a release.
+pub fn State.phase(s: State) -> Phase {
+    if !s.show {
+        return .Hidden
+    }
+    if s.release is .Some(_) {
+        return .Offer
+    }
+    .Close
+}
+
+/// The version change line: `current → offered`.
+pub fn version_line(current: str, offered: str) -> str {
+    "$current → $offered"
+}
+
+/// The banner's version change line, while a release is known.
+pub fn State.version_line(s: State, current: str) -> Option<str> {
+    if s.release is .Some(release) {
+        return .Some(zapfast_ui.ui_update.version_line(current, release.version))
+    }
+    .None
+}
+
+/// Whether a download has received every byte and is waiting to be verified.
+pub fn checking(received: u64, total: u64) -> bool {
+    total > 0 && received == total
+}
+
+/// How much of the download has arrived, while the total is known.
+pub fn progress_fraction(received: u64, total: u64) -> Option<f32> {
+    if total == 0 {
+        return .None
+    }
+    .Some(received.to_f32() / total.to_f32())
+}
+
+/// The progress line, with each side in megabytes to one decimal place.
+pub fn progress_line(received: u64, total: u64) -> str {
+    PROGRESS
+        .replace("{received}", megabytes(received))
+        .replace("{total}", megabytes(total))
+}
+
+priv fn megabytes(bytes: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1_000_000.0, 1)
+}
+
+/// The status line for a running download or install, or `.None` when the
+/// idle or failed download shows the support check instead.
+pub fn State.status(s: State) -> Option<str> {
+    if s.download is .Downloading { received, total } {
+        if checking(received, total) {
+            return .Some(CHECKING)
+        }
+        return .Some(DOWNLOADING)
+    }
+    if s.download is .Ready {
+        return .Some(READY)
+    }
+    if s.download is .Installing {
+        return .Some(PREPARING)
+    }
+    .None
+}
+
+/// The note under "Ready to install".
+pub fn State.note(s: State) -> Option<str> {
+    if s.download is .Ready {
+        return .Some(READY_NOTE)
+    }
+    .None
+}
+
+/// The progress bar and label, while a download's total is known.
+pub fn State.progress(s: State) -> Option<Progress> {
+    if s.download is .Downloading { received, total } {
+        if total > 0 {
+            return .Some(Progress {
+                fraction: received.to_f32() / total.to_f32(),
+                text: progress_line(received, total),
+            })
+        }
+    }
+    .None
+}
+
+/// Whether the banner shows a spinner: a download with no known total, an
+/// install in progress, or a support check still running.
+pub fn State.spinner(s: State) -> bool {
+    if s.download is .Downloading { total, .. } {
+        return total == 0
+    }
+    if s.download is .Installing {
+        return true
+    }
+    if s.download is .Idle || (s.download is .Failed(_)) {
+        return s.support is .Inspecting
+    }
+    false
+}
+
+/// The failure shown above the support check, when a download failed.
+pub fn State.download_error(s: State) -> Option<str> {
+    if s.download is .Failed(error) {
+        return .Some(error.clone())
+    }
+    .None
+}
+
+/// Why this build must update by hand, when the support check said so and no
+/// download or install status replaces it.
+pub fn State.support_error(s: State) -> Option<str> {
+    if State.status(s.clone()) is .Some(_) {
+        return .None
+    }
+    if s.support is .Unsupported(reason) {
+        return .Some(reason.clone())
+    }
+    .None
+}
+
+/// The label of the release link beside the primary button.
+pub fn State.link_label(s: State) -> str {
+    if s.support is .Unsupported(_) {
+        return DOWNLOAD_FROM_GITHUB
+    }
+    RELEASE_NOTES
+}
+
+/// The primary button, when there is an action to offer.
+pub fn State.button(s: State) -> Option<Button> {
+    if s.download is .Ready {
+        return .Some(Button {
+            label: RESTART,
+            action: zapfast_ui.model.Action.InstallUpdate,
+        })
+    }
+    if s.download is .Idle {
+        if s.support is .Available {
+            return .Some(Button {
+                label: DOWNLOAD,
+                action: zapfast_ui.model.Action.DownloadUpdate,
+            })
+        }
+        return .None
+    }
+    if s.download is .Failed(_) {
+        if s.support is .Available {
+            return .Some(Button {
+                label: RETRY,
+                action: zapfast_ui.model.Action.DownloadUpdate,
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+test "phase follows the banner's flag and release" {
+    assert State.phase(State {}) is .Hidden
+    assert State.phase(State {
+        show: true,
+        release: .Some(Release { version: "1.0" }),
+    }) is .Offer
+    let stale = State { show: true }
+    assert State.phase(stale) is .Close
+    assert State.version_line(stale.clone(), "0.9") is .None
+}
+
+test "version line reads current then offered" {
+    assert version_line("0.20.0", "0.21.0") == "0.20.0 → 0.21.0"
+    let s = State {
+        show: true,
+        release: .Some(Release { version: "0.21.0", url: "https://example/releases" }),
+    }
+    assert State.version_line(s, "0.20.0") == .Some("0.20.0 → 0.21.0")
+}
+
+test "download progress fills megabytes and detects checking" {
+    assert checking(10, 10)
+    assert !checking(0, 0)
+    assert !checking(9, 10)
+    assert progress_fraction(1, 4) == .Some(0.25)
+    assert progress_fraction(1, 0) is .None
+    assert progress_line(1_500_000, 3_000_000) == "1.5 of 3.0 MB"
+    let s = State { download: .Downloading { received: 500_000, total: 2_000_000 } }
+    assert State.status(s.clone()) == .Some("Downloading update…")
+    let p = State.progress(s)
+    assert p is .Some
+    let progress = p ?? Progress {}
+    assert progress.text == "0.5 of 2.0 MB"
+    assert progress.fraction == 0.25
+    assert !State.spinner(s)
+    let checking_state = State { download: .Downloading { received: 2_000_000, total: 2_000_000 } }
+    assert State.status(checking_state) == .Some("Checking download…")
+}
+
+test "a download with no total spins and shows no bar" {
+    let s = State { download: .Downloading { received: 10, total: 0 } }
+    assert State.status(s.clone()) == .Some("Downloading update…")
+    assert State.progress(s.clone()) is .None
+    assert State.spinner(s)
+}
+
+test "ready offers the restart button" {
+    let s = State {
+        show: true,
+        release: .Some(Release { version: "0.21.0" }),
+        download: .Ready,
+        support: .Available,
+    }
+    assert State.status(s.clone()) == .Some("Ready to install")
+    assert State.note(s.clone()) is .Some
+    assert !State.spinner(s.clone())
+    assert State.link_label(s.clone()) == "Release notes"
+    let b = State.button(s)
+    assert b is .Some
+    let button = b ?? Button {}
+    assert button.label == "Restart to update"
+    match button.action {
+        .InstallUpdate => {}
+        _ => assert false
+    }
+}
+
+test "installing spins with no button" {
+    let s = State { download: .Installing }
+    assert State.status(s.clone()) == .Some("Preparing to restart…")
+    assert State.spinner(s.clone())
+    assert State.button(s) is .None
+}
+
+test "idle with a usable install offers the download" {
+    let s = State { support: .Available }
+    assert State.status(s.clone()) is .None
+    assert !State.spinner(s.clone())
+    assert State.support_error(s.clone()) is .None
+    let b = State.button(s)
+    assert b is .Some
+    let button = b ?? Button {}
+    assert button.label == "Download update"
+    match button.action {
+        .DownloadUpdate => {}
+        _ => assert false
+    }
+}
+
+test "a failed download keeps its error and retries" {
+    let s = State {
+        download: .Failed("network down"),
+        support: .Available,
+    }
+    assert State.download_error(s.clone()) == .Some("network down")
+    assert State.status(s.clone()) is .None
+    assert !State.spinner(s.clone())
+    let b = State.button(s)
+    assert b is .Some
+    assert (b ?? Button {}).label == "Retry download"
+}
+
+test "an unsupported build points at GitHub" {
+    let s = State { support: .Unsupported("Use your package manager") }
+    assert State.support_error(s.clone()) == .Some("Use your package manager")
+    assert State.link_label(s.clone()) == "Download from GitHub"
+    assert State.button(s.clone()) is .None
+    assert !State.spinner(s)
+}
+
+test "inspecting the install support spins until it answers" {
+    let s = State {}
+    assert State.spinner(s.clone())
+    assert State.support_error(s.clone()) is .None
+    assert State.button(s.clone()) is .None
+    assert State.link_label(s) == "Release notes"
+}

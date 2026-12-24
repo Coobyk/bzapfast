@@ -1,0 +1,278 @@
+//! The lock screen's pure rules, ported from the pure logic of
+//! `src/ui/lock.rs`: which card the lock shows, the strings beneath its
+//! password field, when the password may be submitted, and the few keys that
+//! still work while everything else is hidden.
+//!
+//! The lock's own state, password verifier and backoff live in
+//! `zapfast_ui.app_lock`; this module reads that state for the screen.
+//!
+//! Skipped, because they draw egui or query the running app:
+//! - `show`, `password` and `confirm_unlink` themselves: the login card,
+//!   text field, spinner, pill and danger buttons, and the layout;
+//! - `gettext` lookups, theme colours and fonts;
+//! - taking keyboard focus for the password field and requesting repaints
+//!   while a retry wait is running;
+//! - the views' own mutation of `AppLock.entry` from the text field.
+
+namespace zapfast_ui.ui_lock
+
+/// The password field's id, which decides whether Enter submits the lock.
+pub const PASSWORD_ID: str = "app-lock-password"
+
+/// Source strings shown on the lock screen. The view translates them through
+/// the active locale's catalog.
+pub const TITLE: str = "ZapFast is locked"
+pub const ENTER_PASSWORD: str = "Enter your password to unlock."
+pub const PASSWORD_HINT: str = "Password"
+pub const WAIT: str = "Too many wrong passwords. Try again in {seconds} s."
+pub const WRONG: str = "Wrong password. Try again."
+pub const UNLOCK: str = "Unlock"
+pub const FORGOT: str = "Forgot password? Unlink this computer"
+pub const CONFIRM_TITLE: str = "Unlink this computer?"
+pub const CONFIRM_BODY: str = "Without the password, the only way back in is to unlink. This removes the device from WhatsApp, deletes the chats stored here, and turns the app lock off. You can link again with a new code."
+pub const UNLINK: str = "Unlink"
+pub const CANCEL: str = "Cancel"
+pub const UNLINKING: str = "Unlinking this computer…"
+
+/// The card the lock screen draws for the lock's current state.
+@derive(Copy, Eq)
+pub enum Screen {
+    /// The password field, its problem line and the unlock and forgot links.
+    Password,
+    /// Asking whether to unlink this computer.
+    ConfirmUnlink,
+    /// Waiting for WhatsApp to confirm the unlink.
+    Unlinking,
+}
+
+pub fn screen(lock: zapfast_ui.app_lock.AppLock) -> Screen {
+    match lock.forgetting {
+        .No => .Password,
+        .Confirming => .ConfirmUnlink,
+        .Unlinking => .Unlinking,
+    }
+}
+
+/// The retry delay in whole seconds as the wait line shows it: rounded up,
+/// and never below one second.
+pub fn wait_seconds(wait_ms: u64) -> u64 {
+    let seconds = (wait_ms + 999) / 1000
+    std.num.max(seconds, 1)
+}
+
+/// The retry line with its seconds filled in.
+pub fn wait_text(seconds: u64) -> str {
+    WAIT.replace("{seconds}", "${seconds}")
+}
+
+/// The problem line under the password field: a running wait first, else the
+/// wrong-password notice.
+pub fn problem(lock: zapfast_ui.app_lock.AppLock, now_ms: u64) -> Option<str> {
+    if lock.wait_left(now_ms) is .Some(wait) {
+        return .Some(wait_text(wait_seconds(wait)))
+    }
+    if lock.wrong {
+        return .Some(WRONG)
+    }
+    .None
+}
+
+/// The unlock action when Enter (taken while the field has focus) or the
+/// Unlock button asks for it and a try is allowed. The Unlock button is
+/// disabled unless [`zapfast_ui.app_lock.AppLock.can_try`] holds, so
+/// `clicked` only arrives when it is.
+pub fn submit_action(
+    lock: zapfast_ui.app_lock.AppLock,
+    now_ms: u64,
+    enter_pressed: bool,
+    unlock_clicked: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if (enter_pressed || unlock_clicked) && lock.can_try(now_ms) {
+        return .Some(.UnlockApp)
+    }
+    .None
+}
+
+/// The forgot-password link's action: ask before unlinking.
+pub fn forgot_action() -> zapfast_ui.model.Action {
+    .ForgotAppPassword(true)
+}
+
+/// The unlink button's action on the confirmation card.
+pub fn unlink_action() -> zapfast_ui.model.Action {
+    .UnlinkLockedApp
+}
+
+/// The cancel button (or Escape) on the confirmation card.
+pub fn cancel_action() -> zapfast_ui.model.Action {
+    .ForgotAppPassword(false)
+}
+
+/// The shortcuts that still work while locked: quit, close the window, and
+/// Escape while the unlink confirmation is up. Every other key stays for the
+/// password field. The events consumed here are taken out of `events`.
+pub fn key_actions(
+    mut events: Vec<zapfast_ui.keys.Event>,
+    confirming: bool,
+    macos: bool,
+) -> Vec<zapfast_ui.model.Action> {
+    let actions: Vec<zapfast_ui.model.Action> = []
+    if zapfast_ui.keys.take_quit(mut events, macos) {
+        actions.push(.Quit)
+    }
+    if zapfast_ui.keys.take_logical(
+        mut events,
+        zapfast_ui.keys.COMMAND,
+        zapfast_ui.keys.Key.W,
+        macos,
+    ) {
+        actions.push(.CloseWindow)
+    }
+    if confirming
+        && zapfast_ui.keys.take_logical(
+            mut events,
+            zapfast_ui.keys.NONE,
+            zapfast_ui.keys.Key.Escape,
+            macos,
+        )
+    {
+        actions.push(.ForgotAppPassword(false))
+    }
+    actions
+}
+
+fn press(key: zapfast_ui.keys.Key, modifiers: zapfast_ui.keys.Modifiers) -> zapfast_ui.keys.Event {
+    zapfast_ui.keys.Event.Key {
+        key: key,
+        physical_key: .None,
+        pressed: true,
+        repeat: false,
+        modifiers: modifiers,
+    }
+}
+
+test "the screen follows the forgetting state" {
+    let lock = zapfast_ui.app_lock.AppLock.new(true, 0)
+    assert screen(lock) == .Password
+    lock.forgetting = .Confirming
+    assert screen(lock) == .ConfirmUnlink
+    lock.forgetting = .Unlinking
+    assert screen(lock) == .Unlinking
+}
+
+test "unlock needs a password, focus or a click, and an allowed try" {
+    let lock = zapfast_ui.app_lock.AppLock.new(true, 0)
+    assert submit_action(lock, 0, true, true) is .None
+    lock.entry = "secret"
+    assert submit_action(lock, 0, false, false) is .None
+    let entered = submit_action(lock, 0, true, false)
+    assert entered is .Some
+    if entered is .Some(action) {
+        match action {
+            .UnlockApp => {}
+            _ => assert false
+        }
+    }
+    let clicked = submit_action(lock, 0, false, true)
+    assert clicked is .Some
+
+    // Three wrong passwords hold the next try for a second.
+    lock.unlocked(false, 0)
+    lock.unlocked(false, 0)
+    lock.unlocked(false, 0)
+    assert submit_action(lock, 0, true, true) is .None
+    assert submit_action(lock, 1_000, true, false) is .Some
+}
+
+test "the wait line rounds up and the problem prefers the wait" {
+    assert wait_seconds(1) == 1
+    assert wait_seconds(1_000) == 1
+    assert wait_seconds(1_001) == 2
+    assert wait_text(2) == "Too many wrong passwords. Try again in 2 s."
+
+    let lock = zapfast_ui.app_lock.AppLock.new(true, 0)
+    assert problem(lock, 0) is .None
+    lock.wrong = true
+    assert problem(lock, 0) == .Some(WRONG)
+    lock.failures = 3
+    lock.retry_at = .Some(1_000)
+    assert problem(lock, 0) == .Some("Too many wrong passwords. Try again in 1 s.")
+    // Once the wait has passed the wrong-password notice shows again.
+    assert problem(lock, 1_000) == .Some(WRONG)
+}
+
+test "the link and confirmation buttons carry their actions" {
+    match forgot_action() {
+        .ForgotAppPassword(ask) => assert ask
+        _ => assert false
+    }
+    match cancel_action() {
+        .ForgotAppPassword(ask) => assert !ask
+        _ => assert false
+    }
+    match unlink_action() {
+        .UnlinkLockedApp => {}
+        _ => assert false
+    }
+}
+
+test "alt q types in the password but ctrl q quits" {
+    let commands = [
+        zapfast_ui.keys.COMMAND,
+        zapfast_ui.keys.CTRL.with(zapfast_ui.keys.COMMAND),
+        zapfast_ui.keys.MAC_CMD.with(zapfast_ui.keys.COMMAND),
+    ]
+    for command in commands {
+        let quit_events: Vec<zapfast_ui.keys.Event> = [press(zapfast_ui.keys.Key.Q, command)]
+        let actions = key_actions(mut quit_events, false, false)
+        assert actions.len() == 1
+        match actions[0] {
+            .Quit => {}
+            _ => assert false
+        }
+        assert quit_events.len() == 0
+
+        let alt_events: Vec<zapfast_ui.keys.Event> = [press(
+            zapfast_ui.keys.Key.Q,
+            command.with(zapfast_ui.keys.ALT),
+        )]
+        assert key_actions(mut alt_events, false, false).len() == 0
+        assert alt_events.len() == 1
+    }
+}
+
+test "closing and cancelling work only as far as the lock allows" {
+    let close_events: Vec<zapfast_ui.keys.Event> = [press(
+        zapfast_ui.keys.Key.W,
+        zapfast_ui.keys.COMMAND,
+    )]
+    let actions = key_actions(mut close_events, false, false)
+    assert actions.len() == 1
+    match actions[0] {
+        .CloseWindow => {}
+        _ => assert false
+    }
+    assert close_events.len() == 0
+
+    // Escape cancels only the unlink confirmation.
+    let escape: Vec<zapfast_ui.keys.Event> = [press(
+        zapfast_ui.keys.Key.Escape,
+        zapfast_ui.keys.NONE,
+    )]
+    assert key_actions(mut escape.clone(), false, false).len() == 0
+    assert escape.len() == 1
+    let confirming: Vec<zapfast_ui.keys.Event> = escape.clone()
+    let actions = key_actions(mut confirming, true, false)
+    assert actions.len() == 1
+    match actions[0] {
+        .ForgotAppPassword(ask) => assert !ask
+        _ => assert false
+    }
+    // Every other key stays for the password field.
+    let text: Vec<zapfast_ui.keys.Event> = [
+        press(zapfast_ui.keys.Key.A, zapfast_ui.keys.NONE),
+        press(zapfast_ui.keys.Key.Enter, zapfast_ui.keys.NONE),
+    ]
+    assert key_actions(mut text, true, false).len() == 0
+    assert text.len() == 2
+}

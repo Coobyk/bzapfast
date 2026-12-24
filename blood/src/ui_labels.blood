@@ -1,0 +1,638 @@
+//! Label chips, the label menu and the label manager's pure rules, ported
+//! from `src/ui/labels.rs`: the preset colours, hex parsing and its fallback,
+//! the spoken colour names, which label is active, the chip row's rows, the
+//! chat menu's toggle, and the manager's ceiling, create, edit and count
+//! rules.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - the stable egui ids (`chip_id`, `chip_row_id`, `name_field_id`,
+//!   `label_row_id`, `rename_field_id`, `swatch_id`);
+//! - `chip_row` and `label_chips`' drawing: the scroll row, fade, unread chip,
+//!   plus button, focus stops and clicks;
+//! - `chat_menu` and `manager`: menus, text edits, focus requests, painted
+//!   swatches and rows, separators and tooltips;
+//! - `swatches`' drawing: its layout, selection ring and `widget_info`;
+//! - resolving `gettext`/`ngettext`/`pgettext`, which the view does through
+//!   `zapfast_ui.i18n`; the source strings here are English;
+//! - pushing `Action`s onto `App::actions` and reading `App` state: the
+//!   caller applies the returned actions.
+
+namespace zapfast_ui.ui_labels
+
+/// Colours offered when a label is made or edited.
+pub const PRESET_COLORS: [str; 10] = [
+    "#3b82f6", "#22c55e", "#eab308", "#f97316", "#ef4444", "#ec4899", "#a855f7", "#14b8a6",
+    "#64748b", "#0ea5e9",
+]
+
+/// Height of one row in the label manager.
+pub const ROW_HEIGHT: f64 = 34.0
+
+/// Source strings shown by the chips and manager. The view translates them
+/// through the active locale's catalog.
+pub const TITLE: str = "Labels"
+pub const DESCRIPTION: str = "Labels stay on this computer. They do not reach your phone or anyone you chat with."
+pub const FULL: str = "You have {limit} labels, the most ZapFast keeps."
+pub const NEW_LABEL: str = "New label"
+pub const CREATE: str = "Create"
+pub const EMPTY: str = "No labels yet. Create one above, then add chats to it from their right-click menu."
+pub const MANAGE: str = "Manage labels"
+pub const MANAGE_MENU: str = "Manage labels…"
+pub const RENAME: str = "Rename or recolour"
+pub const DELETE: str = "Delete this label. Its chats keep their messages."
+pub const CLOSE: str = "Close"
+pub const CHATS_ONE: str = "{} chat"
+pub const CHATS_MANY: str = "{} chats"
+
+/// Spoken names of the preset colours, for screen readers.
+pub const COLOR_BLUE: str = "Blue"
+pub const COLOR_GREEN: str = "Green"
+pub const COLOR_YELLOW: str = "Yellow"
+pub const COLOR_ORANGE: str = "Orange"
+pub const COLOR_RED: str = "Red"
+pub const COLOR_PINK: str = "Pink"
+pub const COLOR_PURPLE: str = "Purple"
+pub const COLOR_TEAL: str = "Teal"
+pub const COLOR_GREY: str = "Grey"
+pub const COLOR_SKY_BLUE: str = "Sky blue"
+pub const COLOR_OTHER: str = "Colour"
+
+/// A label being renamed or recoloured: its id and the name typed so far.
+pub struct EditDraft {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// The manager's inputs and the current label filter.
+pub struct State {
+    pub labels: Vec<zapfast_ui.model.Label> = []
+    /// What the create row's name field holds.
+    pub name: str = ""
+    /// The colour the create row will give the next label.
+    pub color: str = zapfast_ui.labels.DEFAULT_COLOR
+    /// The label row currently being renamed or recoloured.
+    pub editing: Option<EditDraft> = .None
+    /// The label filter the chip row marks as chosen.
+    pub filter: Option<str> = .None
+    /// The archive and locked folder do not apply the label filter.
+    pub show_archived: bool = false
+    pub locked_folder_open: bool = false
+}
+
+/// One label chip, ready to draw.
+pub struct Chip {
+    pub id: str = ""
+    pub name: str = ""
+    pub unread: u64 = 0
+    pub color: zapfast_ui.theme.Color32 = zapfast_ui.theme.Color32 {}
+    pub selected: bool = false
+}
+
+/// One label in the chat's context menu, with whether the chat wears it.
+pub struct MenuRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub worn: bool = false
+}
+
+/// One label in the manager, with how many chats wear it.
+pub struct Wearing {
+    pub label: zapfast_ui.model.Label = zapfast_ui.model.Label {}
+    pub count: u64 = 0
+}
+
+/// The label the chip rows show as chosen. Chips read as unchosen in the
+/// archive and the locked folder, which the label filter does not reach.
+pub fn State.active_label(s: State) -> Option<str> {
+    if s.show_archived || s.locked_folder_open {
+        return .None
+    }
+    if s.filter is .Some(id) {
+        return .Some(id.clone())
+    }
+    .None
+}
+
+/// The chip row appears with the labels, not before them.
+pub fn State.has_chip_row(s: State) -> bool {
+    s.labels.len() > 0
+}
+
+/// What a click on a label chip selects: a second click on the active chip
+/// returns to every chat, the way the other chips behave.
+pub fn State.select_chip(s: State, id: str) -> Option<str> {
+    if State.active_label(s.clone()) is .Some(active) && active == id {
+        return .None
+    }
+    .Some(id.clone())
+}
+
+/// The label chips for the row under the built-in ones, in label order.
+pub fn chips(
+    s: State,
+    chats: Vec<zapfast_ui.model.Chat>,
+    palette: zapfast_ui.theme.Palette,
+) -> Vec<Chip> {
+    let active = State.active_label(s.clone())
+    let out: Vec<Chip> = []
+    for label in s.labels {
+        let selected = active is .Some(id) && id == label.id
+        out.push(Chip {
+            id: label.id.clone(),
+            name: label.name.clone(),
+            unread: label_unread(chats.clone(), label.id.clone()),
+            color: color_of(palette.clone(), label.color_hex.clone()),
+            selected: selected,
+        })
+    }
+    out
+}
+
+/// The labels a chat wears, as the chat's context menu lists them.
+pub fn chat_menu(labels: Vec<zapfast_ui.model.Label>, chat: zapfast_ui.model.Chat) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    for label in labels {
+        out.push(MenuRow {
+            id: label.id.clone(),
+            name: label.name.clone(),
+            worn: chat_wears(chat.clone(), label.id.clone()),
+        })
+    }
+    out
+}
+
+/// The chat's label ids after choosing one in its context menu: a worn
+/// label comes off, any other goes on.
+pub fn toggled_labels(current: Vec<str>, id: str, worn: bool) -> Vec<str> {
+    let next: Vec<str> = []
+    if worn {
+        for label in current {
+            if label != id {
+                next.push(label.clone())
+            }
+        }
+    } else {
+        for label in current {
+            next.push(label.clone())
+        }
+        next.push(id.clone())
+    }
+    next
+}
+
+/// The action the chat menu's click emits.
+pub fn State.toggle_chat_label(
+    s: State,
+    chat: zapfast_ui.model.Chat,
+    id: str,
+) -> zapfast_ui.model.Action {
+    let worn = chat_wears(chat.clone(), id.clone())
+    .SetChatLabels {
+        chat: chat.id.clone(),
+        labels: toggled_labels(chat.labels.clone(), id.clone(), worn),
+    }
+}
+
+/// Whether a chat wears a label.
+pub fn chat_wears(chat: zapfast_ui.model.Chat, id: str) -> bool {
+    for worn in chat.labels {
+        if worn == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Unread chats wearing a label, counted the way the other chips count:
+/// archived and locked chats are left out, because the label's chip does not
+/// list them.
+pub fn label_unread(chats: Vec<zapfast_ui.model.Chat>, id: str) -> u64 {
+    let count: u64 = 0
+    for chat in chats {
+        if !chat.archived && !chat.locked && chat.unread > 0 && chat_wears(chat.clone(), id.clone()) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Reads a `#rrggbb` colour, falling back to the theme accent. Any number of
+/// leading `#` is skipped, and a non-hex or wrong-length value falls back.
+pub fn color_of(palette: zapfast_ui.theme.Palette, hex: str) -> zapfast_ui.theme.Color32 {
+    let digits = hex.trim()
+    while digits.starts_with("#") {
+        digits = digits[1..digits.len()].clone()
+    }
+    if digits.len() != 6 {
+        return palette.accent
+    }
+    let red = hex_byte(digits[0..2])
+    let green = hex_byte(digits[2..4])
+    let blue = hex_byte(digits[4..6])
+    if red is .Some(r) && green is .Some(g) && blue is .Some(b) {
+        return zapfast_ui.theme.Color32.from_rgb(r, g, b)
+    }
+    palette.accent
+}
+
+/// The spoken name of a preset colour, in source form.
+pub fn color_name(hex: str) -> str {
+    match hex {
+        "#3b82f6" => COLOR_BLUE,
+        "#22c55e" => COLOR_GREEN,
+        "#eab308" => COLOR_YELLOW,
+        "#f97316" => COLOR_ORANGE,
+        "#ef4444" => COLOR_RED,
+        "#ec4899" => COLOR_PINK,
+        "#a855f7" => COLOR_PURPLE,
+        "#14b8a6" => COLOR_TEAL,
+        "#64748b" => COLOR_GREY,
+        "#0ea5e9" => COLOR_SKY_BLUE,
+        _ => COLOR_OTHER,
+    }
+}
+
+/// The next preset colour after this one, so a click always changes
+/// something. A colour that is not one of the presets steps onto the first
+/// one.
+pub fn next_color(hex: str) -> str {
+    match preset_index(hex) {
+        .Some(at) => PRESET_COLORS[(at + 1) % PRESET_COLORS.len()].clone(),
+        .None => PRESET_COLORS[0].clone(),
+    }
+}
+
+/// Whether a swatch shows as selected for the given colour.
+pub fn swatch_selected(color: str, hex: str) -> bool {
+    std.text.eq_ignore_ascii_case(color, hex)
+}
+
+/// The create row is replaced by the full notice once the ceiling is reached.
+pub fn State.at_limit(s: State) -> bool {
+    s.labels.len() >= zapfast_ui.labels.LABEL_LIMIT
+}
+
+/// The full notice with the ceiling filled in.
+pub fn full_notice() -> str {
+    let limit = zapfast_ui.labels.LABEL_LIMIT
+    FULL.replace("{limit}", "${limit}")
+}
+
+/// The action the Create button or Enter in the name field emits, refused
+/// while an empty name is typed or the ceiling is reached.
+pub fn State.create_action(s: State) -> Option<zapfast_ui.model.Action> {
+    if State.at_limit(s.clone()) {
+        return .None
+    }
+    let name = s.name.trim()
+    if name.is_empty() {
+        return .None
+    }
+    .Some(.CreateLabel {
+        name: name.clone(),
+        color_hex: s.color.clone(),
+    })
+}
+
+/// The name an edit row saves: what was typed, trimmed, or the label's
+/// current name when the field is blank.
+pub fn edit_name(typed: str, current: str) -> str {
+    let name = typed.trim()
+    if name.is_empty() {
+        return current.clone()
+    }
+    name.clone()
+}
+
+/// Whether a label row is open for editing.
+pub fn State.editing_row(s: State, id: str) -> bool {
+    s.editing is .Some(draft) && draft.id == id
+}
+
+/// Starts editing a label row with its current name.
+pub fn State.begin_edit(mut s: State, label: zapfast_ui.model.Label) {
+    s.editing = .Some(EditDraft { id: label.id.clone(), name: label.name.clone() })
+}
+
+/// Stops editing a label row, keeping its old name.
+pub fn State.cancel_edit(mut s: State) {
+    s.editing = .None
+}
+
+/// The action a click on an edit row's swatch emits: the next preset colour,
+/// with the typed name (or the current one), and the row stays open.
+pub fn edit_swatch_action(
+    id: str,
+    typed: str,
+    current_name: str,
+    color_hex: str,
+) -> zapfast_ui.model.Action {
+    .UpdateLabel {
+        id: id.clone(),
+        name: edit_name(typed, current_name),
+        color_hex: next_color(color_hex),
+    }
+}
+
+/// The action Enter in an edit row emits: the typed name (or the current
+/// one), keeping the label's colour.
+pub fn edit_commit_action(
+    id: str,
+    typed: str,
+    current_name: str,
+    color_hex: str,
+) -> zapfast_ui.model.Action {
+    .UpdateLabel {
+        id: id.clone(),
+        name: edit_name(typed, current_name),
+        color_hex: color_hex.clone(),
+    }
+}
+
+/// The manager's rows with the count of chats wearing each label.
+pub fn wearing(
+    labels: Vec<zapfast_ui.model.Label>,
+    chats: Vec<zapfast_ui.model.Chat>,
+) -> Vec<Wearing> {
+    let out: Vec<Wearing> = []
+    for label in labels {
+        let count: u64 = 0
+        for chat in chats.clone() {
+            if chat_wears(chat.clone(), label.id.clone()) {
+                count += 1
+            }
+        }
+        out.push(Wearing { label: label.clone(), count: count })
+    }
+    out
+}
+
+/// Whether the manager shows its empty paragraph.
+pub fn State.shows_empty(s: State) -> bool {
+    wearing(s.labels.clone(), []).is_empty()
+}
+
+/// The chat count beside a label row, in source form.
+pub fn worn_text(count: u64) -> str {
+    if count == 1 {
+        return CHATS_ONE.replace("{}", "${count}")
+    }
+    CHATS_MANY.replace("{}", "${count}")
+}
+
+/// The action a label row's delete button emits.
+pub fn delete_action(id: str) -> zapfast_ui.model.Action {
+    .DeleteLabel(id.clone())
+}
+
+/// The action the Open manager button emits.
+pub fn open_action() -> zapfast_ui.model.Action {
+    .ShowDialog(zapfast_ui.model.Dialog.Labels)
+}
+
+/// The action the manager's Close button emits.
+pub fn close_action() -> zapfast_ui.model.Action {
+    .CloseDialog
+}
+
+/// Parses two ASCII hex digits into a byte.
+priv fn hex_byte(pair: str) -> Option<u8> {
+    if pair.len() != 2 {
+        return .None
+    }
+    let high = hex_digit(pair.byte(0))
+    let low = hex_digit(pair.byte(1))
+    if high is .Some(h) && low is .Some(l) {
+        return .Some(h * 16 + l)
+    }
+    .None
+}
+
+/// One ASCII hex digit, upper or lower case.
+priv fn hex_digit(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return .Some(byte - 48)
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some(byte - 87)
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some(byte - 55)
+    }
+    .None
+}
+
+/// The preset's index, matched without regard to case.
+priv fn preset_index(hex: str) -> Option<u64> {
+    for i in 0..PRESET_COLORS.len() {
+        if std.text.eq_ignore_ascii_case(PRESET_COLORS[i], hex) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "a colour parses hex and falls back when it is not hex" {
+    let palette = zapfast_ui.theme.Palette.dark()
+    assert color_of(palette.clone(), "#22c55e") == zapfast_ui.theme.Color32.from_rgb(34, 197, 94)
+    assert color_of(palette.clone(), "22c55e") == zapfast_ui.theme.Color32.from_rgb(34, 197, 94)
+    assert color_of(palette.clone(), "##22C55E") == zapfast_ui.theme.Color32.from_rgb(34, 197, 94)
+    assert color_of(palette.clone(), "green") == palette.accent
+    assert color_of(palette.clone(), "#12345") == palette.accent
+    assert color_of(palette, "#12345z") == palette.accent
+}
+
+test "a click walks the preset colours" {
+    assert next_color(PRESET_COLORS[0]) == PRESET_COLORS[1]
+    assert next_color(PRESET_COLORS[PRESET_COLORS.len() - 1]) == PRESET_COLORS[0]
+    assert next_color("#ffffff") == PRESET_COLORS[0]
+    // Case does not matter when matching a preset.
+    assert next_color("#3B82F6") == PRESET_COLORS[1]
+}
+
+test "every preset colour has a name" {
+    for hex in PRESET_COLORS {
+        assert color_name(hex) != COLOR_OTHER
+    }
+    assert color_name("#ffffff") == COLOR_OTHER
+}
+
+test "the active label is cleared in the archive and locked folder" {
+    let s = State { filter: .Some("label-1") }
+    assert State.active_label(s.clone()) is .Some
+    if State.active_label(s.clone()) is .Some(active) {
+        assert active == "label-1"
+    }
+    s.show_archived = true
+    assert State.active_label(s.clone()) is .None
+    s.show_archived = false
+    s.locked_folder_open = true
+    assert State.active_label(s) is .None
+}
+
+test "a chip click picks its label and a second click shows all" {
+    let s = State { labels: [label("label-1", "Work")], filter: .None }
+    assert State.has_chip_row(s.clone())
+    assert State.select_chip(s.clone(), "label-1") is .Some
+    s.filter = .Some("label-1")
+    // A second click on the active chip returns to every chat.
+    assert State.select_chip(s.clone(), "label-1") is .None
+    // Another chip still picks itself.
+    assert State.select_chip(s.clone(), "label-2") is .Some
+    // With no label, the row is not drawn.
+    assert !State.has_chip_row(State {})
+}
+
+test "chips carry their colour, unread count and selection" {
+    let palette = zapfast_ui.theme.Palette.dark()
+    let work = label("label-1", "Work")
+    let s = State {
+        labels: [work.clone()],
+        filter: .Some("label-1"),
+    }
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        chat("a", 2, "label-1", false, false),
+        chat("b", 3, "label-1", true, false),
+        chat("c", 5, "label-1", false, true),
+        chat("d", 1, "label-2", false, false),
+    ]
+    let rows = chips(s, chats, palette.clone())
+    assert rows.len() == 1
+    assert rows[0].id == "label-1"
+    assert rows[0].name == "Work"
+    assert rows[0].unread == 1
+    assert rows[0].selected
+    assert rows[0].color == color_of(palette.clone(), "#22c55e")
+    let one: Vec<zapfast_ui.model.Chat> = [chat("a", 2, "label-1", false, false)]
+    assert label_unread(one, "label-1") == 1
+}
+
+test "the chat menu marks worn labels and toggles them" {
+    let labels: Vec<zapfast_ui.model.Label> = [label("label-1", "Work"), label("label-2", "Money")]
+    let c = chat("a", 0, "label-1", false, false)
+    let rows = chat_menu(labels.clone(), c.clone())
+    assert rows.len() == 2
+    assert rows[0].worn
+    assert !rows[1].worn
+    assert toggled_labels(["label-1".clone()], "label-1", true).is_empty()
+    assert toggled_labels(["label-1".clone()], "label-2", false) == ["label-1".clone(), "label-2".clone()]
+    let s = State {}
+    match State.toggle_chat_label(s, c, "label-2") {
+        .SetChatLabels { chat, labels } => {
+            assert chat == "a"
+            assert labels == ["label-1".clone(), "label-2".clone()]
+        }
+        _ => assert false
+    }
+}
+
+test "the manager fills its notice and creates trimmed labels" {
+    let s = State { name: "  Work  ", color: "#22c55e".clone() }
+    assert !State.at_limit(s.clone())
+    let created = State.create_action(s.clone())
+    assert created is .Some
+    if created is .Some(action) {
+        match action {
+            .CreateLabel { name, color_hex } => {
+                assert name == "Work"
+                assert color_hex == "#22c55e"
+            }
+            _ => assert false
+        }
+    }
+    assert State.create_action(State { name: "   " }) is .None
+    assert full_notice().contains("20")
+    // Twenty labels fill the manager and refuse a new one.
+    let full = State { labels: full_labels(), name: "More" }
+    assert State.at_limit(full.clone())
+    assert State.create_action(full) is .None
+    assert full_notice().replace("20", "") == FULL.replace("{limit}", "")
+}
+
+test "edit rows keep the current name when blank and walk colours" {
+    assert edit_name("  New  ", "Old") == "New"
+    assert edit_name("   ", "Old") == "Old"
+    match edit_commit_action("label-1", "  New  ", "Old", "#22c55e") {
+        .UpdateLabel { id, name, color_hex } => {
+            assert id == "label-1"
+            assert name == "New"
+            assert color_hex == "#22c55e"
+        }
+        _ => assert false
+    }
+    match edit_swatch_action("label-1", "", "Old", PRESET_COLORS[0]) {
+        .UpdateLabel { id, name, color_hex } => {
+            assert id == "label-1"
+            assert name == "Old"
+            assert color_hex == PRESET_COLORS[1]
+        }
+        _ => assert false
+    }
+    let s = State { labels: [label("label-1", "Work")] }
+    assert State.editing_row(s.clone(), "label-1") == false
+    State.begin_edit(mut s, label("label-1", "Work"))
+    assert State.editing_row(s.clone(), "label-1")
+    assert State.editing_row(s.clone(), "label-2") == false
+    State.cancel_edit(mut s)
+    assert State.editing_row(s, "label-1") == false
+}
+
+test "wearing counts chats and lists are empty only without labels" {
+    let s = State { labels: [label("label-1", "Work")] }
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        chat("a", 0, "label-1", false, false),
+        chat("b", 0, "", false, false),
+    ]
+    let rows = wearing(s.labels.clone(), chats)
+    assert rows.len() == 1
+    assert rows[0].count == 1
+    assert rows[0].label.name == "Work"
+    assert !State.shows_empty(s)
+    assert State.shows_empty(State {})
+    // Swatch selection is case-insensitive; the count text says chat or chats.
+    assert swatch_selected("#22C55E", "#22c55e")
+    assert !swatch_selected("#000000", "#22c55e")
+    assert worn_text(1) == "1 chat"
+    assert worn_text(3) == "3 chats"
+    match delete_action("label-1") {
+        .DeleteLabel(id) => assert id == "label-1"
+        _ => assert false
+    }
+    match open_action() {
+        .ShowDialog(.Labels) => {}
+        _ => assert false
+    }
+    match close_action() {
+        .CloseDialog => {}
+        _ => assert false
+    }
+}
+
+fn label(id: str, name: str) -> zapfast_ui.model.Label {
+    zapfast_ui.model.Label { id: id.clone(), name: name.clone(), color_hex: "#22c55e" }
+}
+
+fn chat(
+    id: str,
+    unread: u32,
+    worn: str,
+    archived: bool,
+    locked: bool,
+) -> zapfast_ui.model.Chat {
+    zapfast_ui.model.Chat {
+        id: id.clone(),
+        unread: unread,
+        labels: [worn.clone()],
+        archived: archived,
+        locked: locked,
+    }
+}
+
+fn full_labels() -> Vec<zapfast_ui.model.Label> {
+    let out: Vec<zapfast_ui.model.Label> = []
+    for i in 0..zapfast_ui.labels.LABEL_LIMIT {
+        out.push(label("label-${i}", "Label ${i}"))
+    }
+    out
+}

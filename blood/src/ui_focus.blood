@@ -1,0 +1,455 @@
+//! Deliberate Tab navigation for the main chat view.
+//!
+//! Ported from the pure logic of the Rust `src/ui/focus.rs`: the ordered
+//! tab stops, the movement between them (wrapping and skipping controls that
+//! were not drawn this pass), phone-link indexing, and the per-frame order
+//! that replays a re-layout pass from the original focus instead of
+//! advancing twice.
+//!
+//! Skipped, since they draw egui widgets or talk to its context:
+//!
+//! - `TabStop for Response` and `tab_stop`'s `request_discard` and
+//!   `data_mut` registration (the caller supplies each control's id and
+//!   registers it through [`Order.register`]);
+//! - `Order`'s egui temp storage (`order_id`) and the `Response`-returning
+//!   `phone_link` wrapper (its index calculation is
+//!   [`next_phone_link_index`]);
+//! - `begin`'s input event retention, memory focus read and `request_focus`
+//!   writes (passed in and returned here);
+//! - `finish`'s popup check and focus request;
+//! - the `control`, `name_button`, `named_button`, `buttons_id` and `stops`
+//!   demo/test helpers that read egui context storage.
+
+namespace zapfast_ui.ui_focus
+
+/// A semantic place in the main chat view's Tab order, in the order Tab
+/// walks them.
+@derive(Copy, Eq)
+pub enum Stop {
+    Composer,
+    ViewOnce,
+    Send,
+    Attach,
+    Emoji,
+    /// Staged-file review: the file strip and its controls.
+    ReviewFile(u64),
+    ReviewRemove(u64),
+    ReviewAdd,
+    ReviewEdit,
+    ReviewClose,
+    PhoneLink(u32),
+    /// The chat header's Search, then the search pane's controls in reading
+    /// order.
+    ChatSearch,
+    ChatSearchClose,
+    ChatSearchDate,
+    ChatSearchField,
+    ChatSearchDay,
+    /// The info panel's close or back button, then its buttons and tabs in
+    /// reading order.
+    InfoClose,
+    InfoControl(u8),
+    /// The open chat's message list: one stop.
+    Messages,
+    /// The rail on the left, top to bottom, then the list header's Back and
+    /// buttons.
+    Chats,
+    Calls,
+    Updates,
+    Communities,
+    AllUnread,
+    Starred,
+    Archived,
+    Locked,
+    Settings,
+    Profile,
+    Back,
+    NewChat,
+    Sidebar,
+    Search,
+    /// The first chip, All, on the chat list and on the Calls page.
+    All,
+    /// The Calls page's Missed chip.
+    Missed,
+    Unread,
+    Private,
+    Favorites,
+    Groups,
+    Channels,
+    /// One chip in the label row, by its position among the labels.
+    Label(u8),
+    ManageLabels,
+    /// Interactive controls inside the Communities list and overview pane.
+    CommunityBack,
+    CommunityList(u16),
+    CommunityOverview(u16),
+}
+
+/// One registered tab stop: its semantic stop and the native control id that
+/// holds focus.
+@derive(Copy, Eq)
+pub struct Control {
+    pub stop: Stop = .Composer,
+    pub id: u64 = 0,
+}
+
+/// The desired move: from the stop that had focus (or none) by this many
+/// steps, negative for Shift+Tab.
+@derive(Copy, Eq)
+pub struct Move {
+    pub from: Option<Stop> = .None,
+    pub steps: i32 = 0,
+}
+
+/// The main view's tab order for the frame being laid out. Controls are
+/// cleared after each `begin` and registered again as they draw; `frame`
+/// lets a re-layout pass replay the same key from the same origin.
+pub struct Order {
+    pub frame: Option<u64> = .None
+    pub controls: Vec<Control> = []
+    pub movement: Option<Move> = .None
+}
+
+/// Assigns each stop its variant's declaration position.
+fn stop_rank(stop: Stop) -> u32 {
+    match stop {
+        .Composer => 0,
+        .ViewOnce => 1,
+        .Send => 2,
+        .Attach => 3,
+        .Emoji => 4,
+        .ReviewFile(_) => 5,
+        .ReviewRemove(_) => 6,
+        .ReviewAdd => 7,
+        .ReviewEdit => 8,
+        .ReviewClose => 9,
+        .PhoneLink(_) => 10,
+        .ChatSearch => 11,
+        .ChatSearchClose => 12,
+        .ChatSearchDate => 13,
+        .ChatSearchField => 14,
+        .ChatSearchDay => 15,
+        .InfoClose => 16,
+        .InfoControl(_) => 17,
+        .Messages => 18,
+        .Chats => 19,
+        .Calls => 20,
+        .Updates => 21,
+        .Communities => 22,
+        .AllUnread => 23,
+        .Starred => 24,
+        .Archived => 25,
+        .Locked => 26,
+        .Settings => 27,
+        .Profile => 28,
+        .Back => 29,
+        .NewChat => 30,
+        .Sidebar => 31,
+        .Search => 32,
+        .All => 33,
+        .Missed => 34,
+        .Unread => 35,
+        .Private => 36,
+        .Favorites => 37,
+        .Groups => 38,
+        .Channels => 39,
+        .Label(_) => 40,
+        .ManageLabels => 41,
+        .CommunityBack => 42,
+        .CommunityList(_) => 43,
+        .CommunityOverview(_) => 44,
+    }
+}
+
+/// The payload inside a stop, compared after the variant as the derived
+/// ordering does.
+fn stop_payload(stop: Stop) -> u64 {
+    match stop {
+        .ReviewFile(index) => index,
+        .ReviewRemove(index) => index,
+        .PhoneLink(index) => index.to_u64(),
+        .InfoControl(index) => index.to_u64(),
+        .Label(index) => index.to_u64(),
+        .CommunityList(index) => index.to_u64(),
+        .CommunityOverview(index) => index.to_u64(),
+        _ => 0,
+    }
+}
+
+/// Whether two stops are the same place in the order.
+pub fn stop_same(a: Stop, b: Stop) -> bool {
+    stop_rank(a) == stop_rank(b) && stop_payload(a) == stop_payload(b)
+}
+
+/// Compares two stops by the enum's declaration order.
+fn stop_order(a: Stop, b: Stop) -> std.Ordering {
+    let rank_a = stop_rank(a)
+    let rank_b = stop_rank(b)
+    if rank_a < rank_b {
+        return .Less
+    }
+    if rank_a > rank_b {
+        return .Greater
+    }
+    let payload_a = stop_payload(a)
+    let payload_b = stop_payload(b)
+    if payload_a < payload_b {
+        return .Less
+    }
+    if payload_a > payload_b {
+        return .Greater
+    }
+    .Equal
+}
+
+fn stop_less(a: Stop, b: Stop) -> bool {
+    stop_order(a, b) == .Less
+}
+
+fn stop_less_equal(a: Stop, b: Stop) -> bool {
+    stop_order(a, b) != .Greater
+}
+
+/// Registers one control by its stop, replacing an earlier registration of
+/// the same stop so a stop is never listed twice.
+pub fn Order.register(mut order: Order, stop: Stop, id: u64) {
+    let kept: Vec<Control> = []
+    let index: u64 = 0
+    while index < order.controls.len() {
+        let control = order.controls[index]
+        if !stop_same(control.stop, stop) {
+            kept.push(control)
+        }
+        index += 1
+    }
+    kept.push(Control { stop: stop, id: id })
+    order.controls = kept
+}
+
+/// The control registered for `stop`, such as an icon button without painted
+/// text.
+pub fn control_for(controls: Vec<Control>, stop: Stop) -> Option<u64> {
+    let index: u64 = 0
+    while index < controls.len() {
+        let control = controls[index]
+        if stop_same(control.stop, stop) {
+            return .Some(control.id)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The index for the next phone link to register: one past the highest
+/// already drawn, starting at zero.
+pub fn next_phone_link_index(controls: Vec<Control>) -> u32 {
+    let highest: u32 = 0
+    let found = false
+    let index: u64 = 0
+    while index < controls.len() {
+        let stop = controls[index].stop
+        if stop is .PhoneLink(link) {
+            if !found || link >= highest {
+                if link == 4294967295 {
+                    highest = link
+                } else {
+                    highest = link + 1
+                }
+                found = true
+            }
+        }
+        index += 1
+    }
+    if found {
+        return highest
+    }
+    0
+}
+
+/// The control `movement.steps` places from `movement.from` in the sorted
+/// `controls`, wrapping around. A `from` that was not drawn starts from
+/// where its stop sorts: before the list for a negative move, after it for a
+/// positive one.
+pub fn next(controls: Vec<Control>, movement: Move) -> Option<u64> {
+    if controls.is_empty() {
+        return .None
+    }
+    let len = controls.len().to_i64()
+    let found: i64 = -1
+    let index: i64 = 0
+    while index < len {
+        let control = controls[index.to_u64()]
+        if movement.from is .Some(from) {
+            if stop_same(control.stop, from) {
+                found = index
+                break
+            }
+        }
+        index += 1
+    }
+    let position: i64 = if found >= 0 {
+        found + movement.steps.to_i64()
+    } else if movement.steps < 0 {
+        let before: i64 = if movement.from is .Some(from) {
+            let count: i64 = 0
+            let i: i64 = 0
+            while i < len {
+                if stop_less(controls[i.to_u64()].stop, from) {
+                    count += 1
+                }
+                i += 1
+            }
+            count
+        } else {
+            len
+        }
+        before + movement.steps.to_i64()
+    } else {
+        let after: i64 = if movement.from is .Some(from) {
+            let count: i64 = 0
+            let i: i64 = 0
+            while i < len {
+                if stop_less_equal(controls[i.to_u64()].stop, from) {
+                    count += 1
+                }
+                i += 1
+            }
+            count
+        } else {
+            0
+        }
+        after + movement.steps.to_i64() - 1
+    }
+    let wrapped = position % len
+    if wrapped < 0 {
+        wrapped += len
+    }
+    .Some(controls[wrapped.to_u64()].id)
+}
+
+/// Intercepts Tab before widgets register. A re-layout pass replays the same
+/// key, so the movement is taken from the frame's original focus, and the
+/// controls registered for the pass are cleared for the next one. Returns
+/// the control to focus, if any.
+pub fn Order.begin(
+    mut order: Order,
+    frame: u64,
+    active: bool,
+    pressed: bool,
+    steps: i32,
+    focused: Option<u64>,
+) -> Option<u64> {
+    if order.frame != .Some(frame) {
+        order.frame = .Some(frame)
+        if active && pressed && steps != 0 {
+            let from: Option<Stop> = .None
+            let index: u64 = 0
+            while index < order.controls.len() {
+                let control = order.controls[index]
+                if focused is .Some(id) {
+                    if control.id == id {
+                        from = .Some(control.stop)
+                        break
+                    }
+                }
+                index += 1
+            }
+            order.movement = .Some(Move { from: from, steps: steps })
+        } else {
+            order.movement = .None
+        }
+    }
+    let target: Option<u64> = .None
+    if active {
+        if order.movement is .Some(movement) {
+            target = next(order.controls.clone(), movement)
+        }
+    }
+    order.controls.clear()
+    target
+}
+
+/// Reconciles against the controls actually drawn this pass: sorts them by
+/// their stops and resolves the movement's target.
+pub fn Order.finish(mut order: Order) -> Option<u64> {
+    order.controls.sort_by { a, b => stop_order(a.stop, b.stop) }
+    if order.movement is .Some(movement) {
+        return next(order.controls.clone(), movement)
+    }
+    .None
+}
+
+test "navigation wraps and skips missing controls in both directions" {
+    let controls: Vec<Control> = [
+        Control { stop: .Composer, id: 1 },
+        Control { stop: .Send, id: 2 },
+        Control { stop: .Search, id: 3 },
+    ]
+    assert next(controls.clone(), Move { from: .Some(.Composer), steps: 1 }) == .Some(2)
+    assert next(controls.clone(), Move { from: .Some(.Search), steps: 1 }) == .Some(1)
+    assert next(controls.clone(), Move { from: .Some(.Composer), steps: -1 }) == .Some(3)
+    assert next(controls.clone(), Move { from: .Some(.Attach), steps: 1 }) == .Some(3)
+    assert next(controls.clone(), Move { from: .Some(.Attach), steps: -1 }) == .Some(2)
+    assert next(controls.clone(), Move { from: .Some(.Channels), steps: 1 }) == .Some(1)
+    assert next(controls.clone(), Move { from: .None, steps: 1 }) == .Some(1)
+    assert next(controls.clone(), Move { from: .None, steps: -1 }) == .Some(3)
+    assert next(controls.clone(), Move { from: .Some(.Composer), steps: 5 }) == .Some(3)
+    assert next(controls.clone(), Move { from: .Some(.Composer), steps: -5 }) == .Some(2)
+    let empty: Vec<Control> = []
+    assert next(empty, Move { from: .None, steps: 1 }) == .None
+}
+
+test "a relayout does not advance tab twice" {
+    let order = Order {}
+    Order.register(mut order, .Composer, 1)
+    Order.register(mut order, .Send, 2)
+    Order.register(mut order, .Attach, 3)
+    let first = Order.begin(mut order, 7, true, true, 1, .Some(1))
+    assert first == .Some(2)
+    assert order.controls.len() == 0
+    Order.register(mut order, .Composer, 1)
+    Order.register(mut order, .Send, 2)
+    Order.register(mut order, .Attach, 3)
+    let again = Order.begin(mut order, 7, true, true, 1, .Some(1))
+    assert again == .Some(2)
+    assert order.controls.len() == 0
+    Order.register(mut order, .Attach, 3)
+    Order.register(mut order, .Composer, 1)
+    Order.register(mut order, .Send, 2)
+    assert Order.finish(mut order) == .Some(2)
+    assert stop_same(order.controls[0].stop, .Composer)
+    assert stop_same(order.controls[1].stop, .Send)
+    assert stop_same(order.controls[2].stop, .Attach)
+}
+
+test "registering replaces a stop and phone links count up" {
+    let order = Order {}
+    Order.register(mut order, .Send, 1)
+    Order.register(mut order, .Send, 9)
+    assert order.controls.len() == 1
+    assert control_for(order.controls.clone(), .Send) == .Some(9)
+    assert control_for(order.controls.clone(), .Attach) == .None
+    assert next_phone_link_index(order.controls.clone()) == 0
+    Order.register(mut order, .PhoneLink(0), 10)
+    Order.register(mut order, .PhoneLink(3), 11)
+    assert next_phone_link_index(order.controls.clone()) == 4
+}
+
+test "shift-tab from nothing lands on the last control" {
+    let order = Order {}
+    Order.register(mut order, .Composer, 1)
+    Order.register(mut order, .Send, 2)
+    let target = Order.begin(mut order, 1, true, true, -1, .None)
+    assert target == .Some(2)
+}
+
+test "inactive passes leave the order alone" {
+    let order = Order {}
+    Order.register(mut order, .Composer, 1)
+    Order.register(mut order, .Send, 2)
+    assert Order.begin(mut order, 1, false, true, 1, .Some(1)) == .None
+    assert order.movement == .None
+    Order.register(mut order, .Composer, 1)
+    Order.register(mut order, .Send, 2)
+    assert Order.finish(mut order) == .None
+}

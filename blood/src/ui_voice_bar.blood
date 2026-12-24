@@ -1,0 +1,205 @@
+//! The line under a chat's header while a voice message from another chat
+//! plays on. Ported from the pure logic of `src/ui/voice_bar.rs`: playback
+//! state, the clock and progress fraction, text widths, and which action a
+//! press emits.
+//!
+//! Skipped, since they draw egui widgets or query the app:
+//!
+//! - `show` itself: looking up `App::voice_elsewhere` and the playing status,
+//!   `super::caption_room`, the hover colour, the play/pause and stop circle
+//!   buttons, the painted clock, title and progress bar, `reveal_focus` and
+//!   the accessibility `widget_info`;
+//! - resolving the locale and mixing in `gettext`, which the Blood view does
+//!   through `zapfast_ui.i18n`;
+//! - pushing the chosen `Action` onto `App::actions` and the audio player's
+//!   `crate::audio::State`, represented here by a plain [`Playback`].
+
+namespace zapfast_ui.ui_voice_bar
+
+/// The bar's fixed height.
+pub const HEIGHT: f64 = 44.0
+/// Distance from the bar's left or right edge to its buttons.
+pub const INSET: f64 = 12.0
+/// Diameter of the play/pause and stop buttons.
+pub const BUTTON: f64 = 28.0
+/// The line along the bottom that fills as the clip plays.
+pub const PROGRESS: f64 = 2.0
+/// Gap between the play/pause button and the chat title.
+pub const TITLE_GAP: f64 = 10.0
+/// Gap between the clock and its neighbours.
+pub const CLOCK_GAP: f64 = 8.0
+/// The title never takes less room than this.
+pub const MIN_LABEL: f64 = 1.0
+
+/// Source strings shown by the bar. The view translates them through the
+/// active locale's catalog.
+pub const PLAY: str = "Play"
+pub const PAUSE: str = "Pause"
+pub const STOP: str = "Stop"
+/// The bar's accessibility description; [`description`] fills the chat title.
+pub const PLAYING_IN: str = "Voice message playing in {chat}"
+
+/// What the bar's play/pause button offers.
+@derive(Eq)
+pub enum Control {
+    Play,
+    Pause,
+}
+
+/// An audio player's live status for the message the bar follows.
+/// Positions and total are in seconds, fractional, as the Rust player's
+/// `Duration` reads through `as_secs_f32`.
+@derive(Eq)
+pub struct Playback {
+    pub playing: bool = false,
+    pub position: f64 = 0.0,
+    pub total: f64 = 0.0,
+}
+
+/// The play/pause button's icon and tooltip: Pause while playing, Play
+/// otherwise.
+pub fn control(p: Playback) -> Control {
+    if p.playing {
+        return .Pause
+    }
+    .Play
+}
+
+/// The label of that button.
+pub fn control_label(c: Control) -> str {
+    if c is .Pause {
+        return PAUSE
+    }
+    PLAY
+}
+
+/// The accessibility description naming the chat the voice message came
+/// from.
+pub fn description(title: str) -> str {
+    PLAYING_IN.replace("{chat}", title)
+}
+
+/// The clock shown beside the stop button, truncated to whole seconds as the
+/// Rust player's `Duration::as_secs()` is.
+pub fn clock(p: Playback) -> str {
+    let seconds = if p.position < 0.0 { 0 } else { p.position.to_u64() }
+    zapfast_ui.util.duration(seconds)
+}
+
+/// How much of the clip has played, filling the line at the bar's bottom.
+/// A clip with no known length shows nothing; the fraction is clamped to
+/// `[0, 1]`.
+pub fn progress(p: Playback) -> f64 {
+    if p.total <= 0.0 {
+        return 0.0
+    }
+    std.f64.clamp(p.position / p.total, 0.0, 1.0)
+}
+
+/// The left edge of the chat title, just past the play/pause button.
+pub fn text_left(bar_left: f64) -> f64 {
+    bar_left + INSET + BUTTON + TITLE_GAP
+}
+
+/// The left edge of the stop button, from the bar's right edge.
+pub fn stop_left(bar_right: f64) -> f64 {
+    bar_right - INSET - BUTTON
+}
+
+/// The left edge of the clock, just before the stop button.
+pub fn clock_left(stop_left: f64, clock_width: f64) -> f64 {
+    stop_left - CLOCK_GAP - clock_width
+}
+
+/// How much room the chat title gets between the button and the clock,
+/// never collapsing to nothing.
+pub fn label_width(clock_left: f64, text_left: f64) -> f64 {
+    std.f64.max(clock_left - CLOCK_GAP - text_left, MIN_LABEL)
+}
+
+/// The action a press emits. A press on the play/pause button wins over the
+/// stop button, which wins over clicking the line to open the message.
+pub fn click_action(
+    toggled: bool,
+    stopped: bool,
+    clicked: bool,
+    chat: str,
+    message: str,
+) -> Option<zapfast_ui.model.Action> {
+    if toggled {
+        return .Some(zapfast_ui.model.Action.ToggleVoice)
+    }
+    if stopped {
+        return .Some(zapfast_ui.model.Action.StopVoice)
+    }
+    if clicked {
+        return .Some(zapfast_ui.model.Action.OpenMessage {
+            chat: chat.clone(),
+            message: message.clone(),
+        })
+    }
+    .None
+}
+
+test "playing shows pause and a paused clip shows play" {
+    let playing = Playback { playing: true, position: 3.0, total: 10.0 }
+    assert control(playing.clone()) is .Pause
+    assert control_label(control(playing)) == "Pause"
+    let paused = Playback { position: 3.0, total: 10.0 }
+    assert control(paused.clone()) is .Play
+    assert control_label(control(paused)) == "Play"
+}
+
+test "progress fills up and stays within the line" {
+    assert progress(Playback { position: 2.0, total: 5.0 }) == 0.4
+    assert progress(Playback { position: 9.0, total: 5.0 }) == 1.0
+    assert progress(Playback { position: -1.0, total: 5.0 }) == 0.0
+    assert progress(Playback { position: 2.0, total: 0.0 }) == 0.0
+}
+
+test "clock truncates whole seconds and names the chat" {
+    assert clock(Playback { position: 41.9, total: 60.0 }) == "0:41"
+    assert clock(Playback { position: 125.7, total: 300.0 }) == "2:05"
+    assert clock(Playback {}) == "0:00"
+    assert description("Alice") == "Voice message playing in Alice"
+}
+
+test "the title sits between the button and the clock" {
+    assert text_left(0.0) == 50.0
+    assert stop_left(200.0) == 160.0
+    assert clock_left(160.0, 20.0) == 132.0
+    assert label_width(132.0, 50.0) == 74.0
+    // A narrow bar keeps at least a sliver of the title.
+    assert label_width(40.0, 50.0) == 1.0
+}
+
+test "presses resolve to their action, most specific first" {
+    let both = click_action(true, true, true, "alice", "m1")
+    assert both is .Some
+    if both is .Some(action) {
+        match action {
+            .ToggleVoice => {}
+            _ => assert false
+        }
+    }
+    let stop = click_action(false, true, true, "alice", "m1")
+    assert stop is .Some
+    if stop is .Some(action) {
+        match action {
+            .StopVoice => {}
+            _ => assert false
+        }
+    }
+    let open = click_action(false, false, true, "alice", "m1")
+    assert open is .Some
+    if open is .Some(action) {
+        match action {
+            .OpenMessage { chat, message } => {
+                assert chat == "alice"
+                assert message == "m1"
+            }
+            _ => assert false
+        }
+    }
+    assert click_action(false, false, false, "alice", "m1") is .None
+}

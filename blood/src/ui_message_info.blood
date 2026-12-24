@@ -1,0 +1,432 @@
+//! "Message info": who has received, read, or played one of our messages.
+//!
+//! Ported from the pure logic of the Rust `src/ui/message_info.rs`: the
+//! dialog's state, which body it shows, a direct message's receipt stages,
+//! and a group message's sections, notes and remaining count.
+//!
+//! Skipped, since it draws egui widgets or queries the app:
+//!
+//! - `show`'s heading and close button, the scroll area, its viewport and
+//!   content-size bookkeeping, and the missing-message message;
+//! - `preview` and `bubble`: the shortened text, bubble shape, clock, ticks
+//!   and painter calls;
+//! - `direct` and `section`'s rows themselves: the status icons, avatars,
+//!   vertical layout, `display_name`, `avatar`, `moment_stamp` and colours;
+//! - `group`'s note drawing and the `gettext`/`ngettext` catalogue lookups,
+//!   which the Blood view does through `zapfast_ui.i18n`.
+
+namespace zapfast_ui.ui_message_info
+
+/// Source strings shown by the dialog. The view translates them through the
+/// active locale's catalog.
+pub const TITLE: str = "Message info"
+pub const CLOSE: str = "Close"
+pub const NO_MESSAGE: str = "This message is no longer available."
+pub const LOADING: str = "Loading…"
+pub const PLAYED: str = "Played"
+pub const READ: str = "Read"
+pub const DELIVERED: str = "Delivered"
+pub const TIME_NOT_RECORDED: str = "Time not recorded"
+pub const UNKNOWN_TIME: str = "—"
+pub const PLAYED_BY: str = "Played by"
+pub const READ_BY: str = "Read by"
+pub const DELIVERED_TO: str = "Delivered to"
+pub const NO_ONE_YET: str = "No one yet"
+/// The remaining-audience line's source form; [`remaining_line`] fills it.
+pub const REMAINING: str = "{} remaining"
+pub const NO_RECEIPTS: str = "No receipts were recorded for this message. Details are available for messages sent from now on."
+pub const PARTIAL_RECEIPTS: str = "Some receipts for this message were not recorded. Details are complete for messages sent from now on."
+
+/// The dialog's inputs: the open chat, the message it names when the chat
+/// still has it, the group receipts currently held, and whether our account
+/// has read receipts off.
+pub struct State {
+    pub chat: str = ""
+    pub message: Option<zapfast_ui.model.Message> = .None,
+    pub receipts: Option<zapfast_ui.model.MessageReceipts> = .None,
+    pub account_receipts_off: bool = false
+}
+
+/// What the dialog draws below its title.
+pub enum Body {
+    /// The chat no longer has this message.
+    Missing,
+    /// A direct chat's read/played and delivered stages.
+    Direct(Vec<Stage>),
+    /// A group message whose receipts have not arrived yet.
+    Loading,
+    /// A group message's receipts.
+    Group(Group)
+}
+
+/// One receipt stage in a direct chat.
+pub struct Stage {
+    /// The stage's translated source label, `PLAYED` or `READ`, or `DELIVERED`.
+    pub label: str = ""
+    pub reached: bool = false
+    /// The archived time, still unvalidated; read it through [`Stage.when`].
+    pub at: Option<i64> = .None,
+    /// Whether the stage's ticks use the read colour.
+    pub highlighted: bool = false
+}
+
+/// The time a reached stage shows.
+pub enum When {
+    /// A known receipt time, formatted by the view.
+    Moment(i64),
+    /// The stage was reached but no time was recorded.
+    NotRecorded,
+    /// The stage has not been reached.
+    Unknown
+}
+
+/// One group receipt section, newest recipient first.
+pub struct Section {
+    pub title: str = ""
+    /// Whether the section's ticks use the read colour.
+    pub highlighted: bool = false,
+    pub recipients: Vec<zapfast_ui.model.Recipient> = []
+}
+
+/// A group message's notes, sections and remaining count.
+pub struct Group {
+    pub notes: Vec<str> = []
+    pub sections: Vec<Section> = []
+    pub remaining: Option<str> = .None
+}
+
+/// A DM read receipt is not visible in WhatsApp when our account has read
+/// receipts off. Keep the archived status intact, but match that display here.
+/// This is the rule `conversation::display_delivery` gives the dialog.
+pub fn display_delivery(
+    status: zapfast_ui.model.Delivery,
+    from_me: bool,
+    kind: zapfast_ui.model.ChatKind,
+    account_receipts_off: bool
+) -> zapfast_ui.model.Delivery {
+    if account_receipts_off
+        && kind == .Direct
+        && from_me
+        && status == .Read {
+        .Delivered
+    } else {
+        status
+    }
+}
+
+/// A receipt time of zero or less is unknown, not the Unix epoch. Archives
+/// filed before history receipts dropped it still hold a zero.
+pub fn known_time(at: Option<i64>) -> Option<i64> {
+    if at is .Some(value) {
+        if value > 0 {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// What a direct receipt stage shows as its time.
+pub fn Stage.when(stage: Stage) -> When {
+    if !stage.reached {
+        return .Unknown
+    }
+    if known_time(stage.at) is .Some(at) {
+        return .Moment(at)
+    }
+    .NotRecorded
+}
+
+/// The stages a direct chat's dialog shows: read or played, then delivered.
+pub fn direct_stages(
+    message: zapfast_ui.model.Message,
+    account_receipts_off: bool
+) -> Vec<Stage> {
+    let kind = zapfast_ui.model.ChatKind.from_id(message.chat.clone())
+    let delivery = display_delivery(
+        message.status,
+        message.from_me,
+        kind,
+        account_receipts_off,
+    )
+    let read = delivery == .Read || delivery == .Played
+    let delivered = read || delivery == .Delivered
+    let label = if delivery == .Played { PLAYED } else { READ }
+    [
+        Stage {
+            label: label.clone(),
+            reached: read,
+            at: message.read_at,
+            highlighted: read,
+        },
+        Stage {
+            label: DELIVERED.clone(),
+            reached: delivered,
+            at: message.delivered_at,
+            highlighted: false,
+        },
+    ]
+}
+
+/// The remaining-audience line for a count above zero.
+pub fn remaining_line(count: u64) -> str {
+    REMAINING.replace("{}", "${count}")
+}
+
+/// A group message's display: notes first, then played, read and delivered
+/// sections, then the remaining count. An empty recipient list shows only
+/// the unrecorded-receipts note.
+pub fn group_view(receipts: zapfast_ui.model.MessageReceipts) -> Group {
+    let notes: Vec<str> = []
+    let sections: Vec<Section> = []
+    let remaining: Option<str> = .None
+    if receipts.recipients.len() == 0 {
+        notes.push(NO_RECEIPTS.clone())
+        return Group { notes: notes, sections: sections, remaining: remaining }
+    }
+    if !receipts.audience_known() {
+        notes.push(PARTIAL_RECEIPTS.clone())
+    }
+    let played = receipts.clone().played()
+    if played.len() > 0 {
+        sections.push(Section {
+            title: PLAYED_BY.clone(),
+            highlighted: true,
+            recipients: played,
+        })
+    }
+    sections.push(Section {
+        title: READ_BY.clone(),
+        highlighted: true,
+        recipients: receipts.clone().read(),
+    })
+    sections.push(Section {
+        title: DELIVERED_TO.clone(),
+        highlighted: false,
+        recipients: receipts.clone().delivered(),
+    })
+    let count = receipts.remaining()
+    let remaining: Option<str> = if count > 0 {
+        .Some(remaining_line(count))
+    } else {
+        .None
+    }
+    Group { notes: notes, sections: sections, remaining: remaining }
+}
+
+/// What the dialog shows for its state. Direct chats read the message's own
+/// stamps; group chats wait for receipts for this chat and message.
+pub fn State.body(s: State) -> Body {
+    if s.message is .Some(message) {
+        if zapfast_ui.model.ChatKind.from_id(s.chat.clone()) != .Group {
+            return .Direct(direct_stages(message.clone(), s.account_receipts_off))
+        }
+        if s.receipts is .Some(receipts) {
+            if receipts.chat == s.chat && receipts.message == message.id {
+                return .Group(group_view(receipts.clone()))
+            }
+        }
+        return .Loading
+    }
+    .Missing
+}
+
+test "a zero or negative receipt time is unknown" {
+    assert known_time(.Some(0)) is .None
+    assert known_time(.Some(-1)) is .None
+    assert known_time(.None) is .None
+    assert known_time(.Some(1700000000)) is .Some(1700000000)
+}
+
+test "account read receipts off hides a direct read stage" {
+    let hidden = display_delivery(.Read, true, .Direct, true)
+    assert hidden == .Delivered
+    let group = display_delivery(.Read, true, .Group, true)
+    assert group == .Read
+    let incoming = display_delivery(.Read, false, .Direct, true)
+    assert incoming == .Read
+    let on = display_delivery(.Read, true, .Direct, false)
+    assert on == .Read
+}
+
+test "a direct message shows read and delivered stages" {
+    let message = zapfast_ui.model.Message {
+        id: "m1",
+        chat: "a@s.whatsapp.net",
+        from_me: true,
+        status: .Read,
+        delivered_at: .Some(10),
+        read_at: .Some(20),
+    }
+    let stages = direct_stages(message.clone(), false)
+    assert stages.len() == 2
+    assert stages[0].label == READ
+    assert stages[0].reached && stages[0].highlighted
+    assert stages[0].when() is .Moment(20)
+    assert stages[1].label == DELIVERED
+    assert stages[1].reached && !stages[1].highlighted
+    assert stages[1].when() is .Moment(10)
+    let played = zapfast_ui.model.Message {
+        status: .Played,
+        delivered_at: .Some(10),
+        read_at: .Some(20),
+    }
+    let played_stages = direct_stages(played, false)
+    assert played_stages[0].label == PLAYED
+    assert played_stages[0].when() is .Moment(20)
+}
+
+test "delivered hides the read stage and unreached stages have no time" {
+    let delivered = zapfast_ui.model.Message {
+        chat: "a@s.whatsapp.net",
+        from_me: true,
+        status: .Delivered,
+        delivered_at: .Some(10),
+        read_at: .None,
+    }
+    let stages = direct_stages(delivered, false)
+    assert !stages[0].reached && !stages[0].highlighted
+    assert stages[0].when() is .Unknown
+    assert stages[1].reached
+    assert stages[1].when() is .Moment(10)
+    let sent = zapfast_ui.model.Message {
+        chat: "a@s.whatsapp.net",
+        from_me: true,
+        status: .Sent,
+    }
+    let sent_stages = direct_stages(sent, false)
+    assert sent_stages[1].when() is .Unknown
+    let read_no_time = zapfast_ui.model.Message {
+        chat: "a@s.whatsapp.net",
+        from_me: true,
+        status: .Read,
+        read_at: .Some(0),
+    }
+    let no_time = direct_stages(read_no_time, false)
+    assert no_time[0].when() is .NotRecorded
+}
+
+test "a group with no recorded receipts shows the note only" {
+    let receipts = zapfast_ui.model.MessageReceipts {}
+    let view = group_view(receipts)
+    assert view.notes.len() == 1
+    assert view.notes[0] == NO_RECEIPTS
+    assert view.sections.len() == 0
+    assert view.remaining is .None
+}
+
+test "group sections split played, read and delivered" {
+    let receipts = zapfast_ui.model.MessageReceipts {
+        chat: "g@g.us",
+        message: "m1",
+        recipients: [
+            zapfast_ui.model.Recipient {
+                id: "played",
+                expected: true,
+                delivered_at: .Some(1),
+                read_at: .Some(2),
+                played_at: .Some(3),
+            },
+            zapfast_ui.model.Recipient {
+                id: "read",
+                expected: true,
+                delivered_at: .Some(4),
+                read_at: .Some(5),
+                played_at: .None,
+            },
+            zapfast_ui.model.Recipient {
+                id: "delivered",
+                expected: true,
+                delivered_at: .Some(6),
+                read_at: .None,
+                played_at: .None,
+            },
+            zapfast_ui.model.Recipient {
+                id: "waiting",
+                expected: true,
+                delivered_at: .None,
+                read_at: .None,
+                played_at: .None,
+            },
+            zapfast_ui.model.Recipient {
+                id: "stranger",
+                expected: false,
+                delivered_at: .Some(7),
+                read_at: .None,
+                played_at: .None,
+            },
+        ],
+    }
+    let view = group_view(receipts)
+    assert view.notes.len() == 0
+    assert view.sections.len() == 3
+    assert view.sections[0].title == PLAYED_BY
+    assert view.sections[0].highlighted
+    assert view.sections[0].recipients.len() == 1
+    assert view.sections[0].recipients[0].id == "played"
+    assert view.sections[1].title == READ_BY
+    assert view.sections[1].highlighted
+    assert view.sections[1].recipients.len() == 1
+    assert view.sections[1].recipients[0].id == "read"
+    assert view.sections[2].title == DELIVERED_TO
+    assert !view.sections[2].highlighted
+    assert view.sections[2].recipients.len() == 2
+    assert view.sections[2].recipients[0].id == "stranger"
+    assert view.sections[2].recipients[1].id == "delivered"
+    assert view.remaining is .Some("1 remaining")
+}
+
+test "a group without a saved audience notes the partial receipts" {
+    let receipts = zapfast_ui.model.MessageReceipts {
+        recipients: [
+            zapfast_ui.model.Recipient { id: "a", expected: false, delivered_at: .Some(1) },
+        ],
+    }
+    let view = group_view(receipts)
+    assert view.notes.len() == 1
+    assert view.notes[0] == PARTIAL_RECEIPTS
+    assert view.sections.len() == 2
+    assert view.sections[0].recipients.len() == 0
+    assert view.sections[1].recipients.len() == 1
+    assert view.remaining is .None
+}
+
+test "the dialog body distinguishes missing, direct, loading and group" {
+    let missing = State { chat: "g@g.us" }
+    assert State.body(missing) is .Missing
+
+    let direct = State {
+        chat: "a@s.whatsapp.net",
+        message: .Some(zapfast_ui.model.Message {
+            chat: "a@s.whatsapp.net",
+            from_me: true,
+            status: .Delivered,
+        }),
+    }
+    let direct_body = State.body(direct)
+    assert direct_body is .Direct(_)
+
+    let loading = State {
+        chat: "g@g.us",
+        message: .Some(zapfast_ui.model.Message { id: "m1", chat: "g@g.us" }),
+        receipts: .Some(zapfast_ui.model.MessageReceipts { chat: "g@g.us", message: "other" }),
+    }
+    assert State.body(loading) is .Loading
+
+    let group = State {
+        chat: "g@g.us",
+        message: .Some(zapfast_ui.model.Message { id: "m1", chat: "g@g.us" }),
+        receipts: .Some(zapfast_ui.model.MessageReceipts {
+            chat: "g@g.us",
+            message: "m1",
+            recipients: [
+                zapfast_ui.model.Recipient { id: "a", expected: true, read_at: .Some(2) },
+            ],
+        }),
+    }
+    let group_body = State.body(group)
+    assert group_body is .Group(_)
+    if group_body is .Group(view) {
+        assert view.sections.len() == 2
+        assert view.sections[0].recipients.len() == 1
+    }
+}

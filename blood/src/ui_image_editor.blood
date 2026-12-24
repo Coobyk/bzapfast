@@ -1,0 +1,418 @@
+//! Picture editor geometry and tool state, ported from the pure logic of the
+//! Rust `src/ui/image_editor.rs`.
+//!
+//! The editor covers the window with a staged picture, lets the person turn
+//! it by quarter turns and drag its crop edges and corners, and draws the
+//! controls above and below. These rules decide where the picture and its
+//! handles sit, which corner of the texture lands where after a turn, how a
+//! pointer drag becomes a pixel drag, and what the Reset and Turn controls do
+//! to the edit.
+//!
+//! Skipped, because they draw egui widgets, upload textures or touch the app:
+//!
+//! - `show`, `painted_turned`, `shade_outside`: the modal layer, the picture
+//!   mesh, the shaded outside and crop border, and the Cancel/Keep/Reset/Turn
+//!   buttons with their i18n labels and pushed actions;
+//! - `area_id` and `keep_note_id`: egui ids for the layer and focus note;
+//! - `pasted_texture`, `pasted_image` and `texture`: building and uploading
+//!   the texture for a staged file or a pasted RGBA buffer (the preview size
+//!   cap lives in `zapfast_ui.picture_edit`).
+
+namespace zapfast_ui.ui_image_editor
+
+/// Room left around the cropper, in points, as the viewfinder leaves.
+pub const MARGIN: f32 = 28.0
+/// Height of the row of controls above and below the picture.
+pub const BAR: f32 = 44.0
+/// Side of a corner or edge handle, in points.
+pub const HANDLE: f32 = 13.0
+/// How far around a handle a drag still counts as gripping it.
+pub const GRIP: f32 = 22.0
+/// The crop's border, in points.
+pub const BORDER: f32 = 2.0
+/// The round button that keeps the crop, like the composer's send button.
+pub const KEEP: f32 = 36.0
+
+/// A 2D vector in window points, as `egui::Vec2` and `egui::Pos2`.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+/// A rectangle in window points, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Vec2 = Vec2 {}
+    pub max: Vec2 = Vec2 {}
+}
+
+pub fn Rect.from_min_max(min: Vec2, max: Vec2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.from_min_size(min: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: min,
+        max: Vec2.new(min.x + size.x, min.y + size.y),
+    }
+}
+
+pub fn Rect.from_center_size(center: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: Vec2.new(center.x - size.x / 2.0, center.y - size.y / 2.0),
+        max: Vec2.new(center.x + size.x / 2.0, center.y + size.y / 2.0),
+    }
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    r.max.x - r.min.x
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    r.max.y - r.min.y
+}
+
+pub fn Rect.shrink(r: Rect, by: f32) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(r.min.x + by, r.min.y + by),
+        Vec2.new(r.max.x - by, r.max.y - by),
+    )
+}
+
+pub fn Rect.center(r: Rect) -> Vec2 {
+    Vec2.new((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0)
+}
+
+pub fn Rect.left_top(r: Rect) -> Vec2 {
+    Vec2.new(r.min.x, r.min.y)
+}
+
+pub fn Rect.center_top(r: Rect) -> Vec2 {
+    Vec2.new((r.min.x + r.max.x) / 2.0, r.min.y)
+}
+
+pub fn Rect.right_top(r: Rect) -> Vec2 {
+    Vec2.new(r.max.x, r.min.y)
+}
+
+pub fn Rect.right_center(r: Rect) -> Vec2 {
+    Vec2.new(r.max.x, (r.min.y + r.max.y) / 2.0)
+}
+
+pub fn Rect.right_bottom(r: Rect) -> Vec2 {
+    Vec2.new(r.max.x, r.max.y)
+}
+
+pub fn Rect.center_bottom(r: Rect) -> Vec2 {
+    Vec2.new((r.min.x + r.max.x) / 2.0, r.max.y)
+}
+
+pub fn Rect.left_bottom(r: Rect) -> Vec2 {
+    Vec2.new(r.min.x, r.max.y)
+}
+
+pub fn Rect.left_center(r: Rect) -> Vec2 {
+    Vec2.new(r.min.x, (r.min.y + r.max.y) / 2.0)
+}
+
+/// Whether two points are the same up to floating-point rounding.
+pub fn same_point(a: Vec2, b: Vec2) -> bool {
+    std.f32.abs(a.x - b.x) < 0.0001 && std.f32.abs(a.y - b.y) < 0.0001
+}
+
+/// A change asked for by the controls under the picture.
+pub enum Change {
+    Reset,
+    Turn { clockwise: bool = false },
+}
+
+/// The editor's picture rectangle for a source of `wide` by `tall` pixels in
+/// the room left between the top and bottom control bars.
+pub fn picture_rect(wide: u32, tall: u32, room: Rect) -> Rect {
+    let top = Rect.from_min_size(room.min, Vec2.new(room.width(), BAR))
+    let bottom = Rect.from_min_size(
+        Vec2.new(room.min.x, room.max.y - BAR),
+        Vec2.new(room.width(), BAR),
+    )
+    let inner = Rect.from_min_max(
+        Vec2.new(room.min.x, top.max.y),
+        Vec2.new(room.max.x, bottom.min.y),
+    )
+    fitted(
+        Vec2.new(wide.to_f32(), tall.to_f32()),
+        inner,
+    )
+}
+
+/// The largest rectangle of `shape`'s proportions centred in `room`. A
+/// non-positive side counts as one point, so the scale is never infinite.
+pub fn fitted(shape: Vec2, room: Rect) -> Rect {
+    let wide = if shape.x < 1.0 { 1.0 } else { shape.x }
+    let tall = if shape.y < 1.0 { 1.0 } else { shape.y }
+    let scale = std.f32.min(room.width() / wide, room.height() / tall)
+    Rect.from_center_size(room.center(), Vec2.new(shape.x * scale, shape.y * scale))
+}
+
+/// Which corner of the texture each corner of the picture takes, turned by
+/// whole quarter turns clockwise. Read as the picture's own corners, going
+/// clockwise from the top left.
+pub fn turned_corners(turns: u8) -> [Vec2; 4] {
+    let quarter = turns % 4
+    let corners: [Vec2; 4] = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(1.0, 0.0),
+        Vec2.new(1.0, 1.0),
+        Vec2.new(0.0, 1.0),
+    ]
+    [
+        corners[(4 - quarter) % 4],
+        corners[(5 - quarter) % 4],
+        corners[(6 - quarter) % 4],
+        corners[(7 - quarter) % 4],
+    ]
+}
+
+/// Where a crop's edges and corners are on screen, in the order the drag
+/// grips are drawn: corners and edges alternating from the top left.
+pub fn handles(crop: Rect) -> [(zapfast_ui.model.CropEdge, Vec2); 8] {
+    [
+        (zapfast_ui.model.CropEdge.TopLeft, crop.left_top()),
+        (zapfast_ui.model.CropEdge.Top, crop.center_top()),
+        (zapfast_ui.model.CropEdge.TopRight, crop.right_top()),
+        (zapfast_ui.model.CropEdge.Right, crop.right_center()),
+        (zapfast_ui.model.CropEdge.BottomRight, crop.right_bottom()),
+        (zapfast_ui.model.CropEdge.Bottom, crop.center_bottom()),
+        (zapfast_ui.model.CropEdge.BottomLeft, crop.left_bottom()),
+        (zapfast_ui.model.CropEdge.Left, crop.left_center()),
+    ]
+}
+
+/// The crop's place on screen, given where the picture is drawn and the
+/// picture points per pixel.
+pub fn to_screen(crop: zapfast_ui.model.PictureCrop, picture: Rect, scale: f32) -> Rect {
+    Rect.from_min_size(
+        Vec2.new(
+            picture.min.x + crop.x.to_f32() * scale,
+            picture.min.y + crop.y.to_f32() * scale,
+        ),
+        Vec2.new(crop.width.to_f32() * scale, crop.height.to_f32() * scale),
+    )
+}
+
+/// The four regions the crop leaves out, in order above, below, left and
+/// right of the crop, to shade toward the window.
+pub fn outside_rects(picture: Rect, crop: Rect) -> [Rect; 4] {
+    [
+        Rect.from_min_max(
+            picture.min,
+            Vec2.new(picture.max.x, crop.min.y),
+        ),
+        Rect.from_min_max(
+            Vec2.new(picture.min.x, crop.max.y),
+            picture.max,
+        ),
+        Rect.from_min_max(
+            Vec2.new(picture.min.x, crop.min.y),
+            Vec2.new(crop.min.x, crop.max.y),
+        ),
+        Rect.from_min_max(
+            Vec2.new(crop.max.x, crop.min.y),
+            Vec2.new(picture.max.x, crop.max.y),
+        ),
+    ]
+}
+
+/// The cursor that fits the edge being dragged.
+@derive(Copy, Eq)
+pub enum Cursor {
+    Horizontal,
+    Vertical,
+    NwSe,
+    NeSw,
+    Grab,
+}
+
+pub fn cursor(edge: zapfast_ui.model.CropEdge) -> Cursor {
+    if edge == .Left || edge == .Right {
+        .Horizontal
+    } else if edge == .Top || edge == .Bottom {
+        .Vertical
+    } else if edge == .TopLeft || edge == .BottomRight {
+        .NwSe
+    } else if edge == .TopRight || edge == .BottomLeft {
+        .NeSw
+    } else {
+        .Grab
+    }
+}
+
+/// The crop after a pointer drag by `delta` screen points on `edge`, rounded
+/// to whole picture pixels and kept inside the picture.
+pub fn drag_crop(
+    crop: zapfast_ui.model.PictureCrop,
+    edge: zapfast_ui.model.CropEdge,
+    delta: Vec2,
+    scale: f32,
+    width: u32,
+    height: u32,
+) -> zapfast_ui.model.PictureCrop {
+    let dx = (delta.x / scale).round().to_i64()
+    let dy = (delta.y / scale).round().to_i64()
+    crop.drag(edge, dx, dy, width, height)
+}
+
+/// Applies a control change to the staged picture: Reset returns to the
+/// whole, unturned picture; Turn carries the crop round by a quarter.
+pub fn apply_change(
+    edit: zapfast_ui.model.PictureEdit,
+    change: Change,
+) -> zapfast_ui.model.PictureEdit {
+    if change is .Turn { clockwise } {
+        edit.turned(clockwise)
+    } else {
+        edit.reset()
+    }
+}
+
+test "the picture fills the room in one direction" {
+    let room = Rect.from_min_size(Vec2.new(10.0, 10.0), Vec2.new(1000.0, 500.0))
+    let wide = fitted(Vec2.new(1920.0, 1080.0), room)
+    assert std.f32.abs(wide.height() - 500.0) < 0.01
+    assert std.f32.abs(wide.width() - 500.0 * 16.0 / 9.0) < 0.01
+    assert same_point(wide.center(), room.center())
+    let tall = fitted(Vec2.new(100.0, 1000.0), room)
+    assert std.f32.abs(tall.height() - 500.0) < 0.01
+    assert tall.width() < 60.0
+}
+
+test "a quarter turn clockwise puts the top left at the top right" {
+    let corners = turned_corners(1)
+    assert same_point(corners[0], Vec2.new(0.0, 1.0))
+    assert same_point(corners[1], Vec2.new(0.0, 0.0))
+    assert same_point(corners[2], Vec2.new(1.0, 0.0))
+    assert same_point(corners[3], Vec2.new(1.0, 1.0))
+}
+
+test "turning takes whole quarters and comes back round" {
+    let straight = turned_corners(0)
+    assert same_point(straight[0], Vec2.new(0.0, 0.0))
+    assert same_point(straight[1], Vec2.new(1.0, 0.0))
+    assert same_point(straight[2], Vec2.new(1.0, 1.0))
+    assert same_point(straight[3], Vec2.new(0.0, 1.0))
+    assert same_point(turned_corners(4)[0], straight[0])
+    assert same_point(turned_corners(7)[2], turned_corners(3)[2])
+    // Half a turn puts each corner where the one across from it was.
+    assert same_point(turned_corners(2)[0], Vec2.new(1.0, 1.0))
+    assert same_point(turned_corners(2)[1], Vec2.new(0.0, 1.0))
+}
+
+test "handles sit on the crop's corners and edge midpoints" {
+    let crop = Rect.from_min_max(Vec2.new(10.0, 20.0), Vec2.new(110.0, 120.0))
+    let grid = handles(crop)
+    assert grid.len() == 8
+    assert grid[0].0 == zapfast_ui.model.CropEdge.TopLeft
+    assert grid[0].0 == zapfast_ui.model.CropEdge.TopLeft
+    assert same_point(grid[0].1, Vec2.new(10.0, 20.0))
+    assert grid[1].0 == zapfast_ui.model.CropEdge.Top
+    assert same_point(grid[1].1, Vec2.new(60.0, 20.0))
+    assert grid[2].0 == zapfast_ui.model.CropEdge.TopRight
+    assert same_point(grid[2].1, Vec2.new(110.0, 20.0))
+    assert grid[3].0 == zapfast_ui.model.CropEdge.Right
+    assert same_point(grid[3].1, Vec2.new(110.0, 70.0))
+    assert same_point(grid[4].1, Vec2.new(110.0, 120.0))
+    assert same_point(grid[5].1, Vec2.new(60.0, 120.0))
+    assert same_point(grid[6].1, Vec2.new(10.0, 120.0))
+    assert same_point(grid[7].1, Vec2.new(10.0, 70.0))
+}
+
+test "a crop maps onto the drawn picture by the scale" {
+    let picture = Rect.from_min_size(Vec2.new(100.0, 50.0), Vec2.new(800.0, 600.0))
+    let crop = zapfast_ui.model.PictureCrop { x: 200, y: 100, width: 400, height: 300 }
+    let screen = to_screen(crop, picture, 0.8)
+    assert std.f32.abs(screen.min.x - 260.0) < 0.001
+    assert std.f32.abs(screen.min.y - 130.0) < 0.001
+    assert std.f32.abs(screen.width() - 320.0) < 0.001
+    assert std.f32.abs(screen.height() - 240.0) < 0.001
+}
+
+test "the outside regions cover the picture around the crop" {
+    let picture = Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(200.0, 100.0))
+    let crop = Rect.from_min_max(Vec2.new(50.0, 20.0), Vec2.new(150.0, 80.0))
+    let outside = outside_rects(picture, crop)
+    assert outside[0].height() == 20.0
+    assert outside[1].height() == 20.0
+    assert outside[2].width() == 50.0
+    assert outside[3].width() == 50.0
+    assert outside[0].min.x == 0.0 && outside[0].max.x == 200.0
+    assert outside[2].min.y == 20.0 && outside[2].max.y == 80.0
+}
+
+test "a drag is rounded to whole picture pixels and clamped" {
+    let crop = zapfast_ui.model.PictureCrop.full(800, 600)
+    let picture = Rect.from_min_size(Vec2.new(0.0, 0.0), Vec2.new(400.0, 300.0))
+    let scale = picture.width() / 800.0
+    // Ten screen points left at half scale is twenty pixels off the left edge.
+    let dragged = drag_crop(crop, .Left, Vec2.new(10.0, 0.0), scale, 800, 600)
+    assert dragged == zapfast_ui.model.PictureCrop {
+        x: 20,
+        y: 0,
+        width: 780,
+        height: 600,
+    }
+    // Moving inside by a screen point is two pixels; a huge move stops at the edge.
+    let moved = drag_crop(zapfast_ui.model.PictureCrop { x: 100, y: 50, width: 200, height: 100 }, .Inside, Vec2.new(1000.0, 1000.0), scale, 800, 600)
+    assert moved == zapfast_ui.model.PictureCrop {
+        x: 600,
+        y: 500,
+        width: 200,
+        height: 100,
+    }
+}
+
+test "reset and turn change the staged picture" {
+    let source = zapfast_ui.model.PictureSource.File("a.png")
+    let edit = zapfast_ui.model.PictureEdit.new(1, source.clone(), 800, 600)
+    let cropped = zapfast_ui.model.PictureEdit {
+        crop: zapfast_ui.model.PictureCrop { x: 100, y: 100, width: 200, height: 200 },
+        turns: 1,
+        target: edit.target,
+        source: source.clone(),
+        width: edit.width,
+        height: edit.height,
+    }
+    let reset = apply_change(cropped, .Reset)
+    assert reset.crop == zapfast_ui.model.PictureCrop.full(800, 600)
+    assert reset.turns == 0
+    let turned = apply_change(edit, .Turn { clockwise: true })
+    assert turned.turns == 1
+    assert turned.crop == zapfast_ui.model.PictureCrop.full(600, 800)
+    let back = apply_change(turned, .Turn { clockwise: false })
+    assert back.turns == 0
+}
+
+test "the cursor follows the grabbed edge" {
+    assert cursor(.Left) == .Horizontal
+    assert cursor(.Bottom) == .Vertical
+    assert cursor(.TopLeft) == .NwSe
+    assert cursor(.BottomRight) == .NwSe
+    assert cursor(.TopRight) == .NeSw
+    assert cursor(.Inside) == .Grab
+}
+
+test "the picture sits between the top and bottom bars" {
+    let screen = Rect.from_min_size(Vec2.new(0.0, 0.0), Vec2.new(800.0, 600.0))
+    let room = screen.shrink(MARGIN)
+    let picture = picture_rect(800, 600, room)
+    assert std.f32.abs(picture.min.y - (MARGIN + BAR)) < 0.001
+    assert std.f32.abs(picture.max.y - (600.0 - MARGIN - BAR)) < 0.001
+    // A 4:3 picture fits the shorter height and is centred side to side.
+    assert std.f32.abs(picture.width() - 608.0) < 0.001
+    assert std.f32.abs(picture.center().x - 400.0) < 0.001
+    assert picture.min.x >= MARGIN
+    assert picture.max.x <= 800.0 - MARGIN
+}

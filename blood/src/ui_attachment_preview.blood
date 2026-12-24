@@ -1,0 +1,547 @@
+//! Review staged files before sending them, ported from the pure logic of
+//! the Rust `src/ui/attachment_preview.rs`.
+//!
+//! The strip along the bottom holds one tile per staged attachment, the add
+//! tile, and the Send button; the stage above the caption field shows the
+//! selected one larger. These rules decide which attachment the remembered
+//! identity selects after additions and removals, what a staged item is
+//! called, whether it may be edited or previewed as a picture, and where the
+//! tiles, pictures and file details sit.
+//!
+//! Skipped, because they draw egui widgets, upload textures or touch the app:
+//!
+//! - `bar`, `add_tile`, `tile` and `show`: the bottom panel, scroll area,
+//!   buttons, painting, hover and focus handling, tooltips and pushed
+//!   `Action`s;
+//! - `selection_key` as an `egui::Id`: the selection is keyed by [`Key`]
+//!   (account and open chat) here, and the caller keeps one [`State`] each;
+//! - `image`: uploading a pasted or file picture as an egui texture, and the
+//!   pasted RGBA buffer's size check beyond its sides;
+//! - `file_size`: the `egui::Context` temp cache, the off-thread metadata
+//!   read and the repaint request; only the matching rule lives here;
+//! - `gettext`: the view translates the source strings through the active
+//!   locale's catalog, and the tile label is assembled here;
+//! - `mime_guess2`: picture detection here works from the file extension.
+
+namespace zapfast_ui.ui_attachment_preview
+
+/// Side of one attachment tile, in points.
+pub const TILE: f32 = 56.0
+/// The strip's inner padding, matching the caption field above it.
+pub const PADDING_LEFT: f32 = 8.0
+pub const PADDING_RIGHT: f32 = 8.0
+pub const PADDING_TOP: f32 = 2.0
+pub const PADDING_BOTTOM: f32 = 10.0
+/// The bottom panel's height: a tile plus its top and bottom padding.
+pub const PANEL_HEIGHT: f32 = TILE + PADDING_TOP + PADDING_BOTTOM
+/// The width the Send button keeps at the end of the row.
+pub const SEND_ROOM: f32 = 60.0
+/// The round Send button's own size.
+pub const SEND: f32 = 44.0
+/// How far a picture sits inside its tile on every side.
+pub const TILE_INSET: f32 = 4.0
+/// Corner rounding for a tile and its selected ring.
+pub const TILE_RADIUS: f32 = 6.0
+/// Corner rounding for the picture inside a tile.
+pub const PICTURE_RADIUS: f32 = 4.0
+/// The ring around the selected tile.
+pub const SELECTED_STROKE: f32 = 2.0
+/// The remove button over a tile's top right corner.
+pub const CLOSE: f32 = 20.0
+pub const CLOSE_RADIUS: f32 = 10.0
+pub const CLOSE_ICON: f32 = 12.0
+/// Room between the header above the stage and its buttons.
+pub const STAGE_TOP: f32 = 6.0
+/// Room around the stage, between the chat header and caption field.
+pub const STAGE_MARGIN: f32 = 20.0
+/// The close and edit buttons above the stage.
+pub const STAGE_HEADER_ICON: f32 = 20.0
+/// The spinner over a pasted picture still waiting for its preview.
+pub const STAGE_SPINNER: f32 = 24.0
+/// The file icon box and glyph in the stage.
+pub const STAGE_FILE_ICON_BOX: f32 = 64.0
+pub const STAGE_FILE_ICON: f32 = 54.0
+/// Where the file icon starts above the stage's middle.
+pub const STAGE_FILE_MIDDLE: f32 = 65.0
+
+/// The tile's label source strings. The view translates them through the
+/// active locale's catalog.
+pub const PHOTO: str = "Photo {}"
+pub const ATTACHMENT: str = "Attachment {}"
+pub const ADD_ATTACHMENTS: str = "Add attachments"
+pub const REMOVE_ATTACHMENT: str = "Remove attachment"
+pub const DISCARD_ATTACHMENTS: str = "Discard attachments"
+pub const EDIT_PICTURE: str = "Edit picture"
+pub const SEND_LABEL: str = "Send"
+
+/// Picture extensions the strip previews, as `mime_guess2`'s `image/*`
+/// classification covers files in practice.
+const PICTURE_EXTENSIONS: [str; 18] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "ico",
+    "svg", "tif", "tiff", "heic", "heif", "avif", "jxl", "tga",
+]
+
+/// A 2D vector in window points, as `egui::Vec2`.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.splat(value: f32) -> Vec2 {
+    Vec2 { x: value, y: value }
+}
+
+/// A rectangle in window points, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Vec2 = Vec2 {}
+    pub max: Vec2 = Vec2 {}
+}
+
+pub fn Rect.from_min_max(min: Vec2, max: Vec2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.from_min_size(min: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: min,
+        max: Vec2.new(min.x + size.x, min.y + size.y),
+    }
+}
+
+pub fn Rect.from_center_size(center: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: Vec2.new(center.x - size.x / 2.0, center.y - size.y / 2.0),
+        max: Vec2.new(center.x + size.x / 2.0, center.y + size.y / 2.0),
+    }
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    r.max.x - r.min.x
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    r.max.y - r.min.y
+}
+
+pub fn Rect.size(r: Rect) -> Vec2 {
+    Vec2.new(r.width(), r.height())
+}
+
+pub fn Rect.center(r: Rect) -> Vec2 {
+    Vec2.new((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0)
+}
+
+pub fn Rect.right_top(r: Rect) -> Vec2 {
+    Vec2.new(r.max.x, r.min.y)
+}
+
+pub fn Rect.shrink(r: Rect, by: f32) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(r.min.x + by, r.min.y + by),
+        Vec2.new(r.max.x - by, r.max.y - by),
+    )
+}
+
+pub fn Rect.is_positive(r: Rect) -> bool {
+    r.width() > 0.0 && r.height() > 0.0
+}
+
+/// Where a chat and account remember their selected attachment, so each keeps
+/// its own selection independently.
+@derive(Eq)
+pub struct Key {
+    pub account: str = ""
+    pub chat: str = ""
+}
+
+pub fn selection_key(account: str, chat: str) -> Key {
+    Key { account: account.clone(), chat: chat.clone() }
+}
+
+/// Attachment pending in the composer.
+pub enum Pending {
+    /// A pasted RGBA picture of these pixel sides.
+    Picture { width: u64 = 0, height: u64 = 0 }
+    File(str)
+    /// A file sent as a document, even when it is a picture.
+    Document(str)
+}
+
+/// One attachment in the strip, with the identity it keeps while it is
+/// staged. The identity never changes, so late work can name the attachment
+/// it belongs to instead of a place in the strip.
+pub struct Staged {
+    pub id: u64 = 0
+    pub item: Pending
+}
+
+/// One account and chat's strip: its staged attachments and the remembered
+/// selection identity.
+pub struct State {
+    pub key: Key = Key {}
+    pub items: Vec<Staged> = []
+    pub selected: Option<u64> = .None
+}
+
+/// Stages an attachment at the end of the strip.
+pub fn add_staged(mut s: State, staged: Staged) {
+    s.items.push(staged.clone())
+}
+
+/// Remembers which attachment was clicked. The selection is kept by identity,
+/// so it follows that attachment when others before it are removed.
+pub fn choose(mut s: State, id: u64) {
+    s.selected = .Some(id)
+}
+
+/// Removes the attachment at `index`, when it exists. A selection of the
+/// removed attachment falls back to the first remaining one (or zero).
+pub fn remove_at(mut s: State, index: u64) {
+    if index < s.items.len() {
+        let _ = try {
+            let _ = s.items.remove(index)?
+            ()
+        } catch {
+            std.NotFound { .. } => ()
+        }
+    }
+}
+
+/// Resolves the remembered identity to the attachment's current position,
+/// falling back to the first when it was removed or never chosen. Callers
+/// check that the strip is not empty before using the answer.
+pub fn selected_index(s: State) -> u64 {
+    if s.selected is .Some(id) {
+        let i: u64 = 0
+        for item in s.items {
+            if item.id == id {
+                return i
+            }
+            i += 1
+        }
+    }
+    0
+}
+
+/// The selected attachment, if the strip has one.
+pub fn selected_item(s: State) -> Option<Staged> {
+    if s.items.len() == 0 {
+        return .None
+    }
+    .Some(s.items[selected_index(s.clone())].clone())
+}
+
+/// A file's display name without its directory; a pasted picture has none.
+pub fn file_name(item: Pending) -> str {
+    match item {
+        .Picture { .. } => "",
+        .File(path) => zapfast_ui.model.file_name_of(path),
+        .Document(path) => zapfast_ui.model.file_name_of(path),
+    }
+}
+
+/// Whether a file's name says it is a picture the strip may preview.
+pub fn is_picture_path(path: str) -> bool {
+    let extension = zapfast_ui.model.ascii_lower(zapfast_ui.model.file_extension(path))
+    for candidate in PICTURE_EXTENSIONS {
+        if extension == candidate {
+            return true
+        }
+    }
+    false
+}
+
+/// Only photos sent as photos may enter the cropper. A document stays a
+/// document, even when its file is a picture.
+pub fn editable(item: Pending) -> bool {
+    match item {
+        .Picture { .. } => true,
+        .File(path) => is_picture_path(path),
+        .Document(_) => false,
+    }
+}
+
+/// Whether a pasted picture's sides are small enough to upload straight from
+/// its own buffer; larger ones wait for the backend's bounded preview.
+pub fn pasted_fits_preview(width: u64, height: u64) -> bool {
+    let side = zapfast_ui.picture_edit.PREVIEW_SIDE.to_u64()
+    width <= side && height <= side
+}
+
+/// What the stage draws for an attachment. A pasted picture without a preview
+/// and too large for the screen shows a spinner until the backend resizes it.
+@derive(Copy, Eq)
+pub enum StageKind {
+    Image,
+    Spinner,
+    File,
+}
+
+pub fn stage_kind(item: Pending, has_preview: bool) -> StageKind {
+    match item {
+        .Picture { width, height } => {
+            if has_preview || pasted_fits_preview(width, height) {
+                .Image
+            } else {
+                .Spinner
+            }
+        }
+        .File(path) => {
+            if is_picture_path(path) {
+                .Image
+            } else {
+                .File
+            }
+        }
+        .Document(_) => .File,
+    }
+}
+
+/// Whether a tile draws the attachment's picture rather than a file icon.
+pub fn tile_shows_image(item: Pending, has_preview: bool) -> bool {
+    stage_kind(item, has_preview) == .Image
+}
+
+/// The tile's label: a numbered photo for a pasted picture, otherwise the
+/// numbered attachment with its file name.
+pub fn tile_label(index: u64, name: str) -> str {
+    let number = index + 1
+    if name.is_empty() {
+        "Photo ${number}"
+    } else {
+        "Attachment ${number}: ${name}"
+    }
+}
+
+/// The bottom panel's height.
+pub fn panel_height() -> f32 {
+    PANEL_HEIGHT
+}
+
+/// The width left for the file strip after the Send button's room.
+pub fn strip_width(available: f32) -> f32 {
+    std.f32.max(available - SEND_ROOM, 0.0)
+}
+
+/// The square a tile's picture fills, inset on every side.
+pub fn tile_picture_rect(tile: Rect) -> Rect {
+    tile.shrink(TILE_INSET)
+}
+
+/// The remove button over a tile's top right corner.
+pub fn close_rect(tile: Rect) -> Rect {
+    let corner = tile.right_top()
+    Rect.from_min_size(
+        Vec2.new(corner.x - CLOSE, corner.y),
+        Vec2.splat(CLOSE),
+    )
+}
+
+/// The stage below the chat header, inside its margin.
+pub fn stage_rect(area: Rect) -> Rect {
+    area.shrink(STAGE_MARGIN)
+}
+
+/// The largest rectangle keeping `picture`'s proportions centred in `room`.
+/// A non-positive side leaves the whole room, so the scale is never infinite.
+pub fn fitted(room: Rect, picture: Vec2) -> Rect {
+    if picture.x <= 0.0 || picture.y <= 0.0 {
+        return room
+    }
+    let scale = std.f32.min(
+        room.width() / picture.x,
+        room.height() / picture.y,
+    )
+    Rect.from_center_size(
+        room.center(),
+        Vec2.new(picture.x * scale, picture.y * scale),
+    )
+}
+
+/// The room kept above a file icon so its box and name sit above the stage's
+/// middle.
+pub fn stage_file_top(rect: Rect) -> f32 {
+    std.f32.max(rect.height() / 2.0 - STAGE_FILE_MIDDLE, 0.0)
+}
+
+/// The retained file-size answer: which path it is for and its observed size
+/// once the read has finished.
+pub struct FileSize {
+    pub path: str = ""
+    pub size: Option<u64> = .None
+}
+
+/// What to do for a selected file's size.
+pub enum SizeLookup {
+    /// This path was already inspected; its size, if it was found.
+    Inspected(Option<u64>)
+    /// No answer for this path yet: start a metadata read.
+    Start
+}
+
+/// Only the selected file's answer is retained, so a different path starts a
+/// new read instead of reusing the previous file's size.
+pub fn lookup_size(cached: Option<FileSize>, path: str) -> SizeLookup {
+    if cached is .Some(entry) {
+        if entry.path == path {
+            return .Inspected(entry.size)
+        }
+    }
+    .Start
+}
+
+test "each chat and account keeps its own selection" {
+    assert selection_key("acc-1", "alice") == selection_key("acc-1", "alice")
+    assert selection_key("acc-1", "alice") != selection_key("acc-2", "alice")
+    assert selection_key("acc-1", "alice") != selection_key("acc-1", "bob")
+}
+
+test "selection follows its identity and falls back to the first" {
+    let s = State { key: selection_key("1", "alice") }
+    add_staged(mut s, Staged { id: 10, item: .Picture { width: 8, height: 8 } })
+    add_staged(mut s, Staged { id: 11, item: .File("report.pdf") })
+    add_staged(mut s, Staged { id: 12, item: .Document("photo.png") })
+    assert selected_index(s.clone()) == 0
+    choose(mut s, 12)
+    assert selected_index(s.clone()) == 2
+    // Removing an attachment before the selected one keeps the same item.
+    remove_at(mut s, 0)
+    assert selected_index(s.clone()) == 1
+    assert s.items.len() == 2
+    if selected_item(s.clone()) is .Some(item) {
+        assert item.id == 12
+    } else {
+        assert false
+    }
+    // Removing the selected one leaves the first attachment selected.
+    choose(mut s, 11)
+    remove_at(mut s, 0)
+    assert selected_index(s.clone()) == 0
+    if selected_item(s.clone()) is .Some(item) {
+        assert item.id == 12
+    } else {
+        assert false
+    }
+    // Removing the last attachment leaves nothing selected.
+    remove_at(mut s, 0)
+    assert s.items.len() == 0
+    assert selected_item(s) is .None
+}
+
+test "files are named without their directory" {
+    assert file_name(.Picture { width: 4, height: 4 }) == ""
+    assert file_name(.File("/home/me/Documents/report.pdf")) == "report.pdf"
+    assert file_name(.Document("C:\\Users\\me\\photo.png")) == "photo.png"
+    assert file_name(.File("bare.txt")) == "bare.txt"
+    assert file_name(.File("/home/me/")) == ""
+    assert file_name(.Document("")) == ""
+}
+
+test "only photos sent as photos are editable" {
+    assert editable(.Picture { width: 4, height: 4 })
+    assert editable(.File("photo.PNG"))
+    assert editable(.File("/tmp/clip.jpeg"))
+    // A document stays a document, even with a picture's name.
+    assert !editable(.Document("photo.png"))
+    assert !editable(.File("notes.txt"))
+    assert !editable(.File("archive.tar.gz"))
+}
+
+test "a pasted picture within the preview side shows its image" {
+    assert pasted_fits_preview(8, 8)
+    assert pasted_fits_preview(zapfast_ui.picture_edit.PREVIEW_SIDE.to_u64(), 100)
+    assert !pasted_fits_preview(zapfast_ui.picture_edit.PREVIEW_SIDE.to_u64() + 1, 8)
+    assert !pasted_fits_preview(8, zapfast_ui.picture_edit.PREVIEW_SIDE.to_u64() + 1)
+}
+
+test "the stage chooses an image, a spinner or the file details" {
+    assert stage_kind(.Picture { width: 8, height: 8 }, false) == .Image
+    // A large pasted picture waits for the backend's preview.
+    assert stage_kind(.Picture { width: 4000, height: 4000 }, false) == .Spinner
+    // Once the backend's preview arrives, it is an image again.
+    assert stage_kind(.Picture { width: 4000, height: 4000 }, true) == .Image
+    assert stage_kind(.File("photo.webp"), false) == .Image
+    assert stage_kind(.Document("photo.png"), false) == .File
+    assert stage_kind(.File("notes.txt"), false) == .File
+    // A tile draws a file icon while a pasted picture waits its spinner.
+    assert tile_shows_image(.Picture { width: 8, height: 8 }, false)
+    assert !tile_shows_image(.Picture { width: 4000, height: 4000 }, false)
+    assert tile_shows_image(.File("photo.jpg"), false)
+    assert !tile_shows_image(.File("notes.txt"), false)
+    assert !tile_shows_image(.Document("photo.png"), false)
+}
+
+test "a tile label numbers the photo or names the attachment" {
+    assert tile_label(0, "") == "Photo 1"
+    assert tile_label(2, "report.pdf") == "Attachment 3: report.pdf"
+}
+
+test "the strip leaves room for the send button and the tiles" {
+    assert panel_height() == 68.0
+    assert strip_width(400.0) == 340.0
+    assert strip_width(60.0) == 0.0
+    assert strip_width(20.0) == 0.0
+    let tile = Rect.from_min_size(Vec2.new(10.0, 20.0), Vec2.splat(TILE))
+    let picture = tile_picture_rect(tile)
+    assert picture.min.x == 14.0 && picture.min.y == 24.0
+    assert picture.width() == TILE - 8.0 && picture.height() == TILE - 8.0
+    let close = close_rect(tile)
+    assert close.min.x == tile.max.x - CLOSE && close.min.y == tile.min.y
+    assert close.width() == CLOSE && close.height() == CLOSE
+}
+
+test "the stage centres and fits the picture" {
+    let area = Rect.from_min_size(Vec2.new(0.0, 0.0), Vec2.new(800.0, 600.0))
+    let stage = stage_rect(area)
+    assert stage.min.x == STAGE_MARGIN && stage.min.y == STAGE_MARGIN
+    assert stage.width() == 800.0 - 2.0 * STAGE_MARGIN
+    assert stage.height() == 600.0 - 2.0 * STAGE_MARGIN
+    assert stage.is_positive()
+    assert !Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(0.0, 30.0)).is_positive()
+    let wide = fitted(stage, Vec2.new(1600.0, 800.0))
+    assert std.f32.abs(wide.width() - stage.width()) < 0.001
+    assert std.f32.abs(wide.height() - stage.width() / 2.0) < 0.001
+    assert std.f32.abs(wide.center().x - stage.center().x) < 0.001
+    assert std.f32.abs(wide.center().y - stage.center().y) < 0.001
+    let tall = fitted(stage, Vec2.new(300.0, 1200.0))
+    assert std.f32.abs(tall.height() - stage.height()) < 0.001
+    assert std.f32.abs(tall.width() - stage.height() / 4.0) < 0.001
+    // A zero-sized picture leaves the stage alone.
+    let untouched = fitted(stage, Vec2.new(0.0, 100.0))
+    assert untouched.min.x == stage.min.x && untouched.min.y == stage.min.y
+    assert untouched.max.x == stage.max.x && untouched.max.y == stage.max.y
+}
+
+test "the file icon starts above the stage's middle, never negative" {
+    let tall = Rect.from_min_size(Vec2.new(0.0, 0.0), Vec2.new(100.0, 400.0))
+    assert stage_file_top(tall) == 135.0
+    let short = Rect.from_min_size(Vec2.new(0.0, 0.0), Vec2.new(100.0, 80.0))
+    assert stage_file_top(short) == 0.0
+}
+
+test "only the selected file's size answer is reused" {
+    let known = FileSize { path: "a.pdf", size: .Some(1234) }
+    assert lookup_size(.None, "a.pdf") is .Start
+    if lookup_size(.Some(known.clone()), "a.pdf") is .Inspected(size) {
+        assert size == .Some(1234)
+    } else {
+        assert false
+    }
+    if lookup_size(.Some(known.clone()), "b.pdf") is .Start {
+        assert true
+    } else {
+        assert false
+    }
+    let missing = FileSize { path: "a.pdf", size: .None }
+    if lookup_size(.Some(missing), "a.pdf") is .Inspected(size) {
+        assert size is .None
+    } else {
+        assert false
+    }
+}

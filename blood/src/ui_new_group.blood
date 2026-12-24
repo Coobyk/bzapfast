@@ -1,0 +1,325 @@
+//! New group's picker state and selection rules.
+//!
+//! Ported from the pure logic of the Rust `src/ui/new_group.rs` and the
+//! draft rules it draws from `src/new_group.rs`: choosing the members, then
+//! naming the group, and the same draft as the group info panel's Add
+//! members dialog.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - `show`, `header`, `choosing`, `body`, `member_picker`, `chips`,
+//!   `member_row`, `naming` and `naming_details`: the dialog's scrolling
+//!   body, header buttons, member chips and rows, search field, photo
+//!   buttons, name field and Create/Back/Next action row;
+//! - `member_row_id` and `name_field_id`, which make egui ids for tests;
+//! - resolving names, avatars, locales and translations, and `App`'s
+//!   handling of the pushed `Action`s;
+//! - the `CreateFailure::message` translations, left to the view.
+
+namespace zapfast_ui.ui_new_group
+
+/// The id the new group's photo is drawn under before it has a chat.
+pub const PREVIEW_ID: str = "new-group@g.us"
+/// One contact row's height, in points.
+pub const ROW_HEIGHT: f32 = 52.0
+/// Room left for the modal frame, the action row, and their spacing.
+pub const BODY_INSET: f32 = 104.0
+
+/// Where the New chat dialog is while a group is being made.
+pub enum Stage {
+    /// Contacts have check boxes; the picked ones sit above as chips.
+    Choosing,
+    /// The group's name and, optionally, its photo.
+    Naming,
+}
+
+/// What a step of the dialog leads to.
+pub enum Step {
+    /// The draft goes on.
+    Stay,
+    /// The dialog is the plain contact list again.
+    Leave,
+}
+
+/// Why a group was not created, in the terms the window explains it in.
+pub enum CreateFailure {
+    NoName,
+    NameTooLong,
+    NoMembers,
+    /// There is no link to WhatsApp.
+    Offline,
+    /// WhatsApp did not answer in time; the group may still have been made.
+    Timeout,
+    /// WhatsApp refused this account (not authorized, forbidden).
+    Refused,
+    /// Too many groups made recently.
+    RateLimited,
+    /// WhatsApp rejected the request itself: the name or the members.
+    NotAccepted,
+    /// Anything else.
+    Failed,
+}
+
+/// A group being put together in the New chat dialog.
+pub struct Draft {
+    pub stage: Stage = .Choosing,
+    /// The people picked, in the order they were picked.
+    pub members: Vec<str> = []
+    /// The name being typed, the view's own field.
+    pub name: str = ""
+    /// The photo picked for the group, already cropped and encoded.
+    pub picture: Option<str> = .None
+    /// Whether the group was asked for and WhatsApp has not answered yet.
+    pub creating: bool = false,
+    /// The group people are being added to, in the Add members dialog.
+    pub adding: Option<str> = .None
+    /// Who is already in that group, and so not offered.
+    pub existing: Set<str> = Set.new<str>()
+}
+
+/// The Add members dialog for `chat`, whose `existing` members are not
+/// offered.
+pub fn Draft.adding(chat: str, existing: Vec<str>) -> Draft {
+    let known = Set.new<str>()
+    for id in existing {
+        known.insert(id.clone())
+    }
+    Draft { adding: .Some(chat.clone()), existing: known }
+}
+
+/// Whether `id` may be offered: anyone not already in the group.
+pub fn Draft.offers(d: Draft, id: str) -> bool {
+    !d.existing.contains(id)
+}
+
+/// Picks someone, or lets them go. Letting the last one go while choosing
+/// returns to the plain list, as unchecking everyone should; the Add members
+/// dialog has no plain list and stays.
+pub fn Draft.toggle(mut d: Draft, id: str) -> Step {
+    if d.creating || !d.offers(id.clone()) {
+        return .Stay
+    }
+    let index = d.members.find_index { member => member == id }
+    if index is .Some(at) {
+        let _ = try { d.members.remove(at)?; () } catch { std.NotFound { .. } => () }
+        if d.members.len() == 0 && d.adding is .None {
+            return .Leave
+        }
+    } else {
+        d.members.push(id.clone())
+    }
+    .Stay
+}
+
+pub fn Draft.picked(d: Draft, id: str) -> bool {
+    d.members.find_index { member => member == id } is .Some
+}
+
+/// Next is offered once someone is picked. Adding has no next step.
+pub fn Draft.can_advance(d: Draft) -> bool {
+    d.adding is .None && d.stage is .Choosing && d.members.len() > 0
+}
+
+/// Whether Add is offered in the Add members dialog.
+pub fn Draft.can_add(d: Draft) -> bool {
+    d.adding is .Some(_) && !d.creating && d.members.len() > 0
+}
+
+pub fn Draft.advance(mut d: Draft) {
+    if d.can_advance() {
+        d.stage = .Naming
+    }
+}
+
+/// Back from naming returns to the choice, and from the choice to the plain
+/// list. Nothing moves while WhatsApp is creating the group.
+pub fn Draft.back(mut d: Draft) -> Step {
+    if d.creating {
+        return .Stay
+    }
+    if d.adding is .Some(_) {
+        return .Leave
+    }
+    match d.stage {
+        .Naming => {
+            d.stage = .Choosing
+            .Stay
+        }
+        .Choosing => .Leave,
+    }
+}
+
+/// The name as it is sent: trimmed.
+pub fn Draft.subject(d: Draft) -> str {
+    d.name.trim()
+}
+
+fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for c in s.chars() {
+        count = count + 1
+    }
+    count
+}
+
+/// Why the draft cannot be created yet, if anything stops it.
+pub fn Draft.problem(d: Draft) -> Option<CreateFailure> {
+    if d.members.len() == 0 {
+        return .Some(.NoMembers)
+    }
+    if d.subject().is_empty() {
+        return .Some(.NoName)
+    }
+    if char_count(d.subject()) > zapfast_ui.model.GROUP_NAME_LIMIT {
+        return .Some(.NameTooLong)
+    }
+    .None
+}
+
+/// Whether Create is offered.
+pub fn Draft.can_create(d: Draft) -> bool {
+    d.stage is .Naming && !d.creating && d.problem() is .None
+}
+
+/// The failure an IQ error code stands for.
+pub fn CreateFailure.from_code(code: u64) -> CreateFailure {
+    if code == 401 || code == 403 {
+        .Refused
+    } else if code == 429 {
+        .RateLimited
+    } else if code == 400 || code == 406 || code == 409 {
+        .NotAccepted
+    } else if code == 408 || code == 504 {
+        .Timeout
+    } else {
+        .Failed
+    }
+}
+
+/// A short name for the log, never anything about the group.
+pub fn CreateFailure.kind(f: CreateFailure) -> str {
+    match f {
+        .NoName => "no name",
+        .NameTooLong => "name too long",
+        .NoMembers => "no members",
+        .Offline => "offline",
+        .Timeout => "timeout",
+        .Refused => "refused",
+        .RateLimited => "rate limited",
+        .NotAccepted => "not accepted",
+        .Failed => "failed",
+    }
+}
+
+/// The people picked who are not among the group's members.
+pub fn unadded(requested: Vec<str>, members: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in requested {
+        if !members.contains(id.clone()) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+fn draft(members: Vec<str>) -> Draft {
+    Draft { members: members.clone() }
+}
+
+test "checking and unchecking everyone returns to the plain list" {
+    let d = Draft {}
+    assert !d.can_advance()
+    d.toggle("1@s.whatsapp.net")
+    d.toggle("2@s.whatsapp.net")
+    assert d.picked("2@s.whatsapp.net")
+    assert d.can_advance()
+    assert d.toggle("1@s.whatsapp.net") is .Stay
+    assert d.members.len() == 1
+    assert d.members[0] == "2@s.whatsapp.net"
+    assert d.toggle("2@s.whatsapp.net") is .Leave
+}
+
+test "next names the group and back steps out one stage at a time" {
+    let d = draft(["1@s.whatsapp.net"])
+    d.advance()
+    assert d.stage is .Naming
+    assert !d.can_create()
+    assert d.problem() is .Some(.NoName)
+    d.name = "   "
+    assert !d.can_create()
+    d.name = " Book club "
+    assert d.can_create()
+    assert d.subject() == "Book club"
+    assert d.back() is .Stay
+    assert d.stage is .Choosing
+    assert d.name == " Book club "
+    assert d.back() is .Leave
+}
+
+test "the name follows whatsapps subject limit in characters" {
+    let d = draft(["1@s.whatsapp.net"])
+    d.advance()
+    let name: str = ""
+    let i: u64 = 0
+    while i < zapfast_ui.model.GROUP_NAME_LIMIT {
+        name.push("é")
+        i = i + 1
+    }
+    d.name = name
+    assert d.can_create()
+    d.name.push("é")
+    assert d.problem() is .Some(.NameTooLong)
+    assert !d.can_create()
+}
+
+test "nothing moves while whatsapp is creating the group" {
+    let d = draft(["1@s.whatsapp.net"])
+    d.advance()
+    d.name = "Trip"
+    d.creating = true
+    assert !d.can_create()
+    assert d.back() is .Stay
+    assert d.stage is .Naming
+    assert d.toggle("1@s.whatsapp.net") is .Stay
+    assert d.members.len() == 1
+}
+
+test "adding offers only people outside the group and has one step" {
+    let d = Draft.adding(
+        "120363000000000001@g.us",
+        ["1@s.whatsapp.net"],
+    )
+    assert !d.offers("1@s.whatsapp.net")
+    assert d.toggle("1@s.whatsapp.net") is .Stay
+    assert d.members.len() == 0
+    assert !d.can_add()
+    assert d.toggle("2@s.whatsapp.net") is .Stay
+    assert d.can_add()
+    assert !d.can_advance()
+    d.advance()
+    assert d.stage is .Choosing
+    assert d.toggle("2@s.whatsapp.net") is .Stay
+    assert d.back() is .Leave
+    d.creating = true
+    assert !d.can_add()
+}
+
+test "the people left out are those picked and not listed" {
+    let requested: Vec<str> = ["1@s.whatsapp.net", "2@s.whatsapp.net"]
+    let members: Vec<str> = ["me@s.whatsapp.net", "1@s.whatsapp.net"]
+    let left = unadded(requested.clone(), members.clone())
+    assert left.len() == 1
+    assert left[0] == "2@s.whatsapp.net"
+    assert unadded([requested[0].clone()], members).len() == 0
+}
+
+test "error codes read as plain reasons" {
+    assert CreateFailure.from_code(403) is .Refused
+    assert CreateFailure.from_code(401) is .Refused
+    assert CreateFailure.from_code(429) is .RateLimited
+    assert CreateFailure.from_code(406) is .NotAccepted
+    assert CreateFailure.from_code(408) is .Timeout
+    assert CreateFailure.from_code(500) is .Failed
+    assert CreateFailure.from_code(500).kind() == "failed"
+    assert CreateFailure.from_code(429).kind() == "rate limited"
+}

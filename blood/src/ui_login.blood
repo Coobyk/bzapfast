@@ -1,0 +1,322 @@
+//! Login screen steps, pairing-code formatting and the strings it shows.
+//!
+//! Ported from the pure logic of the Rust `src/ui/login.rs`: which step the
+//! link status puts the screen in, whether "Start over" is offered for a
+//! failed link, how a pairing code is grouped for reading, and the source
+//! strings drawn for each step.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - `show`, `card` and `busy`: the gradient card, logo, spinner and all
+//!   egui layout (`busy`, `qr_view`, `pair_code_view` and the `body`
+//!   drawing);
+//! - `Qr::encode` and the QR image, the copy button, and the "Link with
+//!   phone number instead" link, whose clicks push the actions [`retry`],
+//!   [`start_over`], [`pair_with_phone`] and [`copy_code`] return;
+//! - resolving the locale and calling `gettext`, which the Blood view does
+//!   through `zapfast_ui.i18n`; the constants here are the source strings.
+//! - `super::accounts::login_choices`, which is drawn by the accounts view.
+
+namespace zapfast_ui.ui_login
+
+/// The link status the login screen answers, as the worker reports it.
+pub enum Link {
+    Starting,
+    Connecting,
+    Connected,
+    /// Connection dropped and automatic reconnection is active.
+    Disconnected,
+    /// Unlinked by the phone.
+    LoggedOut,
+    Failed(str),
+    Unlinked {
+        qr: Option<str> = .None,
+        pair_code: Option<str> = .None,
+        pairing_phone: Option<str> = .None,
+    }
+}
+
+/// What the login screen shows for a link status.
+pub enum Step {
+    /// Starting or reconnecting to WhatsApp.
+    Connecting,
+    /// Linked; waiting for the chat list.
+    WaitingForChats,
+    /// Unlinked by the phone; a new code is requested.
+    LoggedOut,
+    /// The link failed. `key_lost` is true when the archive's key is gone
+    /// for good, so "Start over" is offered beside "Try again".
+    Failed {
+        message: str = "",
+        key_lost: bool = false,
+    },
+    /// A pairing code to type on the phone, grouped for reading.
+    PairCode {
+        code: str = "",
+        shown: str = "",
+        phone: Option<str> = .None,
+    },
+    /// Asking WhatsApp for a code for a phone number.
+    RequestingPhone {
+        phone: str = "",
+        message: str = "",
+    },
+    /// A QR code to scan.
+    Qr {
+        code: str = "",
+    },
+    /// No QR or code yet; waiting for WhatsApp.
+    WaitingForCode,
+}
+
+// Source strings. The view translates them through the active locale.
+pub const TAGLINE: str = "A native WhatsApp client."
+pub const CONNECTING: str = "Connecting to WhatsApp…"
+pub const WAITING_FOR_CHATS: str = "Linked. Waiting for your chats…"
+pub const LOGGED_OUT_NOTICE: str =
+    "This computer was unlinked from your phone. Requesting a new code."
+pub const REQUESTING_NEW_CODE: str = "Requesting a new code…"
+pub const REQUESTING_CODE_FOR_PHONE: str = "Requesting a code for +{phone}…"
+pub const WAITING_FOR_CODE: str = "Waiting for a code from WhatsApp…"
+pub const TRY_AGAIN: str = "Try again"
+pub const START_OVER: str = "Start over…"
+pub const LINK_THIS_COMPUTER: str = "Link this computer"
+pub const ENTER_CODE_ON_PHONE: str = "Enter this code on your phone"
+pub const FOR_PHONE: str = "for +{phone}"
+pub const OPEN_WHATSAPP: str = "Open WhatsApp on your phone"
+pub const MENU_OR_SETTINGS: str = "Tap Menu or Settings, then Linked devices"
+pub const LINK_A_DEVICE: str =
+    "Tap Link a device and point the phone at this code"
+pub const LINK_A_DEVICE_PHONE: str =
+    "Tap Link a device, then Link with phone number instead"
+pub const LINK_WITH_PHONE: str = "Link with phone number instead"
+pub const COPY_CODE: str = "Copy code"
+pub const UNOFFICIAL_NOTICE: str =
+    "Unofficial client. Using it may be against WhatsApp's terms of service."
+
+/// Phrases in a link failure that mean the archive's key is gone for good,
+/// rather than the keyring being locked or unavailable, which "Try again"
+/// can fix.
+pub const KEY_LOST_MESSAGES: Vec<str> = [
+    "OS keyring key is missing",
+    "archive key in the OS keyring is invalid",
+    "could not be unlocked with its OS keyring key",
+]
+
+/// The step the screen shows for a link status.
+pub fn step(link: Link) -> Step {
+    match link {
+        .Starting => .Connecting,
+        .Connecting => .Connecting,
+        .Connected => .WaitingForChats,
+        .Disconnected => .WaitingForChats,
+        .LoggedOut => .LoggedOut,
+        .Failed(message) => .Failed {
+            key_lost: archive_key_lost(message.clone()),
+            message: message.clone(),
+        },
+        .Unlinked { qr, pair_code, pairing_phone } => {
+            unlinked_step(qr.clone(), pair_code.clone(), pairing_phone.clone())
+        }
+    }
+}
+
+fn unlinked_step(
+    qr: Option<str>,
+    pair_code: Option<str>,
+    pairing_phone: Option<str>,
+) -> Step {
+    if pair_code is .Some(code) {
+        return .PairCode {
+            shown: format_pair_code(code.clone()),
+            code: code.clone(),
+            phone: pairing_phone.clone(),
+        }
+    }
+    if pairing_phone is .Some(phone) {
+        return .RequestingPhone {
+            message: requesting_phone_message(phone.clone()),
+            phone: phone.clone(),
+        }
+    }
+    if qr is .Some(code) {
+        return .Qr { code: code.clone() }
+    }
+    .WaitingForCode
+}
+
+/// The busy line shown while a code is requested for a phone number.
+pub fn requesting_phone_message(phone: str) -> str {
+    REQUESTING_CODE_FOR_PHONE.replace("{phone}", phone)
+}
+
+/// The notice above a pairing code for a phone number.
+pub fn for_phone_message(phone: str) -> str {
+    FOR_PHONE.replace("{phone}", phone)
+}
+
+/// Groups an eight-character pairing code as `XXXX-XXXX`; anything else
+/// (already grouped, or a different length) is shown as it is.
+pub fn format_pair_code(code: str) -> str {
+    if code.len() != 8 || code.contains("-") {
+        return code.clone()
+    }
+    let shown: str = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == 4 {
+            shown.push_byte('-')
+        }
+        shown.push_byte(code.byte(i))
+        i += 1
+    }
+    shown
+}
+
+/// Whether the archive's key is gone for good, rather than the keyring
+/// being locked or unavailable, which "Try again" can fix.
+pub fn archive_key_lost(message: str) -> bool {
+    for marker in KEY_LOST_MESSAGES {
+        if message.contains(marker) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the step shows a spinner.
+pub fn Step.busy(s: Step) -> bool {
+    match s {
+        .Connecting => true,
+        .WaitingForChats => true,
+        .LoggedOut => true,
+        .RequestingPhone { .. } => true,
+        .WaitingForCode => true,
+        .Failed { .. } => false,
+        .PairCode { .. } => false,
+        .Qr { .. } => false,
+    }
+}
+
+/// Whether the step offers "Start over" beside "Try again".
+pub fn Step.start_over_offered(s: Step) -> bool {
+    match s {
+        .Failed { key_lost, .. } => key_lost,
+        _ => false,
+    }
+}
+
+/// "Try again" always asks the worker to reconnect.
+pub fn retry() -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.Reconnect
+}
+
+/// "Start over" asks before wiping the archive.
+pub fn start_over() -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.ConfirmStartOver)
+}
+
+/// "Link with phone number instead" opens the pairing dialog.
+pub fn pair_with_phone() -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.PairWithPhone)
+}
+
+/// "Copy code" copies the ungrouped code to the clipboard.
+pub fn copy_code(code: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.CopyText(code.clone())
+}
+
+test "link statuses map to the login steps" {
+    assert step(.Starting) is .Connecting
+    assert step(.Connecting) is .Connecting
+    assert step(.Connected) is .WaitingForChats
+    assert step(.Disconnected) is .WaitingForChats
+    assert step(.LoggedOut) is .LoggedOut
+    assert step(.Unlinked {}) is .WaitingForCode
+}
+
+test "an unlinked status prefers the pairing code, then the phone, then the QR" {
+    let pairing = Link.Unlinked {
+        qr: .Some("qr-payload"),
+        pair_code: .Some("12345678"),
+        pairing_phone: .Some("491701234567"),
+    }
+    match step(pairing) {
+        .PairCode { code, shown, phone } => {
+            assert code == "12345678"
+            assert shown == "1234-5678"
+            assert phone is .Some("491701234567")
+        }
+        _ => assert false
+    }
+    let requesting = Link.Unlinked { pairing_phone: .Some("491701234567") }
+    match step(requesting) {
+        .RequestingPhone { phone, message } => {
+            assert phone == "491701234567"
+            assert message == "Requesting a code for +491701234567…"
+        }
+        _ => assert false
+    }
+    match step(.Unlinked { qr: .Some("qr-payload") }) {
+        .Qr { code } => assert code == "qr-payload",
+        _ => assert false,
+    }
+}
+
+test "pairing codes are grouped in fours only when ungrouped and eight long" {
+    assert format_pair_code("12345678") == "1234-5678"
+    assert format_pair_code("1234-5678") == "1234-5678"
+    assert format_pair_code("1234567") == "1234567"
+    assert format_pair_code("abcdefgh") == "abcd-efgh"
+}
+
+test "only a lost key offers to start over" {
+    for lost in [
+        "The archive is encrypted but its OS keyring key is missing. Restore the original keyring; the archive has not been changed",
+        "The archive key in the OS keyring is invalid",
+        "The archive could not be unlocked with its OS keyring key: file is not a database",
+    ] {
+        assert archive_key_lost(lost)
+    }
+    for recoverable in [
+        "Unlock your OS keyring and restart ZapFast",
+        "The OS keyring could not open ZapFast's archive key",
+    ] {
+        assert !archive_key_lost(recoverable)
+    }
+    match step(.Failed("The archive key in the OS keyring is invalid")) {
+        .Failed { key_lost, .. } => {
+            assert key_lost
+            assert Step.start_over_offered(.Failed { key_lost: true })
+        }
+        _ => assert false,
+    }
+    match step(.Failed("Unlock your OS keyring and restart ZapFast")) {
+        .Failed { key_lost, .. } => {
+            assert !key_lost
+            assert !Step.start_over_offered(.Failed { key_lost: false })
+        }
+        _ => assert false,
+    }
+}
+
+test "busy steps show a spinner and failed ones actions" {
+    assert Step.busy(.Connecting)
+    assert Step.busy(.WaitingForChats)
+    assert Step.busy(.LoggedOut)
+    assert Step.busy(.RequestingPhone {})
+    assert Step.busy(.WaitingForCode)
+    assert !Step.busy(.Failed {})
+    assert !Step.busy(.Qr {})
+    assert !Step.busy(.PairCode {})
+    assert retry() is .Reconnect
+    assert pair_with_phone() is .ShowDialog(.PairWithPhone)
+    match start_over() {
+        .ShowDialog(.ConfirmStartOver) => {}
+        _ => assert false,
+    }
+    match copy_code("12345678") {
+        .CopyText(code) => assert code == "12345678",
+        _ => assert false,
+    }
+}

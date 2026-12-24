@@ -1,0 +1,452 @@
+//! The navigation rail on the left of the chat list, as WhatsApp's desktop
+//! clients have it: Chats, Calls, Updates and Communities at the top;
+//! Starred, Archived and Locked chats (while there are any), Settings and our
+//! own avatar (the account switcher) at the bottom.
+//!
+//! Ported from the pure logic of the Rust `src/ui/rail.rs`: the rail's
+//! geometry, which destination is lit for the page on screen, which ones are
+//! offered, and the actions each destination queues.
+//!
+//! Skipped, since they draw egui widgets or query the app:
+//!
+//! - `show` itself: the fixed left panel, the title-bar colour split, the
+//!   scroll area, spacing, the chats' compact list between the groups, the
+//!   edge line and the saved rect and badge rects;
+//! - `show_list_button`: the icon button that brings a hidden chat list back;
+//! - `destination_button`: the plate, highlight, hover, press scale, icon,
+//!   badge painting, tooltip, focus and click handling. Its lit state and
+//!   emitted actions are [`lit`] and [`actions`];
+//! - `rect_id`, `destination_id` and `badge_rect_id`, which mint egui ids;
+//! - resolving the app's live flags, counts and locale (`gettext`) and the
+//!   theme's macOS traffic-light inset and caption footprint, which the
+//!   caller passes into [`State`] and the geometry helpers as plain values.
+
+namespace zapfast_ui.ui_rail
+
+/// Width of the rail, on every platform.
+pub const WIDTH: f64 = 52.0
+/// Height of the cell that holds the button bringing the chat list back.
+pub const CELL: f64 = 48.0
+/// The lit square behind a destination's icon.
+pub const PLATE: f64 = 36.0
+/// A destination's icon.
+pub const ICON: f64 = 20.0
+/// Our avatar at the foot of the rail.
+pub const AVATAR: f64 = 32.0
+/// Room around every plate: above the first, between each and the next, below
+/// the avatar, and beside each (the rail is a plate and twice this wide), so a
+/// plate sits as far from the window's top and bottom as from its side.
+pub const GAP: f64 = 8.0
+/// The least room between a destination's count and the rail's right edge.
+pub const BADGE_MARGIN: f64 = 2.0
+/// The least height the chats' avatars take. If the rail cannot fit this
+/// and both groups, the whole rail scrolls below the window buttons.
+pub const MIN_AVATARS: f64 = 64.0
+/// Width of the line between the destinations and the chats' avatars.
+pub const DIVIDER: f64 = 24.0
+/// The left margin of the chat list's and the conversation's headers.
+pub const HEADER_MARGIN: f64 = 14.0
+
+/// A place the rail leads to.
+@derive(Copy, Eq)
+pub enum Destination {
+    Chats,
+    Calls,
+    Updates,
+    Communities,
+    /// The unread chats of every account, with a second account linked.
+    AllUnread,
+    Starred,
+    Archived,
+    Locked,
+    Settings,
+}
+
+/// The window and account state the rail's decisions read. The caller fills
+/// it from the app (`App::page`, its folder flags and counts).
+pub struct State {
+    pub page: zapfast_ui.model.Page = .Chats
+    pub show_all_unread: bool = false
+    pub show_starred: bool = false
+    pub show_archived: bool = false
+    pub locked_folder_open: bool = false,
+    /// Whether the chat list beside the rail is visible; Archived brings a
+    /// hidden one back.
+    pub sidebar_visible: bool = true,
+    /// Whether a second account is linked and offers every account's unread.
+    pub offers_all_unread: bool = false,
+    pub archived_count: u64 = 0,
+    pub locked_count: u64 = 0,
+}
+
+/// The destinations at the top of the rail, in order.
+pub fn top() -> Vec<Destination> {
+    [.Chats, .Calls, .Updates, .Communities]
+}
+
+/// The destinations at the bottom of the rail, in order, before filtering by
+/// [`offered`].
+pub fn bottom() -> Vec<Destination> {
+    [.AllUnread, .Starred, .Archived, .Locked, .Settings]
+}
+
+/// Whether the window shows this destination now: its icon is lit.
+pub fn lit(d: Destination, s: State) -> bool {
+    let every = s.page == zapfast_ui.model.Page.Chats && s.show_all_unread
+    let chats = s.page == zapfast_ui.model.Page.Chats && !s.show_starred && !every
+    match d {
+        .Chats => chats && !s.show_archived && !s.locked_folder_open,
+        .Calls => s.page == zapfast_ui.model.Page.Calls,
+        .Updates => s.page == zapfast_ui.model.Page.Updates,
+        .Communities => s.page == zapfast_ui.model.Page.Communities,
+        .AllUnread => every,
+        .Starred => s.page == zapfast_ui.model.Page.Chats && s.show_starred && !every,
+        .Archived => chats && s.show_archived,
+        .Locked => chats && s.locked_folder_open,
+        .Settings => s.page == zapfast_ui.model.Page.Settings || s.page == zapfast_ui.model.Page.Wallpaper,
+    }
+}
+
+/// Whether the rail offers this destination: Archived while chats are
+/// archived and Locked while chats are locked, as their chips used to.
+pub fn offered(d: Destination, s: State) -> bool {
+    match d {
+        .AllUnread => s.offers_all_unread,
+        .Archived => s.archived_count > 0 || s.show_archived,
+        .Locked => s.locked_count > 0 || s.locked_folder_open,
+        _ => true,
+    }
+}
+
+/// The bottom destinations the rail offers for `s`, in order.
+pub fn offered_bottom(s: State) -> Vec<Destination> {
+    let result: Vec<Destination> = []
+    for destination in bottom() {
+        if offered(destination.clone(), s.clone()) {
+            result.push(destination)
+        }
+    }
+    result
+}
+
+/// The actions that return the window to the chats list, leaving starred or
+/// all-unread views on the way.
+fn chats_actions(s: State) -> Vec<zapfast_ui.model.Action> {
+    let result: Vec<zapfast_ui.model.Action> = []
+    if s.page != zapfast_ui.model.Page.Chats {
+        result.push(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Chats))
+    }
+    if s.show_starred {
+        result.push(zapfast_ui.model.Action.ToggleStarred)
+    }
+    result
+}
+
+/// The actions that bring the window here. None of the destinations is
+/// a toggle but Settings, whose button closes it again as Escape does.
+pub fn actions(d: Destination, s: State) -> Vec<zapfast_ui.model.Action> {
+    let result: Vec<zapfast_ui.model.Action> = []
+    // Every other destination but Settings leaves every account's
+    // unread chats, which are not a toggle either.
+    if s.show_all_unread && !(d is .AllUnread || d is .Settings) {
+        result.push(zapfast_ui.model.Action.ShowAllUnread(false))
+    }
+    match d {
+        .Chats => {
+            for action in chats_actions(s.clone()) {
+                result.push(action.clone())
+            }
+            if s.show_archived {
+                result.push(zapfast_ui.model.Action.ShowArchived(false))
+            }
+            if s.locked_folder_open {
+                result.push(zapfast_ui.model.Action.CloseLockedFolder)
+            }
+        }
+        .Calls => {
+            if s.page != zapfast_ui.model.Page.Calls {
+                result.push(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Calls))
+            }
+        }
+        .Updates => {
+            if s.page != zapfast_ui.model.Page.Updates {
+                result.push(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Updates))
+            }
+        }
+        .Communities => {
+            if s.page != zapfast_ui.model.Page.Communities {
+                result.push(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Communities))
+            }
+        }
+        .AllUnread => {
+            if !lit(d, s.clone()) {
+                result.push(zapfast_ui.model.Action.ShowAllUnread(true))
+            }
+        }
+        .Starred => {
+            if s.page != zapfast_ui.model.Page.Chats {
+                result.push(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Chats))
+            }
+            if !s.show_starred {
+                result.push(zapfast_ui.model.Action.ToggleStarred)
+            }
+        }
+        .Archived => {
+            if !lit(d, s.clone()) {
+                for action in chats_actions(s.clone()) {
+                    result.push(action.clone())
+                }
+                // The archive opens in the list column, as it did.
+                if !s.sidebar_visible {
+                    result.push(zapfast_ui.model.Action.ToggleSidebar)
+                }
+                result.push(zapfast_ui.model.Action.ShowArchived(true))
+            }
+        }
+        .Locked => {
+            if !lit(d, s.clone()) {
+                for action in chats_actions(s.clone()) {
+                    result.push(action.clone())
+                }
+                result.push(zapfast_ui.model.Action.OpenLockedFolder)
+            }
+        }
+        .Settings => result.push(zapfast_ui.model.Action.ToggleSettings),
+    }
+    result
+}
+
+/// How far the macOS traffic lights reach past the rail: what a header
+/// beside the rail leaves free at its left. Zero elsewhere and in full
+/// screen.
+pub fn lights_overhang(macos: bool, traffic_light_inset: f64) -> f64 {
+    lights_past(macos, traffic_light_inset, WIDTH)
+}
+
+/// How far the macOS traffic lights reach into a header that starts `left`
+/// points from the window's edge, past the header's own margin. Their
+/// footprint already ends AppKit's gap after the zoom button, so the margin
+/// is not added to it.
+pub fn lights_past(macos: bool, traffic_light_inset: f64, left: f64) -> f64 {
+    if !macos {
+        return 0.0
+    }
+    std.f64.max(traffic_light_inset - left - HEADER_MARGIN, 0.0)
+}
+
+/// The height of the window buttons' row over the rail's top. The first
+/// plate starts [`GAP`] under it, as far as every plate sits from the rail's
+/// side. Beside the list the row is the title bar the buttons share with the
+/// headers. With the list hidden, macOS's lights have a strip of their own
+/// above the rail instead, and the caption buttons ZapFast draws on the left
+/// (GNOME's) their own row. Zero when no buttons sit over the rail.
+pub fn buttons_row(
+    top_bar_height: f64,
+    traffic_light_inset: f64,
+    macos: bool,
+    caption_height: f64,
+    hidden: bool,
+    strip: bool,
+) -> f64 {
+    if strip || traffic_light_inset <= 0.0 {
+        0.0
+    } else if !hidden || macos {
+        top_bar_height
+    } else {
+        caption_height
+    }
+}
+
+/// Where the first top plate starts: `GAP` under the window buttons' row, or
+/// under the window's own top.
+pub fn first_plate_top(above: f64) -> f64 {
+    above + GAP
+}
+
+/// The height the bottom group and our avatar take.
+pub fn foot_height(bottom_count: u64) -> f64 {
+    bottom_count.to_f64() * (PLATE + GAP) + GAP + AVATAR + GAP
+}
+
+/// The least height the rail's content takes: the four top plates, the
+/// bottom group and avatar, and, with the list hidden, the cell that brings
+/// it back and room for the chats' avatars.
+pub fn minimum_height(bottom_count: u64, hidden: bool) -> f64 {
+    let top_count: u64 = 4
+    let top_height = top_count.to_f64() * PLATE + (top_count - 1).to_f64() * GAP
+    let middle = if hidden { CELL + GAP + MIN_AVATARS } else { 0.0 }
+    top_height + foot_height(bottom_count) + middle
+}
+
+/// Whether a window of `available` height fits the rail without scrolling.
+pub fn fits(available: f64, bottom_count: u64, hidden: bool) -> bool {
+    available >= minimum_height(bottom_count, hidden)
+}
+
+/// The height the rail's content takes: the window's height, or the minimum
+/// when it is too short and the rail scrolls.
+pub fn height(available: f64, bottom_count: u64, hidden: bool) -> f64 {
+    std.f64.max(available, minimum_height(bottom_count, hidden))
+}
+
+/// The room between the top group and the bottom group, never less than
+/// [`MIN_AVATARS`].
+pub fn avatars_height(available_height: f64, bottom_count: u64) -> f64 {
+    std.f64.max(available_height - foot_height(bottom_count), MIN_AVATARS)
+}
+
+/// The room between the bottom of the last plate and the avatar at the foot.
+pub fn rest_height(available_height: f64, foot: f64) -> f64 {
+    std.f64.max(available_height - foot, 0.0)
+}
+
+test "one destination is lit at a time" {
+    let s = State {}
+    assert lit(.Chats, s.clone())
+    s.show_archived = true
+    assert lit(.Archived, s.clone())
+    assert !lit(.Chats, s.clone())
+    s.show_archived = false
+    s.show_starred = true
+    assert lit(.Starred, s.clone())
+    s.page = zapfast_ui.model.Page.Calls
+    assert lit(.Calls, s.clone())
+    s.page = zapfast_ui.model.Page.Wallpaper
+    assert lit(.Settings, s)
+}
+
+test "calls and starred are left through chats not toggled" {
+    let s = State { page: zapfast_ui.model.Page.Calls }
+    assert actions(.Calls, s.clone()).is_empty()
+    let chats = actions(.Chats, s.clone())
+    assert chats.len() == 1
+    match chats[0] {
+        .Open(.Chats) => assert true
+        _ => assert false
+    }
+    let starred = actions(.Starred, s.clone())
+    assert starred.len() == 2
+    match starred[0] {
+        .Open(.Chats) => assert true
+        _ => assert false
+    }
+    match starred[1] {
+        .ToggleStarred => assert true
+        _ => assert false
+    }
+    s.page = zapfast_ui.model.Page.Chats
+    s.show_starred = true
+    assert actions(.Starred, s.clone()).is_empty()
+    let chats = actions(.Chats, s)
+    assert chats.len() == 1
+    match chats[0] {
+        .ToggleStarred => assert true
+        _ => assert false
+    }
+}
+
+test "every account's unread needs a second account" {
+    let s = State {}
+    assert !offered(.AllUnread, s.clone())
+    s.offers_all_unread = true
+    assert offered(.AllUnread, s.clone())
+    let on = actions(.AllUnread, s.clone())
+    assert on.len() == 1
+    match on[0] {
+        .ShowAllUnread(true) => assert true
+        _ => assert false
+    }
+    s.show_all_unread = true
+    assert lit(.AllUnread, s.clone())
+    assert !lit(.Chats, s.clone())
+    assert actions(.AllUnread, s.clone()).is_empty()
+    let chats = actions(.Chats, s.clone())
+    assert chats.len() == 1
+    match chats[0] {
+        .ShowAllUnread(false) => assert true
+        _ => assert false
+    }
+    let calls = actions(.Calls, s.clone())
+    assert calls.len() == 2
+    match calls[0] {
+        .ShowAllUnread(false) => assert true
+        _ => assert false
+    }
+    match calls[1] {
+        .Open(.Calls) => assert true
+        _ => assert false
+    }
+    let settings = actions(.Settings, s)
+    assert settings.len() == 1
+    match settings[0] {
+        .ToggleSettings => assert true
+        _ => assert false
+    }
+}
+
+test "archived opens in the list and chats leaves it" {
+    let s = State {}
+    assert !offered(.Archived, s.clone())
+    assert !offered(.Locked, s.clone())
+    s.archived_count = 1
+    assert offered(.Archived, s.clone())
+    assert offered_bottom(s.clone()).len() == 3
+    s.sidebar_visible = false
+    let hidden = actions(.Archived, s.clone())
+    assert hidden.len() == 2
+    match hidden[0] {
+        .ToggleSidebar => assert true
+        _ => assert false
+    }
+    match hidden[1] {
+        .ShowArchived(true) => assert true
+        _ => assert false
+    }
+    s.sidebar_visible = true
+    s.show_archived = true
+    assert actions(.Archived, s.clone()).is_empty()
+    let chats = actions(.Chats, s)
+    assert chats.len() == 1
+    match chats[0] {
+        .ShowArchived(false) => assert true
+        _ => assert false
+    }
+}
+
+test "rail geometry fits the plate, the groups and the hidden list" {
+    // The rail is one plate and a gap on either side.
+    assert WIDTH == PLATE + 2.0 * GAP
+    assert foot_height(5) == 5.0 * (PLATE + GAP) + GAP + AVATAR + GAP
+    // Four top plates, the bottom group and the avatar.
+    let shown = minimum_height(5, false)
+    assert shown == 4.0 * PLATE + 3.0 * GAP + foot_height(5)
+    // A hidden list adds the return cell and room for the avatars.
+    let hidden = minimum_height(5, true)
+    assert hidden == shown + CELL + GAP + MIN_AVATARS
+    assert fits(shown, 5, false)
+    assert !fits(shown - 1.0, 5, false)
+    assert height(shown + 100.0, 5, false) == shown + 100.0
+    assert height(10.0, 5, false) == shown
+    assert avatars_height(400.0, 5) == 400.0 - foot_height(5)
+    assert avatars_height(10.0, 5) == MIN_AVATARS
+    assert rest_height(200.0, 100.0) == 100.0
+    assert rest_height(50.0, 100.0) == 0.0
+    assert first_plate_top(24.0) == 32.0
+}
+
+test "lights and window buttons decide the rail's top" {
+    assert lights_overhang(false, 80.0) == 0.0
+    // The lights reach 14 past the rail's 52, less the header margin.
+    assert lights_overhang(true, 80.0) == 14.0
+    assert lights_past(true, 80.0, 60.0) == 6.0
+    assert lights_past(true, 80.0, 200.0) == 0.0
+    assert buttons_row(40.0, 80.0, true, 56.0, false, false) == 40.0
+    // Beside the list the buttons share the title bar even on GNOME.
+    assert buttons_row(40.0, 80.0, false, 56.0, false, false) == 40.0
+    // With the list hidden and no macOS lights, the caption row is theirs.
+    assert buttons_row(40.0, 0.0, false, 56.0, true, false) == 0.0
+    assert buttons_row(40.0, 80.0, false, 56.0, true, false) == 56.0
+    // macOS's lights have a strip of their own while the list is hidden.
+    assert buttons_row(40.0, 80.0, true, 56.0, true, true) == 0.0
+    assert buttons_row(40.0, 0.0, true, 56.0, false, false) == 0.0
+}
