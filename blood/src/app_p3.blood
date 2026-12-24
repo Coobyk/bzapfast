@@ -1,0 +1,1529 @@
+//! Pure application rules from the third slice of `src/app.rs`
+//! (lines 16,000–24,000), the middle of the app's tests.
+//!
+//! This slice owns the every-account unread list, GIF and download request
+//! deduplication, account-local chat exports, the state an account switch
+//! forgets, toast announcements and the app lock's silence, sticker-pack
+//! selection, the album viewer's navigation, upload and download progress,
+//! presence reporting, clearing an account's media cache, composer prefill
+//! templates, label filter choices, leaving a chat, the unread divider,
+//! reader-driven phone history, merging downloaded media, clearing a chat,
+//! notification-click destinations, and the window's show, activation-token
+//! and title-bar rules.
+//!
+//! Skipped, because they need egui, the platform, the runtime, the worker,
+//! the filesystem or media decoding:
+//! - `App::apply`, `handle_events`, `background_frame`, `window_logic`,
+//!   `tick_video`, `attach`, and every `Command`/`Event` exchange;
+//! - forwarding, blocking, number lookups, reactions, focus and message-menu
+//!   bookkeeping, already in `zapfast_ui.app_p1`/`app_p2`;
+//! - clipboard paste timing and its egui events, already in
+//!   `zapfast_ui.clipboard`;
+//! - image preview zoom, fit and video/texture drawing, already in
+//!   `zapfast_ui.ui_image_preview`;
+//! - tray menu localization, custom theme scanning, wallpaper file copying,
+//!   font installation, video playback and audio recording;
+//! - archive, pin and label persistence, already in `zapfast_ui.pins`,
+//!   `zapfast_ui.labels` and `zapfast_ui.drafts`;
+//! - message send, voice runs and transcript merging, already in
+//!   `zapfast_ui.app_p1`/`app_p2`.
+
+namespace zapfast_ui.app_p3
+
+/// How long an info toast stays on screen, including its fade, in
+/// milliseconds.
+pub const INFO_TOAST_LIFETIME_MS: i64 = 3200
+
+// ---------------------------------------------------------------------------
+// Every account's unread chats
+// ---------------------------------------------------------------------------
+
+/// One row of the rail's every-account unread list.
+pub struct AllUnreadRow {
+    pub account: str = ""
+    pub account_name: str = ""
+    pub chat: str = ""
+    pub title: str = ""
+    pub unread: u32 = 0
+    pub last_activity: i64 = 0
+}
+
+/// How many accounts are linked here.
+pub fn linked_accounts(accounts: Vec<zapfast_ui.account.Account>) -> u64 {
+    let count: u64 = 0
+    for account in accounts {
+        if account.is_linked() {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Whether the rail offers the every-account unread list: it stays open while
+/// shown, and is offered once two numbers are linked.
+pub fn offers_all_unread(accounts: Vec<zapfast_ui.account.Account>, show: bool) -> bool {
+    show || linked_accounts(accounts) > 1
+}
+
+priv fn unread_listed(chat: zapfast_ui.model.Chat, kept: bool) -> bool {
+    (chat.looks_unread() || kept)
+        && !chat.archived
+        && !chat.locked
+        && !chat.is_channel()
+}
+
+/// Chats that look unread in every linked account, newest first. `kept` holds
+/// `(account, chat)` rows opened from the list, which stay until they are read
+/// and the list is rewritten.
+pub fn all_unread_rows(
+    accounts: Vec<zapfast_ui.account.Account>,
+    kept: Vec<(str, str)>,
+    _now: i64,
+) -> Vec<AllUnreadRow> {
+    let rows: Vec<AllUnreadRow> = []
+    for account in accounts {
+        if !account.is_linked() {
+            continue
+        }
+        let account_id = account.id.as_str()
+        let account_name = account.display_label()
+        for chat in account.chats {
+            let was_kept = false
+            for (kept_account, kept_chat) in kept.clone() {
+                if kept_account == account_id && kept_chat == chat.id.clone() {
+                    was_kept = true
+                }
+            }
+            if unread_listed(chat.clone(), was_kept) {
+                rows.push(AllUnreadRow {
+                    account: account_id.clone(),
+                    account_name: account_name.clone(),
+                    chat: chat.id.clone(),
+                    title: chat.name.clone(),
+                    unread: chat.unread,
+                    last_activity: chat.last_activity,
+                })
+            }
+        }
+    }
+    // Newest first; insertion sort keeps equal ids in account order.
+    let i: u64 = 1
+    while i < rows.len() {
+        let value = rows[i].clone()
+        let j = i
+        while j > 0 && rows[j - 1].last_activity < value.last_activity {
+            rows[j] = rows[j - 1].clone()
+            j -= 1
+        }
+        rows[j] = value
+        i += 1
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Request deduplication
+// ---------------------------------------------------------------------------
+
+/// GIF previews already asked for, one request per id.
+pub struct GifRequests {
+    pub ids: Vec<str> = []
+}
+
+pub fn GifRequests.want(mut r: GifRequests, id: str) -> bool {
+    if r.ids.contains(id.clone()) {
+        return false
+    }
+    r.ids.push(id.clone())
+    true
+}
+
+pub fn GifRequests.clear(mut r: GifRequests) {
+    r.ids.clear()
+}
+
+/// Downloads already queued for a chat's message.
+pub struct Downloads {
+    pub active: Vec<(str, str)> = []
+}
+
+pub fn Downloads.want(mut d: Downloads, chat: str, message: str) -> bool {
+    if d.active.contains((chat.clone(), message.clone())) {
+        return false
+    }
+    d.active.push((chat.clone(), message.clone()))
+    true
+}
+
+pub fn Downloads.ended(mut d: Downloads, chat: str, message: str) {
+    let kept: Vec<(str, str)> = []
+    for (entry_chat, entry_message) in d.active {
+        if !(entry_chat == chat && entry_message == message) {
+            kept.push((entry_chat.clone(), entry_message.clone()))
+        }
+    }
+    d.active = kept
+}
+
+// ---------------------------------------------------------------------------
+// Chat export state
+// ---------------------------------------------------------------------------
+
+/// One account's chat export in flight.
+pub struct ChatExport {
+    pub request: u64 = 0
+    pub chat: str = ""
+    pub pending: bool = false
+}
+
+pub fn export_starts(request: u64, chat: str) -> ChatExport {
+    ChatExport {
+        request: request,
+        chat: chat.clone(),
+        pending: true,
+    }
+}
+
+/// Whether a finished export is the one this account is waiting for.
+pub fn export_accepts(export: ChatExport, request: u64) -> bool {
+    export.pending && export.request == request
+}
+
+// ---------------------------------------------------------------------------
+// What an account switch forgets
+// ---------------------------------------------------------------------------
+
+/// Per-window state that belongs to the account on screen and is dropped when
+/// another account takes its place.
+pub struct AccountSwitchState {
+    pub focus_messages: bool = false
+    pub reaction_from_list: bool = false
+    pub open_message_menu: bool = false
+    pub pending_follow: bool = false
+    pub message_cursor: Vec<(str, str)> = []
+    pub cursor_followed: Option<(str, str)> = .None
+    pub announced_offline: bool = false
+    pub announced_connecting: bool = false
+    pub gif_query: str = ""
+    pub gif_results: Vec<str> = []
+    pub gif_requested: Vec<str> = []
+    pub gif_pending: bool = false
+    pub gif_error: bool = false
+    pub info_members: bool = false
+}
+
+pub fn AccountSwitchState.switched(s: AccountSwitchState) -> AccountSwitchState {
+    let _ = s
+    AccountSwitchState {}
+}
+
+// ---------------------------------------------------------------------------
+// Announcements and the app lock
+// ---------------------------------------------------------------------------
+
+/// What a screen reader says for a toast, or nothing while the app is
+/// locked: a locked frame draws no toasts, which can name a hidden account.
+pub fn announce_message(
+    locked: bool,
+    events_hidden: bool,
+    account: str,
+    message: str,
+    template: str,
+) -> Option<str> {
+    if locked {
+        return .None
+    }
+    .Some(zapfast_ui.app_p2.toast_with_account(
+        events_hidden,
+        account,
+        message,
+        template,
+    ))
+}
+
+pub struct QueuedToast {
+    pub message: str = ""
+    pub error: bool = false
+    pub at_ms: i64 = 0
+}
+
+/// Toasts waiting to be spoken, and what was spoken.
+pub struct Announcer {
+    pub queued: Vec<QueuedToast> = []
+    pub spoken: Vec<str> = []
+}
+
+pub fn Announcer.say(mut a: Announcer, message: str, error: bool, now_ms: i64) {
+    a.queued.push(QueuedToast {
+        message: message.clone(),
+        error: error,
+        at_ms: now_ms,
+    })
+}
+
+/// Ages queued toasts: an info toast not drawn before its lifetime ends is
+/// dropped; an error stays on screen and is still spoken.
+pub fn Announcer.age(mut a: Announcer, now_ms: i64, lifetime_ms: i64) {
+    let kept: Vec<QueuedToast> = []
+    for toast in a.queued {
+        if toast.error || now_ms - toast.at_ms < lifetime_ms {
+            kept.push(QueuedToast {
+                message: toast.message.clone(),
+                error: toast.error,
+                at_ms: toast.at_ms,
+            })
+        }
+    }
+    a.queued = kept
+}
+
+/// Speaks the queued toasts when a frame is drawn. A locked frame says
+/// nothing and keeps them queued.
+pub fn Announcer.flush(mut a: Announcer, locked: bool) {
+    if locked {
+        return
+    }
+    for toast in a.queued {
+        a.spoken.push(toast.message.clone())
+    }
+    a.queued.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Sticker packs
+// ---------------------------------------------------------------------------
+
+/// The newest local pack with the trimmed `name`, once the backend lists it.
+pub fn pick_new_pack(packs: Vec<(str, str)>, name: str) -> Option<str> {
+    let wanted = name.trim()
+    for (pack_name, dir) in packs {
+        if pack_name.trim() == wanted {
+            return .Some(dir.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a pack folder is still in the backend's list.
+pub fn pack_exists(packs: Vec<(str, str)>, dir: str) -> bool {
+    for (_name, folder) in packs {
+        if folder == dir {
+            return true
+        }
+    }
+    false
+}
+
+/// A pack that vanished cannot stay open: the shelf falls back to Recent.
+pub fn shelf_after_packs(
+    shelf: zapfast_ui.model.StickerShelf,
+    packs: Vec<(str, str)>,
+) -> zapfast_ui.model.StickerShelf {
+    if shelf is .Pack(dir) {
+        if !pack_exists(packs, dir) {
+            return .Recent
+        }
+    }
+    shelf.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Album viewer
+// ---------------------------------------------------------------------------
+
+/// An album answer for another chat than the one the viewer shows is dropped.
+pub fn album_matches(viewer_chat: Option<str>, answer_chat: str) -> bool {
+    viewer_chat is .Some(chat) && chat == answer_chat
+}
+
+/// The item's path when the album holds it. An item without a file keeps
+/// `None`; it is never shown as another picture that happens to be loaded.
+pub fn album_lookup(items: Vec<(str, Option<str>)>, id: str) -> Option<Option<str>> {
+    for (item_id, path) in items {
+        if item_id == id {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+/// Steps the viewer through the album, stopping at either end.
+pub fn album_step(items: Vec<(str, Option<str>)>, current: str, delta: i64) -> Option<str> {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].0 == current {
+            at = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(index) = at else { return .None }
+    let last = if items.len() > 0 { items.len() - 1 } else { 0 }
+    if delta < 0 {
+        if index == 0 {
+            return .Some(items[0].0.clone())
+        }
+        return .Some(items[index - 1].0.clone())
+    }
+    if delta > 0 {
+        if index >= last {
+            return .Some(items[last].0.clone())
+        }
+        return .Some(items[index + 1].0.clone())
+    }
+    .Some(current.clone())
+}
+
+/// Files a download in the album; the viewer takes the same path when it is
+/// showing that item.
+pub fn album_landed(
+    items: Vec<(str, Option<str>)>,
+    id: str,
+    path: str,
+) -> Vec<(str, Option<str>)> {
+    let updated: Vec<(str, Option<str>)> = []
+    for (item_id, item_path) in items {
+        if item_id == id {
+            updated.push((item_id.clone(), .Some(path.clone())))
+        } else {
+            updated.push((item_id.clone(), item_path.clone()))
+        }
+    }
+    updated
+}
+
+// ---------------------------------------------------------------------------
+// Uploads and downloads
+// ---------------------------------------------------------------------------
+
+/// An upload's cancel handshake: cancelling settles it while uncommitted; a
+/// late report from a cancelled upload is ignored.
+@derive(Eq)
+pub struct UploadGate {
+    pub cancelled: bool = false
+    pub committed: bool = false
+}
+
+pub fn UploadGate.commit(mut g: UploadGate) -> bool {
+    if g.cancelled {
+        return false
+    }
+    g.committed = true
+    true
+}
+
+pub fn UploadGate.cancel(mut g: UploadGate) -> bool {
+    if g.committed {
+        return false
+    }
+    g.cancelled = true
+    true
+}
+
+pub struct Upload {
+    pub id: u64 = 0
+    pub gate: UploadGate = UploadGate {}
+    pub name: str = ""
+    pub percent: u32 = 0
+    pub seconds_left: Option<u32> = .None
+}
+
+/// Progress rings and upload strips currently on screen.
+pub struct Transfers {
+    pub downloads: Vec<(str, str, u32)> = []
+    pub uploads: Vec<Upload> = []
+}
+
+pub fn Transfers.download_progress(
+    mut t: Transfers,
+    chat: str,
+    message: str,
+    percent: u32,
+) {
+    let found = false
+    let i: u64 = 0
+    while i < t.downloads.len() {
+        if t.downloads[i].0 == chat && t.downloads[i].1 == message {
+            t.downloads[i].2 = percent
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        t.downloads.push((chat.clone(), message.clone(), percent))
+    }
+}
+
+pub fn Transfers.download_ended(mut t: Transfers, chat: str, message: str) {
+    let kept: Vec<(str, str, u32)> = []
+    for entry in t.downloads {
+        if !(entry.0 == chat && entry.1 == message) {
+            kept.push((entry.0.clone(), entry.1.clone(), entry.2))
+        }
+    }
+    t.downloads = kept
+}
+
+pub fn Transfers.upload_progress(
+    mut t: Transfers,
+    id: u64,
+    gate: UploadGate,
+    name: str,
+    percent: u32,
+    seconds_left: Option<u32>,
+) {
+    if gate.cancelled {
+        return
+    }
+    let i: u64 = 0
+    while i < t.uploads.len() {
+        if t.uploads[i].id == id {
+            t.uploads[i].name = name.clone()
+            t.uploads[i].percent = percent
+            t.uploads[i].seconds_left = seconds_left.clone()
+            return
+        }
+        i += 1
+    }
+    t.uploads.push(Upload {
+        id: id,
+        gate: gate.clone(),
+        name: name.clone(),
+        percent: percent,
+        seconds_left: seconds_left.clone(),
+    })
+}
+
+pub fn Transfers.upload_ended(mut t: Transfers, id: u64) {
+    let kept: Vec<Upload> = []
+    for upload in t.uploads {
+        if upload.id != id {
+            kept.push(Upload {
+                id: upload.id,
+                gate: upload.gate.clone(),
+                name: upload.name.clone(),
+                percent: upload.percent,
+                seconds_left: upload.seconds_left.clone(),
+            })
+        }
+    }
+    t.uploads = kept
+}
+
+/// Cancels an upload's strip at once. Once the worker committed the send,
+/// the strip stays until the send ends.
+pub fn Transfers.cancel_upload(mut t: Transfers, id: u64) -> bool {
+    let cancelled = false
+    let kept: Vec<Upload> = []
+    for upload in t.uploads {
+        let next_gate = upload.gate.clone()
+        if upload.id == id && !cancelled {
+            if next_gate.cancel() {
+                cancelled = true
+                continue
+            }
+        }
+        kept.push(Upload {
+            id: upload.id,
+            gate: next_gate,
+            name: upload.name.clone(),
+            percent: upload.percent,
+            seconds_left: upload.seconds_left.clone(),
+        })
+    }
+    t.uploads = kept
+    cancelled
+}
+
+// ---------------------------------------------------------------------------
+// Presence
+// ---------------------------------------------------------------------------
+
+/// Whether the account on screen should report online.
+pub fn presence_online(
+    window_focused: bool,
+    window_hidden: bool,
+    display_off: bool,
+    is_active: bool,
+) -> bool {
+    is_active && window_focused && !window_hidden && !display_off
+}
+
+/// Each account's last reported online state.
+pub struct PresenceTracker {
+    pub reported: Vec<(str, bool)> = []
+}
+
+/// Records `online` and reports whether the worker must be told.
+pub fn PresenceTracker.report(mut p: PresenceTracker, account: str, online: bool) -> bool {
+    let i: u64 = 0
+    while i < p.reported.len() {
+        if p.reported[i].0 == account {
+            if p.reported[i].1 == online {
+                return false
+            }
+            p.reported[i].1 = online
+            return true
+        }
+        i += 1
+    }
+    p.reported.push((account.clone(), online))
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Media cache
+// ---------------------------------------------------------------------------
+
+/// Whether a stored media path lives in the account's cache folder.
+pub fn path_in_directory(path: str, directory: str) -> bool {
+    let prefix = if directory.ends_with("/") {
+        directory
+    } else {
+        "${directory}/"
+    }
+    path.starts_with(prefix)
+}
+
+/// A late measurement from before the clear is dropped; only the clear's own
+/// answer (or a newer one) is shown.
+pub fn storage_stats_accept(awaiting: u64, incoming: u64) -> bool {
+    incoming >= awaiting
+}
+
+/// Clears a message's local path when it pointed into the cache just emptied.
+pub fn forget_cached_path(path: Option<str>, cache_dir: str) -> Option<str> {
+    if path is .Some(stored) {
+        if path_in_directory(stored.clone(), cache_dir) {
+            return .None
+        }
+        return .Some(stored.clone())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Composer templates
+// ---------------------------------------------------------------------------
+
+/// Whether a link's template may fill the composer: only the chat it names is
+/// open, it is not locked, no reply is armed, the composer is empty and the
+/// chat has no draft of the reader's own.
+pub fn prefill_allowed(
+    open_chat: Option<str>,
+    chat: str,
+    locked: bool,
+    has_reply: bool,
+    has_draft: bool,
+    composer_empty: bool,
+) -> bool {
+    if locked || has_reply || has_draft || !composer_empty {
+        return false
+    }
+    open_chat is .Some(open) && open == chat
+}
+
+/// What leaving the chat stores as its draft. An untouched template is not
+/// the reader's text; an edit of it is, and an existing draft is never
+/// deleted or replaced.
+pub fn draft_on_leave(
+    composer: str,
+    template: Option<str>,
+    existing: Option<str>,
+) -> Option<str> {
+    if composer.is_empty() {
+        return existing.clone()
+    }
+    if existing is .Some(stored) && stored == composer {
+        return .Some(stored.clone())
+    }
+    if template is .Some(text) && text == composer {
+        return existing.clone()
+    }
+    .Some(composer.clone())
+}
+
+// ---------------------------------------------------------------------------
+// List filters and labels
+// ---------------------------------------------------------------------------
+
+/// Picking a label chip drops the chip filter; choosing a chip drops the
+/// label.
+pub fn select_label(label: Option<str>) -> (Option<str>, zapfast_ui.model.ChatFilter) {
+    (label.clone(), .All)
+}
+
+pub fn select_chat_filter(
+    filter: zapfast_ui.model.ChatFilter,
+) -> (Option<str>, zapfast_ui.model.ChatFilter) {
+    (.None, filter)
+}
+
+/// A deleted label leaves the list showing every chat.
+pub fn label_filter_kept(labels: Vec<str>, filter: Option<str>) -> Option<str> {
+    if filter is .Some(id) {
+        if labels.contains(id.clone()) {
+            return .Some(id.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Leaving a chat and archive confirmation
+// ---------------------------------------------------------------------------
+
+/// Marks a chat read-only and takes us out of its participants at once.
+pub fn leave_locally(chat: zapfast_ui.model.Chat, ours: [str]) -> zapfast_ui.model.Chat {
+    let next = chat.clone()
+    next.read_only = true
+    next.left = true
+    let kept: Vec<str> = []
+    for id in next.participants.clone() {
+        let mine = false
+        for me in ours.clone() {
+            if me == id {
+                mine = true
+            }
+        }
+        if !mine {
+            kept.push(id.clone())
+        }
+    }
+    next.participants = kept
+    next
+}
+
+/// A confirmed archive closes the chat that was open on it.
+pub fn archive_closes_chat(open_chat: Option<str>, chat: str, archived: bool) -> Option<str> {
+    if archived {
+        if open_chat is .Some(open) && open == chat {
+            return .None
+        }
+    }
+    open_chat.clone()
+}
+
+/// An archive request keeps the confirmed state until WhatsApp answers.
+pub struct ArchiveState {
+    pub confirmed: bool = false
+    pub pending: Option<bool> = .None
+}
+
+pub fn ArchiveState.request(s: ArchiveState, wanted: bool) -> ArchiveState {
+    ArchiveState {
+        confirmed: s.confirmed,
+        pending: .Some(wanted),
+    }
+}
+
+pub fn ArchiveState.failed(mut s: ArchiveState, wanted: bool) -> bool {
+    if s.pending is .Some(asked) && asked == wanted {
+        s.pending = .None
+    }
+    s.confirmed
+}
+
+pub fn ArchiveState.applied(mut s: ArchiveState, archived: bool) -> bool {
+    s.confirmed = archived
+    if s.pending is .Some(asked) && asked == archived {
+        s.pending = .None
+    }
+    s.confirmed
+}
+
+// ---------------------------------------------------------------------------
+// The unread divider
+// ---------------------------------------------------------------------------
+
+pub struct OpenDivider {
+    pub chat: str = ""
+    pub count: u32 = 0
+}
+
+/// Where opening a chat puts the unread divider: a chat with unread messages
+/// gets one at its first open, reopening keeps it, and another chat replaces
+/// it only when it has unread messages of its own.
+pub fn divider_on_open(
+    previous: Option<OpenDivider>,
+    chat: str,
+    unread: u32,
+) -> Option<OpenDivider> {
+    if previous is .Some(divider) {
+        if divider.chat == chat {
+            return .Some(divider.clone())
+        }
+    }
+    if unread > 0 {
+        return .Some(OpenDivider {
+            chat: chat.clone(),
+            count: unread,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Older history
+// ---------------------------------------------------------------------------
+
+/// The open chat's history request state, both for the archive and the
+/// phone.
+pub struct FetchOlder {
+    pub complete: bool = false
+    pub fetching_phone: bool = false
+    pub phone_explicit: bool = false
+    pub phone_exhausted: bool = false
+    pub phone_misses: u32 = 0
+}
+
+/// Asks for older history. While a request is active, only the reader
+/// scrolling up claims the waiting request; an exhausted phone is never asked
+/// again. Returns the request's `explicit` flag when one is sent.
+pub fn FetchOlder.request(mut s: FetchOlder, explicit: bool) -> Option<bool> {
+    if s.fetching_phone {
+        if explicit && !s.phone_explicit {
+            s.phone_explicit = true
+            return .Some(true)
+        }
+        return .None
+    }
+    if s.phone_exhausted {
+        return .None
+    }
+    s.fetching_phone = true
+    s.phone_explicit = explicit
+    s.complete = false
+    .Some(explicit)
+}
+
+/// An answer from the phone. A silent background page leaves the reader's
+/// request in flight and does not count as a miss; a page the reader asked
+/// for ends the wait and counts.
+pub fn FetchOlder.answered(mut s: FetchOlder, more: bool, silent: bool) {
+    s.complete = false
+    if silent {
+        return
+    }
+    s.fetching_phone = false
+    s.phone_explicit = false
+    if more {
+        s.phone_exhausted = false
+    } else {
+        s.phone_exhausted = true
+        s.phone_misses = s.phone_misses.saturating_add(1)
+    }
+}
+
+/// Home on the oldest loaded message asks for older history.
+pub fn home_asks_older(at_first: bool) -> bool {
+    at_first
+}
+
+/// A followed message is revealed only when the message list has focus.
+pub fn follow_reveals(messages_focused: bool) -> bool {
+    messages_focused
+}
+
+// ---------------------------------------------------------------------------
+// Media merging and chat clearing
+// ---------------------------------------------------------------------------
+
+/// Merges an incoming copy of a message's media with the local one: a local
+/// downloaded path and its runtime state survive a reload that arrived
+/// without them, and an incoming copy with a path of its own replaces both.
+pub fn merge_media(
+    local: zapfast_ui.model.Media,
+    incoming: zapfast_ui.model.Media,
+) -> zapfast_ui.model.Media {
+    if incoming.path is .Some(_) {
+        return incoming.clone()
+    }
+    zapfast_ui.model.Media {
+        mime: incoming.mime.clone(),
+        size: incoming.size,
+        width: incoming.width.clone(),
+        height: incoming.height.clone(),
+        album: incoming.album.clone(),
+        path: local.path.clone(),
+        state: local.state.clone(),
+    }
+}
+
+/// What clearing a chat removes from the open composer and controls.
+pub struct ClearEffects {
+    pub clear_edit: bool = false
+    pub clear_composer: bool = false
+    pub clear_reply: bool = false
+    pub clear_reaction: bool = false
+    pub keep_open: bool = true
+}
+
+/// The effects of a chat being cleared: the composer and an armed reply or
+/// reaction go only when the cleared chat is the one on screen and live; an
+/// edit of a message newer than `through` survives.
+pub fn clearing_effects(
+    chat: str,
+    open_chat: Option<str>,
+    editing_id: Option<str>,
+    editing_ts: i64,
+    through: i64,
+    live: bool,
+) -> ClearEffects {
+    let edit_cleared = if editing_id is .Some(_) {
+        editing_ts <= through
+    } else {
+        true
+    }
+    let same = live && open_chat is .Some(open) && open == chat
+    ClearEffects {
+        clear_edit: same && edit_cleared,
+        clear_composer: same && edit_cleared,
+        clear_reply: same,
+        clear_reaction: same,
+        keep_open: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notification clicks and window lifecycle
+// ---------------------------------------------------------------------------
+
+/// Where a clicked notification goes.
+@derive(Eq)
+pub enum NotifyOpen {
+    /// The app is locked: the click waits for unlock, keeping its account.
+    Deferred,
+    /// The chat is locked: the click opens nothing.
+    LockedChat,
+    Open {
+        chat: str,
+        message: Option<str>,
+    },
+}
+
+pub fn notification_open(
+    app_locked: bool,
+    chat_locked: bool,
+    chat: str,
+    message: Option<str>,
+) -> NotifyOpen {
+    if app_locked {
+        return .Deferred
+    }
+    if chat_locked {
+        return .LockedChat
+    }
+    .Open {
+        chat: chat.clone(),
+        message: message.clone(),
+    }
+}
+
+/// How showing the window brings it forward.
+@derive(Copy, Eq)
+pub enum ShowMode {
+    Focus,
+    Reopen,
+}
+
+/// A hidden window needs a new window to show; Wayland raises one only when
+/// the compositor can (niri does), else it reopens too.
+pub fn show_mode(window_hidden: bool, wayland: bool, raised: bool) -> ShowMode {
+    if window_hidden || (wayland && !raised) {
+        .Reopen
+    } else {
+        .Focus
+    }
+}
+
+/// Only a window that was actually made for the click takes its activation
+/// token; a window merely focused drops it.
+pub fn show_takes_activation(window_hidden: bool, wayland: bool, raised: bool) -> bool {
+    window_hidden || (wayland && !raised)
+}
+
+/// The activation token a new window takes, once. Two clicks before a window
+/// leave the latest token.
+pub fn activation_token(
+    _previous: Option<str>,
+    incoming: Option<str>,
+    takes: bool,
+) -> Option<str> {
+    if !takes {
+        return .None
+    }
+    incoming.clone()
+}
+
+/// Changing the custom title bar replaces an open window on platforms whose
+/// decorations are fixed at creation.
+pub fn titlebar_reopens(changed: bool, hidden: bool, platform_reopens: bool) -> bool {
+    changed && !hidden && platform_reopens
+}
+
+/// Hiding the chat list always collapses it to avatars; showing it expands.
+pub fn toggle_sidebar(
+    mode: zapfast_ui.model.SidebarDisplayMode,
+) -> zapfast_ui.model.SidebarDisplayMode {
+    if mode == .Expanded {
+        .CollapsedIconsOnly
+    } else {
+        .Expanded
+    }
+}
+
+/// Light and dark wallpaper colours, chosen independently.
+pub struct WallpaperColors {
+    pub light: str = ""
+    pub dark: str = ""
+}
+
+pub fn set_wallpaper_color(
+    colors: WallpaperColors,
+    dark_palette: bool,
+    color: str,
+) -> WallpaperColors {
+    if dark_palette {
+        WallpaperColors {
+            light: colors.light.clone(),
+            dark: color.clone(),
+        }
+    } else {
+        WallpaperColors {
+            light: color.clone(),
+            dark: colors.dark.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn account_with(id: str, linked: bool, chats: Vec<zapfast_ui.model.Chat>) -> zapfast_ui.account.Account {
+    let account = zapfast_ui.account.Account.new(
+        zapfast_ui.model.AccountId { value: id.clone() },
+        zapfast_ui.settings.AccountSettings {},
+    )
+    if linked {
+        account.link = .Connected
+    }
+    account.chats = chats.clone()
+    account
+}
+
+priv fn unread_chat(
+    id: str,
+    name: str,
+    unread: u32,
+    at: i64,
+) -> zapfast_ui.model.Chat {
+    let chat = zapfast_ui.model.Chat.new(id, name)
+    chat.unread = unread
+    chat.last_activity = at
+    chat
+}
+
+test "every account's unread chats are listed newest first" {
+    let archived = unread_chat("4@s.whatsapp.net", "Archived", 1, 50)
+    archived.archived = true
+    let locked = unread_chat("5@s.whatsapp.net", "Locked", 1, 60)
+    locked.locked = true
+    let first = account_with(
+        "1",
+        true,
+        [
+            unread_chat("1@s.whatsapp.net", "Ada", 2, 10),
+            unread_chat("2@s.whatsapp.net", "Read", 0, 40),
+            archived.clone(),
+            locked.clone(),
+            unread_chat("120363000000000001@newsletter", "Channel", 3, 70),
+        ],
+    )
+    first.me_name = .Some("Ada's phone".clone())
+    let second = account_with(
+        "2",
+        true,
+        [
+            unread_chat("3@s.whatsapp.net", "Grace", 1, 30),
+            unread_chat("1@s.whatsapp.net", "Ada at work", 4, 20),
+        ],
+    )
+    assert offers_all_unread([first.clone(), second.clone()], false)
+    let rows = all_unread_rows([first, second], [], 0)
+    assert rows.len() == 3
+    assert rows[0].account == "2" && rows[0].title == "Grace"
+    assert rows[1].account == "2" && rows[1].title == "Ada at work"
+    assert rows[2].account == "1" && rows[2].title == "Ada"
+    assert rows[2].account_name == "Ada's phone"
+}
+
+test "unlinked accounts are left out and the list is offered only with two" {
+    let first = account_with("1", true, [unread_chat("a@s.whatsapp.net", "Ada", 1, 10)]);
+    first.link = .LoggedOut
+    let second = account_with("2", true, [unread_chat("b@s.whatsapp.net", "Grace", 1, 20)]);
+    assert all_unread_rows([first.clone(), second.clone()], [], 0).len() == 1
+    assert !offers_all_unread([first, second], false)
+    let other = account_with("2", true, []);
+    let one = account_with("1", true, []);
+    assert offers_all_unread([one, other], false)
+    assert offers_all_unread([], true)
+}
+
+test "kept rows stay in the list while shown" {
+    let account = account_with(
+        "1",
+        true,
+        [unread_chat("1@s.whatsapp.net", "Ada", 0, 10)],
+    )
+    assert all_unread_rows([account.clone()], [], 0).len() == 0
+    let rows = all_unread_rows(
+        [account],
+        [("1".clone(), "1@s.whatsapp.net".clone())],
+        0,
+    )
+    assert rows.len() == 1
+    assert rows[0].unread == 0
+}
+
+test "gif previews are requested once per id" {
+    let requests = GifRequests {}
+    assert requests.want("fixture")
+    assert !requests.want("fixture")
+    assert requests.want("other")
+    requests.clear()
+    assert requests.want("fixture")
+}
+
+test "downloads are requested once until they end" {
+    let downloads = Downloads {}
+    assert downloads.want("chat", "m1")
+    assert !downloads.want("chat", "m1")
+    assert downloads.want("chat", "m2")
+    downloads.ended("chat", "m1")
+    assert downloads.want("chat", "m1")
+}
+
+test "exports accept only the answer of the request they wait for" {
+    let export = export_starts(7, "fixture")
+    assert export_accepts(export.clone(), 7)
+    assert !export_accepts(export, 8)
+    let finished = ChatExport { request: 7, chat: "fixture", pending: false }
+    assert !export_accepts(finished, 7)
+}
+
+test "an account switch forgets the window state of the account left" {
+    let state = AccountSwitchState {
+        focus_messages: true,
+        reaction_from_list: true,
+        open_message_menu: true,
+        pending_follow: true,
+        message_cursor: [("1@s.whatsapp.net".clone(), "m1".clone())],
+        cursor_followed: .Some(("1@s.whatsapp.net".clone(), "m1".clone())),
+        announced_offline: true,
+        announced_connecting: true,
+        gif_query: "fixture".clone(),
+        gif_results: ["visible".clone()],
+        gif_requested: ["visible".clone()],
+        gif_pending: true,
+        gif_error: true,
+        info_members: true,
+    }
+    let next = state.switched()
+    assert !next.focus_messages
+    assert !next.reaction_from_list
+    assert !next.open_message_menu
+    assert !next.pending_follow
+    assert next.message_cursor.is_empty()
+    assert next.cursor_followed is .None
+    assert !next.announced_offline
+    assert !next.announced_connecting
+    assert next.gif_query.is_empty()
+    assert next.gif_results.is_empty()
+    assert next.gif_requested.is_empty()
+    assert !next.gif_pending
+    assert !next.gif_error
+    assert !next.info_members
+}
+
+test "hidden account toasts are spoken with the account's name, not behind the lock" {
+    let spoken = announce_message(false, true, "Studio", "Contact saved", "{}: {}")
+    if spoken is .Some(text) {
+        assert text == "Studio: Contact saved"
+    } else {
+        assert false
+    }
+    let visible = announce_message(false, false, "Studio", "Contact saved", "{}: {}")
+    if visible is .Some(text) {
+        assert text == "Contact saved"
+    } else {
+        assert false
+    }
+    assert announce_message(true, true, "Studio", "Contact saved", "{}: {}") is .None
+}
+
+test "announcements age with their toasts and wait while locked" {
+    let announcer = Announcer {}
+    announcer.say("Copied", false, 0)
+    announcer.say("Could not send", true, 0)
+    announcer.flush(true)
+    assert announcer.spoken.is_empty()
+    announcer.age(INFO_TOAST_LIFETIME_MS, INFO_TOAST_LIFETIME_MS)
+    announcer.flush(false)
+    assert announcer.spoken.len() == 1
+    assert announcer.spoken[0] == "Could not send"
+}
+
+test "a new sticker pack picks the newest matching folder" {
+    let packs: Vec<(str, str)> = [
+        ("Bom dia".clone(), "/packs/Bom dia 2".clone()),
+        ("Bom dia".clone(), "/packs/Bom dia".clone()),
+    ]
+    assert pick_new_pack(packs.clone(), "  Bom dia  ") == .Some("/packs/Bom dia 2".clone())
+    assert pick_new_pack(packs.clone(), "") is .None
+    assert shelf_after_packs(.Pack("/packs/Bom dia 2".clone()), packs.clone()) == .Pack("/packs/Bom dia 2".clone())
+    assert shelf_after_packs(.Pack("/packs/gone".clone()), packs.clone()) == .Recent
+    assert shelf_after_packs(.Favorites, packs) == .Favorites
+}
+
+test "album stepping walks the album and stops at either end" {
+    let items: Vec<(str, Option<str>)> = [
+        ("m0".clone(), .Some("/fixture/0.png".clone())),
+        ("m1".clone(), .Some("/fixture/1.png".clone())),
+        ("m2".clone(), .None),
+    ]
+    assert album_step(items.clone(), "m0", -1) == .Some("m0".clone())
+    assert album_step(items.clone(), "m0", 1) == .Some("m1".clone())
+    assert album_step(items.clone(), "m2", 1) == .Some("m2".clone())
+    assert album_step(items.clone(), "m2", -1) == .Some("m1".clone())
+    assert album_step(items.clone(), "missing", 1) is .None
+    let missing_file = album_lookup(items.clone(), "m2")
+    if missing_file is .Some(path) {
+        assert path is .None
+    } else {
+        assert false
+    }
+    assert album_lookup(items.clone(), "missing") is .None
+    let landed = album_landed(items.clone(), "m2", "/fixture/2.png")
+    assert landed[2].1 == .Some("/fixture/2.png".clone())
+    assert album_matches(.Some("1@s.whatsapp.net".clone()), "1@s.whatsapp.net")
+    assert !album_matches(.Some("1@s.whatsapp.net".clone()), "2@s.whatsapp.net")
+    assert !album_matches(.None, "1@s.whatsapp.net")
+}
+
+test "download and upload progress lasts until the transfer ends" {
+    let transfers = Transfers {}
+    transfers.download_progress("chat", "m2", 40)
+    transfers.upload_progress(
+        7,
+        UploadGate {},
+        "a.pdf",
+        0,
+        .None,
+    )
+    transfers.upload_progress(
+        7,
+        UploadGate {},
+        "a.pdf",
+        55,
+        .Some(12),
+    )
+    assert transfers.downloads[0].2 == 40
+    assert transfers.uploads.len() == 1
+    assert transfers.uploads[0].percent == 55
+    assert transfers.uploads[0].seconds_left == .Some(12)
+    transfers.download_ended("chat", "m2")
+    transfers.upload_ended(7)
+    assert transfers.downloads.is_empty()
+    assert transfers.uploads.is_empty()
+}
+
+test "a cancelled upload leaves at once and ignores late reports" {
+    let transfers = Transfers {}
+    transfers.upload_progress(7, UploadGate {}, "a.pdf", 0, .None)
+    assert transfers.cancel_upload(7)
+    assert transfers.uploads.is_empty()
+    let cancelled = UploadGate { cancelled: true }
+    assert !cancelled.commit()
+    transfers.upload_progress(7, cancelled.clone(), "a.pdf", 30, .None)
+    assert transfers.uploads.is_empty()
+    let gate = UploadGate {}
+    assert gate.cancel()
+    assert gate.cancelled
+    assert !gate.commit()
+}
+
+test "an upload already committed cannot be cancelled" {
+    let transfers = Transfers {}
+    transfers.upload_progress(7, UploadGate { committed: true }, "a.pdf", 0, .None)
+    assert !transfers.cancel_upload(7)
+    assert transfers.uploads.len() == 1
+    transfers.upload_ended(7)
+    assert transfers.uploads.is_empty()
+    let gate = UploadGate {}
+    assert gate.commit()
+    assert gate.committed
+    assert !gate.cancel()
+}
+
+test "presence follows focus, visibility, the display and the active account" {
+    assert presence_online(true, false, false, true)
+    assert !presence_online(true, true, false, true)
+    assert !presence_online(true, false, true, true)
+    assert !presence_online(true, false, false, false)
+    let tracker = PresenceTracker {}
+    assert tracker.report("1", true)
+    assert !tracker.report("1", true)
+    assert tracker.report("1", false)
+    assert tracker.report("2", true)
+}
+
+test "clearing the media cache forgets only that folder's files" {
+    let cache = "/cache/accounts/1/media"
+    assert path_in_directory("/cache/accounts/1/media/photo.jpg", cache)
+    assert !path_in_directory("/cache/accounts/2/media/photo.jpg", cache)
+    assert !path_in_directory("/cache/accounts/1/media-other/photo.jpg", cache)
+    assert forget_cached_path(.Some("/cache/accounts/1/media/photo.jpg".clone()), cache) is .None
+    assert forget_cached_path(.Some("/elsewhere/photo.jpg".clone()), cache) is .Some
+    let kept = forget_cached_path(.Some("/elsewhere/photo.jpg".clone()), cache)
+    if kept is .Some(path) {
+        assert path == "/elsewhere/photo.jpg"
+    } else {
+        assert false
+    }
+    assert !storage_stats_accept(2, 1)
+    assert storage_stats_accept(2, 2)
+}
+
+test "a template fills only an empty composer in the open chat" {
+    let open: Option<str> = .Some("peer@s.whatsapp.net".clone())
+    assert prefill_allowed(open.clone(), "peer@s.whatsapp.net", false, false, false, true)
+    assert !prefill_allowed(open.clone(), "other@s.whatsapp.net", false, false, false, true)
+    assert !prefill_allowed(open.clone(), "peer@s.whatsapp.net", true, false, false, true)
+    assert !prefill_allowed(open.clone(), "peer@s.whatsapp.net", false, true, false, true)
+    assert !prefill_allowed(open.clone(), "peer@s.whatsapp.net", false, false, true, true)
+    assert !prefill_allowed(open, "peer@s.whatsapp.net", false, false, false, false)
+    assert draft_on_leave(
+        "Invoice 123",
+        .Some("Invoice 123".clone()),
+        .None,
+    ) is .None
+    assert draft_on_leave(
+        "Invoice 123, paid",
+        .Some("Invoice 123".clone()),
+        .None,
+    ) == .Some("Invoice 123, paid".clone())
+    assert draft_on_leave(
+        "Half written",
+        .Some("Invoice 123".clone()),
+        .Some("Half written".clone()),
+    ) == .Some("Half written".clone())
+}
+
+test "picking a label chip or chip filter replaces the other" {
+    let (label, chip) = select_label(.Some("label-1".clone()))
+    assert label == .Some("label-1".clone())
+    assert chip == .All
+    let (label, chip) = select_chat_filter(.Groups)
+    assert label is .None
+    assert chip == .Groups
+    assert label_filter_kept(["label-1".clone()], .Some("label-1".clone())) == .Some("label-1".clone())
+    assert label_filter_kept(["label-1".clone()], .Some("label-2".clone())) is .None
+    assert label_filter_kept([], .None) is .None
+}
+
+test "leaving a chat marks it read-only and an archive closes it on confirmation" {
+    let me = "me@s.whatsapp.net"
+    let group = zapfast_ui.model.Chat.new("1-2@g.us".clone(), "Rust".clone())
+    group.participants = [me.clone(), "other@s.whatsapp.net".clone()]
+    let left = leave_locally(group, [me.clone()])
+    assert left.read_only
+    assert left.left
+    assert !left.participants.contains(me.clone())
+    assert !left.can_leave([me.clone()])
+    let open: Option<str> = .Some("1-2@g.us".clone())
+    assert archive_closes_chat(open.clone(), "1-2@g.us", false) == open
+    assert archive_closes_chat(open.clone(), "1-2@g.us", true) is .None
+    assert archive_closes_chat(open.clone(), "other@g.us", true) == open
+}
+
+test "an archive request keeps the confirmed state until the phone answers" {
+    let state = ArchiveState {}
+    let asked = state.request(true)
+    assert !asked.confirmed
+    assert asked.pending == .Some(true)
+    assert !asked.failed(true)
+    assert asked.pending is .None
+    assert asked.applied(true)
+    assert asked.pending is .None
+}
+
+test "the unread divider is placed once and kept when reopening" {
+    let fresh = divider_on_open(.None, "1@s.whatsapp.net", 4)
+    assert fresh is .Some
+    let placed = fresh ?? OpenDivider {}
+    assert placed.count == 4
+    assert divider_on_open(.Some(placed.clone()), "1@s.whatsapp.net", 0) is .Some
+    assert divider_on_open(.Some(placed), "2@s.whatsapp.net", 0) is .None
+    let other = divider_on_open(.None, "2@s.whatsapp.net", 2)
+    if other is .Some(divider) {
+        assert divider.chat == "2@s.whatsapp.net"
+        assert divider.count == 2
+    } else {
+        assert false
+    }
+}
+
+test "the reader claims a waiting phone request once and silent pages do not count" {
+    let fetch = FetchOlder { complete: true }
+    assert fetch.request(false) == .Some(false)
+    assert fetch.request(false) is .None
+    assert fetch.request(true) == .Some(true)
+    assert fetch.request(true) is .None
+    fetch.answered(false, false)
+    assert !fetch.fetching_phone
+    assert !fetch.phone_explicit
+    assert fetch.phone_exhausted
+    assert fetch.phone_misses == 1
+    assert fetch.request(true) is .None
+
+    let quiet = FetchOlder {
+        complete: true,
+        fetching_phone: true,
+        phone_misses: 2,
+    }
+    quiet.answered(true, true)
+    assert !quiet.complete
+    assert quiet.fetching_phone
+    assert quiet.phone_misses == 2
+    quiet.answered(false, false)
+    assert quiet.phone_misses == 3
+    assert quiet.phone_exhausted
+    assert !quiet.fetching_phone
+}
+
+test "home asks for older history only on its second press" {
+    assert home_asks_older(true)
+    assert !home_asks_older(false)
+    assert follow_reveals(true)
+    assert !follow_reveals(false)
+}
+
+test "merge keeps a downloaded media path and state unless the incoming copy has its own" {
+    let local = zapfast_ui.model.Media {
+        mime: "image/jpeg".clone(),
+        size: 100,
+        path: .Some("/tmp/picture.jpg".clone()),
+        state: .Failed("gone".clone()),
+    }
+    let incoming = zapfast_ui.model.Media {
+        mime: "image/jpeg".clone(),
+        size: 100,
+        path: .None,
+        state: .Idle,
+    }
+    let merged = merge_media(local.clone(), incoming.clone())
+    assert merged.path == .Some("/tmp/picture.jpg".clone())
+    assert merged.state == .Failed("gone".clone())
+    let relocated = zapfast_ui.model.Media {
+        mime: "image/jpeg".clone(),
+        size: 100,
+        path: .Some("/elsewhere/picture.jpg".clone()),
+        state: .Idle,
+    }
+    let replaced = merge_media(local, relocated)
+    assert replaced.path == .Some("/elsewhere/picture.jpg".clone())
+    assert replaced.state == .Idle
+    let clean = merge_media(incoming.clone(), incoming)
+    assert clean.path is .None
+    assert clean.state == .Idle
+}
+
+test "clearing a chat preserves a surviving edit and another account's composer" {
+    let live = clearing_effects(
+        "peer@s.whatsapp.net",
+        .Some("peer@s.whatsapp.net".clone()),
+        .Some("newer".clone()),
+        200,
+        100,
+        true,
+    )
+    assert !live.clear_edit
+    assert !live.clear_composer
+    let cleared = clearing_effects(
+        "peer@s.whatsapp.net",
+        .Some("peer@s.whatsapp.net".clone()),
+        .Some("m1".clone()),
+        100,
+        100,
+        true,
+    )
+    assert cleared.clear_edit
+    assert cleared.clear_composer
+    assert cleared.clear_reply
+    assert cleared.clear_reaction
+    assert cleared.keep_open
+    let other = clearing_effects(
+        "peer@s.whatsapp.net",
+        .Some("peer@s.whatsapp.net".clone()),
+        .Some("m1".clone()),
+        100,
+        100,
+        false,
+    )
+    assert !other.clear_composer
+    let different = clearing_effects(
+        "peer@s.whatsapp.net",
+        .Some("other@s.whatsapp.net".clone()),
+        .Some("m1".clone()),
+        100,
+        100,
+        true,
+    )
+    assert !different.clear_composer
+}
+
+test "a notification click waits behind the lock, leaves a locked chat shut and opens the rest" {
+    assert notification_open(true, false, "1@s.whatsapp.net", .Some("m1".clone())) is .Deferred
+    assert notification_open(false, true, "1@s.whatsapp.net", .Some("m1".clone())) is .LockedChat
+    let opened = notification_open(false, false, "1@s.whatsapp.net", .Some("m1".clone()))
+    if opened is .Open { chat, message } {
+        assert chat == "1@s.whatsapp.net"
+        assert message == .Some("m1".clone())
+    } else {
+        assert false
+    }
+}
+
+test "show mode, activation tokens and the title bar follow the platform" {
+    assert show_mode(true, false, false) == .Reopen
+    assert show_mode(false, true, false) == .Reopen
+    assert show_mode(false, true, true) == .Focus
+    assert show_mode(false, false, false) == .Focus
+
+    assert show_takes_activation(true, false, false)
+    assert show_takes_activation(false, true, false)
+    assert !show_takes_activation(false, true, true)
+    assert !show_takes_activation(false, false, false)
+    assert activation_token(.None, .Some("first".clone()), true) == .Some("first".clone())
+    assert activation_token(.Some("first".clone()), .Some("second".clone()), true) == .Some("second".clone())
+    assert activation_token(.Some("first".clone()), .Some("focus".clone()), false) is .None
+
+    assert titlebar_reopens(true, false, true)
+    assert !titlebar_reopens(false, false, true)
+    assert !titlebar_reopens(true, true, true)
+    assert !titlebar_reopens(true, false, false)
+}
+
+test "the sidebar collapses to avatars and wallpaper colours stay independent" {
+    assert toggle_sidebar(.Expanded) == .CollapsedIconsOnly
+    assert toggle_sidebar(.CollapsedIconsOnly) == .Expanded
+    let colors = WallpaperColors { light: "Cruise".clone(), dark: "Nordic".clone() }
+    let light = set_wallpaper_color(colors.clone(), false, "Cafe".clone())
+    assert light.light == "Cafe"
+    assert light.dark == "Nordic"
+    let dark = set_wallpaper_color(colors, true, "Beach".clone())
+    assert dark.light == "Cruise"
+    assert dark.dark == "Beach"
+}

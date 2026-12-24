@@ -1,0 +1,1230 @@
+//! Pure rules from the first slice of the Rust worker
+//! (`src/backend/worker.rs`, lines 1-8000).
+//!
+//! This module keeps the decisions the worker makes around attachment
+//! staging checks, receipts, mentions and quotes, privacy-id canonicalisation,
+//! group metadata backoff, on-demand history answers, history metadata
+//! merging, receipt timestamps, unread counting, poll baselines, reactions,
+//! presence silence, community ordering and undecryptable-message placeholders
+//! that need no connection, archive, filesystem or protobuf.
+//!
+//! Ported:
+//! - `numbered_path`'s staging predicate (`is_staging`), `pin_limit`'s Plus
+//!   choice, and `device_name`'s host suffix;
+//! - `group_retry_delay`, `group_info_known` and the permanent group failure
+//!   words; `invite_error`'s classification without its localized sentences;
+//! - `canonical`/`alt_jid`/`is_me` over already-known privacy-id mappings;
+//! - mention token parsing (`mentions_of`, `pn_tokens`, `mention_tokens`,
+//!   `quote_mentions`) and the group everyone-mention gate;
+//! - `unavailable_due` and the presence-announce gate;
+//! - `owner_of_answer`'s request-id matching and `more_on_phone`;
+//! - history metadata merging (`archived`, `locked`, `pinned`, muted, repeat
+//!   original vs edit/revoke), receipt timestamps and delivery order;
+//! - receipt status mapping, the reaction-raise rule, `message_removal_outcome`;
+//! - unread counting, poll baseline and sent-elsewhere rules;
+//! - `unavailable_content` for undecryptable placeholders;
+//! - `keeps_chats_archived`; community and subgroup ordering.
+//!
+//! Skipped, because they need the connection, archive, filesystem, protobuf
+//! or localized strings:
+//! - localization (`attachment_limit_text`, `sticker_failure`,
+//!   `archive_failure`, `failure_text`, `invite_error`'s sentences);
+//! - the `Worker` struct, its channels and wakers, `run`, `runtime_events`,
+//!   `handle_command`, `start_bot`, `stop_bot`, `handle_wa_event`,
+//!   `on_logged_out`, event emission and every spawned task;
+//! - downloads: `confirmed_download`, `Progress`, `LimitedWriter`,
+//!   `download_attachment`, `request_reupload`, `fetch_attachment`,
+//!   `stage_attachment`, `publish_download`, `publish_attachment`,
+//!   `publish_beside`, `numbered_path`, `temporary_attachment_path`,
+//!   `temporary_attachment_file`, `Staged`, `measure_media`, `clear_media`,
+//!   `walk_media`, `discard_attachment_staging` and `cached_copy`;
+//! - archive reads and writes: `load_state`, backfills, star/pin bookkeeping,
+//!   `remove_chat`, `empty_chat`, `emit_*`, `store_message`,
+//!   `archive_message`, `file_history`, `apply_history`, `retract_phone_silence`
+//!   and `answer_older`'s emission;
+//! - protobuf and protocol: `classify`, `app_version`, `registered_number`'s
+//!   `Jid`, `archive_range`, `message_chat`'s list lookup, `quoted_of`,
+//!   `store_plain_reaction`, `store_enc_reaction`, `open_history_edit`,
+//!   `decrypt_enc_reaction`, `ingest`, `ingest_undecryptable`,
+//!   `on_history_sync`, `file_history_receipts`, `file_motion_clip` and
+//!   call/status/group/poll/chat-state event handling;
+//! - network: GIF search, avatar downloads, group metadata fetching,
+//!   community refresh, account privacy, blocklist and receipts' privacy read;
+//! - helpers already ported elsewhere: `loads_chat_history`,
+//!   `privacy_backoff`, `attachment_deadline`, `attachment_is_too_large`,
+//!   `percent`, `seconds_left`, `sticker_hash`, `receipt_goes`,
+//!   `registered_number`, `behind_a_search`, `keep_locked_setting`,
+//!   `ForwardQueue`, `read_receipt_batches` (`worker`), `seconds`,
+//!   `removal_point`, `reaction_emoji`, `group_edit_refused` (`worker`),
+//!   `contact_name`/`name_for`/`chat_name`/`fallback_name`/`keeps_its_name`
+//!   (`contact_names`), and the live-location rules (`worker_p2`).
+
+namespace zapfast_ui.worker_p1
+
+/// The most runtime events that commit their archive writes together.
+pub const EVENT_BATCH: u64 = 500
+/// The longest a batch keeps the interface's commands waiting.
+pub const EVENT_BATCH_TIME_MS: u64 = 250
+
+// ---------------------------------------------------------------------------
+// Small worker decisions
+// ---------------------------------------------------------------------------
+
+/// The pinned-chat limit for an account: twenty with WhatsApp Plus, three
+/// without.
+pub fn pin_limit(plus: bool) -> u64 {
+    if plus {
+        zapfast_ui.worker.PLUS_PINNED_CHATS
+    } else {
+        zapfast_ui.worker.PINNED_CHATS
+    }
+}
+
+/// The linked-device name shown in WhatsApp: the hostname appended so two
+/// machines can be told apart.
+pub fn device_name(host: str) -> str {
+    if host.is_empty() {
+        "ZapFast".clone()
+    } else {
+        "ZapFast (${host})"
+    }
+}
+
+/// Whether a path is a download still being written: its file name starts
+/// with a dot and ends in `.part`.
+pub fn is_staging(path: str) -> bool {
+    let name = last_component(path.clone())
+    name.starts_with(".") && name.ends_with(".part")
+}
+
+priv fn last_component(path: str) -> str {
+    let own = path.clone()
+    let slashes = own.split("/")
+    let base = if slashes.len() > 0 {
+        slashes[slashes.len() - 1].clone()
+    } else {
+        own.clone()
+    }
+    let backs = base.split("\\")
+    if backs.len() > 0 {
+        backs[backs.len() - 1].clone()
+    } else {
+        base.clone()
+    }
+}
+
+/// Group metadata retry delay: thirty seconds doubling per failure, capped at
+/// ten minutes.
+pub fn group_retry_delay_secs(tries: u32) -> u64 {
+    let exponent: u64 = std.num.min(tries.saturating_sub(1), 5).to_u64()
+    let seconds: u64 = 30 * (1 << exponent)
+    std.num.min(seconds, 600)
+}
+
+/// Whether an archived group row already knows everything group metadata
+/// provides. Older archives use "Group" as an unknown placeholder and lack
+/// some fields, so they are fetched once to fill them in.
+pub fn group_info_known(chat: zapfast_ui.model.Chat) -> bool {
+    if chat.name.trim().is_empty() {
+        return false
+    }
+    if !(chat.group_subject_known || chat.name != "Group") {
+        return false
+    }
+    if chat.participants.len() == 0 {
+        return false
+    }
+    if chat.info_locked is .None && !chat.left {
+        return false
+    }
+    if chat.group_description is .None && !chat.left {
+        return false
+    }
+    if chat.group_settings is .None && !chat.left {
+        return false
+    }
+    true
+}
+
+/// Group metadata failures that will not improve on retry: missing,
+/// forbidden or unauthorized groups.
+pub fn group_failure_permanent(error: str) -> bool {
+    for word in ["item-not-found", "forbidden", "not-authorized"] {
+        if error.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// The kind of failure a group invite lookup or join reported, without the
+/// localized sentence. Protocol errors can carry identifiers, so only the
+/// kind is shown.
+@derive(Eq)
+pub enum InviteError {
+    NotAuthorized,
+    Invalid,
+    Expired,
+    AlreadyMember,
+    Full,
+    Other,
+}
+
+pub fn invite_error_kind(error: str) -> InviteError {
+    let lower = std.text.ascii_lower_str(error)
+    if lower.contains("401") || lower.contains("not-authorized") {
+        return .NotAuthorized
+    }
+    if lower.contains("404") || lower.contains("item-not-found") || lower.contains("invalid") {
+        return .Invalid
+    }
+    if lower.contains("410") || lower.contains("gone") {
+        return .Expired
+    }
+    if lower.contains("409") || lower.contains("conflict") {
+        return .AlreadyMember
+    }
+    if lower.contains("406") || lower.contains("full") {
+        return .Full
+    }
+    .Other
+}
+
+// ---------------------------------------------------------------------------
+// Canonical ids and privacy-id mappings
+// ---------------------------------------------------------------------------
+
+/// Whether `id` is one of the account's own JIDs.
+pub fn is_me(me_pn: Option<str>, me_lid: Option<str>, id: str) -> bool {
+    if me_pn is .Some(mine) {
+        if mine == id {
+            return true
+        }
+    }
+    if me_lid is .Some(mine) {
+        if mine == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The archive id for a JID, resolving known privacy ids and using our own
+/// id when the JID is one of ours.
+pub fn canonical_id(
+    me_pn: Option<str>,
+    me_lid: Option<str>,
+    lid_to_pn: Vec<(str, str)>,
+    raw: str,
+) -> str {
+    let parts = raw.split("@")
+    if parts.len() == 2 && parts[1] == "lid" {
+        if lookup_lid(lid_to_pn.clone(), parts[0].clone()) is .Some(pn) {
+            let mapped = "${pn}@s.whatsapp.net"
+            if is_me(me_pn.clone(), me_lid.clone(), mapped.clone()) {
+                return zapfast_ui.contact_names.self_id(me_pn, me_lid)
+            }
+            return mapped
+        }
+    }
+    if is_me(me_pn.clone(), me_lid.clone(), raw.clone()) {
+        return zapfast_ui.contact_names.self_id(me_pn, me_lid)
+    }
+    raw.clone()
+}
+
+/// The alternate JID for a known privacy-id to phone-number pair: a privacy
+/// id's phone JID, or a phone JID's privacy id.
+pub fn alt_jid(lid_to_pn: Vec<(str, str)>, raw: str) -> Option<str> {
+    let parts = raw.split("@")
+    if parts.len() != 2 {
+        return .None
+    }
+    if parts[1] == "lid" {
+        if lookup_lid(lid_to_pn, parts[0].clone()) is .Some(pn) {
+            return .Some("${pn}@s.whatsapp.net")
+        }
+        return .None
+    }
+    for (lid, pn) in lid_to_pn {
+        if pn == parts[0] {
+            return .Some("${lid}@lid")
+        }
+    }
+    .None
+}
+
+priv fn lookup_lid(lid_to_pn: Vec<(str, str)>, lid: str) -> Option<str> {
+    for (known_lid, pn) in lid_to_pn {
+        if known_lid == lid {
+            return .Some(pn.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Mentions and quotes
+// ---------------------------------------------------------------------------
+
+/// Raw mention tokens to stored mentions: canonical chat ids, and the
+/// reserved everyone mention.
+pub fn mentions_of(
+    me_pn: Option<str>,
+    me_lid: Option<str>,
+    lid_to_pn: Vec<(str, str)>,
+    raw: Vec<str>,
+) -> Vec<zapfast_ui.model.MentionRef> {
+    let out: Vec<zapfast_ui.model.MentionRef> = []
+    for jid in raw {
+        if jid == zapfast_ui.mentions.ALL_ID {
+            let everyone = zapfast_ui.mentions.everyone_ref()
+            out.push(zapfast_ui.model.MentionRef {
+                user: everyone.user.clone(),
+                id: everyone.id.clone(),
+            })
+            continue
+        }
+        let parts = jid.split("@")
+        if parts.len() == 0 {
+            continue
+        }
+        let user = parts[0].clone()
+        if user.is_empty() {
+            continue
+        }
+        let id = canonical_id(
+            me_pn.clone(),
+            me_lid.clone(),
+            lid_to_pn.clone(),
+            jid.clone(),
+        )
+        out.push(zapfast_ui.model.MentionRef { user: user.clone(), id: id.clone() })
+    }
+    out.clone()
+}
+
+/// Whether `text` carries the everyone token and the chat allows mentioning
+/// everyone.
+pub fn wants_mention_all(can_mention_everyone: bool, text: str) -> bool {
+    can_mention_everyone && zapfast_ui.mentions.has_everyone_token(text)
+}
+
+/// Replaces known privacy ids in `@user` tokens with phone-number ids.
+pub fn pn_tokens(lid_to_pn: Vec<(str, str)>, text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let copied: u64 = 0
+    for (at, character) in text.char_indices() {
+        if character != '@' || at < copied {
+            continue
+        }
+        let end = digits_end(text.clone(), at + 1)
+        if end > at + 1 {
+            let user = text[at + 1..end].clone()
+            if lookup_lid(lid_to_pn.clone(), user) is .Some(pn) {
+                out.push(text[copied..at])
+                out.push("@")
+                out.push(pn)
+                copied = end
+            }
+        }
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+/// Infers canonical mention ids from `@user` tokens of at least five digits,
+/// with known privacy ids mapped to phone numbers.
+pub fn mention_tokens(
+    me_pn: Option<str>,
+    me_lid: Option<str>,
+    lid_to_pn: Vec<(str, str)>,
+    text: str,
+) -> Vec<zapfast_ui.model.MentionRef> {
+    let found: Vec<zapfast_ui.model.MentionRef> = []
+    let copied: u64 = 0
+    for (at, character) in text.char_indices() {
+        if character != '@' || at < copied {
+            continue
+        }
+        let end = digits_end(text.clone(), at + 1)
+        let digits = end - (at + 1)
+        if digits >= 5 {
+            let user = text[at + 1..end].clone()
+            let mapped = lookup_lid(lid_to_pn.clone(), user.clone())
+            let raw = if mapped is .Some(pn) {
+                "${pn}@s.whatsapp.net"
+            } else {
+                "${user}@s.whatsapp.net"
+            }
+            let id = canonical_id(
+                me_pn.clone(),
+                me_lid.clone(),
+                lid_to_pn.clone(),
+                raw,
+            )
+            let known = found.find_index { mention => mention.user == user }
+            if known is .None {
+                found.push(zapfast_ui.model.MentionRef { user: user.clone(), id: id.clone() })
+            }
+        }
+        copied = at + 1
+    }
+    found.clone()
+}
+
+/// Matches a quote's stored mentions to its summary whose privacy-id tokens
+/// were turned into phone numbers by `pn_tokens`. Without metadata the
+/// mentions come from the summary's `@user` tokens.
+pub fn quote_mentions(
+    me_pn: Option<str>,
+    me_lid: Option<str>,
+    lid_to_pn: Vec<(str, str)>,
+    summary: str,
+    listed: Vec<zapfast_ui.model.MentionRef>,
+) -> Vec<zapfast_ui.model.MentionRef> {
+    if listed.is_empty() {
+        return mention_tokens(me_pn, me_lid, lid_to_pn, summary)
+    }
+    let out: Vec<zapfast_ui.model.MentionRef> = []
+    for mention in listed {
+        let user = if lookup_lid(lid_to_pn.clone(), mention.user.clone()) is .Some(pn) {
+            pn
+        } else {
+            mention.user.clone()
+        }
+        let id = canonical_id(
+            me_pn.clone(),
+            me_lid.clone(),
+            lid_to_pn.clone(),
+            mention.id.clone(),
+        )
+        out.push(zapfast_ui.model.MentionRef { user: user.clone(), id: id.clone() })
+    }
+    out.clone()
+}
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Presence
+// ---------------------------------------------------------------------------
+
+/// Whether the offline linger has elapsed and availability should be taken
+/// back.
+pub fn unavailable_due(
+    online_wanted: bool,
+    online_sent: Option<bool>,
+    since_change_secs: u64,
+) -> bool {
+    if online_wanted {
+        return false
+    }
+    if online_sent is .Some(false) {
+        return false
+    }
+    since_change_secs >= zapfast_ui.worker.PRESENCE_LINGER_SECS
+}
+
+/// Whether a presence change should be sent: connected, nothing in flight,
+/// and the state differs from the last confirmation.
+pub fn should_announce_presence(
+    online: bool,
+    online_sent: Option<bool>,
+    in_flight: bool,
+    connected: bool,
+) -> bool {
+    if !connected || in_flight {
+        return false
+    }
+    if online_sent is .Some(sent) {
+        return sent != online
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// History answers and metadata
+// ---------------------------------------------------------------------------
+
+/// The request an on-demand history answer belongs to.
+@derive(Eq)
+pub enum AnswerOwner {
+    /// The chat's request still waiting.
+    Pending,
+    /// A request that timed out, by its place in the late list.
+    Late(u64),
+    /// No request here asked for it.
+    Unclaimed,
+}
+
+/// The matched owner and whether the answer carried a known request id.
+@derive(Eq)
+pub struct AnswerMatch {
+    pub owner: AnswerOwner = .Unclaimed,
+    pub ids_match: bool = false,
+}
+
+/// Which request an answer for a chat belongs to. The phone names the request
+/// it answers, so an answer is matched by that id first; until one has been
+/// seen to carry a known id, an answer is matched by its chat.
+pub fn owner_of_answer(
+    session: Option<str>,
+    pending: Option<Option<str>>,
+    late: Vec<Option<str>>,
+    older_ids_match: bool,
+) -> AnswerMatch {
+    if session is .Some(sid) {
+        if pending is .Some(request) {
+            if request is .Some(asked) && asked == sid {
+                return AnswerMatch { owner: .Pending, ids_match: true }
+            }
+        }
+        let found = late.find_index { request =>
+            if request is .Some(asked) { asked == sid } else { false }
+        }
+        if found is .Some(index) {
+            return AnswerMatch { owner: .Late(index), ids_match: true }
+        }
+        if older_ids_match {
+            if pending is .Some(request) && request is .None {
+                return AnswerMatch { owner: .Pending, ids_match: older_ids_match }
+            }
+            return AnswerMatch { owner: .Unclaimed, ids_match: older_ids_match }
+        }
+    }
+    if pending is .Some(_) {
+        return AnswerMatch { owner: .Pending, ids_match: older_ids_match }
+    }
+    if late.len() > 0 {
+        return AnswerMatch { owner: .Late(0), ids_match: older_ids_match }
+    }
+    AnswerMatch { owner: .Unclaimed, ids_match: older_ids_match }
+}
+
+/// Whether an on-demand history answer for a chat reported more to fetch:
+/// some rows arrived and the phone did not say there is nothing older.
+pub fn more_on_phone(count: u64, more: Option<bool>) -> bool {
+    if count == 0 {
+        return false
+    }
+    if more is .Some(false) {
+        return false
+    }
+    true
+}
+
+/// A boolean chat setting from history wins when present, else the stored
+/// value stands.
+pub fn merge_flag(incoming: Option<bool>, existing: bool) -> bool {
+    if incoming is .Some(value) {
+        value
+    } else {
+        existing
+    }
+}
+
+/// A pin time from history wins when present; a pin is on only for a positive
+/// time.
+pub fn merge_pinned(incoming_at: Option<i64>, existing: bool) -> bool {
+    if incoming_at is .Some(when) {
+        when > 0
+    } else {
+        existing
+    }
+}
+
+/// A mute end from history wins when present; an outer `None` means the
+/// chunk omitted mute metadata.
+pub fn merge_muted_until(
+    incoming: Option<Option<i64>>,
+    existing: Option<i64>,
+) -> Option<i64> {
+    if incoming is .Some(value) {
+        value.clone()
+    } else {
+        existing.clone()
+    }
+}
+
+/// Whether a repeated original must leave the stored edited or revoked row
+/// alone.
+pub fn repeat_keeps_existing(
+    existing_edited: bool,
+    existing_revoked: bool,
+    row_edited: bool,
+) -> bool {
+    (existing_edited && !row_edited) || existing_revoked
+}
+
+/// The delivery order WhatsApp uses: `None`, `Pending`, `Sent`, `Delivered`,
+/// `Read`, `Played`, `Failed`.
+pub fn delivery_rank(status: zapfast_ui.model.Delivery) -> u32 {
+    match status {
+        .None => 0,
+        .Pending => 1,
+        .Sent => 2,
+        .Delivered => 3,
+        .Read => 4,
+        .Played => 5,
+        .Failed => 6,
+    }
+}
+
+/// Whether `new` moves a stored message's status forward.
+pub fn status_advances(old: zapfast_ui.model.Delivery, new: zapfast_ui.model.Delivery) -> bool {
+    delivery_rank(new) > delivery_rank(old)
+}
+
+/// Whether a receipt at this status means the message was read or played,
+/// which also advances all earlier messages.
+pub fn delivery_at_least_read(status: zapfast_ui.model.Delivery) -> bool {
+    delivery_rank(status) >= delivery_rank(.Read)
+}
+
+// ---------------------------------------------------------------------------
+// Receipts and reactions
+// ---------------------------------------------------------------------------
+
+/// The receipt kinds the worker acts on, without the protocol's enum.
+@derive(Eq)
+pub enum ReceiptKind {
+    Delivered,
+    Inactive,
+    Read,
+    Played,
+    ReadSelf,
+    PlayedSelf,
+    Sender,
+    Other,
+}
+
+/// The delivery a receipt sets, if any. `ReadSelf`/`PlayedSelf` are handled
+/// separately (they mark the chat's incoming messages read); `Sender` counts
+/// only as read in the self chat.
+pub fn receipt_status(
+    kind: ReceiptKind,
+    self_chat: bool,
+) -> Option<zapfast_ui.model.Delivery> {
+    match kind {
+        .Delivered | .Inactive => .Some(.Delivered),
+        .Read => .Some(.Read),
+        .Played => .Some(.Played),
+        .Sender => if self_chat { .Some(.Read) } else { .None },
+        .ReadSelf | .PlayedSelf | .Other => .None,
+    }
+}
+
+/// One phone receipt's three times.
+@derive(Eq)
+pub struct ReceiptStamps {
+    pub delivered: Option<i64> = .None,
+    pub read: Option<i64> = .None,
+    pub played: Option<i64> = .None,
+}
+
+/// The delivered and read timestamps for a history message's ticks. A direct
+/// chat uses its receipts; a group's may be partial, so they only fill in
+/// "Message info". A zero timestamp means the time is unknown and is ignored.
+pub fn history_receipt_times(
+    group: bool,
+    status: zapfast_ui.model.Delivery,
+    receipts: Vec<ReceiptStamps>,
+) -> (Option<i64>, Option<i64>) {
+    if group {
+        return (.None, .None)
+    }
+    let delivered = collect_stamps(receipts.clone(), true)
+    let read = collect_stamps(receipts, false)
+    let is_read = status == .Read || status == .Played
+    let delivered_at: Option<i64> = if is_read || status == .Delivered { delivered } else { .None }
+    let read_at: Option<i64> = if is_read { read } else { .None }
+    (delivered_at, read_at)
+}
+
+priv fn collect_stamps(receipts: Vec<ReceiptStamps>, delivered: bool) -> Option<i64> {
+    let found: Option<i64> = .None
+    for receipt in receipts {
+        let value = if delivered { receipt.delivered } else { receipt.read }
+        if value is .Some(at) {
+            if at > 0 {
+                if found is .Some(seen) {
+                    if at < seen {
+                        found = .Some(at)
+                    }
+                } else {
+                    found = .Some(at)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether a reaction brings a chat up the list: a live reaction by someone
+/// else on one of our messages that is still present.
+pub fn reaction_raises_chat(
+    from_history: bool,
+    sender_is_me: bool,
+    updated_from_me: bool,
+    sender: str,
+    reactions: Vec<zapfast_ui.model.Reaction>,
+) -> bool {
+    if from_history || sender_is_me || !updated_from_me {
+        return false
+    }
+    for reaction in reactions {
+        if reaction.sender == sender && !reaction.emoji.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Archiving decisions
+// ---------------------------------------------------------------------------
+
+/// What a deletion did to this account's copy of a message.
+pub fn message_removal_outcome(
+    accepted: bool,
+) -> zapfast_ui.backend.MessageRemovalOutcome {
+    if accepted {
+        .Accepted
+    } else {
+        .Uncertain
+    }
+}
+
+/// Whether a message predates the deletion or clear of its chat.
+pub fn predates_removal(through: Option<i64>, timestamp: i64) -> bool {
+    if through is .Some(point) {
+        timestamp <= point
+    } else {
+        false
+    }
+}
+
+/// Whether a newly archived incoming message counts as unread: not ours, not
+/// read on the phone, and not older than the chat's read boundary.
+pub fn message_counts_unread(
+    is_new: bool,
+    from_me: bool,
+    read_on_phone: bool,
+    timestamp: i64,
+    read_through: Option<i64>,
+) -> bool {
+    if !is_new || from_me || read_on_phone {
+        return false
+    }
+    if read_through is .Some(through) {
+        timestamp >= through
+    } else {
+        true
+    }
+}
+
+/// Whether a live poll creation has a complete zero-vote baseline: a new,
+/// normally delivered poll, not offline or recovered, with no stored row.
+pub fn poll_baseline(
+    is_poll: bool,
+    offline: bool,
+    unavailable_request: bool,
+    existing: bool,
+) -> bool {
+    is_poll && !offline && !unavailable_request && !existing
+}
+
+/// Whether a message we sent was first seen from another device: it had no
+/// stored row or only an undecryptable placeholder.
+pub fn sent_elsewhere(
+    from_me: bool,
+    existing_missing: bool,
+    existing_placeholder: bool,
+) -> bool {
+    from_me && (existing_missing || existing_placeholder)
+}
+
+/// Whether the phone's "Keep chats archived" applies, given its stored
+/// setting (inverted as WhatsApp sends it) and the Settings fallback.
+pub fn keeps_chats_archived(phone_unarchive: Option<bool>, keep_setting: bool) -> bool {
+    if phone_unarchive is .Some(unarchive) {
+        !unarchive
+    } else {
+        keep_setting
+    }
+}
+
+/// The `UnavailableType` cases that change a placeholder's content.
+@derive(Eq)
+pub enum UnavailableKind {
+    ViewOnce,
+    Hosted,
+    Bot,
+    Other,
+}
+
+/// The placeholder content for a message this device could not open. A live
+/// location says where to follow it; a view-once message, a hosted message or
+/// a bot message is marked phone-only since the phone never shares those with
+/// linked devices.
+pub fn unavailable_content(
+    kind: UnavailableKind,
+    live_location: bool,
+) -> zapfast_ui.model.Content {
+    if live_location {
+        return .PhoneOnly {
+            view_once: false,
+            live_location: true,
+            once: .None,
+        }
+    }
+    match kind {
+        .ViewOnce => .PhoneOnly {
+            view_once: true,
+            live_location: false,
+            once: .None,
+        },
+        .Hosted | .Bot => .PhoneOnly {
+            view_once: false,
+            live_location: false,
+            once: .None,
+        },
+        .Other => .Unsupported {
+            what: "Waiting for this message. Open WhatsApp on your phone",
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Communities
+// ---------------------------------------------------------------------------
+
+/// Subgroups ordered as the worker shows them: the default Announcements
+/// first, then general chats, then by lowercase name.
+pub fn sort_community_subgroups(
+    mut subgroups: Vec<zapfast_ui.model.CommunitySubgroup>,
+) -> Vec<zapfast_ui.model.CommunitySubgroup> {
+    subgroups.sort_by { a, b =>
+        let a_default: u32 = if a.is_default_sub_group { 0 } else { 1 }
+        let b_default: u32 = if b.is_default_sub_group { 0 } else { 1 }
+        let a_general: u32 = if a.is_general_chat { 0 } else { 1 }
+        let b_general: u32 = if b.is_general_chat { 0 } else { 1 }
+        match a_default.cmp(b_default) {
+            .Equal => match a_general.cmp(b_general) {
+                .Equal => std.text.lower(a.name.clone())
+                    .cmp(std.text.lower(b.name.clone())),
+                other => other,
+            },
+            other => other,
+        }
+    }
+    subgroups.clone()
+}
+
+/// Communities ordered by their lowercase name.
+pub fn sort_communities(
+    mut communities: Vec<zapfast_ui.model.CommunityInfo>,
+) -> Vec<zapfast_ui.model.CommunityInfo> {
+    communities.sort_by { a, b =>
+        std.text.lower(a.name.clone()).cmp(std.text.lower(b.name.clone()))
+    }
+    communities.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "small worker decisions keep their thresholds" {
+    assert pin_limit(true) == zapfast_ui.worker.PLUS_PINNED_CHATS
+    assert pin_limit(false) == zapfast_ui.worker.PINNED_CHATS
+    assert device_name("") == "ZapFast"
+    assert device_name("desk") == "ZapFast (desk)"
+    assert is_staging("/tmp/.file.part")
+    assert is_staging("C:\\cache\\.media.123.part")
+    assert !is_staging("/tmp/file.part")
+    assert !is_staging("/tmp/.file.partial")
+}
+
+test "group retry delay doubles and caps at ten minutes" {
+    assert group_retry_delay_secs(0) == 30
+    assert group_retry_delay_secs(1) == 30
+    assert group_retry_delay_secs(2) == 60
+    assert group_retry_delay_secs(5) == 480
+    assert group_retry_delay_secs(6) == 600
+    assert group_retry_delay_secs(9) == 600
+}
+
+test "group metadata is known only when every field is present" {
+    let complete = zapfast_ui.model.Chat {
+        name: "Team",
+        group_subject_known: true,
+        participants: ["a@s.whatsapp.net"],
+        info_locked: .Some(true),
+        group_description: .Some("hi"),
+        group_settings: .Some(zapfast_ui.model.GroupSettings {}),
+    }
+    assert group_info_known(complete.clone())
+    let placeholder = zapfast_ui.model.Chat {
+        name: "Group",
+        group_subject_known: false,
+        participants: ["a@s.whatsapp.net"],
+        info_locked: .Some(true),
+        group_description: .Some("hi"),
+        group_settings: .Some(zapfast_ui.model.GroupSettings {}),
+    }
+    assert !group_info_known(placeholder)
+    let unnamed = zapfast_ui.model.Chat {
+        name: "  ",
+        group_subject_known: true,
+        participants: ["a@s.whatsapp.net"],
+        info_locked: .Some(true),
+        group_description: .Some("hi"),
+        group_settings: .Some(zapfast_ui.model.GroupSettings {}),
+    }
+    assert !group_info_known(unnamed)
+    let no_members = zapfast_ui.model.Chat {
+        name: "Team",
+        group_subject_known: true,
+        info_locked: .Some(true),
+        group_description: .Some("hi"),
+        group_settings: .Some(zapfast_ui.model.GroupSettings {}),
+    }
+    assert !group_info_known(no_members)
+    let left = zapfast_ui.model.Chat {
+        name: "Team",
+        group_subject_known: true,
+        participants: ["a@s.whatsapp.net"],
+        left: true,
+    }
+    assert group_info_known(left)
+}
+
+test "permanent group failures do not retry" {
+    assert group_failure_permanent("item-not-found")
+    assert group_failure_permanent("forbidden group")
+    assert group_failure_permanent("x-not-authorized")
+    assert !group_failure_permanent("timeout")
+}
+
+test "invite errors classify by code without localized text" {
+    assert invite_error_kind("401 Not Authorized") == .NotAuthorized
+    assert invite_error_kind("404 item-not-found") == .Invalid
+    assert invite_error_kind("invalid link") == .Invalid
+    assert invite_error_kind("410 gone") == .Expired
+    assert invite_error_kind("409 conflict") == .AlreadyMember
+    assert invite_error_kind("406 group is full") == .Full
+    assert invite_error_kind("other failure") == .Other
+}
+
+test "privacy ids resolve to phone numbers and back" {
+    let aliases: Vec<(str, str)> = [("555", "4915")]
+    let pn: Option<str> = Option.Some("4915@s.whatsapp.net")
+    let lid: Option<str> = Option.Some("555@lid")
+    assert is_me(pn.clone(), lid.clone(), "4915@s.whatsapp.net")
+    assert is_me(pn.clone(), lid.clone(), "555@lid")
+    assert !is_me(pn.clone(), lid.clone(), "999@s.whatsapp.net")
+    assert canonical_id(pn.clone(), lid.clone(), aliases.clone(), "555@lid")
+        == "4915@s.whatsapp.net"
+    assert canonical_id(pn.clone(), lid.clone(), aliases.clone(), "4915@s.whatsapp.net")
+        == "4915@s.whatsapp.net"
+    assert canonical_id(pn.clone(), lid.clone(), aliases.clone(), "777@lid") == "777@lid"
+    assert alt_jid(aliases.clone(), "555@lid") == .Some("4915@s.whatsapp.net")
+    assert alt_jid(aliases.clone(), "4915@s.whatsapp.net") == .Some("555@lid")
+    assert alt_jid(aliases, "777@lid") is .None
+}
+
+test "mentions map privacy ids and keep the everyone mention" {
+    let me_pn: Option<str> = Option.Some("4915@s.whatsapp.net")
+    let me_lid: Option<str> = Option.Some("555@lid")
+    let aliases: Vec<(str, str)> = [("555", "4915")]
+    let mentions = mentions_of(
+        me_pn.clone(),
+        me_lid.clone(),
+        aliases,
+        ["555@lid", "mention-all", "999@s.whatsapp.net"],
+    )
+    assert mentions.len() == 3
+    assert mentions[0].user == "555"
+    assert mentions[0].id == "4915@s.whatsapp.net"
+    assert mentions[1].id == zapfast_ui.mentions.ALL_ID
+    assert mentions[2].user == "999"
+    assert mentions[2].id == "999@s.whatsapp.net"
+}
+
+test "everyone mentions need both the token and the permission" {
+    assert wants_mention_all(true, "hey @all")
+    assert !wants_mention_all(false, "hey @all")
+    assert !wants_mention_all(true, "hey everyone")
+}
+
+test "pn tokens replace known privacy ids and keep the rest" {
+    let aliases: Vec<(str, str)> = [("555", "4915")]
+    assert pn_tokens(aliases.clone(), "hi @555 and @777") == "hi @4915 and @777"
+    assert pn_tokens(aliases.clone(), "take @555 and then @555") == "take @4915 and then @4915"
+    assert pn_tokens(aliases.clone(), "no tokens") == "no tokens"
+    assert pn_tokens(aliases.clone(), "@555x") == "@4915x"
+    assert pn_tokens(aliases, "@abc") == "@abc"
+}
+
+test "mention tokens infer ids from long enough user tokens" {
+    let me_pn: Option<str> = Option.Some("4915@s.whatsapp.net")
+    let me_lid: Option<str> = Option.Some("555@lid")
+    let aliases: Vec<(str, str)> = [("12345", "4915"), ("66666", "66666")]
+    let found = mention_tokens(
+        me_pn.clone(),
+        me_lid.clone(),
+        aliases,
+        "@12345 hello @66666 @999 @12345",
+    )
+    assert found.len() == 2
+    assert found[0].user == "12345"
+    assert found[0].id == "4915@s.whatsapp.net"
+    assert found[1].user == "66666"
+    assert found[1].id == "66666@s.whatsapp.net"
+}
+
+test "quote mentions map listed ids to their canonical form" {
+    let me_pn: Option<str> = Option.Some("4915@s.whatsapp.net")
+    let me_lid: Option<str> = Option.Some("555@lid")
+    let aliases: Vec<(str, str)> = [("555", "4915")]
+    let listed: Vec<zapfast_ui.model.MentionRef> = [zapfast_ui.model.MentionRef { user: "555", id: "555@lid" }]
+    let mapped = quote_mentions(
+        me_pn.clone(),
+        me_lid.clone(),
+        aliases.clone(),
+        "hi @4915",
+        listed,
+    )
+    assert mapped.len() == 1
+    assert mapped[0].user == "4915"
+    assert mapped[0].id == "4915@s.whatsapp.net"
+    let inferred = quote_mentions(
+        me_pn,
+        me_lid,
+        aliases,
+        "hi @12345",
+        [],
+    )
+    assert inferred.len() == 1
+    assert inferred[0].id == "12345@s.whatsapp.net"
+}
+
+test "presence lingers before leaving and announces only changes" {
+    assert unavailable_due(false, .None, 10)
+    assert !unavailable_due(false, .None, 9)
+    assert !unavailable_due(true, .None, 100)
+    assert !unavailable_due(false, .Some(false), 100)
+    assert should_announce_presence(true, .None, false, true)
+    assert !should_announce_presence(true, .Some(true), false, true)
+    assert should_announce_presence(false, .Some(true), false, true)
+    assert !should_announce_presence(true, .None, true, true)
+    assert !should_announce_presence(true, .None, false, false)
+}
+
+test "an on-demand answer matches the request id before the chat" {
+    let matched = owner_of_answer(.Some("r1"), .Some(.Some("r1")), [], false)
+    assert matched.owner == .Pending
+    assert matched.ids_match
+    let late = owner_of_answer(
+        .Some("r2"),
+        .Some(.Some("r1")),
+        [.Some("r2")],
+        false,
+    )
+    assert late.owner == .Late(0)
+    assert late.ids_match
+    let unknown_pending = owner_of_answer(.Some("r9"), .Some(.None), [], true)
+    assert unknown_pending.owner == .Pending
+    assert unknown_pending.ids_match
+    let unknown_after = owner_of_answer(.Some("r9"), .Some(.Some("r1")), [], true)
+    assert unknown_after.owner == .Unclaimed
+    assert unknown_after.ids_match
+    let fallback = owner_of_answer(.Some("r9"), .Some(.Some("r1")), [], false)
+    assert fallback.owner == .Pending
+    assert !fallback.ids_match
+    let by_chat = owner_of_answer(.None, .None, [.Some("r1")], false)
+    assert by_chat.owner == .Late(0)
+    let none = owner_of_answer(.None, .None, [], false)
+    assert none.owner == .Unclaimed
+}
+
+test "more on the phone requires rows and no negative answer" {
+    assert more_on_phone(3, .None)
+    assert more_on_phone(3, .Some(true))
+    assert !more_on_phone(0, .Some(true))
+    assert !more_on_phone(3, .Some(false))
+}
+
+test "history metadata merges flags, pins and mutes" {
+    assert merge_flag(.Some(true), false)
+    assert !merge_flag(.Some(false), true)
+    assert merge_flag(.None, true)
+    assert merge_pinned(.Some(10), false)
+    assert !merge_pinned(.Some(0), true)
+    assert merge_pinned(.None, true)
+    assert merge_muted_until(.Some(.Some(500)), .None) == .Some(500)
+    assert merge_muted_until(.Some(.None), .Some(500)) is .None
+    assert merge_muted_until(.None, .Some(500)) == .Some(500)
+}
+
+test "a repeated original never undoes a later edit or revoke" {
+    assert repeat_keeps_existing(true, false, false)
+    assert !repeat_keeps_existing(true, false, true)
+    assert repeat_keeps_existing(false, true, true)
+    assert !repeat_keeps_existing(false, false, false)
+}
+
+test "delivery order advances and flags reads" {
+    assert delivery_rank(.None) < delivery_rank(.Sent)
+    assert status_advances(.Sent, .Delivered)
+    assert !status_advances(.Read, .Delivered)
+    assert !status_advances(.Read, .Read)
+    assert delivery_at_least_read(.Read)
+    assert delivery_at_least_read(.Played)
+    assert !delivery_at_least_read(.Delivered)
+}
+
+test "receipts set delivery by kind" {
+    assert receipt_status(.Delivered, false) == .Some(.Delivered)
+    assert receipt_status(.Inactive, false) == .Some(.Delivered)
+    assert receipt_status(.Read, false) == .Some(.Read)
+    assert receipt_status(.Played, false) == .Some(.Played)
+    assert receipt_status(.Sender, true) == .Some(.Read)
+    assert receipt_status(.Sender, false) is .None
+    assert receipt_status(.ReadSelf, true) is .None
+    assert receipt_status(.Other, false) is .None
+}
+
+test "history receipts date direct ticks only from positive stamps" {
+    let receipts: Vec<ReceiptStamps> = [
+        ReceiptStamps { delivered: .Some(100), read: .Some(120), played: .None },
+        ReceiptStamps { delivered: .Some(90), read: .Some(0), played: .None },
+        ReceiptStamps { delivered: .None, read: .Some(150), played: .None },
+    ]
+    let (delivered, read) = history_receipt_times(false, .Delivered, receipts.clone())
+    assert delivered == .Some(90)
+    assert read is .None
+    let (delivered, read) = history_receipt_times(false, .Read, receipts.clone())
+    assert delivered == .Some(90)
+    assert read == .Some(120)
+    let (delivered, read) = history_receipt_times(true, .Read, receipts)
+    assert delivered is .None
+    assert read is .None
+}
+
+test "a live reaction on our message raises the chat" {
+    let present: Vec<zapfast_ui.model.Reaction> = [zapfast_ui.model.Reaction { sender: "peer", emoji: "👍" }]
+    assert reaction_raises_chat(false, false, true, "peer", present.clone())
+    assert !reaction_raises_chat(true, false, true, "peer", present.clone())
+    assert !reaction_raises_chat(false, true, true, "peer", present.clone())
+    assert !reaction_raises_chat(false, false, false, "peer", present.clone())
+    let removed: Vec<zapfast_ui.model.Reaction> = [zapfast_ui.model.Reaction { sender: "peer", emoji: "" }]
+    assert !reaction_raises_chat(false, false, true, "peer", removed)
+    let other: Vec<zapfast_ui.model.Reaction> = [zapfast_ui.model.Reaction { sender: "someone", emoji: "👍" }]
+    assert !reaction_raises_chat(false, false, true, "peer", other)
+}
+
+test "a confirmed deletion is accepted, a failed one uncertain" {
+    assert message_removal_outcome(true) == .Accepted
+    assert message_removal_outcome(false) == .Uncertain
+}
+
+test "removal points and unread counting" {
+    assert predates_removal(.Some(100), 100)
+    assert predates_removal(.Some(100), 99)
+    assert !predates_removal(.Some(100), 101)
+    assert !predates_removal(.None, 1)
+    assert message_counts_unread(true, false, false, 200, .None)
+    assert !message_counts_unread(false, false, false, 200, .None)
+    assert !message_counts_unread(true, true, false, 200, .None)
+    assert !message_counts_unread(true, false, true, 200, .None)
+    assert message_counts_unread(true, false, false, 200, .Some(200))
+    assert !message_counts_unread(true, false, false, 199, .Some(200))
+}
+
+test "poll baselines and sent elsewhere follow the delivery rules" {
+    assert poll_baseline(true, false, false, false)
+    assert !poll_baseline(false, false, false, false)
+    assert !poll_baseline(true, true, false, false)
+    assert !poll_baseline(true, false, true, false)
+    assert !poll_baseline(true, false, false, true)
+    assert sent_elsewhere(true, true, false)
+    assert sent_elsewhere(true, false, true)
+    assert !sent_elsewhere(true, false, false)
+    assert !sent_elsewhere(false, true, true)
+}
+
+test "keep chats archived follows the phone then Settings" {
+    assert keeps_chats_archived(.Some(false), false)
+    assert !keeps_chats_archived(.Some(true), true)
+    assert keeps_chats_archived(.None, true)
+    assert !keeps_chats_archived(.None, false)
+}
+
+test "undecryptable content keeps phone-only hints" {
+    match unavailable_content(.Other, true) {
+        .PhoneOnly { view_once, live_location, .. } => {
+            assert !view_once
+            assert live_location
+        }
+        _ => assert false
+    }
+    match unavailable_content(.ViewOnce, false) {
+        .PhoneOnly { view_once, live_location, .. } => {
+            assert view_once
+            assert !live_location
+        }
+        _ => assert false
+    }
+    match unavailable_content(.Hosted, false) {
+        .PhoneOnly { view_once, live_location, .. } => {
+            assert !view_once
+            assert !live_location
+        }
+        _ => assert false
+    }
+    match unavailable_content(.Other, false) {
+        .Unsupported { what } => {
+            assert what == "Waiting for this message. Open WhatsApp on your phone"
+        }
+        _ => assert false
+    }
+}
+
+test "communities and subgroups sort the way the picker shows them" {
+    let sub = zapfast_ui.model.CommunitySubgroup {
+        id: "announcements",
+        name: "Announcements",
+        is_default_sub_group: true,
+    }
+    let general = zapfast_ui.model.CommunitySubgroup {
+        id: "general",
+        name: "General",
+        is_general_chat: true,
+    }
+    let alpha = zapfast_ui.model.CommunitySubgroup { id: "a", name: "alpha" }
+    let beta = zapfast_ui.model.CommunitySubgroup { id: "b", name: "Beta" }
+    let sorted = sort_community_subgroups(mut [beta.clone(), alpha.clone(), general.clone(), sub.clone()])
+    assert sorted.len() == 4
+    assert sorted[0].id == "announcements"
+    assert sorted[1].id == "general"
+    assert sorted[2].id == "a"
+    assert sorted[3].id == "b"
+    let one = zapfast_ui.model.CommunityInfo { id: "1", name: "zebra" }
+    let two = zapfast_ui.model.CommunityInfo { id: "2", name: "Apple" }
+    let communities = sort_communities(mut [one, two])
+    assert communities[0].id == "2"
+    assert communities[1].id == "1"
+}

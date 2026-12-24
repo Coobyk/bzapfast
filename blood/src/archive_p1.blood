@@ -1,0 +1,2662 @@
+//! Pure rules from the first slice of `src/archive.rs` (lines 1–4200).
+//!
+//! This slice owns the archive's production rules: community cache merging
+//! and chat link propagation, message insert coalescing, privacy-id history
+//! merging, deletion barriers and pending-removal bookkeeping, chat removal
+//! cutoffs and mute preservation, message paging and cursor ordering, live
+//! location and latest-sender selection, search field folding and wildcard
+//! matching, sticker listing, attachment path ownership, delivery and receipt
+//! transitions, raw-message selectors, status retention and the settings that
+//! remember the phone's choices.
+//!
+//! Skipped, because they need SQLite, JSON, files, the clock, the keyring or
+//! the worker:
+//! - opening, migrating, checkpointing and rekeying the archive, `SCHEMA`,
+//!   `MIGRATIONS`, indexes, triggers, `PRAGMA` checks, the `Batch` savepoint
+//!   wrapper, `register_search_key`'s SQL function registration and every
+//!   `prepare`/`execute`/`query_row` call;
+//! - the SQL of each query: `CHAT_JOIN`, `SEARCH_COLUMNS`, `BARE_COLUMNS`,
+//!   `SEARCHED_TEXT`, `UNREAD_WINDOW_START`, `UNREAD_NEWER_THAN`,
+//!   `UNREAD_MENTIONING`, `MARK_MOTION`, the `json_extract` filters,
+//!   `ON CONFLICT` upserts and `ORDER BY`/`LIMIT`/`COLLATE NOCASE` clauses;
+//! - JSON encode/decode of `Content`, reactions, mentions and settings, and
+//!   the `Content::Unsupported { what: "unreadable" }` fallback for rows a
+//!   newer build wrote;
+//! - reading, writing and unlinking files (`Path::exists`, `Path::is_file`,
+//!   media cleaning, download folders and `files_only_in`'s filesystem
+//!   side), SQLCipher encryption and keyring entry management;
+//! - `jiff::Timestamp::now()` clock reads, `rusqlite::Error` plumbing,
+//!   logging, the worker, the protocol, and the media decoders/generators;
+//! - the `#[cfg(test)]` module and fixture helpers (lines 3694–4200).
+//!
+//! The caller supplies row fields in memory, applies the decisions here and
+//! performs the SQL write or file work. Existing pure archive helpers in
+//! `zapfast_ui.archive` (status ranks, search patterns, chat merges, reaction
+//! and content settlement, removal plans and unread windows) are reused
+//! rather than repeated.
+
+namespace zapfast_ui.archive_p1
+
+fn larger_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn smaller_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn optional_str(value: Option<str>) -> str {
+    if value is .Some(text) {
+        text.clone()
+    } else {
+        ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Communities
+// ---------------------------------------------------------------------------
+
+/// A chat row's community link fields.
+@derive(Eq)
+pub struct CommunityLink {
+    pub chat: str = "",
+    pub parent_group_jid: Option<str> = .None,
+    pub is_default_sub_group: bool = false,
+    pub is_parent_group: bool = false,
+}
+
+fn find_link(links: Vec<CommunityLink>, chat: str) -> CommunityLink {
+    for link in links {
+        if link.chat == chat {
+            return link.clone()
+        }
+    }
+    CommunityLink { chat: chat.clone() }
+}
+
+fn put_link(links: Vec<CommunityLink>, next: CommunityLink) -> Vec<CommunityLink> {
+    let out: Vec<CommunityLink> = []
+    let replaced = false
+    for link in links {
+        if link.chat == next.chat && !replaced {
+            out.push(next.clone())
+            replaced = true
+        } else {
+            out.push(link.clone())
+        }
+    }
+    if !replaced {
+        out.push(next.clone())
+    }
+    out
+}
+
+/// Replaces the cached communities with a fresh snapshot. A community whose
+/// subgroup list failed to load keeps its previously cached subgroups and
+/// their chat links; a loaded one replaces them.
+pub fn merge_communities(
+    prev: Vec<zapfast_ui.model.CommunityInfo>,
+    incoming: Vec<(zapfast_ui.model.CommunityInfo, bool)>,
+) -> Vec<zapfast_ui.model.CommunityInfo> {
+    let out: Vec<zapfast_ui.model.CommunityInfo> = []
+    for entry in incoming {
+        let community = entry.0.clone()
+        let loaded = entry.1
+        let subgroups = if loaded {
+            community.subgroups.clone()
+        } else {
+            let cached: Vec<zapfast_ui.model.CommunitySubgroup> = []
+            for old in prev.clone() {
+                if old.id == community.id {
+                    cached = old.subgroups.clone()
+                    break
+                }
+            }
+            cached
+        }
+        out.push(zapfast_ui.model.CommunityInfo {
+            id: community.id.clone(),
+            name: community.name.clone(),
+            description: community.description.clone(),
+            participant_count: community.participant_count.clone(),
+            subgroups: subgroups,
+        })
+    }
+    out
+}
+
+fn sort_subgroups(groups: Vec<zapfast_ui.model.CommunitySubgroup>) -> Vec<zapfast_ui.model.CommunitySubgroup> {
+    let out = groups.clone()
+    out.sort_by { a, b =>
+        if a.is_default_sub_group != b.is_default_sub_group {
+            if a.is_default_sub_group { .Less } else { .Greater }
+        } else if a.is_general_chat != b.is_general_chat {
+            if a.is_general_chat { .Less } else { .Greater }
+        } else {
+            zapfast_ui.util.search_key(a.name.clone())
+                .cmp(zapfast_ui.util.search_key(b.name.clone()))
+        }
+    }
+    out
+}
+
+/// Orders cached communities as `communities()` reads them: by name, with
+/// announcements first, then the general chat, then by name.
+pub fn communities_list(
+    list: Vec<zapfast_ui.model.CommunityInfo>,
+) -> Vec<zapfast_ui.model.CommunityInfo> {
+    let out = list.clone()
+    out.sort_by { a, b =>
+        zapfast_ui.util.search_key(a.name.clone())
+            .cmp(zapfast_ui.util.search_key(b.name.clone()))
+    }
+    let result: Vec<zapfast_ui.model.CommunityInfo> = []
+    for community in out {
+        result.push(zapfast_ui.model.CommunityInfo {
+            id: community.id.clone(),
+            name: community.name.clone(),
+            description: community.description.clone(),
+            participant_count: community.participant_count.clone(),
+            subgroups: sort_subgroups(community.subgroups.clone()),
+        })
+    }
+    result
+}
+
+/// Whether `id` is a WhatsApp Community parent JID, either cached or flagged
+/// on its chat row.
+pub fn is_community(
+    id: str,
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    links: Vec<CommunityLink>,
+) -> bool {
+    for community in communities {
+        if community.id == id {
+            return true
+        }
+    }
+    for link in links {
+        if link.chat == id && link.is_parent_group {
+            return true
+        }
+    }
+    false
+}
+
+/// Propagates community and subgroup links onto chat rows as
+/// `save_communities` does: links for communities no longer present are
+/// cleared, a freshly loaded community's old subgroup links are cleared and
+/// rebuilt, and a community whose subgroups could not be loaded keeps its
+/// cached links.
+pub fn apply_community_links(
+    links: Vec<CommunityLink>,
+    prev: Vec<zapfast_ui.model.CommunityInfo>,
+    incoming: Vec<(zapfast_ui.model.CommunityInfo, bool)>,
+) -> Vec<CommunityLink> {
+    let next_ids: Vec<str> = []
+    for entry in incoming.clone() {
+        next_ids.push(entry.0.id.clone())
+    }
+    let out = links.clone()
+    for old in prev {
+        if !next_ids.contains(old.id.clone()) {
+            let parent = find_link(out.clone(), old.id.clone())
+            parent.is_parent_group = false
+            out = put_link(out, parent)
+            for link in out.clone() {
+                if link.parent_group_jid is .Some(found) {
+                    if found == old.id {
+                        let cleared = link.clone()
+                        cleared.parent_group_jid = .None
+                        cleared.is_default_sub_group = false
+                        out = put_link(out, cleared)
+                    }
+                }
+            }
+        }
+    }
+    for entry in incoming.clone() {
+        let community = entry.0.clone()
+        if entry.1 {
+            for link in out.clone() {
+                if link.parent_group_jid is .Some(found) {
+                    if found == community.id {
+                        let cleared = link.clone()
+                        cleared.parent_group_jid = .None
+                        cleared.is_default_sub_group = false
+                        out = put_link(out, cleared)
+                    }
+                }
+            }
+        }
+    }
+    for entry in incoming.clone() {
+        let community = entry.0.clone()
+        let parent = find_link(out.clone(), community.id.clone())
+        parent.is_parent_group = true
+        out = put_link(out, parent)
+    }
+    for entry in incoming {
+        let community = entry.0.clone()
+        if entry.1 {
+            for subgroup in community.subgroups.clone() {
+                let link = find_link(out.clone(), subgroup.id.clone())
+                link.parent_group_jid = .Some(community.id.clone())
+                link.is_default_sub_group = subgroup.is_default_sub_group
+                out = put_link(out, link)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Message inserts, edits and privacy-id history
+// ---------------------------------------------------------------------------
+
+/// The message a fresh insert leaves stored, and the chat activity it moves.
+pub struct InsertMerge {
+    pub message: zapfast_ui.model.Message = zapfast_ui.model.Message {},
+    pub activity: i64 = 0,
+}
+
+/// Applies `insert_message`'s conflict merge: history order, sender name,
+/// quoted row and thumbnail keep the incoming value when offered; delivery
+/// only moves forward unless the incoming row explicitly failed; old
+/// reactions survive an empty incoming list; and the chat's activity only
+/// moves forward.
+pub fn merge_insert(
+    stored: Option<zapfast_ui.model.Message>,
+    incoming: zapfast_ui.model.Message,
+    chat_activity: i64,
+) -> InsertMerge {
+    let out = incoming.clone()
+    out.content = incoming.content.clone()
+    out.edited = incoming.edited
+    out.mentions = incoming.mentions.clone()
+    out.forwarded = incoming.forwarded
+    out.status = incoming.status.clone()
+    if stored is .Some(old) {
+        let history = if incoming.history_order is .Some(_) {
+            incoming.history_order.clone()
+        } else {
+            old.history_order.clone()
+        }
+        let sender_name = if incoming.sender_name is .Some(_) {
+            incoming.sender_name.clone()
+        } else {
+            old.sender_name.clone()
+        }
+        let quoted = if incoming.quoted is .Some(_) {
+            incoming.quoted.clone()
+        } else {
+            old.quoted.clone()
+        }
+        let incoming_rank = delivery_rank(incoming.status.clone())
+        let old_rank = delivery_rank(old.status.clone())
+        let status = if old_rank > incoming_rank && incoming.status != .Failed {
+            old.status.clone()
+        } else {
+            incoming.status.clone()
+        }
+        let reactions = if incoming.reactions.len() == 0 {
+            old.reactions.clone()
+        } else {
+            incoming.reactions.clone()
+        }
+        let thumbnail = if incoming.thumbnail is .Some(_) {
+            incoming.thumbnail.clone()
+        } else {
+            old.thumbnail.clone()
+        }
+        let delivered_at = if stored_delivered(old.delivered_at.clone()) {
+            old.delivered_at.clone()
+        } else {
+            incoming.delivered_at.clone()
+        }
+        let read_at = if stored_delivered(old.read_at.clone()) {
+            old.read_at.clone()
+        } else {
+            incoming.read_at.clone()
+        }
+        out.history_order = history
+        out.sender_name = sender_name
+        out.quoted = quoted
+        out.status = status.clone()
+        out.reactions = reactions
+        out.thumbnail = thumbnail
+        out.delivered_at = delivered_at
+        out.read_at = read_at
+    }
+    InsertMerge {
+        message: out,
+        activity: larger_i64(chat_activity, incoming.timestamp),
+    }
+}
+
+fn stored_delivered(value: Option<i64>) -> bool {
+    value is .Some(_)
+}
+
+/// Replaces protobuf-derived fields as `set_derived` does, keeping an earlier
+/// thumbnail when none is offered.
+pub fn apply_derived(
+    message: zapfast_ui.model.Message,
+    content: zapfast_ui.model.Content,
+    mentions: Vec<zapfast_ui.model.MentionRef>,
+    thumbnail: Option<Vec<u8>>,
+    forwarded: bool,
+) -> zapfast_ui.model.Message {
+    let out = message.clone()
+    out.content = content.clone()
+    out.mentions = mentions.clone()
+    out.forwarded = forwarded
+    if thumbnail is .Some(_) {
+        out.thumbnail = thumbnail.clone()
+    }
+    out
+}
+
+/// Replaces a message's content and edited flag.
+pub fn replace_content(
+    message: zapfast_ui.model.Message,
+    content: zapfast_ui.model.Content,
+    edited: bool,
+) -> zapfast_ui.model.Message {
+    let out = message.clone()
+    out.content = content.clone()
+    out.edited = edited
+    out
+}
+
+/// Replaces an edited body and its mention metadata in one write.
+pub fn apply_edit(
+    message: zapfast_ui.model.Message,
+    content: zapfast_ui.model.Content,
+    mentions: Vec<zapfast_ui.model.MentionRef>,
+) -> zapfast_ui.model.Message {
+    let out = message.clone()
+    out.content = content.clone()
+    out.mentions = mentions.clone()
+    out.edited = true
+    out
+}
+
+/// Whether a row still shown as revoked has nothing left to serve and may
+/// drop its raw protobuf, thumbnail, pin and motion clip.
+pub fn forget_revoked_cleanup(content: zapfast_ui.model.Content) -> bool {
+    if content is .Revoked {
+        true
+    } else {
+        false
+    }
+}
+
+/// Moves a motion photo's clip path, or an audio sticker's sound path, and
+/// returns the message only when it had one of those places.
+pub fn put_motion_path(
+    message: zapfast_ui.model.Message,
+    path: Option<str>,
+) -> Option<zapfast_ui.model.Message> {
+    let out = message.clone()
+    if out.content.clone() is .Image { caption, media, motion } {
+        let base = if motion is .Some(found) {
+            found.clone()
+        } else {
+            zapfast_ui.model.Motion {}
+        }
+        out.content = .Image {
+            caption: caption.clone(),
+            media: media.clone(),
+            motion: .Some(zapfast_ui.model.Motion {
+                path: path.clone(),
+                ..base
+            }),
+        }
+        return .Some(out)
+    }
+    if out.content.clone() is .Sticker { media, animated, audio } {
+        if audio is .Some(sound) {
+            out.content = .Sticker {
+                media: media.clone(),
+                animated: animated,
+                audio: .Some(zapfast_ui.model.Motion {
+                    path: path.clone(),
+                    ..sound.clone()
+                }),
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Records an attachment path on a message, on its card image, or at a
+/// carousel card index. Returns the message only when that place exists.
+pub fn put_media_path(
+    message: zapfast_ui.model.Message,
+    card: Option<u64>,
+    path: Option<str>,
+) -> Option<zapfast_ui.model.Message> {
+    let out = message.clone()
+    match out.content.clone() {
+        .Image { caption, media, motion } => {
+            let changed = media.clone()
+            changed.path = path.clone()
+            out.content = .Image {
+                caption: caption.clone(),
+                media: changed,
+                motion: motion,
+            }
+            .Some(out)
+        }
+        .Video { caption, media, seconds, gif, note } => {
+            let changed = media.clone()
+            changed.path = path.clone()
+            out.content = .Video {
+                caption: caption.clone(),
+                media: changed,
+                seconds: seconds.clone(),
+                gif: gif,
+                note: note,
+            }
+            .Some(out)
+        }
+        .Audio { media, seconds, voice_note, waveform } => {
+            let changed = media.clone()
+            changed.path = path.clone()
+            out.content = .Audio {
+                media: changed,
+                seconds: seconds.clone(),
+                voice_note: voice_note,
+                waveform: waveform.clone(),
+            }
+            .Some(out)
+        }
+        .Document { media, file_name, caption, pages } => {
+            let changed = media.clone()
+            changed.path = path.clone()
+            out.content = .Document {
+                media: changed,
+                file_name: file_name.clone(),
+                caption: caption.clone(),
+                pages: pages.clone(),
+            }
+            .Some(out)
+        }
+        .Sticker { media, animated, audio } => {
+            let changed = media.clone()
+            changed.path = path.clone()
+            out.content = .Sticker {
+                media: changed,
+                animated: animated,
+                audio: audio.clone(),
+            }
+            .Some(out)
+        }
+        .Interactive { text, card: existing } => {
+            if existing is .Some(found) {
+                if card is .Some(index) {
+                    if with_carousel_path(found.clone(), index.clone(), path.clone()) is .Some(changed) {
+                        out.content = .Interactive {
+                            text: text.clone(),
+                            card: .Some(changed),
+                        }
+                        return .Some(out)
+                    }
+                    return .None
+                }
+                if found.image is .Some(image) {
+                    let media = image.clone()
+                    media.path = path.clone()
+                    let changed = found.clone()
+                    changed.image = .Some(media)
+                    out.content = .Interactive {
+                        text: text.clone(),
+                        card: .Some(changed),
+                    }
+                    return .Some(out)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn with_carousel_path(
+    card: zapfast_ui.model.InteractiveCard,
+    index: u64,
+    path: Option<str>,
+) -> Option<zapfast_ui.model.InteractiveCard> {
+    if index >= card.carousel.len() {
+        return .None
+    }
+    let cards: Vec<zapfast_ui.model.InteractiveCard> = []
+    let position = 0u64
+    for item in card.carousel.clone() {
+        if position == index {
+            if item.image is .Some(image) {
+                let media = image.clone()
+                media.path = path.clone()
+                let changed = item.clone()
+                changed.image = .Some(media)
+                cards.push(changed)
+            } else {
+                return .None
+            }
+        } else {
+            cards.push(item.clone())
+        }
+        position += 1
+    }
+    let changed = card.clone()
+    changed.carousel = cards
+    .Some(changed)
+}
+
+/// Whether a stored clip belongs to this photo and may mark it as a motion
+/// photo. Only the photo's own sender can give it a clip, and only a photo
+/// without one yet is marked.
+pub fn motion_clip_marks(
+    photo: zapfast_ui.model.Message,
+    clip_chat: str,
+    clip_parent: str,
+    clip_sender: str,
+) -> bool {
+    if photo.chat != clip_chat || photo.id != clip_parent {
+        return false
+    }
+    if clip_sender != photo.sender {
+        return false
+    }
+    if photo.content is .Image { motion: .None, .. } {
+        return true
+    }
+    false
+}
+
+/// Merges a privacy id's history into the phone-number chat as `put_lid`
+/// does: only messages past the phone chat's removal cutoff move, an edited
+/// copy wins, existing phone state keeps what it has, and reactions stay
+/// from the phone chat when it already has any.
+pub fn merge_privacy_history(
+    phone: Vec<zapfast_ui.model.Message>,
+    lid: Vec<zapfast_ui.model.Message>,
+    cutoff: Option<i64>,
+) -> Vec<zapfast_ui.model.Message> {
+    let out = phone.clone()
+    for incoming in lid {
+        let limit = if cutoff is .Some(value) { value } else { -1 }
+        if incoming.timestamp <= limit {
+            continue
+        }
+        let existing_index: i64 = -1
+        let index = 0u64
+        while index < out.len() {
+            if out[index].id == incoming.id {
+                existing_index = index.to_i64()
+                break
+            }
+            index += 1
+        }
+        if existing_index < 0 {
+            let moved = incoming.clone()
+            moved.chat = if out.len() > 0 {
+                out[0].chat.clone()
+            } else {
+                incoming.chat.clone()
+            }
+            out.push(moved)
+            continue
+        }
+        let at = existing_index.to_u64()
+        let kept = out[at].clone()
+        let merged = kept.clone()
+        let lid_edited: i64 = if incoming.edited { 1 } else { 0 }
+        let kept_edited: i64 = if kept.edited { 1 } else { 0 }
+        if lid_edited > kept_edited {
+            merged.content = incoming.content.clone()
+        }
+        if kept.sender_name is .None {
+            merged.sender_name = incoming.sender_name.clone()
+        }
+        let kept_rank = delivery_rank(kept.status.clone())
+        let lid_rank = delivery_rank(incoming.status.clone())
+        if lid_rank > kept_rank {
+            merged.status = incoming.status.clone()
+        }
+        if kept.quoted is .None {
+            merged.quoted = incoming.quoted.clone()
+        }
+        if kept.reactions.len() == 0 {
+            merged.reactions = incoming.reactions.clone()
+        }
+        if lid_edited > kept_edited {
+            merged.edited = true
+        }
+        if kept.thumbnail is .None {
+            merged.thumbnail = incoming.thumbnail.clone()
+        }
+        if lid_edited > kept_edited || kept.mentions.len() == 0 {
+            merged.mentions = incoming.mentions.clone()
+        }
+        merged.forwarded = kept.forwarded || incoming.forwarded
+        if kept.delivered_at is .None {
+            merged.delivered_at = incoming.delivered_at.clone()
+        }
+        if kept.read_at is .None {
+            merged.read_at = incoming.read_at.clone()
+        }
+        if kept.history_order is .None {
+            merged.history_order = incoming.history_order.clone()
+        }
+        out[at] = merged
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deletion barriers and pending removals
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct RemovalBarrier {
+    pub account: str = "",
+    pub chat: str = "",
+    pub id: str = "",
+}
+
+@derive(Eq)
+pub struct PendingRemoval {
+    pub account: str = "",
+    pub chat: str = "",
+    pub id: str = "",
+    pub confirmed: bool = false,
+}
+
+pub struct RemovalBookkeeping {
+    pub barriers: Vec<RemovalBarrier> = [],
+    pub pending: Vec<PendingRemoval> = [],
+}
+
+fn put_barrier(barriers: Vec<RemovalBarrier>, next: RemovalBarrier) -> Vec<RemovalBarrier> {
+    let out: Vec<RemovalBarrier> = []
+    let replaced = false
+    for barrier in barriers {
+        if barrier.chat == next.chat && barrier.id == next.id && !replaced {
+            out.push(next.clone())
+            replaced = true
+        } else {
+            out.push(barrier.clone())
+        }
+    }
+    if !replaced {
+        out.push(next.clone())
+    }
+    out
+}
+
+fn put_pending(pending: Vec<PendingRemoval>, next: PendingRemoval) -> Vec<PendingRemoval> {
+    let out: Vec<PendingRemoval> = []
+    let replaced = false
+    for entry in pending {
+        if entry.chat == next.chat && entry.id == next.id && !replaced {
+            out.push(next.clone())
+            replaced = true
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !replaced {
+        out.push(next.clone())
+    }
+    out
+}
+
+/// Records the durable deletion barriers for every alias of a message and
+/// drops any pending request for it.
+pub fn record_message_deletion(
+    barriers: Vec<RemovalBarrier>,
+    pending: Vec<PendingRemoval>,
+    chats: Vec<str>,
+    id: str,
+    account: str,
+) -> RemovalBookkeeping {
+    let out_barriers = barriers.clone()
+    for chat in chats.clone() {
+        out_barriers = put_barrier(out_barriers, RemovalBarrier {
+            account: account.clone(),
+            chat: chat.clone(),
+            id: id.clone(),
+        })
+    }
+    let out_pending: Vec<PendingRemoval> = []
+    for entry in pending {
+        if chats.contains(entry.chat.clone()) && entry.id == id {
+            continue
+        }
+        out_pending.push(entry.clone())
+    }
+    RemovalBookkeeping {
+        barriers: out_barriers,
+        pending: out_pending,
+    }
+}
+
+/// Records intent before sending a delete, keeping an earlier confirmation
+/// only when the same account owns the request.
+pub fn queue_message_removal(
+    pending: Vec<PendingRemoval>,
+    account: str,
+    chat: str,
+    id: str,
+) -> Vec<PendingRemoval> {
+    let confirmed = false
+    for entry in pending.clone() {
+        if entry.chat == chat && entry.id == id && entry.account == account {
+            confirmed = entry.confirmed
+        }
+    }
+    put_pending(pending, PendingRemoval {
+        account: account.clone(),
+        chat: chat.clone(),
+        id: id.clone(),
+        confirmed: confirmed,
+    })
+}
+
+/// Saves WhatsApp's acceptance for every chat alias.
+pub fn confirm_message_removal(
+    pending: Vec<PendingRemoval>,
+    account: str,
+    chats: Vec<str>,
+    id: str,
+) -> Vec<PendingRemoval> {
+    let out = pending.clone()
+    for chat in chats {
+        out = put_pending(out, PendingRemoval {
+            account: account.clone(),
+            chat: chat.clone(),
+            id: id.clone(),
+            confirmed: true,
+        })
+    }
+    out
+}
+
+/// Removes a refused request.
+pub fn cancel_message_removal(
+    pending: Vec<PendingRemoval>,
+    chat: str,
+    id: str,
+) -> Vec<PendingRemoval> {
+    let out: Vec<PendingRemoval> = []
+    for entry in pending {
+        if entry.chat == chat && entry.id == id {
+            continue
+        }
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// Whether an account deletion stops this message from being imported again.
+pub fn message_removed(
+    barriers: Vec<RemovalBarrier>,
+    pending: Vec<PendingRemoval>,
+    me: str,
+    chat: str,
+    id: str,
+) -> bool {
+    for barrier in barriers.clone() {
+        if barrier.chat == chat && barrier.id == id && barrier.account == me {
+            return true
+        }
+    }
+    for entry in pending {
+        if entry.chat == chat && entry.id == id && entry.confirmed && entry.account == me {
+            return true
+        }
+    }
+    false
+}
+
+/// Accepted deletions owned by `account` that need only local cleanup.
+pub fn confirmed_removals(pending: Vec<PendingRemoval>, account: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in pending {
+        if entry.account == account && entry.confirmed {
+            out.push((entry.chat.clone(), entry.id.clone()))
+        }
+    }
+    out
+}
+
+/// Incomplete deletions owned by `account` to retry through the protocol.
+pub fn pending_removals(pending: Vec<PendingRemoval>, account: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in pending {
+        if entry.account == account && !entry.confirmed {
+            out.push((entry.chat.clone(), entry.id.clone()))
+        }
+    }
+    out
+}
+
+/// Deletion barriers recorded for the account in `chat`.
+pub fn removed_message_ids(
+    barriers: Vec<RemovalBarrier>,
+    me: str,
+    chat: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for barrier in barriers {
+        if barrier.chat == chat && barrier.account == me {
+            out.push(barrier.id.clone())
+        }
+    }
+    out
+}
+
+/// Carries removal barriers and pending deletions across a privacy-id merge,
+/// as `put_lid` does: confirmed requests become barriers, barriers for one
+/// alias are mirrored onto the other for the account, and pending rows move
+/// to the phone chat with the confirmed flag reset when the owner changed.
+pub fn move_removal_bookkeeping(
+    barriers: Vec<RemovalBarrier>,
+    pending: Vec<PendingRemoval>,
+    me: str,
+    lid: str,
+    phone: str,
+) -> RemovalBookkeeping {
+    let out = barriers.clone()
+    for entry in pending.clone() {
+        if entry.confirmed && entry.account == me && (entry.chat == lid || entry.chat == phone) {
+            out = put_barrier(out, RemovalBarrier {
+                account: entry.account.clone(),
+                chat: entry.chat.clone(),
+                id: entry.id.clone(),
+            })
+        }
+    }
+    for barrier in out.clone() {
+        if barrier.account == me && barrier.chat == lid {
+            out = put_barrier(out, RemovalBarrier {
+                account: barrier.account.clone(),
+                chat: phone.clone(),
+                id: barrier.id.clone(),
+            })
+        }
+    }
+    for barrier in out.clone() {
+        if barrier.account == me && barrier.chat == phone {
+            out = put_barrier(out, RemovalBarrier {
+                account: barrier.account.clone(),
+                chat: lid.clone(),
+                id: barrier.id.clone(),
+            })
+        }
+    }
+    let next_pending = pending.clone()
+    for entry in pending {
+        if entry.chat != lid {
+            continue
+        }
+        let confirmed = entry.confirmed
+        let account = entry.account.clone()
+        for existing in next_pending.clone() {
+            if existing.chat == phone && existing.id == entry.id {
+                if existing.account == entry.account {
+                    confirmed = existing.confirmed || entry.confirmed
+                } else {
+                    confirmed = false
+                }
+            }
+        }
+        let moved = PendingRemoval {
+            account: account,
+            chat: phone.clone(),
+            id: entry.id.clone(),
+            confirmed: confirmed,
+        }
+        if next_pending.len() == 0 || !has_pending(next_pending.clone(), phone.clone(), entry.id.clone()) {
+            next_pending.push(moved)
+        } else {
+            let rebuilt: Vec<PendingRemoval> = []
+            let replaced = false
+            for existing in next_pending {
+                if existing.chat == phone && existing.id == entry.id && !replaced {
+                    rebuilt.push(moved.clone())
+                    replaced = true
+                } else {
+                    rebuilt.push(existing.clone())
+                }
+            }
+            next_pending = rebuilt
+        }
+    }
+    let final_pending: Vec<PendingRemoval> = []
+    for entry in next_pending {
+        if entry.chat == lid {
+            continue
+        }
+        final_pending.push(entry.clone())
+    }
+    RemovalBookkeeping {
+        barriers: out,
+        pending: final_pending,
+    }
+}
+
+fn has_pending(pending: Vec<PendingRemoval>, chat: str, id: str) -> bool {
+    for entry in pending {
+        if entry.chat == chat && entry.id == id {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Chat removal
+// ---------------------------------------------------------------------------
+
+/// The durable `chat_removals` row fields.
+pub struct ChatRemoval {
+    pub through: Option<i64> = .None,
+    pub muted_until: Option<i64> = .None,
+    pub mute_updated_at: Option<i64> = .None,
+}
+
+/// Records a deleted chat's mute, keeping a previously saved mute when the
+/// arriving one is older, and keeping its removal cutoff.
+pub fn record_chat_removal(
+    existing: Option<ChatRemoval>,
+    chat_muted_until: Option<i64>,
+    chat_mute_updated_at: Option<i64>,
+) -> Option<ChatRemoval> {
+    let has_mute = chat_muted_until is .Some(_) || chat_mute_updated_at is .Some(_)
+    if !has_mute {
+        return existing
+    }
+    if existing is .None {
+        return .Some(ChatRemoval {
+            through: .Some(0),
+            muted_until: chat_muted_until,
+            mute_updated_at: chat_mute_updated_at,
+        })
+    }
+    let current = if existing is .Some(found) { found.clone() } else { ChatRemoval {} }
+    let old_at = if current.mute_updated_at is .Some(value) { value } else { -1 }
+    let new_at = if chat_mute_updated_at is .Some(value) { value } else { -1 }
+    if new_at >= old_at {
+        return .Some(ChatRemoval {
+            through: current.through,
+            muted_until: chat_muted_until,
+            mute_updated_at: chat_mute_updated_at,
+        })
+    }
+    .Some(current)
+}
+
+/// The pending read marker after a partial chat removal through `through`:
+/// a marker at or before the cutoff is dropped, a newer one stays.
+pub fn pending_read_after_removal(pending: Option<i64>, through: i64) -> Option<i64> {
+    if pending is .Some(value) {
+        if value <= through {
+            return .None
+        }
+    }
+    pending
+}
+
+/// The unread count after a partial chat removal, capped by the incoming
+/// messages left after the read position. `rows` are the remaining rows.
+pub fn partial_removal_unread(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    read_through: Option<i64>,
+    unread: u32,
+) -> u32 {
+    let base = if read_through is .Some(value) { value } else { 0 }
+    let count = 0u64
+    for row in rows {
+        if row.chat != chat || row.from_me {
+            continue
+        }
+        if !zapfast_ui.archive.counts_for_read(row.id.clone()) {
+            continue
+        }
+        if row.timestamp > base {
+            count += 1
+        }
+    }
+    smaller_u32(unread, count.to_u32())
+}
+
+/// The unread count after a read position moves to `max(current, timestamp)`.
+pub fn unread_after_read_through(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    current: Option<i64>,
+    timestamp: i64,
+    unread: u32,
+) -> u32 {
+    let base = if current is .Some(value) {
+        larger_i64(value, timestamp)
+    } else {
+        larger_i64(0, timestamp)
+    }
+    let count = 0u64
+    for row in rows {
+        if row.chat != chat || row.from_me {
+            continue
+        }
+        if !zapfast_ui.archive.counts_for_read(row.id.clone()) {
+            continue
+        }
+        if row.timestamp > base {
+            count += 1
+        }
+    }
+    smaller_u32(unread, count.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Paging, live locations and latest rows
+// ---------------------------------------------------------------------------
+
+fn message_position(message: zapfast_ui.model.Message) -> zapfast_ui.archive.MessagePosition {
+    zapfast_ui.archive.MessagePosition {
+        timestamp: message.timestamp,
+        history_order: message.history_order.clone(),
+        rowid: 0,
+    }
+}
+
+fn message_order(
+    a: zapfast_ui.model.Message,
+    b: zapfast_ui.model.Message,
+) -> std.Ordering {
+    zapfast_ui.archive.position_order(message_position(a), message_position(b))
+}
+
+fn before_boundary(
+    row: zapfast_ui.model.Message,
+    boundary: (i64, str),
+    anchor: Option<zapfast_ui.archive.MessagePosition>,
+) -> bool {
+    let (at, _) = boundary
+    if row.timestamp < at {
+        return true
+    }
+    if row.timestamp > at {
+        return false
+    }
+    if anchor is .Some(found) {
+        let position = message_position(row.clone())
+        return zapfast_ui.archive.paged_before(found, position)
+    }
+    false
+}
+
+fn find_anchor(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    boundary: (i64, str),
+) -> Option<zapfast_ui.archive.MessagePosition> {
+    let (_, id) = boundary
+    for row in rows {
+        if row.chat == chat && row.id == id {
+            return .Some(message_position(row.clone()))
+        }
+    }
+    .None
+}
+
+/// The newest `limit` messages before an optional `(timestamp, id)` boundary,
+/// returned oldest first, as `messages` does.
+pub fn page_before(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    before: Option<(i64, str)>,
+    limit: u64,
+) -> Vec<zapfast_ui.model.Message> {
+    let anchor: Option<zapfast_ui.archive.MessagePosition> = if before is .Some(boundary) {
+        find_anchor(rows.clone(), chat.clone(), boundary.clone())
+    } else {
+        .None
+    }
+    let selected: Vec<zapfast_ui.model.Message> = []
+    for row in rows.clone() {
+        if row.chat != chat {
+            continue
+        }
+        if before is .Some(boundary) {
+            if !before_boundary(row.clone(), boundary.clone(), anchor.clone()) {
+                continue
+            }
+        }
+        selected.push(row.clone())
+    }
+    selected.sort_by { a, b => message_order(b.clone(), a.clone()) }
+    if selected.len() > limit {
+        selected.truncate(limit)
+    }
+    let ascending: Vec<zapfast_ui.model.Message> = []
+    let index = selected.len()
+    while index > 0 {
+        index -= 1
+        ascending.push(selected[index].clone())
+    }
+    ascending
+}
+
+/// Messages from `from` (inclusive) up to an exclusive `(timestamp, id)`
+/// boundary, ascending and limited, as `messages_range` does.
+pub fn page_range(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    from: i64,
+    before: (i64, str),
+    limit: u64,
+) -> Vec<zapfast_ui.model.Message> {
+    let anchor = find_anchor(rows.clone(), chat.clone(), before.clone())
+    let selected: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat != chat || row.timestamp < from {
+            continue
+        }
+        if !before_boundary(row.clone(), before.clone(), anchor.clone()) {
+            continue
+        }
+        selected.push(row.clone())
+    }
+    selected.sort_by { a, b => message_order(a.clone(), b.clone()) }
+    if selected.len() > limit {
+        selected.truncate(limit)
+    }
+    selected
+}
+
+/// The earliest message for phone-history requests, skipping local call and
+/// timer notices.
+pub fn oldest_message(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+) -> Option<zapfast_ui.model.Message> {
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat != chat {
+            continue
+        }
+        if zapfast_ui.model.local_message_id(row.id.clone()) {
+            continue
+        }
+        matching.push(row.clone())
+    }
+    matching.sort_by { a, b => message_order(a.clone(), b.clone()) }
+    if matching.len() > 0 {
+        return .Some(matching[0].clone())
+    }
+    .None
+}
+
+/// The id of `sender`'s newest message in `chat`.
+pub fn latest_id_from(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    sender: str,
+) -> Option<str> {
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat == chat && row.sender == sender {
+            matching.push(row.clone())
+        }
+    }
+    matching.sort_by { a, b => message_order(b.clone(), a.clone()) }
+    if matching.len() > 0 {
+        return .Some(matching[0].id.clone())
+    }
+    .None
+}
+
+/// The id of `sender`'s newest live location in `chat` sent at or after
+/// `since`.
+pub fn latest_live_location(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    sender: str,
+    since: i64,
+) -> Option<str> {
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat != chat || row.sender != sender || row.timestamp < since {
+            continue
+        }
+        if row.content is .LiveLocation { .. } {
+            matching.push(row.clone())
+        }
+    }
+    matching.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+    if matching.len() > 0 {
+        return .Some(matching[0].id.clone())
+    }
+    .None
+}
+
+/// The id of `sender`'s only live location in `chat` since `since`; more
+/// than one share could match an unreferenced update, so that returns none.
+pub fn unique_live_location(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    sender: str,
+    since: i64,
+) -> Option<str> {
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat != chat || row.sender != sender || row.timestamp < since {
+            continue
+        }
+        if row.content is .LiveLocation { .. } {
+            matching.push(row.clone())
+        }
+    }
+    if matching.len() == 1 {
+        return .Some(matching[0].id.clone())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+/// The searchable text fields of a message's content, joined with newlines,
+/// before folding: text, caption, file name, poll question, contact display
+/// name and place or pack name.
+pub fn searched_text(content: zapfast_ui.model.Content) -> str {
+    let text: str = ""
+    let caption: str = ""
+    let file_name: str = ""
+    let question: str = ""
+    let display_name: str = ""
+    let name: str = ""
+    match content {
+        .Text { text: value, .. } => {
+            text = value.clone()
+        }
+        .Interactive { text: value, .. } => {
+            text = value.clone()
+        }
+        .Image { caption: value, .. } => {
+            caption = optional_str(value)
+        }
+        .Video { caption: value, .. } => {
+            caption = optional_str(value)
+        }
+        .Document { file_name: file, caption: value, .. } => {
+            file_name = file.clone()
+            caption = optional_str(value)
+        }
+        .StickerPack { name: pack_name, caption: value, .. } => {
+            name = pack_name.clone()
+            caption = optional_str(value)
+        }
+        .Location { name: place, .. } => {
+            name = optional_str(place)
+        }
+        .Contact { display_name: contact_name, .. } => {
+            display_name = contact_name.clone()
+        }
+        .Poll { question: poll_question, .. } => {
+            question = poll_question.clone()
+        }
+        _ => {
+        }
+    }
+    let out = std.text.with_capacity(text.len() + caption.len() + file_name.len() + question.len() + display_name.len() + name.len() + 5)
+    out.push(text.clone())
+    out.push("\n")
+    out.push(caption.clone())
+    out.push("\n")
+    out.push(file_name.clone())
+    out.push("\n")
+    out.push(question.clone())
+    out.push("\n")
+    out.push(display_name.clone())
+    out.push("\n")
+    out.push(name.clone())
+    out
+}
+
+struct PatternPart {
+    /// 0 literal, 1 any sequence, 2 any single character.
+    kind: u8 = 0,
+    literal: std.text.Char,
+}
+
+fn pattern_parts(pattern: str) -> Vec<PatternPart> {
+    let chars: Vec<std.text.Char> = []
+    for character in pattern.chars() {
+        chars.push(character)
+    }
+    let out: Vec<PatternPart> = []
+    let index = 0u64
+    while index < chars.len() {
+        let character = chars[index]
+        if character == '\\' && index + 1 < chars.len() {
+            out.push(PatternPart { kind: 0, literal: chars[index + 1] })
+            index += 2
+        } else if character == '%' {
+            out.push(PatternPart { kind: 1, literal: std.text.Char(0) })
+            index += 1
+        } else if character == '_' {
+            out.push(PatternPart { kind: 2, literal: std.text.Char(0) })
+            index += 1
+        } else {
+            out.push(PatternPart { kind: 0, literal: character })
+            index += 1
+        }
+    }
+    out
+}
+
+/// Matches `text` against a SQL `LIKE` pattern with `\` as the escape
+/// character (`%` any run, `_` any one character).
+pub fn like_match(text: str, pattern: str) -> bool {
+    let chars: Vec<std.text.Char> = []
+    for character in text.chars() {
+        chars.push(character)
+    }
+    let parts = pattern_parts(pattern.clone())
+    let ti = 0u64
+    let pi = 0u64
+    let star: i64 = -1
+    let star_ti = 0u64
+    while ti < chars.len() {
+        let matched = false
+        if pi < parts.len() {
+            let part = parts[pi]
+            if part.kind == 2 {
+                matched = true
+            } else if part.kind == 0 {
+                if part.literal == chars[ti] {
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            ti += 1
+            pi += 1
+        } else if pi < parts.len() && parts[pi].kind == 1 {
+            star = pi.to_i64()
+            star_ti = ti
+            pi += 1
+        } else if star >= 0 {
+            let start = star.to_u64()
+            pi = start + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < parts.len() {
+        if parts[pi].kind == 1 {
+            pi += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn search_matches(
+    content: zapfast_ui.model.Content,
+    pattern: Option<str>,
+) -> bool {
+    if pattern is .Some(found) {
+        let folded = zapfast_ui.util.search_key(searched_text(content))
+        return like_match(folded, found)
+    }
+    true
+}
+
+/// Searches one chat inside a Unix-second range (`from` inclusive, `until`
+/// exclusive), newest first. An empty needle matches every row in the range.
+/// Disappearing-timer notices are not searchable.
+pub fn search_chat_messages(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    needle: str,
+    from: Option<i64>,
+    until: Option<i64>,
+    limit: u64,
+) -> Vec<zapfast_ui.model.Message> {
+    let low = if from is .Some(value) { value } else { -9223372036854775807 }
+    let high = if until is .Some(value) { value } else { 9223372036854775807 }
+    let pattern = zapfast_ui.archive.search_pattern(needle)
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.chat != chat || row.timestamp < low || row.timestamp >= high {
+            continue
+        }
+        if row.content is .DisappearingTimer { .. } {
+            continue
+        }
+        if !search_matches(row.content.clone(), pattern.clone()) {
+            continue
+        }
+        matching.push(row.clone())
+    }
+    matching.sort_by { a, b => message_order(b.clone(), a.clone()) }
+    if matching.len() > limit {
+        matching.truncate(limit)
+    }
+    matching
+}
+
+/// Searches every chat's visible text, filenames, polls, contacts and places
+/// ignoring case and accents, newest first.
+pub fn search_messages(
+    rows: Vec<zapfast_ui.model.Message>,
+    needle: str,
+    limit: u64,
+) -> Vec<zapfast_ui.model.Message> {
+    let pattern = zapfast_ui.archive.search_pattern(needle)
+    let matching: Vec<zapfast_ui.model.Message> = []
+    for row in rows {
+        if row.content is .DisappearingTimer { .. } {
+            continue
+        }
+        if !search_matches(row.content.clone(), pattern.clone()) {
+            continue
+        }
+        matching.push(row.clone())
+    }
+    matching.sort_by { a, b => message_order(b.clone(), a.clone()) }
+    if matching.len() > limit {
+        matching.truncate(limit)
+    }
+    matching
+}
+
+/// A message row and whether the archive still holds its raw protobuf.
+pub struct RawMessage {
+    pub message: zapfast_ui.model.Message = zapfast_ui.model.Message {},
+    pub raw: bool = false,
+}
+
+/// Messages that hold a raw protobuf.
+pub fn rows_with_raw(rows: Vec<RawMessage>) -> Vec<RawMessage> {
+    let out: Vec<RawMessage> = []
+    for row in rows {
+        if row.raw {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Video messages with their raw protobuf.
+pub fn videos_with_raw(rows: Vec<RawMessage>) -> Vec<RawMessage> {
+    let out: Vec<RawMessage> = []
+    for row in rows {
+        if row.raw && row.message.content is .Video { .. } {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Photo, video and audio messages with their raw protobuf.
+pub fn media_with_raw(rows: Vec<RawMessage>) -> Vec<RawMessage> {
+    let out: Vec<RawMessage> = []
+    for row in rows {
+        if !row.raw {
+            continue
+        }
+        match row.message.content.clone() {
+            .Image { .. } => out.push(row.clone()),
+            .Video { .. } => out.push(row.clone()),
+            .Audio { .. } => out.push(row.clone()),
+            _ => {
+            }
+        }
+    }
+    out
+}
+
+/// Messages filed as unsupported without a named kind, with their raw
+/// protobuf.
+pub fn unsupported_with_raw(rows: Vec<RawMessage>) -> Vec<RawMessage> {
+    let out: Vec<RawMessage> = []
+    for row in rows {
+        if !row.raw {
+            continue
+        }
+        if row.message.content is .Unsupported { what } {
+            if what == "message" {
+                out.push(row.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Interactive messages eligible for a derived presentation upgrade:
+/// deleted and edited rows are left intact.
+pub fn interactive_placeholders(rows: Vec<RawMessage>) -> Vec<RawMessage> {
+    let out: Vec<RawMessage> = []
+    for row in rows {
+        if !row.raw || row.message.edited {
+            continue
+        }
+        if row.message.content is .Unsupported { what } {
+            if what == "interactive message" {
+                out.push(row.clone())
+                    continue
+            }
+        }
+        if row.message.content is .Interactive { .. } {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stickers
+// ---------------------------------------------------------------------------
+
+/// The fields `recent_stickers` and `stickers_without_file` read from a
+/// sticker message.
+pub struct StickerMessage {
+    pub chat: str = "",
+    pub id: str = "",
+    pub from_me: bool = false,
+    pub timestamp: i64 = 0,
+    pub path: Option<str> = .None,
+    pub raw: bool = false,
+    pub chat_locked: bool = false,
+}
+
+struct StickerPath {
+    path: str = "",
+    last_used: i64 = 0,
+}
+
+/// Downloaded stickers we sent (`from_me`) or received, newest first. A
+/// received sticker in a locked chat is left out, and the page is cut at
+/// `limit` before checking files on disk, as the query does.
+pub fn recent_stickers(
+    rows: Vec<StickerMessage>,
+    limit: u64,
+    from_me: bool,
+    exists: str -> bool,
+) -> Vec<zapfast_ui.archive.ArchivedSticker> {
+    let found: Vec<StickerPath> = []
+    for row in rows {
+        if row.from_me != from_me {
+            continue
+        }
+        if !row.from_me && row.chat_locked {
+            continue
+        }
+        if row.path is .None {
+            continue
+        }
+        let .Some(path) = row.path.clone() else { continue }
+        let at: i64 = -1
+        let index = 0u64
+        while index < found.len() {
+            if found[index].path == path {
+                at = index.to_i64()
+                break
+            }
+            index += 1
+        }
+        if at < 0 {
+            found.push(StickerPath {
+                path: path.clone(),
+                last_used: row.timestamp,
+            })
+        } else {
+            let position = at.to_u64()
+            if row.timestamp > found[position].last_used {
+                found[position].last_used = row.timestamp
+            }
+        }
+    }
+    found.sort_by { a, b => b.last_used.cmp(a.last_used) }
+    if found.len() > limit {
+        found.truncate(limit)
+    }
+    let out: Vec<zapfast_ui.archive.ArchivedSticker> = []
+    for entry in found {
+        if exists(entry.path.clone()) {
+            out.push(zapfast_ui.archive.ArchivedSticker {
+                last_used: entry.last_used,
+                path: entry.path.clone(),
+                raw: .None,
+            })
+        }
+    }
+    out
+}
+
+/// Undownloaded stickers we sent, newest first, for Recent.
+pub fn stickers_without_file(
+    rows: Vec<StickerMessage>,
+    limit: u64,
+) -> Vec<(str, str)> {
+    let matching: Vec<StickerMessage> = []
+    for row in rows {
+        if row.path is .None && row.raw && row.from_me {
+            matching.push(row.clone())
+        }
+    }
+    matching.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+    if matching.len() > limit {
+        matching.truncate(limit)
+    }
+    let out: Vec<(str, str)> = []
+    for row in matching {
+        out.push((row.chat.clone(), row.id.clone()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Attachment path ownership
+// ---------------------------------------------------------------------------
+
+/// Every attachment path a message's content points at: its media, card
+/// image, motion clip, audio sticker sound and each carousel card's image.
+pub fn content_paths(content: zapfast_ui.model.Content) -> Vec<str> {
+    let out: Vec<str> = []
+    if zapfast_ui.model.Content.media(content.clone()) is .Some(media) {
+        if media.path is .Some(path) {
+            out.push(path.clone())
+        }
+    }
+    match content {
+        .Interactive { card: .Some(card), .. } => {
+            if card.image is .Some(image) {
+                if image.path is .Some(path) {
+                    out.push(path.clone())
+                }
+            }
+            for item in card.carousel {
+                if item.image is .Some(image) {
+                    if image.path is .Some(path) {
+                        out.push(path.clone())
+                    }
+                }
+            }
+        }
+        .Image { motion: .Some(motion), .. } => {
+            if motion.path is .Some(path) {
+                out.push(path.clone())
+            }
+        }
+        .Sticker { audio: .Some(audio), .. } => {
+            if audio.path is .Some(path) {
+                out.push(path.clone())
+            }
+        }
+        _ => {
+        }
+    }
+    out
+}
+
+fn path_used_outside(
+    rows: Vec<zapfast_ui.model.Message>,
+    chats: Vec<str>,
+    id: str,
+    file: str,
+) -> bool {
+    for row in rows {
+        let same_message = row.id == id && chats.contains(row.chat.clone())
+        if same_message {
+            continue
+        }
+        for path in content_paths(row.content.clone()) {
+            if path == file {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Attachment paths of message `id` in any of `chats` that no other message
+/// uses, so its files may go when it is deleted or revoked.
+pub fn files_only_in(
+    rows: Vec<zapfast_ui.model.Message>,
+    chats: Vec<str>,
+    id: str,
+) -> Vec<str> {
+    let candidates: Vec<str> = []
+    for row in rows.clone() {
+        if row.id != id || !chats.contains(row.chat.clone()) {
+            continue
+        }
+        for path in content_paths(row.content.clone()) {
+            candidates.push(path.clone())
+        }
+    }
+    candidates.sort_by { a, b => a.cmp(b) }
+    let unique: Vec<str> = []
+    for path in candidates {
+        if !unique.contains(path.clone()) {
+            unique.push(path.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for file in unique {
+        if !path_used_outside(rows.clone(), chats.clone(), id.clone(), file.clone()) {
+            out.push(file.clone())
+        }
+    }
+    out
+}
+
+/// Whether any message in the archive points at `file`.
+pub fn file_in_use(rows: Vec<zapfast_ui.model.Message>, file: str) -> bool {
+    path_used_outside(rows, [], "".clone(), file)
+}
+
+// ---------------------------------------------------------------------------
+// Delivery and receipts
+// ---------------------------------------------------------------------------
+
+fn delivery_rank(status: zapfast_ui.model.Delivery) -> i64 {
+    match status {
+        .None => 0,
+        .Pending => 1,
+        .Sent => 2,
+        .Delivered => 3,
+        .Read => 4,
+        .Played => 5,
+        .Failed => 6,
+    }
+}
+
+/// The message's delivery fields after `set_status`.
+pub struct StatusChange {
+    pub status: zapfast_ui.model.Delivery = .None,
+    pub delivered_at: Option<i64> = .None,
+    pub read_at: Option<i64> = .None,
+    pub changed: bool = false,
+}
+
+/// Advances a message's delivery state, except that `Failed` may replace any
+/// state. The first timestamp of each stage is kept.
+pub fn apply_status(
+    current: zapfast_ui.model.Delivery,
+    delivered_at: Option<i64>,
+    read_at: Option<i64>,
+    incoming: zapfast_ui.model.Delivery,
+    at: i64,
+) -> StatusChange {
+    if incoming == .Failed {
+        return StatusChange {
+            status: .Failed,
+            delivered_at: delivered_at,
+            read_at: read_at,
+            changed: true,
+        }
+    }
+    if delivery_rank(current.clone()) >= delivery_rank(incoming.clone()) {
+        return StatusChange {
+            status: current,
+            delivered_at: delivered_at,
+            read_at: read_at,
+            changed: false,
+        }
+    }
+    let delivered = delivered_at
+    let read = read_at
+    if incoming == .Delivered {
+        if delivered is .None {
+            delivered = .Some(at)
+        }
+    } else if incoming == .Read || incoming == .Played {
+        if read is .None {
+            read = .Some(at)
+        }
+    }
+    StatusChange {
+        status: incoming,
+        delivered_at: delivered,
+        read_at: read,
+        changed: true,
+    }
+}
+
+/// Marks an incoming message as played, returning it only when it was not
+/// already played.
+pub fn mark_played(
+    message: zapfast_ui.model.Message,
+) -> Option<zapfast_ui.model.Message> {
+    if message.from_me {
+        return .None
+    }
+    if delivery_rank(message.status.clone()) >= delivery_rank(.Played) {
+        return .None
+    }
+    let out = message.clone()
+    out.status = .Played
+    .Some(out)
+}
+
+pub struct AdvanceResult {
+    pub ids: Vec<str> = [],
+    pub messages: Vec<zapfast_ui.model.Message> = [],
+}
+
+/// Advances acknowledged outgoing messages through `up_to` to `status`,
+/// leaving messages that have not reached `Sent` alone and keeping the first
+/// timestamp of each delivery stage.
+pub fn advance_statuses(
+    rows: Vec<zapfast_ui.model.Message>,
+    chat: str,
+    up_to: i64,
+    status: zapfast_ui.model.Delivery,
+    at: i64,
+) -> AdvanceResult {
+    let ids: Vec<str> = []
+    let updated: Vec<zapfast_ui.model.Message> = []
+    let sent = delivery_rank(.Sent)
+    let target = delivery_rank(status.clone())
+    for row in rows {
+        let eligible = row.chat == chat
+            && row.from_me
+            && row.timestamp <= up_to
+            && delivery_rank(row.status.clone()) >= sent
+            && delivery_rank(row.status.clone()) < target
+        if !eligible {
+            updated.push(row.clone())
+            continue
+        }
+        ids.push(row.id.clone())
+        let changed = row.clone()
+        changed.status = status.clone()
+        if status == .Delivered {
+            if changed.delivered_at is .None {
+                changed.delivered_at = .Some(at)
+            }
+        } else if status == .Read || status == .Played {
+            if changed.read_at is .None {
+                changed.read_at = .Some(at)
+            }
+        }
+        updated.push(changed)
+    }
+    AdvanceResult {
+        ids: ids,
+        messages: updated,
+    }
+}
+
+/// Replaces the local stamp on one of our outgoing messages with the
+/// server's acknowledgement time. Returns the updated message only when the
+/// stamp actually changed.
+pub fn restamp_sent(
+    message: zapfast_ui.model.Message,
+    timestamp: i64,
+) -> Option<zapfast_ui.model.Message> {
+    if !message.from_me || message.timestamp == timestamp {
+        return .None
+    }
+    let out = message.clone()
+    out.timestamp = timestamp
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Statuses, preferences and group metadata
+// ---------------------------------------------------------------------------
+
+/// Status updates still inside their 24-hour life: `prune_statuses` keeps
+/// posts whose timestamp is not before `before`.
+pub fn prune_statuses(
+    statuses: Vec<zapfast_ui.model.StatusUpdate>,
+    before: i64,
+) -> Vec<zapfast_ui.model.StatusUpdate> {
+    let out: Vec<zapfast_ui.model.StatusUpdate> = []
+    for status in statuses {
+        if status.timestamp >= before {
+            out.push(status.clone())
+        }
+    }
+    out
+}
+
+/// Whether any status update is filed under `sender`.
+pub fn has_statuses_from(
+    statuses: Vec<zapfast_ui.model.StatusUpdate>,
+    sender: str,
+) -> bool {
+    for status in statuses {
+        if status.sender == sender {
+            return true
+        }
+    }
+    false
+}
+
+/// The `meta` key recording that an older archive asked the phone for one
+/// preference refresh.
+pub const CHAT_PREFERENCES_REFRESH_KEY: str = "chat_preferences_refresh_v1"
+
+pub struct PreferencesRefresh {
+    pub request: bool = false,
+    pub existing: bool = false,
+}
+
+/// Requests a preference refresh once for an existing archive. A fresh link
+/// already receives snapshots, and reconnecting must not ask again.
+pub fn take_preferences_refresh(
+    meta: Vec<(str, str)>,
+    has_chats: bool,
+) -> PreferencesRefresh {
+    for entry in meta {
+        if entry.0 == CHAT_PREFERENCES_REFRESH_KEY {
+            return PreferencesRefresh {}
+        }
+    }
+    PreferencesRefresh {
+        request: true,
+        existing: has_chats,
+    }
+}
+
+/// The group metadata fields `set_group_info` touches.
+pub struct GroupInfoState {
+    pub name: str = "",
+    pub group_subject_known: bool = false,
+    pub participants: Vec<str> = [],
+    pub read_only: bool = false,
+}
+
+/// Incomplete group metadata must not erase a subject learned from history:
+/// a blank or missing name leaves both the subject and its known flag alone,
+/// while members and the posting permission are always replaced.
+pub fn apply_group_info(
+    state: GroupInfoState,
+    name: Option<str>,
+    participants: Vec<str>,
+    read_only: bool,
+) -> GroupInfoState {
+    let out = state.clone()
+    out.participants = participants.clone()
+    out.read_only = read_only
+    if name is .Some(value) {
+        if !value.trim().is_empty() {
+            out.name = value.clone()
+            out.group_subject_known = true
+        }
+    }
+    out
+}
+
+/// A user-chosen chat rename marks the group subject known.
+pub fn apply_rename(state: GroupInfoState, name: str) -> GroupInfoState {
+    let out = state.clone()
+    out.name = name.clone()
+    out.group_subject_known = true
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn community(id: str, name: str, subgroup_id: str) -> zapfast_ui.model.CommunityInfo {
+    zapfast_ui.model.CommunityInfo {
+        id: id.clone(),
+        name: name.clone(),
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup {
+                id: subgroup_id.clone(),
+                name: "Announcements",
+                is_default_sub_group: true,
+            },
+        ],
+    }
+}
+
+fn sticker(chat: str, id: str, timestamp: i64, path: Option<str>) -> StickerMessage {
+    StickerMessage {
+        chat: chat.clone(),
+        id: id.clone(),
+        from_me: true,
+        timestamp: timestamp,
+        path: path.clone(),
+        raw: true,
+    }
+}
+
+fn message(chat: str, id: str, timestamp: i64, from_me: bool) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: chat.clone(),
+        timestamp: timestamp,
+        from_me: from_me,
+        content: zapfast_ui.model.Content.text("body"),
+    }
+}
+
+test "community snapshots preserve failed subgroups and rebuild links" {
+    let prev: Vec<zapfast_ui.model.CommunityInfo> = [
+        community("c1", "Family", "s1"),
+        community("c2", "Work", "s2"),
+    ]
+    let incoming: Vec<(zapfast_ui.model.CommunityInfo, bool)> = [
+        (
+            zapfast_ui.model.CommunityInfo {
+                id: "c1".clone(),
+                name: "Family".clone(),
+                subgroups: [],
+            },
+            false,
+        ),
+        (
+            zapfast_ui.model.CommunityInfo {
+                id: "c3".clone(),
+                name: "Fresh".clone(),
+                subgroups: [
+                    zapfast_ui.model.CommunitySubgroup {
+                        id: "s3".clone(),
+                        name: "General".clone(),
+                        is_general_chat: true,
+                    },
+                ],
+            },
+            true,
+        ),
+    ]
+    let merged = merge_communities(prev.clone(), incoming.clone())
+    assert merged.len() == 2
+    assert merged[0].subgroups.len() == 1
+    assert merged[0].subgroups[0].id == "s1"
+    assert merged[1].subgroups[0].id == "s3"
+
+    let links: Vec<CommunityLink> = [
+        CommunityLink {
+            chat: "c1".clone(),
+            is_parent_group: true,
+            ..CommunityLink {}
+        },
+        CommunityLink {
+            chat: "s1".clone(),
+            parent_group_jid: .Some("c1".clone()),
+            is_default_sub_group: true,
+            ..CommunityLink {}
+        },
+        CommunityLink {
+            chat: "s2".clone(),
+            parent_group_jid: .Some("c2".clone()),
+            is_default_sub_group: true,
+            ..CommunityLink {}
+        },
+    ]
+    let next = apply_community_links(links, prev, incoming)
+    // c2 disappeared: its child link is cleared.
+    let s2_parent: Option<str> = .Some("ignored".clone())
+    let s1_parent: Option<str> = .None
+    let c3_parent = false
+    let s3_parent: Option<str> = .None
+    for link in next {
+        if link.chat == "s2" {
+            s2_parent = link.parent_group_jid.clone()
+        }
+        if link.chat == "s1" {
+            s1_parent = link.parent_group_jid.clone()
+        }
+        if link.chat == "c3" {
+            c3_parent = link.is_parent_group
+        }
+        if link.chat == "s3" {
+            s3_parent = link.parent_group_jid.clone()
+        }
+    }
+    assert s2_parent is .None
+    // c1 kept its cached link because its subgroups did not load.
+    assert s1_parent is .Some("c1")
+    assert c3_parent
+    assert s3_parent is .Some("c3")
+    assert is_community("c3".clone(), merged.clone(), next.clone())
+}
+
+test "community listing orders announcements, general chat and names" {
+    let list: Vec<zapfast_ui.model.CommunityInfo> = [
+        zapfast_ui.model.CommunityInfo {
+            id: "c".clone(),
+            name: "Zeta".clone(),
+            subgroups: [
+                zapfast_ui.model.CommunitySubgroup { id: "a".clone(), name: "General", is_general_chat: true },
+                zapfast_ui.model.CommunitySubgroup { id: "b".clone(), name: "Announcements", is_default_sub_group: true },
+                zapfast_ui.model.CommunitySubgroup { id: "c".clone(), name: "Alpha" },
+            ],
+        },
+    ]
+    let sorted = communities_list(list)
+    assert sorted[0].subgroups[0].id == "b"
+    assert sorted[0].subgroups[1].id == "a"
+    assert sorted[0].subgroups[2].id == "c"
+}
+
+test "insert merge keeps delivery, old reactions, timestamps and activity" {
+    let old = zapfast_ui.model.Message {
+        id: "m1".clone(),
+        chat: "c".clone(),
+        timestamp: 100,
+        status: .Read,
+        delivered_at: .Some(101),
+        read_at: .Some(102),
+        sender_name: .Some("Alice".clone()),
+        quoted: .Some(zapfast_ui.model.Quoted { id: "q".clone() }),
+        reactions: [zapfast_ui.model.Reaction { sender: "bob".clone(), emoji: "👍".clone() }],
+        thumbnail: .Some([1u8, 2u8]),
+        content: zapfast_ui.model.Content.text("old"),
+    }
+    let incoming = zapfast_ui.model.Message {
+        id: "m1".clone(),
+        chat: "c".clone(),
+        timestamp: 120,
+        status: .Sent,
+        content: zapfast_ui.model.Content.text("new"),
+    }
+    let merged = merge_insert(.Some(old.clone()), incoming.clone(), 90)
+    assert merged.activity == 120
+    if merged.message.content is .Text { text: value, .. } {
+        assert value == "new"
+    } else {
+        assert false
+    }
+    assert merged.message.status == .Read
+    assert merged.message.reactions.len() == 1
+    assert merged.message.sender_name is .Some("Alice")
+    assert merged.message.quoted is .Some
+    assert merged.message.delivered_at is .Some(101)
+    assert merged.message.read_at is .Some(102)
+    // An explicit failure writes over a further state.
+    let failed = zapfast_ui.model.Message {
+        id: "m1".clone(),
+        chat: "c".clone(),
+        timestamp: 130,
+        status: .Failed,
+        content: zapfast_ui.model.Content.text("failed"),
+    }
+    let over = merge_insert(.Some(old.clone()), failed, 90)
+    assert over.message.status == .Failed
+    // Empty incoming reactions keep the stored ones.
+    let reactions = merge_insert(.Some(old), incoming, 90).message.reactions
+    assert reactions[0].emoji == "👍"
+}
+
+test "privacy history merge respects the removal cutoff and edits" {
+    let phone: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message {
+            id: "m1".clone(),
+            chat: "pn@s.whatsapp.net".clone(),
+            timestamp: 100,
+            sender_name: .Some("Alice".clone()),
+            content: zapfast_ui.model.Content.text("phone"),
+        },
+    ]
+    let lid: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message {
+            id: "m0".clone(),
+            chat: "lid@lid".clone(),
+            timestamp: 50,
+            content: zapfast_ui.model.Content.text("gone"),
+        },
+        zapfast_ui.model.Message {
+            id: "m1".clone(),
+            chat: "lid@lid".clone(),
+            timestamp: 150,
+            edited: true,
+            status: .Delivered,
+            content: zapfast_ui.model.Content.text("edited"),
+        },
+        zapfast_ui.model.Message {
+            id: "m2".clone(),
+            chat: "lid@lid".clone(),
+            timestamp: 200,
+            content: zapfast_ui.model.Content.text("new"),
+        },
+    ]
+    let merged = merge_privacy_history(phone, lid, .Some(60))
+    assert merged.len() == 2
+    let edited_text = ""
+    let m2_chat = ""
+    for row in merged {
+        if row.id == "m1" {
+            if row.content is .Text { text, .. } {
+                edited_text = text.clone()
+            }
+            assert row.sender_name is .Some("Alice")
+            assert row.status == .Delivered
+        }
+        if row.id == "m2" {
+            m2_chat = row.chat.clone()
+        }
+    }
+    assert edited_text == "edited"
+    assert m2_chat == "pn@s.whatsapp.net"
+}
+
+test "deletion barriers follow aliases and account ownership" {
+    let queued = queue_message_removal([], "me".clone(), "c1".clone(), "m1".clone())
+    assert queued.len() == 1
+    assert !queued[0].confirmed
+    let confirmed = confirm_message_removal(
+        queued,
+        "me".clone(),
+        ["c1".clone(), "c2".clone()].to_vec(),
+        "m1".clone(),
+    )
+    assert confirmed.len() == 2
+    assert confirmed_removals(confirmed.clone(), "me".clone()).len() == 2
+    assert pending_removals(confirmed.clone(), "me".clone()).len() == 0
+    // A different account takes the request over and resets confirmation.
+    let switched = queue_message_removal(confirmed, "other".clone(), "c1".clone(), "m1".clone())
+    assert !switched[0].confirmed
+    assert message_removed([], switched.clone(), "me".clone(), "c1".clone(), "m1".clone()) == false
+    assert message_removed([], switched, "other".clone(), "c1".clone(), "m1".clone()) == false
+
+    let queued = queue_message_removal([], "me".clone(), "c1".clone(), "m1".clone())
+    let accepted = confirm_message_removal(queued, "me".clone(), ["c1".clone()].to_vec(), "m1".clone())
+    assert message_removed([], accepted, "me".clone(), "c1".clone(), "m1".clone())
+
+    let removed = record_message_deletion([], [], ["c1".clone(), "c2".clone()].to_vec(), "m1".clone(), "me".clone())
+    assert removed.barriers.len() == 2
+    assert message_removed(removed.barriers.clone(), [], "me".clone(), "c2".clone(), "m1".clone())
+    assert removed_message_ids(removed.barriers, "me".clone(), "c1".clone()).len() == 1
+    let cancelled = cancel_message_removal(removed.pending, "c1".clone(), "m1".clone())
+    assert cancelled.len() == 0
+}
+
+test "privacy removal bookkeeping mirrors barriers and moves pending rows" {
+    let barriers: Vec<RemovalBarrier> = [
+        RemovalBarrier { account: "me".clone(), chat: "lid".clone(), id: "b1".clone() },
+    ]
+    let pending: Vec<PendingRemoval> = [
+        PendingRemoval { account: "me".clone(), chat: "lid".clone(), id: "p1".clone(), confirmed: true },
+        PendingRemoval { account: "me".clone(), chat: "lid".clone(), id: "p2".clone(), confirmed: false },
+    ]
+    let moved = move_removal_bookkeeping(barriers, pending, "me".clone(), "lid".clone(), "pn".clone())
+    assert moved.barriers.len() == 4
+    assert moved.pending.len() == 2
+    let p1_confirmed = false
+    for entry in moved.pending {
+        assert entry.chat == "pn"
+        if entry.id == "p1" {
+            p1_confirmed = entry.confirmed
+        }
+    }
+    assert p1_confirmed
+    let moved_barriers = moved.barriers
+    let partner_barrier = false
+    for barrier in moved_barriers {
+        if barrier.chat == "pn" && barrier.id == "p1" {
+            partner_barrier = true
+        }
+    }
+    assert partner_barrier
+}
+
+test "chat removal keeps the newer mute and recalculates unread" {
+    let first = record_chat_removal(.None, .Some(5000), .Some(100))
+    assert first is .Some
+    let second = record_chat_removal(first.clone(), .Some(9999), .Some(50))
+    if second is .Some(record) {
+        assert record.muted_until is .Some(5000)
+        assert record.mute_updated_at is .Some(100)
+    }
+    let third = record_chat_removal(first, .Some(9999), .Some(200))
+    if third is .Some(record) {
+        assert record.muted_until is .Some(9999)
+        assert record.mute_updated_at is .Some(200)
+    }
+    let none = record_chat_removal(.None, .None, .None)
+    assert none is .None
+
+    assert pending_read_after_removal(.Some(100), 100) is .None
+    assert pending_read_after_removal(.Some(150), 100) is .Some(150)
+    let rows: Vec<zapfast_ui.model.Message> = [
+        message("c".clone(), "a".clone(), 110, false),
+        message("c".clone(), "b".clone(), 90, false),
+        message("c".clone(), "zapfast-timer-1".clone(), 120, false),
+        message("c".clone(), "c".clone(), 130, true),
+    ]
+    assert partial_removal_unread(rows, "c".clone(), .Some(100), 5) == 1
+    let after_read: Vec<zapfast_ui.model.Message> = [
+        message("c".clone(), "a".clone(), 110, false),
+        message("c".clone(), "b".clone(), 90, false),
+    ]
+    assert unread_after_read_through(
+        after_read,
+        "c".clone(),
+        .None,
+        100,
+        5,
+    ) == 1
+}
+
+test "message paging uses the timestamp and history order cursor" {
+    let rows: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "a".clone(), chat: "c".clone(), timestamp: 100, history_order: .Some(1), content: zapfast_ui.model.Content.text("a") },
+        zapfast_ui.model.Message { id: "b".clone(), chat: "c".clone(), timestamp: 100, history_order: .Some(2), content: zapfast_ui.model.Content.text("b") },
+        zapfast_ui.model.Message { id: "c".clone(), chat: "c".clone(), timestamp: 110, history_order: .Some(1), content: zapfast_ui.model.Content.text("c") },
+    ]
+    let page = page_before(rows.clone(), "c".clone(), .Some((100, "b".clone())), 10)
+    assert page.len() == 1
+    assert page[0].id == "a"
+    let range = page_range(rows.clone(), "c".clone(), 100, (110, "c".clone()), 10)
+    assert range.len() == 2
+    assert range[0].id == "a"
+    assert range[1].id == "b"
+    let anchored = page_before(rows.clone(), "c".clone(), .None, 2)
+    assert anchored.len() == 2
+    assert anchored[0].id == "b"
+    assert anchored[1].id == "c"
+
+    let oldest_rows: Vec<zapfast_ui.model.Message> = [
+        message("c".clone(), "zapfast-call-1".clone(), 1, false),
+        message("c".clone(), "zapfast-timer-2".clone(), 2, false),
+        message("c".clone(), "real".clone(), 3, false),
+    ]
+    let oldest = oldest_message(oldest_rows, "c".clone())
+    assert oldest is .Some
+    if oldest is .Some(row) {
+        assert row.id == "real"
+    }
+    assert latest_id_from(rows.clone(), "c".clone(), "nobody".clone()) is .None
+}
+
+test "live location selection keeps latest and refuses ambiguity" {
+    let live = zapfast_ui.model.Content.LiveLocation {
+        latitude: 1.0,
+        longitude: 2.0,
+    }
+    let rows: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "l1".clone(), chat: "c".clone(), sender: "s".clone(), timestamp: 10, content: live.clone() },
+        zapfast_ui.model.Message { id: "l2".clone(), chat: "c".clone(), sender: "s".clone(), timestamp: 20, content: live.clone() },
+        zapfast_ui.model.Message { id: "other".clone(), chat: "c".clone(), sender: "s".clone(), timestamp: 30, content: zapfast_ui.model.Content.text("x") },
+    ]
+    assert latest_live_location(rows.clone(), "c".clone(), "s".clone(), 0) is .Some("l2")
+    assert unique_live_location(rows.clone(), "c".clone(), "s".clone(), 0) is .None
+    assert unique_live_location(rows.clone(), "c".clone(), "s".clone(), 20) is .Some("l2")
+    assert latest_live_location(rows, "c".clone(), "s".clone(), 100) is .None
+}
+
+test "search folds fields, escapes wildcards and skips timer notices" {
+    let rows: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message {
+            id: "m1".clone(),
+            chat: "c".clone(),
+            timestamp: 100,
+            content: zapfast_ui.model.Content.Document {
+                media: zapfast_ui.model.Media {},
+                file_name: "Report_100%.pdf".clone(),
+                caption: .Some("Notes".clone()),
+                pages: .Some(1),
+            },
+        },
+        zapfast_ui.model.Message {
+            id: "m2".clone(),
+            chat: "c".clone(),
+            timestamp: 110,
+            content: zapfast_ui.model.Content.DisappearingTimer { seconds: 600 },
+        },
+        zapfast_ui.model.Message {
+            id: "m3".clone(),
+            chat: "c".clone(),
+            timestamp: 120,
+            content: zapfast_ui.model.Content.Poll {
+                question: "Lunch?".clone(),
+                options: ["Yes".clone(), "No".clone()],
+                state: zapfast_ui.model.PollState {},
+            },
+        },
+    ]
+    let by_file = search_chat_messages(rows.clone(), "c".clone(), "REPORT_100%".clone(), .None, .None, 10)
+    assert by_file.len() == 1
+    assert by_file[0].id == "m1"
+    // A wildcard typed by the user matches literally.
+    let literal = search_messages(rows.clone(), "100%".clone(), 10)
+    assert literal.len() == 1
+    assert literal[0].id == "m1"
+    let by_poll = search_messages(rows.clone(), "lunch".clone(), 10)
+    assert by_poll.len() == 1
+    assert by_poll[0].id == "m3"
+    // A date range excludes what falls outside it and timer notices never match.
+    let ranged = search_chat_messages(rows.clone(), "c".clone(), "".clone(), .Some(90), .Some(110), 10)
+    assert ranged.len() == 1
+    assert ranged[0].id == "m1"
+    assert like_match("abc", "%b%")
+    assert like_match("a_c", "a\\_c")
+    assert !like_match("abc", "a\\_c")
+}
+
+test "raw selectors filter kind, edit state and raw presence" {
+    let rows: Vec<RawMessage> = [
+        RawMessage {
+            message: zapfast_ui.model.Message {
+                id: "v".clone(),
+                content: zapfast_ui.model.Content.Video { caption: .None, media: zapfast_ui.model.Media {}, seconds: .Some(1), gif: false, note: false },
+            },
+            raw: true,
+        },
+        RawMessage {
+            message: zapfast_ui.model.Message {
+                id: "u".clone(),
+                content: zapfast_ui.model.Content.Unsupported { what: "message".clone() },
+            },
+            raw: true,
+        },
+        RawMessage {
+            message: zapfast_ui.model.Message {
+                id: "i".clone(),
+                content: zapfast_ui.model.Content.Unsupported { what: "interactive message".clone() },
+            },
+            raw: true,
+        },
+        RawMessage {
+            message: zapfast_ui.model.Message {
+                id: "e".clone(),
+                edited: true,
+                content: zapfast_ui.model.Content.Interactive { text: "x".clone(), card: .None },
+            },
+            raw: true,
+        },
+        RawMessage {
+            message: zapfast_ui.model.Message {
+                id: "n".clone(),
+                content: zapfast_ui.model.Content.text("x"),
+            },
+            raw: false,
+        },
+    ]
+    assert rows_with_raw(rows.clone()).len() == 4
+    assert videos_with_raw(rows.clone()).len() == 1
+    assert media_with_raw(rows.clone()).len() == 1
+    assert unsupported_with_raw(rows.clone()).len() == 1
+    let placeholders = interactive_placeholders(rows)
+    assert placeholders.len() == 1
+    assert placeholders[0].message.id == "i"
+}
+
+test "sticker shelves skip locked received stickers and check files after limit" {
+    let received = sticker("c".clone(), "s1".clone(), 100, .Some("/a.webp".clone()))
+    received.from_me = false
+    received.chat_locked = true
+    let rows: Vec<StickerMessage> = [
+        sticker("c".clone(), "s2".clone(), 200, .Some("/b.webp".clone())),
+        sticker("c".clone(), "s3".clone(), 300, .Some("/c.webp".clone())),
+        received,
+        StickerMessage {
+            chat: "c".clone(),
+            id: "s4".clone(),
+            from_me: true,
+            timestamp: 400,
+            path: .None,
+            raw: true,
+            chat_locked: false,
+        },
+    ]
+    let sent = recent_stickers(rows.clone(), 10, true, { path => path != "/b.webp".clone() })
+    assert sent.len() == 1
+    assert sent[0].path == "/c.webp"
+    let received_list = recent_stickers(rows.clone(), 10, false, { path => true })
+    assert received_list.len() == 0
+    let missing = stickers_without_file(rows, 10)
+    assert missing.len() == 1
+    assert missing[0].1 == "s4"
+}
+
+test "attachment ownership excludes files used by another message" {
+    let image = zapfast_ui.model.Content.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media { path: .Some("/photo.jpg".clone()) },
+        motion: .Some(zapfast_ui.model.Motion { path: .Some("/clip.mp4".clone()) }),
+    }
+    let card = zapfast_ui.model.Content.Interactive {
+        text: "".clone(),
+        card: .Some(zapfast_ui.model.InteractiveCard {
+            image: .Some(zapfast_ui.model.Media { path: .Some("/shared.jpg".clone()) }),
+            carousel: [
+                zapfast_ui.model.InteractiveCard {
+                    image: .Some(zapfast_ui.model.Media { path: .Some("/carousel.jpg".clone()) }),
+                },
+            ],
+        }),
+    }
+    let rows: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "m1".clone(), chat: "c".clone(), content: image },
+        zapfast_ui.model.Message { id: "m2".clone(), chat: "c".clone(), content: card },
+        zapfast_ui.model.Message { id: "m3".clone(), chat: "c".clone(), content: zapfast_ui.model.Content.Image {
+            caption: .None,
+            media: zapfast_ui.model.Media { path: .Some("/shared.jpg".clone()) },
+            motion: .None,
+        } },
+    ]
+    let unique = files_only_in(rows.clone(), ["c".clone()].to_vec(), "m2".clone())
+    assert unique == ["/carousel.jpg"]
+    assert file_in_use(rows.clone(), "/carousel.jpg".clone())
+    assert !file_in_use(rows, "/none.jpg".clone())
+}
+
+test "delivery keeps first stamps, explicit failures and sent-only advances" {
+    let delivered = apply_status(.Sent, .None, .None, .Delivered, 100)
+    assert delivered.changed && delivered.delivered_at is .Some(100)
+    let again = apply_status(.Delivered, .Some(100), .None, .Delivered, 200)
+    assert !again.changed
+    assert again.delivered_at is .Some(100)
+    let failed = apply_status(.Read, .Some(100), .Some(150), .Failed, 300)
+    assert failed.status == .Failed
+    assert failed.changed
+    let pending = apply_status(.Read, .None, .None, .Delivered, 100)
+    assert !pending.changed
+
+    let incoming = zapfast_ui.model.Message {
+        id: "in".clone(),
+        chat: "c".clone(),
+        timestamp: 100,
+        from_me: false,
+        status: .Delivered,
+    }
+    let played = mark_played(incoming)
+    assert played is .Some
+    if played is .Some(row) {
+        assert row.status == .Played
+    }
+    let ours = zapfast_ui.model.Message {
+        id: "out".clone(),
+        chat: "c".clone(),
+        timestamp: 100,
+        from_me: true,
+        status: .Sent,
+    }
+    assert mark_played(ours) is .None
+
+    let rows: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "a".clone(), chat: "c".clone(), timestamp: 100, from_me: true, status: .Sent },
+        zapfast_ui.model.Message { id: "b".clone(), chat: "c".clone(), timestamp: 101, from_me: true, status: .Pending },
+        zapfast_ui.model.Message { id: "d".clone(), chat: "c".clone(), timestamp: 102, from_me: true, status: .Sent },
+        zapfast_ui.model.Message { id: "e".clone(), chat: "other".clone(), timestamp: 103, from_me: true, status: .Sent },
+    ]
+    let advanced = advance_statuses(rows, "c".clone(), 101, .Delivered, 500)
+    assert advanced.ids == ["a"]
+    for row in advanced.messages {
+        if row.id == "a" {
+            assert row.status == .Delivered
+            assert row.delivered_at is .Some(500)
+        }
+        if row.id == "b" {
+            assert row.status == .Pending
+        }
+    }
+    let restamped = restamp_sent(zapfast_ui.model.Message {
+        id: "o".clone(),
+        chat: "c".clone(),
+        timestamp: 100,
+        from_me: true,
+    }, 140)
+    assert restamped is .Some
+    if restamped is .Some(row) {
+        assert row.timestamp == 140
+    }
+}
+
+test "status retention, preferences refresh and group metadata" {
+    let statuses: Vec<zapfast_ui.model.StatusUpdate> = [
+        zapfast_ui.model.StatusUpdate { id: "old".clone(), sender: "a".clone(), timestamp: 50 },
+        zapfast_ui.model.StatusUpdate { id: "new".clone(), sender: "b".clone(), timestamp: 150 },
+    ]
+    let kept = prune_statuses(statuses, 100)
+    assert kept.len() == 1
+    assert kept[0].id == "new"
+    assert has_statuses_from(kept.clone(), "new".clone()) == false
+    assert has_statuses_from(kept, "b".clone())
+
+    let first = take_preferences_refresh([], true)
+    assert first.request && first.existing
+    let meta: Vec<(str, str)> = [(CHAT_PREFERENCES_REFRESH_KEY.clone(), "requested".clone())]
+    let second = take_preferences_refresh(
+        meta,
+        true,
+    )
+    assert !second.request
+
+    let state = apply_group_info(
+        GroupInfoState { name: "Known".clone(), group_subject_known: true },
+        .None,
+        ["a".clone(), "b".clone()].to_vec(),
+        true,
+    )
+    assert state.name == "Known"
+    assert state.group_subject_known
+    assert state.participants.len() == 2
+    assert state.read_only
+    let renamed = apply_rename(state, "New".clone())
+    assert renamed.name == "New"
+    assert renamed.group_subject_known
+}

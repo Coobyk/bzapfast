@@ -1,0 +1,987 @@
+//! Pure worker rules from the fourth slice of the Rust worker
+//! (`src/backend/worker.rs`, lines 24000-32028).
+//!
+//! This slice of the Rust file is its test suite. These are the decision
+//! rules it pins down that need no connection, archive, filesystem or
+//! protobuf:
+//!
+//! - account read-receipt privacy: only an explicit `All` read-receipt
+//!   setting permits receipts;
+//! - the linking flow: the phone-camera deep link, when spent QR refs need a
+//!   fresh client, when a failed pairing code brings the QR back, and a
+//!   successful pairing;
+//! - presence: our own typing stays hidden (phone, linked device or privacy
+//!   id), while recording audio stays distinct from typing;
+//! - media-cache accounting: finished files counted by kind, `.part`
+//!   downloads left out;
+//! - "Keep chats archived": the phone's setting overrides Settings', an
+//!   unreadable stored setting keeps chats archived until it can be read,
+//!   and a new message unarchives only when chats are not kept archived;
+//! - a server ack settling one of our pending messages: only a plain,
+//!   untimed-error-free ack for a message restamps it, and the first one
+//!   wins;
+//! - message removal outcomes: an accepted write is `Accepted`, anything
+//!   else `Uncertain`; an answer applies only to its own account session and
+//!   the generation it was sent for;
+//! - older-history requests: which request an answer belongs to (by the
+//!   request id once ids are known, else by chat), the bounded late list, a
+//!   reader taking over a background request, and the once-per-chat timeout
+//!   warning;
+//! - a reaction raising a chat only when it is live, from someone else, on
+//!   one of our messages and not a removal.
+//!
+//! Skipped, because they drive the live worker, archive, filesystem,
+//! protobuf, connection or localized strings:
+//! - edits, revokes, history fideltiy and rekeying, pins, reactions storage
+//!   and receipts over the archive (`history_*`, `pin_*`, `reaction_*`,
+//!   `the_phis_read_*`, `inactive_counts_*`);
+//! - history application, unread counts, read positions and archive state
+//!   (`apply_history`, `history_archive_state_*`, `new_messages_unarchive_*`,
+//!   `a_phone_history_snapshot_*`, `reading_without_blue_ticks_*`);
+//! - broadcast-list adoption and per-message moves (`adopt_broadcast_lists`,
+//!   `a_broadcast_list_message_*`, `older_broadcast_list_chats_*`);
+//! - chat removal, clearing and deletion marks (`remove_chat`, `empty_chat`,
+//!   `DeleteLocal`, `DeleteMessageForMeUpdate`, `ChatDeleted`, `ChatCleared`),
+//!   its confirmation tables and removal barriers;
+//! - missing-attachment recovery and downloaded media paths
+//!   (`attachment_missing`, `ShowFileInFolder`, `store_avatar`, `measure_media`
+//!   and `clear_media`'s directory walk, `saved_download_tests`);
+//! - send ordering, cancellation gates, outbound sending and quote
+//!   attachment (`send_order_tests`, `reply_sends`, `attach_quote`,
+//!   `view_once_file_refusals_*`, `explicit_replies_*`);
+//! - server-ack and play-receipt storage (`server_ack`, `on_receipt`,
+//!   `a_voice_message_played_*`, `rapid_messages_*`);
+//! - protocol classification and media construction (`classify`,
+//!   `lottie_sticker_tests`, `extended_poll_tests`, `audio/sticker`),
+//!   `gif_next_offset` already ported in `zapfast_ui.worker`, and
+//!   `clear_boundary` already ported in `zapfast_ui.worker_p3`;
+//! - `archive_range` and `newest_on_phone` already ported in
+//!   `zapfast_ui.archive_chats`, and history mute/pin/seconds already in
+//!   `zapfast_ui.worker_p3`;
+//! - `early_events` reactions and readable receipt waiting already ported in
+//!   `zapfast_ui.early_events`.
+
+namespace zapfast_ui.worker_p4
+
+// ---------------------------------------------------------------------------
+// Account privacy
+// ---------------------------------------------------------------------------
+
+/// A privacy category as far as receipts care.
+@derive(Copy, Eq)
+pub enum PrivacyCategory {
+    ReadReceipts,
+    Other,
+}
+
+/// A privacy setting value.
+@derive(Copy, Eq)
+pub enum PrivacyValue {
+    All,
+    None,
+    Other,
+}
+
+/// One privacy setting row.
+@derive(Copy, Eq)
+pub struct PrivacySetting {
+    pub category: PrivacyCategory = PrivacyCategory.Other,
+    pub value: PrivacyValue = PrivacyValue.Other,
+}
+
+/// Whether the account's privacy snapshot permits receipts. Only an explicit
+/// `All` read-receipt value does; an unknown, missing or disabled setting,
+/// and any unreadable snapshot, withholds them.
+pub fn allows_receipts(settings: Vec<PrivacySetting>) -> bool {
+    for setting in settings {
+        if setting.category == .ReadReceipts {
+            return setting.value == .All
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Linking
+// ---------------------------------------------------------------------------
+
+/// The prefix lets the phone camera open WhatsApp at Linked devices.
+pub const CAMERA_DEEP_LINK_PREFIX: str = "https://wa.me/settings/linked_devices#"
+
+/// The linking screen's current code and phone-number request.
+@derive(Eq)
+pub struct Pairing {
+    pub qr: Option<str> = .None,
+    pub pair_code: Option<str> = .None,
+    pub pairing_phone: Option<str> = .None,
+}
+
+/// A linking state change and whether it asks for a fresh client.
+@derive(Eq)
+pub struct PairingStep {
+    pub pairing: Pairing = Pairing {},
+    pub relink: bool = false,
+}
+
+/// The camera deep link for a QR code.
+pub fn camera_deep_link(code: str) -> str {
+    "${CAMERA_DEEP_LINK_PREFIX}${code}"
+}
+
+/// A QR code replaces what the linking screen shows.
+pub fn apply_qr_code(pairing: Pairing, code: str) -> Pairing {
+    Pairing {
+        qr: .Some(camera_deep_link(code)),
+        pair_code: pairing.pair_code.clone(),
+        pairing_phone: pairing.pairing_phone.clone(),
+    }
+}
+
+/// A phone-number pairing code replaces what the linking screen shows.
+pub fn apply_pair_code(pairing: Pairing, code: str) -> Pairing {
+    Pairing {
+        qr: pairing.qr.clone(),
+        pair_code: .Some(code.clone()),
+        pairing_phone: pairing.pairing_phone.clone(),
+    }
+}
+
+/// WhatsApp answered its QR refs and stopped showing them. A shut-down
+/// client (disconnected) needs a new one, not a reconnect; a live
+/// phone-number flow keeps its client and code.
+pub fn qr_codes_exhausted(pairing: Pairing, disconnected: bool) -> PairingStep {
+    let out = Pairing {
+        qr: .None,
+        pair_code: pairing.pair_code.clone(),
+        pairing_phone: pairing.pairing_phone.clone(),
+    }
+    PairingStep {
+        pairing: out,
+        relink: disconnected,
+    }
+}
+
+/// A phone-number request failed and left nothing on screen. If no QR code
+/// is shown, the worker asks for a client that can show one; otherwise the
+/// existing QR screen returns on its own.
+pub fn pair_code_failed(pairing: Pairing) -> PairingStep {
+    let out = Pairing {
+        qr: pairing.qr.clone(),
+        pair_code: .None,
+        pairing_phone: .None,
+    }
+    let relink = out.qr is .None
+    PairingStep {
+        pairing: out,
+        relink: relink,
+    }
+}
+
+/// A successful pairing clears every code on screen.
+pub fn pair_succeeded(pairing: Pairing) -> Pairing {
+    Pairing {
+        qr: .None,
+        pair_code: .None,
+        pairing_phone: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Presence
+// ---------------------------------------------------------------------------
+
+/// A presence state as far as typing indicators care.
+@derive(Copy, Eq)
+pub enum PresenceState {
+    Typing,
+    RecordingAudio,
+    Idle,
+    Other,
+}
+
+/// An address without its device suffix (`user:4@server` becomes
+/// `user@server`), or the address unchanged when it is not an address.
+priv fn bare_address(address: str) -> str {
+    let parts = address.split("@")
+    if parts.len() == 2 {
+        let server = parts[1].clone()
+        let head = parts[0].clone()
+        let head_parts = head.split(":")
+        if head_parts.len() == 2 {
+            return "${head_parts[0]}@${server}"
+        }
+    }
+    address.clone()
+}
+
+/// Whether a presence sender is this account (phone number or privacy id,
+/// including a linked-device suffix).
+pub fn is_own_sender(sender: str, me: str, me_lid: str) -> bool {
+    let clean = bare_address(sender)
+    if !me.is_empty() && clean == me {
+        return true
+    }
+    if !me_lid.is_empty() && clean == me_lid {
+        return true
+    }
+    false
+}
+
+/// Whether a presence update should appear as typing: only another
+/// participant's does, matching WhatsApp.
+pub fn typing_visible(sender: str, me: str, me_lid: str) -> bool {
+    !is_own_sender(sender, me, me_lid)
+}
+
+/// The chat activity a presence state reports, or nothing for idle/other.
+pub fn presence_activity(state: PresenceState) -> Option<zapfast_ui.model.ChatActivity> {
+    match state {
+        .Typing => .Some(.Typing),
+        .RecordingAudio => .Some(.RecordingAudio),
+        .Idle => .None,
+        .Other => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media cache accounting
+// ---------------------------------------------------------------------------
+
+/// The kind a finished media-cache file counts under.
+@derive(Copy, Eq)
+pub enum CacheKind {
+    Images,
+    Videos,
+    Stickers,
+    Other,
+}
+
+/// The file name of a path written with `/` or `\` separators.
+priv fn base_name(name: str) -> str {
+    let slashes = name.split("/")
+    let last = if slashes.len() > 0 {
+        slashes[slashes.len() - 1].clone()
+    } else {
+        name.clone()
+    }
+    let backs = last.split("\\")
+    if backs.len() > 0 {
+        return backs[backs.len() - 1].clone()
+    }
+    last.clone()
+}
+
+/// Whether a name is a download still being written: hidden and ending in
+/// `.part`.
+pub fn staging_name(name: str) -> bool {
+    let base = base_name(name)
+    base.starts_with(".") && base.ends_with(".part")
+}
+
+/// The kind a cache file counts under, or nothing for a download still in
+/// progress. Animated GIFs arrive as MP4 videos and count with the videos.
+pub fn cache_kind(name: str) -> Option<CacheKind> {
+    let base = base_name(name)
+    if staging_name(base.clone()) {
+        return .None
+    }
+    let parts = base.split(".")
+    if parts.len() < 2 {
+        return .Some(.Other)
+    }
+    let extension = std.text.ascii_lower_str(parts[parts.len() - 1].clone())
+    if extension == "jpg"
+        || extension == "jpeg"
+        || extension == "png"
+        || extension == "heic"
+        || extension == "heif"
+        || extension == "bmp"
+        || extension == "tif"
+        || extension == "tiff"
+    {
+        return .Some(.Images)
+    }
+    if extension == "mp4"
+        || extension == "m4v"
+        || extension == "mov"
+        || extension == "3gp"
+        || extension == "3gpp"
+        || extension == "webm"
+        || extension == "mkv"
+        || extension == "gif"
+    {
+        return .Some(.Videos)
+    }
+    if extension == "webp" {
+        return .Some(.Stickers)
+    }
+    .Some(.Other)
+}
+
+/// Totals for a media cache, matching `model::StorageStats`.
+pub struct CacheStats {
+    pub images: u64 = 0
+    pub image_bytes: u64 = 0
+    pub videos: u64 = 0
+    pub video_bytes: u64 = 0
+    pub stickers: u64 = 0
+    pub sticker_bytes: u64 = 0
+    pub other: u64 = 0
+    pub other_bytes: u64 = 0
+}
+
+/// Counts one finished cached file of `bytes` under its kind. A staging file
+/// is ignored.
+pub fn CacheStats.add(stats: CacheStats, name: str, bytes: u64) -> CacheStats {
+    let out = stats
+    if cache_kind(name) is .Some(kind) {
+        match kind {
+            .Images => {
+                out.images += 1
+                out.image_bytes += bytes
+            }
+            .Videos => {
+                out.videos += 1
+                out.video_bytes += bytes
+            }
+            .Stickers => {
+                out.stickers += 1
+                out.sticker_bytes += bytes
+            }
+            .Other => {
+                out.other += 1
+                out.other_bytes += bytes
+            }
+        }
+    }
+    out
+}
+
+/// Every finished cached file counted.
+pub fn CacheStats.files_total(s: CacheStats) -> u64 {
+    s.images + s.videos + s.stickers + s.other
+}
+
+/// Every cached byte counted.
+pub fn CacheStats.bytes_total(s: CacheStats) -> u64 {
+    s.image_bytes + s.video_bytes + s.sticker_bytes + s.other_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Archive precedence
+// ---------------------------------------------------------------------------
+
+/// What the worker holds for the "Keep chats archived" decision.
+pub struct ArchiveSetting {
+    /// Settings' own choice, used while the phone has not said.
+    pub local_keep: bool = true,
+    /// The phone's `unarchive_chats` setting, once known.
+    pub phone_unarchive: Option<bool> = .None,
+    /// A stored phone setting that could not be read at startup.
+    pub phone_unarchive_unread: bool = false,
+    /// The stored setting when it could be read now, `None` if still unread.
+    pub stored: Option<bool> = .None,
+}
+
+/// The decided setting, as the worker keeps it.
+@derive(Eq)
+pub struct ArchiveDecision {
+    pub keeps: bool = true,
+    pub phone_unarchive: Option<bool> = .None,
+    pub phone_unarchive_unread: bool = false,
+}
+
+/// The phone's "Keep chats archived" once it has said, else Settings'. An
+/// unreadable stored setting is retried and keeps chats archived while it
+/// stays unreadable.
+pub fn keeps_chats_archived(setting: ArchiveSetting) -> ArchiveDecision {
+    let result = ArchiveDecision {
+        keeps: true,
+        phone_unarchive: setting.phone_unarchive.clone(),
+        phone_unarchive_unread: setting.phone_unarchive_unread,
+    }
+    let decision = result
+    if setting.phone_unarchive_unread {
+        if setting.stored is .Some(stored) {
+            decision.phone_unarchive = .Some(stored)
+            decision.phone_unarchive_unread = false
+        } else {
+            return decision
+        }
+    }
+    if decision.phone_unarchive is .Some(unarchive) {
+        decision.keeps = !unarchive
+    } else {
+        decision.keeps = setting.local_keep
+    }
+    decision
+}
+
+/// Whether a new live message unarchives its chat: only while chats are not
+/// kept archived.
+pub fn should_unarchive(keeps: bool, is_new: bool) -> bool {
+    is_new && !keeps
+}
+
+// ---------------------------------------------------------------------------
+// Server acknowledgements
+// ---------------------------------------------------------------------------
+
+/// What a server ack names.
+@derive(Copy, Eq)
+pub enum AckClass {
+    Message,
+    Other,
+}
+
+/// What a server ack did to one of our pending messages.
+@derive(Eq)
+pub struct AckOutcome {
+    /// Whether the ack settled the message and its timestamp.
+    pub settled: bool = false,
+    /// The server's time, when the ack carried one.
+    pub at: Option<i64> = .None,
+}
+
+/// The server's answer for one of our pending messages. Only a plain ack
+/// with a time settles a `message` stanza: a resend's later ack finds
+/// nothing pending, an ack for another kind of stanza never moves a
+/// message, an untimed ack leaves it waiting, and a refused ack leaves it at
+/// its own time and still waiting.
+pub fn server_ack(
+    pending: bool,
+    class: AckClass,
+    error: bool,
+    ack_time: Option<i64>,
+) -> AckOutcome {
+    if !pending {
+        return AckOutcome {}
+    }
+    if class != .Message {
+        return AckOutcome {}
+    }
+    if error {
+        return AckOutcome {}
+    }
+    if ack_time is .Some(at) {
+        if at > 0 {
+            return AckOutcome {
+                settled: true,
+                at: .Some(at),
+            }
+        }
+    }
+    AckOutcome {}
+}
+
+// ---------------------------------------------------------------------------
+// Deletion outcomes and stale answers
+// ---------------------------------------------------------------------------
+
+/// Whether an individual removal is known to have reached WhatsApp.
+@derive(Copy, Eq)
+pub enum MessageRemovalOutcome {
+    Accepted,
+    Uncertain,
+}
+
+/// A failed attempt cannot settle an earlier attempt whose reply was lost:
+/// only an accepted write is `Accepted`, anything else is `Uncertain`.
+pub fn message_removal_outcome(accepted: bool) -> MessageRemovalOutcome {
+    if accepted {
+        .Accepted
+    } else {
+        .Uncertain
+    }
+}
+
+/// Whether an answer for a starred or pinned message applies here: it must
+/// belong to the current account session and name the generation it was
+/// sent for. An account that was replaced starts its generations over, so
+/// the session alone is not enough.
+pub fn answer_current(
+    session: u64,
+    account_session: u64,
+    generation: u64,
+    known: Option<u64>,
+) -> bool {
+    if session != account_session {
+        return false
+    }
+    if known is .Some(expected) {
+        return expected == generation
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Older-history requests
+// ---------------------------------------------------------------------------
+
+/// A phone-history request still waiting for its chunk.
+pub struct OlderRequest {
+    pub chat: str = "",
+    /// Tells this request's send result from a later request's.
+    pub serial: u64 = 0,
+    /// The reader asked by scrolling to the top: only these report silence.
+    pub explicit: bool = false,
+    /// Asked by the background prefetch: its answer fills the archive
+    /// without moving the view.
+    pub background: bool = false,
+    /// The id the request went out under, once the send returns.
+    pub request: Option<str> = .None,
+}
+
+/// A timed-out request kept in case its answer still arrives.
+pub struct LateOlder {
+    pub chat: str = "",
+    pub serial: u64 = 0,
+    pub background: bool = false,
+    pub request: Option<str> = .None,
+}
+
+/// How many timed-out requests are remembered for a late answer.
+pub const LATE_OLDER_LIMIT: u64 = 32
+
+/// The request an on-demand history answer belongs to.
+@derive(Copy, Eq)
+pub enum AnswerOwner {
+    /// The chat's request still waiting.
+    Pending,
+    /// A timed-out request, by its place in the late list.
+    Late(u64),
+    /// No request here asked for it.
+    Unclaimed,
+}
+
+priv fn late_matching_id(late: Vec<LateOlder>, chat: str, id: str) -> Option<u64> {
+    let index = 0u64
+    while index < late.len() {
+        let item = late[index].clone()
+        if item.chat == chat && item.request is .Some(expected) {
+            if expected == id {
+                return .Some(index)
+            }
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn late_for_chat(late: Vec<LateOlder>, chat: str) -> Option<u64> {
+    let index = 0u64
+    while index < late.len() {
+        if late[index].chat == chat {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Which request an answer for `chat` belongs to. The phone names the
+/// request it answers, so an answer is matched by that id first: a late
+/// answer to a timed-out request is then never taken for a newer one of the
+/// same chat. Until an answer is seen to carry a known id, matching is by
+/// chat, as the phone's ordering allows. Returns whether ids have now been
+/// seen to match. A pending request whose send has not returned has no id
+/// yet, and may still own an answer carrying no known id.
+pub fn owner_of_answer(
+    pending: Option<OlderRequest>,
+    late: Vec<LateOlder>,
+    ids_match: bool,
+    chat: str,
+    session: Option<str>,
+) -> (AnswerOwner, bool) {
+    if session is .Some(id) {
+        if pending is .Some(request) {
+            if request.request is .Some(expected) {
+                if expected == id {
+                    return (.Pending, true)
+                }
+            }
+        }
+        if late_matching_id(late.clone(), chat.clone(), id.clone()) is .Some(index) {
+            return (.Late(index), true)
+        }
+        if ids_match {
+            if pending is .Some(request) {
+                if request.request is .None {
+                    return (.Pending, true)
+                }
+            }
+            return (.Unclaimed, true)
+        }
+    }
+    if pending is .Some(_) {
+        return (.Pending, ids_match)
+    }
+    if late_for_chat(late, chat) is .Some(index) {
+        return (.Late(index), ids_match)
+    }
+    (.Unclaimed, ids_match)
+}
+
+/// Remembers a timed-out request, dropping the oldest once the list is full.
+pub fn remember_late(late: Vec<LateOlder>, request: OlderRequest) -> Vec<LateOlder> {
+    let kept: Vec<LateOlder> = []
+    let start = if late.len() >= LATE_OLDER_LIMIT { 1 } else { 0 }
+    let index = start
+    while index < late.len() {
+        kept.push(late[index].clone())
+        index += 1
+    }
+    kept.push(LateOlder {
+        chat: request.chat.clone(),
+        serial: request.serial,
+        background: request.background,
+        request: request.request.clone(),
+    })
+    kept
+}
+
+/// A request with another request's arrival folded in: an explicit ask marks
+/// it explicit, and a reader asking while a background request waits takes
+/// it over (its answer becomes the page the reader sees).
+pub struct Takeover {
+    pub request: OlderRequest = OlderRequest {},
+    pub promoted: bool = false,
+}
+
+/// Folds a new ask into an already-pending request. Returns the request now
+/// waiting and whether the background prefetch must be told it was taken
+/// over.
+pub fn take_over(request: OlderRequest, explicit: bool, background: bool) -> Takeover {
+    let merged = OlderRequest {
+        chat: request.chat.clone(),
+        serial: request.serial,
+        explicit: request.explicit || explicit,
+        background: request.background,
+        request: request.request.clone(),
+    }
+    if !background && merged.background {
+        return Takeover {
+            request: OlderRequest {
+                chat: merged.chat.clone(),
+                serial: merged.serial,
+                explicit: merged.explicit,
+                background: false,
+                request: merged.request.clone(),
+            },
+            promoted: true,
+        }
+    }
+    Takeover {
+        request: merged,
+        promoted: false,
+    }
+}
+
+/// Whether a timed-out request warns the reader: only one the reader asked
+/// for does, and only once per chat until the phone answers.
+pub fn older_timeout_warns(explicit: bool, already_warned: bool) -> bool {
+    explicit && !already_warned
+}
+
+// ---------------------------------------------------------------------------
+// Reactions
+// ---------------------------------------------------------------------------
+
+/// Whether a reaction brings the chat up the list: only a live reaction (not
+/// history), from someone else, on one of our messages, and not a removal.
+pub fn reaction_raises_chat(
+    history: bool,
+    reaction_from_me: bool,
+    target_from_me: bool,
+    emoji: str,
+) -> bool {
+    !history && !reaction_from_me && target_from_me && !emoji.is_empty()
+}
+
+/// The activity time a raising reaction gives its chat: the reaction's own
+/// second, never in the future.
+pub fn reaction_activity(sent_at_ms: i64, now_secs: i64) -> i64 {
+    std.num.min(sent_at_ms / 1000, now_secs)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "read receipts need an explicit All privacy value" {
+    let empty: Vec<PrivacySetting> = []
+    assert !allows_receipts(empty)
+    assert !allows_receipts([PrivacySetting {
+        category: .ReadReceipts,
+        value: .None,
+    }])
+    assert allows_receipts([PrivacySetting {
+        category: .ReadReceipts,
+        value: .All,
+    }])
+    assert !allows_receipts([PrivacySetting {
+        category: .Other,
+        value: .All,
+    }])
+}
+
+test "pairing codes use the camera deep link and fresh-client rules" {
+    let opened = apply_qr_code(Pairing {}, "ref,noise,identity,adv,0")
+    assert opened.qr == .Some("https://wa.me/settings/linked_devices#ref,noise,identity,adv,0")
+    assert opened.pair_code is .None
+
+    let spent = qr_codes_exhausted(opened.clone(), true)
+    assert spent.pairing.qr is .None
+    assert spent.relink
+
+    let live = qr_codes_exhausted(Pairing {
+        pair_code: .Some("FWAP1234"),
+        pairing_phone: .Some("15550001111"),
+    }, false)
+    assert !live.relink
+    assert live.pairing.pair_code == .Some("FWAP1234")
+    assert live.pairing.pairing_phone == .Some("15550001111")
+
+    let failed = pair_code_failed(Pairing {
+        pairing_phone: .Some("15550001111"),
+    })
+    assert failed.pairing.pairing_phone is .None
+    assert failed.pairing.pair_code is .None
+    assert failed.relink
+
+    let kept = pair_code_failed(Pairing {
+        qr: .Some("https://wa.me/settings/linked_devices#ref"),
+        pairing_phone: .Some("15550001111"),
+    })
+    assert !kept.relink
+
+    let done = pair_succeeded(opened)
+    assert done.qr is .None
+    assert done.pair_code is .None
+    assert done.pairing_phone is .None
+}
+
+test "own typing is hidden and recording audio stays distinct" {
+    let me = "15550001111@s.whatsapp.net"
+    let me_lid = "9000001@lid"
+    assert !typing_visible(me, me, me_lid)
+    assert !typing_visible("15550001111:2@s.whatsapp.net", me, me_lid)
+    assert !typing_visible(me_lid, me, me_lid)
+    assert typing_visible("15550002222@s.whatsapp.net", me, me_lid)
+    assert typing_visible("15550001111@s.whatsapp.net", "", "") is true
+
+    assert presence_activity(.Typing) == .Some(.Typing)
+    assert presence_activity(.RecordingAudio) == .Some(.RecordingAudio)
+    assert presence_activity(.Idle) is .None
+    assert presence_activity(.Other) is .None
+}
+
+test "media cache counts finished files by kind and skips staging" {
+    assert cache_kind("a.jpg") == .Some(.Images)
+    assert cache_kind("b.MP4") == .Some(.Videos)
+    assert cache_kind("c.webp") == .Some(.Stickers)
+    assert cache_kind("gif.gif") == .Some(.Videos)
+    assert cache_kind("cards/d.pdf") == .Some(.Other)
+    assert cache_kind(".e.part") is .None
+    assert cache_kind("cards/.f.part") is .None
+
+    let stats0 = CacheStats {}
+    let stats1 = stats0.add("a.jpg", 10)
+    let stats2 = stats1.add("b.mp4", 20)
+    let stats3 = stats2.add("c.webp", 3)
+    let stats4 = stats3.add("cards/d.pdf", 4)
+    let stats = stats4.add(".e.part", 99)
+    assert stats.files_total() == 4
+    assert stats.bytes_total() == 37
+    assert stats.other == 1
+    assert stats.other_bytes == 4
+}
+
+test "the phones keep-archived setting overrides settings until read" {
+    let phone_unarchives = keeps_chats_archived(ArchiveSetting {
+        local_keep: true,
+        phone_unarchive: .Some(true),
+    })
+    assert !phone_unarchives.keeps
+
+    let phone_keeps = keeps_chats_archived(ArchiveSetting {
+        local_keep: false,
+        phone_unarchive: .Some(false),
+    })
+    assert phone_keeps.keeps
+
+    let local = keeps_chats_archived(ArchiveSetting { local_keep: false })
+    assert !local.keeps
+
+    let unread = keeps_chats_archived(ArchiveSetting {
+        phone_unarchive_unread: true,
+        stored: .None,
+    })
+    assert unread.keeps
+    assert unread.phone_unarchive_unread
+
+    let recovered = keeps_chats_archived(ArchiveSetting {
+        local_keep: true,
+        phone_unarchive_unread: true,
+        stored: .Some(true),
+    })
+    assert !recovered.keeps
+    assert !recovered.phone_unarchive_unread
+
+    assert should_unarchive(false, true)
+    assert !should_unarchive(true, true)
+    assert !should_unarchive(false, false)
+}
+
+test "only the first timed plain server ack settles a message" {
+    let first = server_ack(true, .Message, false, .Some(140))
+    assert first.settled
+    assert first.at == .Some(140)
+
+    let resend = server_ack(false, .Message, false, .Some(500))
+    assert !resend.settled
+
+    let other = server_ack(true, .Other, false, .Some(90))
+    assert !other.settled
+
+    let untimed = server_ack(true, .Message, false, .None)
+    assert !untimed.settled
+
+    let refused = server_ack(true, .Message, true, .Some(140))
+    assert !refused.settled
+
+    assert message_removal_outcome(true) == .Accepted
+    assert message_removal_outcome(false) == .Uncertain
+}
+
+test "stale answers from another session or generation never write" {
+    assert answer_current(1, 1, 1, .Some(1))
+    assert !answer_current(0, 1, 1, .Some(1))
+    assert !answer_current(1, 1, 2, .Some(1))
+    assert !answer_current(1, 1, 1, .None)
+}
+
+test "history answers match by request id, then chat, then late list" {
+    let chat = "4915700000002@s.whatsapp.net"
+    let pending = OlderRequest {
+        chat: chat.clone(),
+        serial: 2,
+        explicit: true,
+        background: false,
+        request: .Some("reader"),
+    }
+    let late: Vec<LateOlder> = [LateOlder {
+        chat: chat.clone(),
+        serial: 1,
+        background: true,
+        request: .Some("bg"),
+    }]
+
+    let named = owner_of_answer(
+        .Some(pending.clone()),
+        late.clone(),
+        false,
+        chat.clone(),
+        .Some("reader"),
+    )
+    assert named.0 == .Pending
+    assert named.1
+
+    let old = owner_of_answer(
+        .Some(pending.clone()),
+        late.clone(),
+        true,
+        chat.clone(),
+        .Some("bg"),
+    )
+    assert old.0 == .Late(0)
+    assert old.1
+
+    let other = owner_of_answer(
+        .Some(pending.clone()),
+        late.clone(),
+        true,
+        chat.clone(),
+        .Some("poll"),
+    )
+    assert other.0 == .Unclaimed
+
+    let overtaken = owner_of_answer(
+        .Some(OlderRequest {
+            chat: chat.clone(),
+            serial: 3,
+            explicit: true,
+            background: false,
+            request: .None,
+        }),
+        late.clone(),
+        true,
+        chat.clone(),
+        .Some("reader"),
+    )
+    assert overtaken.0 == .Pending
+
+    let fallback = owner_of_answer(.None, late.clone(), false, chat.clone(), .Some("nobody"))
+    assert fallback.0 == .Late(0)
+    assert owner_of_answer(.None, [], false, chat.clone(), .None) == (.Unclaimed, false)
+}
+
+test "late requests are bounded and timeouts warn once per explicit request" {
+    let chat = "4915700000002@s.whatsapp.net"
+    let late: Vec<LateOlder> = []
+    let first = remember_late(late, OlderRequest {
+        chat: chat.clone(),
+        serial: 0,
+        background: false,
+        request: .None,
+    })
+    let index = 1u64
+    let requests = first
+    while index < LATE_OLDER_LIMIT + 5 {
+        requests = remember_late(requests, OlderRequest {
+            chat: chat.clone(),
+            serial: index,
+            background: false,
+            request: .None,
+        })
+        index += 1
+    }
+    assert requests.len() == LATE_OLDER_LIMIT
+    assert requests[0].serial == 5
+
+    assert older_timeout_warns(true, false)
+    assert !older_timeout_warns(true, true)
+    assert !older_timeout_warns(false, false)
+
+    let taken = take_over(OlderRequest {
+        chat: chat.clone(),
+        serial: 1,
+        explicit: false,
+        background: true,
+        request: .Some("bg"),
+    }, true, false)
+    assert taken.promoted
+    assert taken.request.explicit
+    assert !taken.request.background
+
+    let kept = take_over(OlderRequest {
+        chat: chat.clone(),
+        serial: 1,
+        explicit: false,
+        background: true,
+        request: .Some("bg"),
+    }, false, true)
+    assert !kept.promoted
+    assert kept.request.background
+    assert !kept.request.explicit
+}
+
+test "a reaction raises a chat only live, from another, on ours, not a removal" {
+    assert reaction_raises_chat(false, false, true, "👍")
+    assert !reaction_raises_chat(true, false, true, "👍")
+    assert !reaction_raises_chat(false, true, true, "👍")
+    assert !reaction_raises_chat(false, false, false, "👍")
+    assert !reaction_raises_chat(false, false, true, "")
+    assert reaction_activity(1_700_000_000_500, 1_800_000_000) == 1_700_000_000
+    assert reaction_activity(1_900_000_000_000, 1_800_000_000) == 1_800_000_000
+}
