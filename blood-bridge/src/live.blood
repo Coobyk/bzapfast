@@ -645,9 +645,16 @@ fn connect_once(device: StoredDevice) -> u8
     1
 }
 
+@derive(std.Json)
 struct LiveThread {
     pub chat: str = ""
     pub rows: Vec<zapfast_ui.protocol.MessageRow> = []
+}
+
+@derive(std.Json)
+struct ArchiveState {
+    pub chats: Vec<zapfast_ui.protocol.ChatRow> = []
+    pub threads: Vec<LiveThread> = []
 }
 
 struct PendingSend {
@@ -887,6 +894,42 @@ fn extract_skdm(plaintext: [u8]) -> Option<(str, zapfast_ui.wa_sender_key.Sender
         }
     }
     Option.None
+}
+
+fn archive_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "chats.json")
+}
+
+fn load_archive() -> ArchiveState needs { std.sys.Env, std.sys.Fs } {
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(archive_path())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(json) {
+        let decoded: Option<ArchiveState> = try {
+            Option.Some(std.json.decode<ArchiveState>(json)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if decoded is .Some(archive) {
+            return archive
+        }
+    }
+    ArchiveState {}
+}
+
+fn save_archive(chats: Vec<zapfast_ui.protocol.ChatRow>, threads: Vec<LiveThread>)
+    needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.sys.Fs.write(
+            archive_path(),
+            std.bytes.of_str(std.json.encode(ArchiveState { chats: chats.clone(), threads: threads.clone() })),
+        )?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
 }
 
 fn wa_device(device: StoredDevice) -> zapfast_ui.wa_live.Device {
@@ -1218,8 +1261,12 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let offset: u64 = 0
     let pair = PairCode {}
     let device_state = device.clone()
-    let chats: Vec<zapfast_ui.protocol.ChatRow> = []
-    let threads: Vec<LiveThread> = []
+    let stored = load_archive()
+    let chats: Vec<zapfast_ui.protocol.ChatRow> = stored.chats.clone()
+    let threads: Vec<LiveThread> = stored.threads.clone()
+    if chats.len() > 0 {
+        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+    }
     let live_state = zapfast_ui.wa_live.SessionSet {}
     let pending: Vec<PendingSend> = []
     let sender_keys: Vec<SenderKeyEntry> = []
@@ -1315,10 +1362,12 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                             )
                         }
                         emit_event(zapfast_ui.protocol.messages_event(env.chat.clone(), rows))
+                        save_archive(chats.clone(), threads.clone())
                         emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                     }
                     if env.cmd == "mark_read" {
                         clear_chat_unread(mut chats, env.chat.clone())
+                        save_archive(chats.clone(), threads.clone())
                         emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                     }
                     if env.cmd == "send_text" {
@@ -1434,7 +1483,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                             env.chat.clone(),
                                             thread_rows(threads.clone(), env.chat.clone()),
                                         ))
-                                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                        save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                                     }
                                 }
                             } else {
@@ -1482,7 +1532,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                         env.chat.clone(),
                                         thread_rows(threads.clone(), env.chat.clone()),
                                     ))
-                                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                    save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                                 } else if zapfast_ui.wa_live.encrypt_session(
                                     wa_device(device_state.clone()),
                                     live_state.clone(),
@@ -1511,7 +1562,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                         env.chat.clone(),
                                         thread_rows(threads.clone(), env.chat.clone()),
                                     ))
-                                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                    save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                                 } else {
                                 let request_id = "prekey-${message_id}"
                                 let request = zapfast_ui.wa_live.prekey_request(
@@ -1587,7 +1639,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                                             chat_key.clone(),
                                                             thread_rows(threads.clone(), chat_key.clone()),
                                                         ))
-                                                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                                        save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                                                         let ack = zapfast_ui.wa_live.ack_receipt(
                                                             message_id.clone(),
                                                             from.clone(),
@@ -1653,7 +1706,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                                 thread_rows(threads.clone(), chat_id.clone()),
                                             ))
                                         }
-                                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                        save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                                         let ack = zapfast_ui.wa_live.ack_receipt(
                                             message_id.clone(),
                                             from.clone(),
@@ -1684,7 +1738,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                                 chat_key.clone(),
                                                 thread_rows(threads.clone(), chat_key.clone()),
                                             ))
-                                            emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                            save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                                             let ack = zapfast_ui.wa_live.ack_receipt(
                                                 message_id.clone(),
                                                 from.clone(),
@@ -1706,7 +1761,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                     app_keys.clone(),
                     mut chats,
                 ) {
-                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                     consumed = true
                 }
             }
@@ -1799,7 +1855,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                     item.chat.clone(),
                                     thread_rows(threads.clone(), item.chat.clone()),
                                 ))
-                                emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                save_archive(chats.clone(), threads.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                             }
                         }
                     }
