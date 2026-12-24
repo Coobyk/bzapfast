@@ -1,0 +1,629 @@
+//! Applies ZapFast's palette to the Blood interface: reads the custom
+//! palette JSON files `fastframe-theme` wrote, maps a `Palette` onto
+//! `ui.Style` values, picks the built-in palette for a dark or light
+//! appearance, and keeps the selected theme in a small JSON record.
+//!
+//! Ported from the palette-file parsing in `fastframe-theme` and the
+//! `install`/`cached_palette` wiring in the Rust `src/theme.rs` and
+//! `src/settings.rs`. Applying the styles to a `ui.Window` and scanning the
+//! themes folder stay with the caller.
+
+namespace zapfast_ui.theme_wire
+
+/// The first style entry in a serialized palette: `"name":"#rrggbb"`.
+priv fn push_color_field(mut text: str, first: bool, name: str, color: zapfast_ui.theme.Color32) {
+    if !first {
+        text.push(",")
+    }
+    text.push("\"")
+    text.push(name)
+    text.push("\":\"")
+    text.push(encode_color(color))
+    text.push("\"")
+}
+
+/// `#RRGGBB`, or `#RRGGBBAA` when the colour is translucent.
+pub fn encode_color(color: zapfast_ui.theme.Color32) -> str {
+    let rgba = color.to_srgba_unmultiplied()
+    let text: str = "#"
+    push_hex_byte(mut text, rgba[0])
+    push_hex_byte(mut text, rgba[1])
+    push_hex_byte(mut text, rgba[2])
+    if rgba[3] != 255 {
+        push_hex_byte(mut text, rgba[3])
+    }
+    text
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn push_hex_byte(mut text: str, value: u8) {
+    let high = value >> 4
+    let low = value & 15
+    text.push(HEX_DIGITS[high.to_u64()..(high + 1).to_u64()])
+    text.push(HEX_DIGITS[low.to_u64()..(low + 1).to_u64()])
+}
+
+priv fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return .Some(byte - 48)
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some(byte - 55)
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some(byte - 87)
+    }
+    .None
+}
+
+priv fn hex_pair(text: str, at: u64) -> Option<u8> {
+    let .Some(high) = hex_nibble(text.byte(at)) else {
+        return .None
+    }
+    let .Some(low) = hex_nibble(text.byte(at + 1)) else {
+        return .None
+    }
+    .Some(high * 16 + low)
+}
+
+/// Reads `#RRGGBB` or `#RRGGBBAA` into an opaque or straight-alpha
+/// `Color32`, as `fastframe_theme::parse_color` does.
+pub fn parse_color(value: str) -> Option<zapfast_ui.theme.Color32> {
+    let length = value.len()
+    if length != 7 && length != 9 {
+        return .None
+    }
+    if value.byte(0) != 35 {
+        return .None
+    }
+    let .Some(red) = hex_pair(value, 1) else {
+        return .None
+    }
+    let .Some(green) = hex_pair(value, 3) else {
+        return .None
+    }
+    let .Some(blue) = hex_pair(value, 5) else {
+        return .None
+    }
+    if length == 9 {
+        let .Some(alpha) = hex_pair(value, 7) else {
+            return .None
+        }
+        return .Some(zapfast_ui.theme.Color32.from_rgba_unmultiplied(
+            red,
+            green,
+            blue,
+            alpha,
+        ))
+    }
+    .Some(zapfast_ui.theme.Color32.from_rgb(red, green, blue))
+}
+
+/// Parses a palette file: an optional `"base"` (`"dark"` unless it says
+/// `"light"`) and a `"colors"` map of palette names to `#RRGGBB` or
+/// `#RRGGBBAA` values. Unknown fields, colour names and malformed values
+/// fail, as `fastframe_theme::parse_palette` does. Chat colours left out
+/// are derived from the interface colours the file set.
+pub fn parse_palette(text: str) -> Option<zapfast_ui.theme.Palette> {
+    let root: Option<std.json.Value> = try {
+        Option.Some(std.json.decode_value_bytes(text, 32)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let .Some(value) = root else {
+        return .None
+    }
+    match value {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() != values.len() {
+                return .None
+            }
+            let count = keys.len()
+            let dark = true
+            let seen_base = false
+            let seen_colors = false
+            for i in 0..count {
+                let key = keys[i]
+                if key == "base" {
+                    if seen_base {
+                        return .None
+                    }
+                    seen_base = true
+                    let .Some(mode) = values[i].as_str_view() else {
+                        return .None
+                    }
+                    if mode == "dark" {
+                        dark = true
+                    } else if mode == "light" {
+                        dark = false
+                    } else {
+                        return .None
+                    }
+                } else if key == "colors" {
+                    if seen_colors {
+                        return .None
+                    }
+                    seen_colors = true
+                    match values[i] {
+                        std.json.Value.Object { .. } => {}
+                        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. } | std.json.Value.List { .. } => {
+                            return .None
+                        }
+                    }
+                } else {
+                    return .None
+                }
+            }
+            let palette = if dark {
+                zapfast_ui.theme.Palette.dark()
+            } else {
+                zapfast_ui.theme.Palette.light()
+            }
+            let given: Vec<str> = []
+            for i in 0..count {
+                if keys[i] != "colors" {
+                    continue
+                }
+                match values[i] {
+                    std.json.Value.Object { keys: color_keys, values: color_values } => {
+                        let color_count = std.num.min<u64>(color_keys.len(), color_values.len())
+                        for j in 0..color_count {
+                            let name = color_keys[j]
+                            let .Some(raw) = color_values[j].as_str_view() else {
+                                return .None
+                            }
+                            let .Some(color) = parse_color(raw) else {
+                                return .None
+                            }
+                            if !palette.set(name, color) {
+                                return .None
+                            }
+                            given.push(name.clone())
+                        }
+                    }
+                    std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+                    | std.json.Value.Str { .. } | std.json.Value.List { .. } => {
+                        return .None
+                    }
+                }
+            }
+            palette.derive_chat_colours(given.view_of())
+            Option.Some(palette)
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } | std.json.Value.List { .. } => Option.None,
+    }
+}
+
+/// Reads a custom palette file from disk, returning `None` when it is
+/// missing or invalid.
+pub fn load_palette(path: str) -> Option<zapfast_ui.theme.Palette> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(json) {
+        parse_palette(json)
+    } else {
+        .None
+    }
+}
+
+/// Writes a palette back as a palette file, for the cached copy settings
+/// keep. The bubble style is left out, so a custom palette keeps WhatsApp's
+/// bubbles when it is read back.
+pub fn encode_palette(palette: zapfast_ui.theme.Palette) -> str {
+    let text: str = "{\"base\":\""
+    if palette.dark {
+        text.push("dark")
+    } else {
+        text.push("light")
+    }
+    text.push("\",\"colors\":{")
+    push_color_field(mut text, true, "window", palette.window)
+    push_color_field(mut text, false, "panel", palette.panel)
+    push_color_field(mut text, false, "surface", palette.surface)
+    push_color_field(mut text, false, "surface_hover", palette.surface_hover)
+    push_color_field(mut text, false, "surface_active", palette.surface_active)
+    push_color_field(mut text, false, "outline", palette.outline)
+    push_color_field(mut text, false, "text", palette.text)
+    push_color_field(mut text, false, "secondary", palette.secondary)
+    push_color_field(mut text, false, "dim", palette.dim)
+    push_color_field(mut text, false, "accent", palette.accent)
+    push_color_field(mut text, false, "accent_hover", palette.accent_hover)
+    push_color_field(mut text, false, "on_accent", palette.on_accent)
+    push_color_field(mut text, false, "danger", palette.danger)
+    push_color_field(mut text, false, "warning", palette.warning)
+    push_color_field(mut text, false, "overlay", palette.overlay)
+    push_color_field(mut text, false, "shadow", palette.shadow)
+    push_color_field(mut text, false, "chat", palette.chat)
+    push_color_field(mut text, false, "bubble_in", palette.bubble_in)
+    push_color_field(mut text, false, "bubble_out", palette.bubble_out)
+    push_color_field(mut text, false, "link", palette.link)
+    push_color_field(mut text, false, "read", palette.read)
+    text.push("}}")
+    text
+}
+
+/// A palette colour as a `ui.Color`, with the alpha scaled to `0..1`.
+pub fn srgb(color: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(color.r(), color.g(), color.b(), (color.a().to_f64() / 255.0).to_f32())
+}
+
+/// The palette's colours mapped to the base `ui.Style` for the window: its
+/// background and surface states, border, text, and caret.
+pub fn style(palette: zapfast_ui.theme.Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(srgb(palette.window)),
+        hover_bg: .Some(srgb(palette.surface_hover)),
+        pressed_bg: .Some(srgb(palette.surface_active)),
+        border: .Some(srgb(palette.outline)),
+        hover_border: .Some(srgb(palette.accent)),
+        pressed_border: .Some(srgb(palette.accent_hover)),
+        color: .Some(srgb(palette.text)),
+        hover_color: .Some(srgb(palette.text)),
+        pressed_color: .Some(srgb(palette.on_accent)),
+        caret_ink: .Some(srgb(palette.accent)),
+        font: zapfast_ui.theme.regular(zapfast_ui.theme.TEXT_BODY),
+    }
+}
+
+/// The named styles views and widgets ask a theme for.
+@derive(Eq)
+pub struct Styles {
+    pub window: ui.Style = ui.Style {}
+    pub panel: ui.Style = ui.Style {}
+    pub accent: ui.Style = ui.Style {}
+    pub muted: ui.Style = ui.Style {}
+    pub bubble_in: ui.Style = ui.Style {}
+    pub bubble_out: ui.Style = ui.Style {}
+    pub danger: ui.Style = ui.Style {}
+}
+
+/// Builds every `ui.Style` preset from `palette`.
+pub fn styles(palette: zapfast_ui.theme.Palette) -> Styles {
+    let base = style(palette)
+    let font = base.font
+    Styles {
+        window: base,
+        panel: ui.Style {
+            bg: .Some(srgb(palette.panel)),
+            hover_bg: .Some(srgb(palette.surface_hover)),
+            pressed_bg: .Some(srgb(palette.surface_active)),
+            border: .Some(srgb(palette.outline)),
+            hover_border: .Some(srgb(palette.accent)),
+            pressed_border: .Some(srgb(palette.accent_hover)),
+            color: .Some(srgb(palette.text)),
+            hover_color: .Some(srgb(palette.text)),
+            pressed_color: .Some(srgb(palette.on_accent)),
+            caret_ink: .Some(srgb(palette.accent)),
+            font: font,
+        },
+        accent: ui.Style {
+            bg: .Some(srgb(palette.accent)),
+            hover_bg: .Some(srgb(palette.accent_hover)),
+            pressed_bg: .Some(srgb(palette.accent_hover)),
+            border: .Some(srgb(palette.accent)),
+            hover_border: .Some(srgb(palette.accent_hover)),
+            pressed_border: .Some(srgb(palette.accent_hover)),
+            color: .Some(srgb(palette.on_accent)),
+            hover_color: .Some(srgb(palette.on_accent)),
+            pressed_color: .Some(srgb(palette.on_accent)),
+            caret_ink: .Some(srgb(palette.on_accent)),
+            font: font,
+        },
+        muted: ui.Style {
+            color: .Some(srgb(palette.secondary)),
+            caret_ink: .Some(srgb(palette.accent)),
+            font: font,
+        },
+        bubble_in: ui.Style {
+            bg: .Some(srgb(palette.bubble_in)),
+            color: .Some(srgb(palette.on_bubble(false).text)),
+            font: font,
+        },
+        bubble_out: ui.Style {
+            bg: .Some(srgb(palette.bubble_out)),
+            color: .Some(srgb(palette.on_bubble(true).text)),
+            font: font,
+        },
+        danger: ui.Style {
+            bg: .Some(srgb(palette.danger)),
+            hover_bg: .Some(srgb(palette.danger)),
+            pressed_bg: .Some(srgb(palette.danger)),
+            border: .Some(srgb(palette.danger)),
+            hover_border: .Some(srgb(palette.danger)),
+            pressed_border: .Some(srgb(palette.danger)),
+            color: .Some(srgb(zapfast_ui.theme.readable_on(
+                palette.danger,
+                palette.text,
+                palette.window,
+                4.5,
+            ))),
+            font: font,
+        },
+    }
+}
+
+/// The built-in palette for a choice and resolved appearance.
+pub fn builtin_palette(
+    choice: zapfast_ui.appearance.ThemeChoice,
+    dark: bool,
+) -> zapfast_ui.theme.Palette {
+    if choice is .Messages {
+        if dark {
+            return zapfast_ui.theme.Palette.messages()
+        }
+        return zapfast_ui.theme.Palette.messages_light()
+    }
+    if dark {
+        zapfast_ui.theme.Palette.dark()
+    } else {
+        zapfast_ui.theme.Palette.light()
+    }
+}
+
+/// The palette to draw with: a loaded custom palette wins over the choice,
+/// which otherwise settles on the built-in dark or light palette.
+pub fn select_palette(
+    choice: zapfast_ui.appearance.ThemeChoice,
+    dark: bool,
+    custom: Option<zapfast_ui.theme.Palette>,
+) -> zapfast_ui.theme.Palette {
+    if custom is .Some(palette) {
+        return palette.clone()
+    }
+    builtin_palette(choice, dark)
+}
+
+/// The persisted spelling of an appearance choice, as `Settings` stores it.
+pub fn persisted_choice(choice: zapfast_ui.appearance.ThemeChoice) -> zapfast_ui.settings.ThemeChoice {
+    match choice {
+        .Dark => .dark,
+        .Light => .light,
+        .System => .system,
+        .Messages => .messages,
+    }
+}
+
+/// The appearance choice for a persisted spelling.
+pub fn appearance_choice(choice: zapfast_ui.settings.ThemeChoice) -> zapfast_ui.appearance.ThemeChoice {
+    match choice {
+        .dark => .Dark,
+        .light => .Light,
+        .system => .System,
+        .messages => .Messages,
+    }
+}
+
+/// Resolves the palette from persisted settings, an optional loaded custom
+/// palette and the desktop's answer. A custom palette is used only while
+/// `custom_theme` names one, and its own dark or light decides the
+/// appearance, as the Rust settings cache did.
+pub fn palette_from_settings(
+    settings: zapfast_ui.settings.Settings,
+    custom: Option<zapfast_ui.theme.Palette>,
+    system_dark: Option<bool>,
+    fallback_dark: bool,
+) -> zapfast_ui.theme.Palette {
+    let choice = appearance_choice(settings.theme)
+    let active_custom: Option<zapfast_ui.theme.Palette> =
+        if settings.custom_theme.is_some() { custom } else { Option.None }
+    let cached_dark: Option<bool> = .None
+    if active_custom is .Some(palette) {
+        cached_dark = .Some(palette.dark)
+    }
+    let dark = zapfast_ui.appearance.resolve(choice, cached_dark, system_dark, fallback_dark)
+    if active_custom is .Some(palette) {
+        return palette.clone()
+    }
+    builtin_palette(choice, dark)
+}
+
+/// The theme fields the settings file keeps alongside the rest of the user
+/// preferences. `cached_palette` is the palette file text, so choosing the
+/// custom theme offline still draws its last usable colours.
+@derive(Eq, std.Json)
+pub struct SavedTheme {
+    pub theme: zapfast_ui.settings.ThemeChoice = .system
+    pub custom_theme: Option<str> = .None
+    pub cached_palette: Option<str> = .None
+}
+
+/// Encodes the theme selection for the settings file.
+pub fn encode_theme(theme: SavedTheme) -> str {
+    std.json.encode(theme)
+}
+
+/// Decodes the theme selection from the settings file, treating damaged
+/// JSON as no saved selection so the caller keeps its defaults.
+pub fn decode_theme(text: str) -> Option<SavedTheme> {
+    let parsed: Option<SavedTheme> = try {
+        Option.Some(std.json.decode<SavedTheme>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    parsed
+}
+
+/// The palette cached in the themed settings record, if any.
+pub fn cached_palette(saved: SavedTheme) -> Option<zapfast_ui.theme.Palette> {
+    if saved.cached_palette is .Some(text) {
+        return parse_palette(text)
+    }
+    .None
+}
+
+test "colours encode and parse as palette hex" {
+    let opaque = zapfast_ui.theme.Color32.from_rgb(0x0b, 0x14, 0x1a)
+    assert encode_color(opaque) == "#0b141a"
+    assert parse_color("#0b141a") == .Some(opaque)
+    assert parse_color("#0B141A") == .Some(opaque)
+    let alpha = zapfast_ui.theme.Color32.from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80)
+    assert encode_color(alpha) == "#10203080"
+    assert parse_color("#10203080") == .Some(alpha)
+    assert parse_color("0b141a") is .None
+    assert parse_color("#0b141") is .None
+    assert parse_color("#0b141g") is .None
+    assert parse_color("#0000000000") is .None
+}
+
+test "palette json applies the base and its overrides" {
+    let text = "{\"base\":\"light\",\"colors\":{\"window\":\"#102030\",\"surface\":\"#203040\",\"accent\":\"#405060\"}}"
+    let palette = parse_palette(text) ?? zapfast_ui.theme.Palette.dark()
+    assert !palette.dark
+    assert palette.window == zapfast_ui.theme.Color32.from_rgb(0x10, 0x20, 0x30)
+    assert palette.surface == zapfast_ui.theme.Color32.from_rgb(0x20, 0x30, 0x40)
+    assert palette.accent == zapfast_ui.theme.Color32.from_rgb(0x40, 0x50, 0x60)
+    // Chat colours derive from the interface colours the file set.
+    assert palette.chat == palette.window
+    assert palette.link == palette.accent
+    assert palette.read == palette.accent
+    assert palette.bubble_in == palette.surface.lerp_to_gamma(palette.text, 0.05)
+    // A colour the file left out stays the light base's.
+    assert palette.panel == zapfast_ui.theme.Palette.light().panel
+
+    let dark = parse_palette("{\"colors\":{\"window\":\"#010203\"}}") ?? zapfast_ui.theme.Palette.light()
+    assert dark.dark
+    assert dark.window == zapfast_ui.theme.Color32.from_rgb(1, 2, 3)
+}
+
+test "palette json refuses bad files" {
+    assert parse_palette("not json") is .None
+    assert parse_palette("[]") is .None
+    assert parse_palette("{\"base\":\"blue\"}") is .None
+    assert parse_palette("{\"base\":1}") is .None
+    assert parse_palette("{\"future\":true}") is .None
+    assert parse_palette("{\"colors\":[]}") is .None
+    assert parse_palette("{\"colors\":{\"window\":\"red\"}}") is .None
+    assert parse_palette("{\"colors\":{\"window\":123}}") is .None
+    assert parse_palette("{\"colors\":{\"bogus\":\"#ffffff\"}}") is .None
+    assert parse_palette("{\"base\":\"dark\",\"base\":\"light\"}") is .None
+}
+
+test "encoded palettes parse back" {
+    let dark = encode_palette(zapfast_ui.theme.Palette.dark())
+    let back = parse_palette(dark) ?? zapfast_ui.theme.Palette.light()
+    assert back.dark
+    assert back.window == zapfast_ui.theme.Palette.dark().window
+    assert back.bubble_out == zapfast_ui.theme.Palette.dark().bubble_out
+    assert back.shadow == zapfast_ui.theme.Palette.dark().shadow
+
+    let light = parse_palette(encode_palette(zapfast_ui.theme.Palette.light())) ?? zapfast_ui.theme.Palette.dark()
+    assert !light.dark
+    assert light.chat == zapfast_ui.theme.Palette.light().chat
+    assert light.on_accent == zapfast_ui.theme.Palette.light().on_accent
+
+    let messages = parse_palette(encode_palette(zapfast_ui.theme.Palette.messages()))
+    if messages is .Some(parsed) {
+        assert parsed.dark
+        assert parsed.shadow == zapfast_ui.theme.Palette.messages().shadow
+        // A palette file never chooses the Messages bubble shape.
+        assert parsed.bubbles == .WhatsApp
+    } else {
+        assert false
+    }
+}
+
+test "palette maps onto ui styles" {
+    let palette = zapfast_ui.theme.Palette.dark()
+    let base = style(palette)
+    assert base.bg == .Some(srgb(palette.window))
+    assert base.hover_bg == .Some(srgb(palette.surface_hover))
+    assert base.pressed_bg == .Some(srgb(palette.surface_active))
+    assert base.border == .Some(srgb(palette.outline))
+    assert base.color == .Some(srgb(palette.text))
+    assert base.caret_ink == .Some(srgb(palette.accent))
+
+    let set = styles(palette)
+    assert set.window.bg == .Some(srgb(palette.window))
+    assert set.panel.bg == .Some(srgb(palette.panel))
+    assert set.accent.bg == .Some(srgb(palette.accent))
+    assert set.accent.color == .Some(srgb(palette.on_accent))
+    assert set.muted.color == .Some(srgb(palette.secondary))
+    assert set.bubble_in.bg == .Some(srgb(palette.bubble_in))
+    assert set.bubble_out.bg == .Some(srgb(palette.bubble_out))
+    assert set.danger.bg == .Some(srgb(palette.danger))
+
+    let light = styles(zapfast_ui.theme.Palette.light())
+    assert light.window.bg == .Some(srgb(zapfast_ui.theme.Palette.light().window))
+}
+
+test "selection follows the choice and prefers a custom palette" {
+    let dark = select_palette(.System, true, .None)
+    assert dark.dark
+    assert dark.window == zapfast_ui.theme.Palette.dark().window
+
+    let light = select_palette(.System, false, .None)
+    assert !light.dark
+    assert light.window == zapfast_ui.theme.Palette.light().window
+
+    let messages = select_palette(.Messages, true, .None)
+    assert messages.bubbles == .Messages
+    assert messages.dark
+    let messages_light = select_palette(.Messages, false, .None)
+    assert messages_light.bubbles == .Messages
+    assert !messages_light.dark
+
+    let custom = zapfast_ui.theme.Palette.light()
+    let picked = select_palette(.Dark, true, .Some(custom))
+    assert !picked.dark
+    assert picked.window == zapfast_ui.theme.Palette.light().window
+}
+
+test "choices map between appearance and settings spellings" {
+    assert persisted_choice(.Dark) == .dark
+    assert persisted_choice(.Light) == .light
+    assert persisted_choice(.System) == .system
+    assert persisted_choice(.Messages) == .messages
+    assert appearance_choice(.dark) == .Dark
+    assert appearance_choice(.light) == .Light
+    assert appearance_choice(.system) == .System
+    assert appearance_choice(.messages) == .Messages
+}
+
+test "settings resolve to the persisted palette" {
+    let dark_settings = zapfast_ui.settings.Settings { theme: .dark }
+    let dark = palette_from_settings(dark_settings, .None, .None, false)
+    assert dark.dark
+    assert dark.window == zapfast_ui.theme.Palette.dark().window
+
+    let light_settings = zapfast_ui.settings.Settings { theme: .light }
+    let light = palette_from_settings(light_settings, .Some(zapfast_ui.theme.Palette.dark()), .None, true)
+    assert !light.dark
+    assert light.window == zapfast_ui.theme.Palette.light().window
+
+    let custom_settings = zapfast_ui.settings.Settings {
+        theme: .light,
+        custom_theme: .Some("nord.json"),
+    }
+    let custom = palette_from_settings(custom_settings, .Some(zapfast_ui.theme.Palette.dark()), .None, false)
+    assert custom.dark
+    assert custom.window == zapfast_ui.theme.Palette.dark().window
+}
+
+test "saved theme round-trips and restores its cached palette" {
+    let palette = zapfast_ui.theme.Palette.dark()
+    let record = SavedTheme {
+        theme: .dark,
+        custom_theme: .Some("nord.json"),
+        cached_palette: .Some(encode_palette(palette)),
+    }
+    let text = encode_theme(record)
+    let back = decode_theme(text) ?? SavedTheme {}
+    assert back.theme == .dark
+    assert back.custom_theme == .Some("nord.json")
+    let restored = cached_palette(back)
+    if restored is .Some(p) {
+        assert p.dark
+        assert p.accent == palette.accent
+        assert p.bubble_out == palette.bubble_out
+    } else {
+        assert false
+    }
+    assert decode_theme("{oops") is .None
+}

@@ -1,0 +1,1991 @@
+//! AAC-LC entropy decoding, stereo tools and filterbank glue.
+//!
+//! Sits on [`zapfast_ui.aac`] and decodes an AAC-LC raw data block through to
+//! spectral coefficients ready for the `aac.Decoder` filterbank:
+//! - the eleven spectral Huffman codebooks, including signed and unsigned
+//!   tuples, sign bits and codebook 11 escapes;
+//! - `section_data` and the scalefactor Huffman table with per-band DPCM;
+//! - inverse quantization (`sign(q) * |q|^(4/3) * 2^((sf - 100) / 4)`) and
+//!   short-window deinterleaving;
+//! - temporal noise shaping (TNS) coefficient parsing and all-pole filtering;
+//! - channel-pair mid/side and intensity stereo;
+//! - scalefactor band layouts for 1024/960-sample and 128/120-sample windows.
+//!
+//! The inverse MDCT, windowing and overlap-add remain in `aac` and are reached
+//! through [`decode_adts_frame`] and [`synthesize_frame`].
+//!
+//! Gaps, left explicit rather than silently approximated:
+//! - only single-channel and channel-pair elements (SCE/CPE) are parsed;
+//!   coupling channels, LFE, data-stream, program-config and fill elements
+//!   are rejected;
+//! - pulse data and gain control are rejected when present;
+//! - perceptual noise substitution (codebook 13) is parsed but its bands stay
+//!   silent, and intensity-coded left channels are not reconstructed;
+//! - predictor/LTP data is rejected (AAC-LC streams must not set it), and
+//!   SBR/PS are not synthesized;
+//! - explicit 24-bit sampling rates (frequency index 15) and frame lengths
+//!   other than 1024/960 have no band layout table;
+//! - the Huffman lookup scans each table linearly per codeword; a prefix
+//!   table would be faster for long streams.
+
+namespace zapfast_ui.aac_decode
+
+pub const ZERO_HCB: u8 = 0
+pub const FIRST_PAIR_HCB: u8 = 5
+pub const ESCAPE_HCB: u8 = 11
+pub const NOISE_HCB: u8 = 13
+pub const INTENSITY_HCB2: u8 = 14
+pub const INTENSITY_HCB: u8 = 15
+
+/// One run of scalefactor bands sharing a codebook.
+@derive(Copy, Eq)
+pub struct Section {
+    pub cb: u8 = 0,
+    pub start: u64 = 0,
+    pub len: u64 = 0,
+    pub group: u64 = 0,
+}
+
+/// Parsed `ics_info` and the derived window grouping.
+pub struct IcsInfo {
+    pub window_sequence: zapfast_ui.aac.WindowSequence = .OnlyLong,
+    pub window_shape: zapfast_ui.aac.WindowShape = .Sine,
+    pub max_sfb: u64 = 0,
+    pub scale_factor_grouping: u64 = 0,
+    pub num_windows: u64 = 1,
+    pub num_window_groups: u64 = 1,
+    pub window_group_length: Vec<u64> = [],
+}
+
+/// Scalefactors per `(window group, scalefactor band)`.
+pub struct Scales {
+    pub spectral: Vec<Vec<i64>> = [],
+    pub intensity: Vec<Vec<i64>> = [],
+    pub noise: Vec<Vec<i64>> = [],
+    pub band_cb: Vec<Vec<u8>> = [],
+}
+
+/// One TNS filter as parsed from the bitstream.
+pub struct TnsFilter {
+    pub length: u64 = 0,
+    pub order: u64 = 0,
+    pub direction: bool = false,
+    pub coef_compress: bool = false,
+    pub coef: Vec<u64> = [],
+}
+
+/// The TNS filters of one window.
+pub struct TnsWindow {
+    pub coef_res: bool = false,
+    pub filters: Vec<TnsFilter> = [],
+}
+
+/// Huffman table for `scale_factor_data` (ISO 14496-3 Table 4.A.1, 121 symbols).
+/// Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_SCALEFACTOR: [u32; 121] = [
+    302252008, 302252006, 302252007, 302252005, 319291381, 319291377, 319291373, 319291382, 319291374, 319291375, 319291376, 319291388,
+    319291389, 319291391, 319291390, 319291383, 319291384, 319291387, 319291385, 302252004, 319291386, 302252003, 285343727, 285343728,
+    268500981, 285343726, 268500978, 268500979, 268500980, 268500977, 251690998, 251690999, 234897401, 234897397, 234897399, 234897395,
+    234897398, 234897394, 218111991, 218111989, 201330681, 201330679, 201330678, 184551417, 201330676, 184551416, 167773177, 167773175,
+    167773173, 150995448, 150995447, 134217978, 134217976, 134217974, 117440633, 100663354, 100663352, 83886106, 67108875, 50331652,
+    16777216, 67108874, 67108876, 83886107, 100663353, 100663355, 117440632, 117440634, 134217975, 134217977, 150995446, 150995449,
+    167773172, 167773174, 167773176, 184551413, 184551412, 184551414, 184551415, 201330677, 201330680, 218111988, 218111990, 218111992,
+    234897400, 234897396, 268500976, 251690996, 268500982, 251690997, 302252002, 319291353, 319291354, 319291355, 319291356, 319291357,
+    319291358, 319291352, 319291346, 319291347, 319291348, 319291349, 319291350, 319291378, 319291359, 319291367, 319291368, 319291369,
+    319291370, 319291371, 319291366, 319291360, 319291361, 319291362, 319291363, 319291364, 319291365, 319291351, 319291372, 319291380,
+    319291379,
+]
+
+/// Huffman codebook 1 (81 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB1: [u32; 81] = [
+    184551416, 150995441, 184551421, 167773173, 117440616, 167773168, 184551415, 150995436, 184551413, 167773169, 117440626, 167773172,
+    117440628, 83886097, 117440630, 150995435, 117440620, 167773174, 184551420, 150995425, 184551409, 150995440, 117440609, 150995446,
+    184551410, 150995434, 184551419, 150995442, 117440617, 150995437, 117440631, 83886103, 117440623, 150995430, 117440612, 150995429,
+    117440615, 83886101, 117440610, 83886098, 16777216, 83886100, 117440613, 83886102, 117440621, 150995433, 117440611, 150995428,
+    117440619, 83886099, 117440625, 150995427, 117440624, 150995443, 184551422, 150995431, 184551411, 150995439, 117440608, 150995438,
+    184551408, 150995426, 184551418, 167773171, 117440618, 150995432, 117440629, 83886096, 117440627, 150995444, 117440622, 167773175,
+    184551414, 150995424, 184551417, 167773170, 117440614, 150995445, 184551423, 150995447, 184551412,
+]
+
+/// Huffman codebook 2 (81 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB2: [u32; 81] = [
+    150995443, 117440623, 150995453, 134217963, 100663331, 134217962, 150995447, 134217960, 150995450, 134217970, 100663341, 117440624,
+    100663328, 83886086, 100663339, 117440622, 100663336, 134217961, 150995449, 117440614, 134217976, 134217959, 100663323, 134217969,
+    150995444, 117440619, 150995445, 134217964, 100663338, 117440620, 100663340, 83886090, 100663335, 117440615, 100663322, 134217973,
+    100663332, 83886088, 100663327, 83886089, 50331648, 83886087, 100663325, 83886091, 100663344, 134217967, 100663324, 117440612,
+    100663326, 83886092, 100663337, 134217971, 100663343, 134217968, 150995452, 117440625, 150995442, 134217972, 100663329, 134217958,
+    134217975, 117440616, 150995448, 134217966, 100663330, 117440613, 100663345, 67108866, 100663334, 134217965, 100663333, 117440618,
+    150995451, 117440626, 150995454, 117440617, 100663342, 134217974, 150995455, 117440621, 150995446,
+]
+
+/// Huffman codebook 3 (81 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB3: [u32; 81] = [
+    16777216, 67108873, 134217967, 67108875, 83886105, 134217968, 150995435, 150995430, 167773170, 67108874, 100663349, 150995439,
+    100663348, 100663351, 150995433, 150995437, 150995431, 167773171, 150995438, 167773165, 218111994, 150995436, 150995442, 184551417,
+    184551416, 167773176, 201330680, 67108872, 100663352, 167773174, 100663350, 117440629, 167773169, 167773163, 167773164, 201330676,
+    83886104, 117440630, 184551412, 100663353, 117440628, 167773167, 150995443, 150995444, 184551414, 150995432, 167773162, 218111996,
+    134217970, 150995441, 201330683, 167773173, 184551411, 201330684, 134217966, 167773175, 251691006, 150995440, 184551413, 251691005,
+    218111995, 234897402, 268500991, 134217969, 167773168, 234897404, 150995434, 167773166, 234897403, 201330678, 201330682, 251691004,
+    184551410, 201330677, 268500990, 167773172, 184551415, 251691003, 201330679, 201330681, 251691002,
+]
+
+/// Huffman codebook 4 (81 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB4: [u32; 81] = [
+    67108871, 83886102, 134217974, 83886104, 67108872, 134217967, 150995439, 134217971, 184551416, 83886105, 83886103, 134217965,
+    83886101, 67108865, 134217954, 134217968, 117440624, 167773168, 150995438, 134217969, 184551418, 134217966, 134217956, 167773170,
+    184551414, 167773167, 184551421, 67108869, 83886100, 134217970, 67108873, 67108868, 134217957, 134217972, 134217960, 167773172,
+    67108870, 67108866, 134217959, 67108867, 67108864, 117440619, 134217955, 117440617, 150995443, 134217963, 134217958, 167773174,
+    117440622, 117440618, 150995444, 167773164, 150995440, 167773177, 134217973, 134217964, 184551419, 134217962, 117440623, 167773175,
+    184551417, 167773171, 201330687, 134217961, 117440621, 167773176, 117440620, 117440616, 150995445, 167773166, 150995442, 184551412,
+    184551415, 167773169, 201330686, 167773165, 150995441, 184551413, 184551422, 167773173, 184551420,
+]
+
+/// Huffman codebook 5 (81 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB5: [u32; 81] = [
+    218111999, 201330679, 184551412, 184551400, 167773169, 184551406, 184551417, 201330680, 218111997, 201330685, 184551409, 167773160,
+    150995432, 134217968, 150995436, 167773166, 184551410, 201330682, 201330676, 167773167, 150995442, 134217960, 117440624, 134217964,
+    150995440, 167773162, 184551411, 184551403, 150995435, 134217962, 83886106, 67108872, 83886105, 134217966, 150995439, 184551405,
+    167773168, 134217970, 117440627, 67108875, 16777216, 67108874, 117440625, 134217971, 184551401, 184551407, 150995438, 134217967,
+    83886104, 67108873, 83886107, 134217963, 150995433, 184551404, 184551414, 167773163, 150995443, 134217965, 117440626, 134217961,
+    150995441, 167773165, 184551415, 201330678, 184551408, 167773161, 150995437, 134217969, 150995434, 167773164, 184551416, 201330681,
+    218111996, 201330684, 201330677, 184551402, 167773171, 167773170, 184551413, 201330683, 218111998,
+]
+
+/// Huffman codebook 6 (81 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB6: [u32; 81] = [
+    184551422, 167773181, 150995441, 150995435, 150995444, 150995434, 150995440, 167773180, 184551421, 167773174, 150995429, 134217962,
+    117440620, 117440625, 117440616, 134217968, 150995430, 167773175, 150995443, 134217967, 100663346, 100663335, 100663336, 100663334,
+    100663345, 134217963, 150995447, 150995432, 117440623, 100663342, 67108872, 67108868, 67108870, 100663337, 117440619, 150995438,
+    150995439, 117440626, 100663341, 67108866, 67108864, 67108867, 100663343, 117440627, 150995450, 150995431, 117440622, 100663339,
+    67108871, 67108865, 67108869, 100663340, 117440621, 150995436, 150995449, 134217966, 100663344, 100663332, 100663338, 100663333,
+    100663347, 134217964, 150995442, 167773176, 150995428, 134217965, 117440618, 117440624, 117440617, 117440628, 134217969, 167773178,
+    184551423, 167773177, 150995446, 150995437, 150995448, 150995433, 150995445, 167773179, 184551420,
+]
+
+/// Huffman codebook 7 (64 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB7: [u32; 64] = [
+    16777216, 50331653, 100663351, 117440628, 134217970, 150995435, 167773165, 184551415, 50331652, 67108876, 100663349, 117440625,
+    134217964, 134217966, 150995438, 150995445, 100663350, 100663348, 117440626, 134217962, 134217969, 150995433, 150995443, 167773173,
+    117440627, 117440624, 134217963, 134217968, 150995441, 150995440, 167773164, 167773178, 134217971, 134217965, 150995432, 150995439,
+    167773167, 167773169, 167773177, 184551419, 150995437, 134217967, 150995434, 150995442, 167773171, 167773176, 184551417, 184551420,
+    167773166, 150995436, 150995444, 167773172, 167773175, 184551416, 201330685, 201330686, 184551414, 167773168, 167773170, 167773174,
+    184551418, 184551421, 201330684, 201330687,
+]
+
+/// Huffman codebook 8 (64 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB8: [u32; 64] = [
+    83886094, 67108869, 83886096, 100663344, 117440623, 134217969, 150995450, 167773182, 67108867, 50331648, 67108868, 83886098,
+    100663340, 117440618, 117440629, 134217976, 83886095, 67108866, 67108870, 83886100, 100663342, 117440617, 117440626, 134217973,
+    100663343, 83886097, 83886099, 100663338, 100663346, 117440620, 134217964, 134217978, 117440625, 100663339, 100663341, 100663345,
+    117440621, 117440624, 134217970, 150995449, 134217967, 117440616, 100663347, 117440619, 117440622, 134217966, 134217977, 167773180,
+    150995448, 117440628, 117440627, 134217965, 134217968, 134217974, 150995446, 150995453, 167773181, 134217971, 134217972, 134217975,
+    150995447, 150995451, 150995452, 167773183,
+]
+
+/// Huffman codebook 9 (169 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB9: [u32; 169] = [
+    16777216, 50331653, 100663351, 134217959, 150995422, 167773134, 167773145, 184551368, 184551373, 201330632, 201330653, 218111972,
+    218111980, 50331652, 67108876, 100663349, 117440626, 134217962, 134217965, 150995426, 167773137, 167773139, 167773152, 184551384,
+    201330639, 201330645, 100663350, 100663348, 117440625, 134217960, 134217964, 150995425, 167773135, 167773149, 167773147, 184551376,
+    201330631, 201330644, 201330660, 134217958, 117440624, 134217961, 150995421, 150995427, 167773138, 167773148, 184551372, 184551370,
+    184551390, 201330648, 201330666, 218111963, 150995423, 134217963, 150995420, 150995430, 167773141, 167773150, 184551371, 184551389,
+    184551388, 201330637, 201330658, 201330663, 218111969, 167773136, 150995424, 150995428, 167773142, 184551365, 184551377, 184551387,
+    201330642, 184551392, 201330649, 201330667, 218111971, 218111977, 184551364, 150995429, 167773143, 184551366, 184551375, 184551386,
+    201330635, 201330650, 201330659, 201330665, 218111974, 218111987, 218111991, 184551379, 167773144, 167773153, 184551380, 184551385,
+    201330643, 201330654, 218111965, 218111961, 218111970, 218111978, 218111985, 218111990, 184551378, 167773140, 167773146, 184551367,
+    184551383, 184551394, 201330638, 201330651, 218111960, 218111982, 234897392, 218111988, 234897394, 184551393, 167773151, 184551369,
+    184551382, 201330634, 201330640, 201330661, 201330662, 218111979, 218111983, 234897395, 234897396, 234897397, 201330656, 184551374,
+    184551381, 201330630, 201330641, 201330657, 218111968, 218111976, 218111984, 234897393, 234897400, 234897398, 251691004, 201330664,
+    184551391, 201330633, 201330647, 201330652, 218111964, 218111967, 218111981, 218111989, 234897401, 234897403, 251691005, 251691006,
+    218111975, 201330636, 201330646, 201330655, 218111966, 218111962, 218111973, 218111986, 234897402, 234897399, 234897404, 234897405,
+    251691007,
+]
+
+/// Huffman codebook 10 (169 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB10: [u32; 169] = [
+    100663330, 83886088, 100663325, 100663334, 117440607, 134217939, 150995407, 167773136, 167773143, 167773165, 184551408, 184551414,
+    201330685, 83886087, 67108864, 67108865, 83886089, 100663328, 117440596, 117440608, 134217941, 134217948, 150995412, 167773133,
+    167773150, 184551399, 100663324, 67108866, 83886086, 83886092, 100663326, 100663336, 117440603, 134217933, 134217945, 150995406,
+    150995420, 167773145, 167773169, 100663333, 83886091, 83886090, 83886093, 100663332, 117440599, 117440609, 134217932, 134217949,
+    150995404, 150995422, 167773139, 167773159, 117440605, 100663329, 100663327, 100663331, 100663335, 117440601, 117440612, 134217944,
+    134217951, 150995410, 150995426, 167773149, 167773166, 134217937, 117440597, 100663337, 117440598, 117440600, 117440610, 134217934,
+    134217952, 134217954, 150995418, 167773140, 167773155, 184551403, 150995401, 117440606, 117440602, 117440604, 117440611, 134217930,
+    134217946, 150995399, 150995402, 150995424, 167773147, 167773160, 184551404, 150995427, 134217938, 134217931, 134217936, 134217943,
+    134217947, 150995398, 150995413, 150995416, 167773130, 167773146, 184551402, 184551409, 150995425, 134217940, 134217935, 134217942,
+    134217950, 134217953, 150995408, 150995414, 167773137, 167773141, 167773170, 184551406, 184551419, 167773161, 150995405, 150995400,
+    150995403, 150995409, 150995415, 150995423, 167773135, 167773152, 167773167, 184551398, 184551416, 201330682, 167773163, 150995421,
+    150995411, 150995417, 150995419, 167773138, 167773132, 167773148, 167773162, 184551405, 184551411, 184551417, 201330681, 184551410,
+    167773134, 150995428, 167773131, 167773144, 167773142, 167773154, 167773157, 184551400, 184551412, 184551413, 184551415, 201330683,
+    184551418, 167773164, 167773151, 167773153, 167773156, 167773158, 167773168, 184551401, 184551407, 201330680, 201330686, 201330684,
+    201330687,
+]
+
+/// Huffman codebook 11 (289 symbols). Each entry packs `(length << 24) | codeword`.
+pub const HUFFMAN_CB11: [u32; 289] = [
+    67108864, 83886086, 100663321, 117440573, 134217884, 134217926, 150995367, 167773072, 167773122, 167773151, 184551398, 184551411,
+    201330683, 184551404, 201330682, 201330686, 167773070, 83886085, 67108865, 83886088, 100663316, 117440567, 117440578, 134217874,
+    134217903, 150995345, 150995365, 150995381, 167773086, 167773120, 167773090, 167773133, 184551382, 134217902, 100663319, 83886087,
+    83886089, 100663320, 117440569, 117440576, 134217870, 134217891, 134217912, 150995353, 150995372, 150995393, 167773105, 167773078,
+    167773118, 167773130, 134217885, 117440572, 100663317, 100663318, 100663322, 117440571, 117440580, 134217873, 134217893, 134217918,
+    150995350, 150995374, 150995385, 167773089, 167773073, 167773093, 167773141, 134217876, 134217882, 117440566, 117440568, 117440570,
+    117440577, 134217868, 134217883, 134217904, 134217923, 150995358, 150995371, 150995388, 167773087, 167773071, 167773097, 167773135,
+    134217875, 134217919, 117440574, 117440575, 117440579, 117440581, 134217886, 134217895, 134217913, 150995348, 150995362, 150995386,
+    150995395, 167773094, 167773095, 167773115, 167773140, 134217887, 150995360, 134217871, 134217869, 134217872, 134217880, 134217894,
+    134217910, 134217924, 150995359, 150995375, 150995391, 167773081, 167773119, 167773108, 167773129, 167773159, 134217896, 150995382,
+    134217899, 134217892, 134217898, 134217906, 134217922, 134217925, 150995352, 150995364, 150995384, 167773068, 167773092, 167773124,
+    167773126, 167773149, 167773160, 134217901, 167773103, 150995346, 134217917, 134217916, 150995342, 150995351, 150995354, 150995363,
+    150995377, 167773069, 167773080, 167773111, 167773139, 167773137, 167773147, 184551389, 134217908, 167773150, 150995369, 150995355,
+    150995356, 150995361, 150995370, 150995373, 150995379, 167773067, 167773106, 167773112, 167773134, 167773153, 167773152, 184551378,
+    184551397, 134217911, 184551395, 150995387, 150995368, 150995366, 150995376, 150995378, 150995383, 167773083, 167773082, 167773114,
+    167773109, 167773142, 184551383, 167773156, 184551384, 184551402, 134217914, 184551400, 167773088, 150995389, 150995380, 167773066,
+    150995396, 167773074, 167773098, 167773104, 167773116, 167773143, 184551380, 184551388, 184551387, 184551381, 184551408, 134217921,
+    184551419, 167773128, 167773091, 167773077, 167773085, 167773100, 167773102, 167773125, 167773144, 167773154, 167773158, 184551396,
+    184551399, 184551392, 184551401, 184551415, 150995344, 184551410, 167773075, 150995390, 150995392, 167773076, 167773079, 167773101,
+    167773123, 167773121, 167773138, 184551386, 184551385, 184551391, 184551403, 184551412, 184551418, 150995349, 184551416, 167773117,
+    167773084, 167773099, 167773096, 167773107, 167773113, 167773136, 167773155, 167773157, 184551394, 184551390, 184551405, 184551409,
+    184551417, 184551420, 150995347, 201330685, 167773148, 167773110, 167773127, 167773132, 167773131, 167773145, 167773146, 184551379,
+    184551393, 184551406, 184551407, 184551413, 184551414, 201330684, 201330687, 150995357, 150995394, 134217909, 134217889, 134217878,
+    134217879, 134217877, 134217881, 134217888, 134217890, 134217900, 134217897, 134217905, 134217907, 134217915, 134217920, 150995343,
+    83886084,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 96 kHz.
+pub const SWB_1024_96: [u64; 42] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44,
+    48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144,
+    156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640,
+    704, 768, 832, 896, 960, 1024,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 64 kHz.
+pub const SWB_1024_64: [u64; 48] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44,
+    48, 52, 56, 64, 72, 80, 88, 100, 112, 124, 140, 156,
+    172, 192, 216, 240, 268, 304, 344, 384, 424, 464, 504, 544,
+    584, 624, 664, 704, 744, 784, 824, 864, 904, 944, 984, 1024,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 48 kHz.
+pub const SWB_1024_48: [u64; 50] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48,
+    56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176,
+    196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512,
+    544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896,
+    928, 1024,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 32 kHz.
+pub const SWB_1024_32: [u64; 52] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48,
+    56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176,
+    196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512,
+    544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896,
+    928, 960, 992, 1024,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 24 kHz.
+pub const SWB_1024_24: [u64; 48] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44,
+    52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 136, 148,
+    160, 172, 188, 204, 220, 240, 260, 284, 308, 336, 364, 396,
+    432, 468, 508, 552, 600, 652, 704, 768, 832, 896, 960, 1024,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 16 kHz.
+pub const SWB_1024_16: [u64; 44] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88,
+    100, 112, 124, 136, 148, 160, 172, 184, 196, 212, 228, 244,
+    260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 572,
+    616, 664, 716, 772, 832, 896, 960, 1024,
+]
+
+/// Scalefactor band offsets for a 1024-sample frame at 8 kHz.
+pub const SWB_1024_8: [u64; 41] = [
+    0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132,
+    144, 156, 172, 188, 204, 220, 236, 252, 268, 288, 308, 328,
+    348, 372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712,
+    764, 820, 880, 944, 1024,
+]
+
+/// Scalefactor band offsets for a 960-sample frame at 96 kHz.
+pub const SWB_960_96: [u64; 41] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44,
+    48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144,
+    156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640,
+    704, 768, 832, 896, 960,
+]
+
+/// Scalefactor band offsets for a 960-sample frame at 64 kHz.
+pub const SWB_960_64: [u64; 47] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44,
+    48, 52, 56, 64, 72, 80, 88, 100, 112, 124, 140, 156,
+    172, 192, 216, 240, 268, 304, 344, 384, 424, 464, 504, 544,
+    584, 624, 664, 704, 744, 784, 824, 864, 904, 944, 960,
+]
+
+/// Scalefactor band offsets for a 960-sample frame at 48 kHz.
+pub const SWB_960_48: [u64; 50] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48,
+    56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176,
+    196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512,
+    544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896,
+    928, 960,
+]
+
+/// Scalefactor band offsets for a 960-sample frame at 24 kHz.
+pub const SWB_960_24: [u64; 47] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44,
+    52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 136, 148,
+    160, 172, 188, 204, 220, 240, 260, 284, 308, 336, 364, 396,
+    432, 468, 508, 552, 600, 652, 704, 768, 832, 896, 960,
+]
+
+/// Scalefactor band offsets for a 960-sample frame at 16 kHz.
+pub const SWB_960_16: [u64; 43] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88,
+    100, 112, 124, 136, 148, 160, 172, 184, 196, 212, 228, 244,
+    260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 572,
+    616, 664, 716, 772, 832, 896, 960,
+]
+
+/// Scalefactor band offsets for a 960-sample frame at 8 kHz.
+pub const SWB_960_8: [u64; 41] = [
+    0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132,
+    144, 156, 172, 188, 204, 220, 236, 252, 268, 288, 308, 328,
+    348, 372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712,
+    764, 820, 880, 944, 960,
+]
+
+/// Scalefactor band offsets for a 128-sample frame at 96 kHz.
+pub const SWB_128_96: [u64; 13] = [
+    0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92,
+    128,
+]
+
+/// Scalefactor band offsets for a 128-sample frame at 48 kHz.
+pub const SWB_128_48: [u64; 15] = [
+    0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80,
+    96, 112, 128,
+]
+
+/// Scalefactor band offsets for a 128-sample frame at 24 kHz.
+pub const SWB_128_24: [u64; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64,
+    76, 92, 108, 128,
+]
+
+/// Scalefactor band offsets for a 128-sample frame at 16 kHz.
+pub const SWB_128_16: [u64; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60,
+    72, 88, 108, 128,
+]
+
+/// Scalefactor band offsets for a 128-sample frame at 8 kHz.
+pub const SWB_128_8: [u64; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60,
+    72, 88, 108, 128,
+]
+
+/// Scalefactor band offsets for a 120-sample frame at 96 kHz.
+pub const SWB_120_96: [u64; 13] = [
+    0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92,
+    120,
+]
+
+/// Scalefactor band offsets for a 120-sample frame at 48 kHz.
+pub const SWB_120_48: [u64; 15] = [
+    0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80,
+    96, 112, 120,
+]
+
+/// Scalefactor band offsets for a 120-sample frame at 24 kHz.
+pub const SWB_120_24: [u64; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64,
+    76, 92, 108, 120,
+]
+
+/// Scalefactor band offsets for a 120-sample frame at 16 kHz.
+pub const SWB_120_16: [u64; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60,
+    72, 88, 108, 120,
+]
+
+/// Scalefactor band offsets for a 120-sample frame at 8 kHz.
+pub const SWB_120_8: [u64; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60,
+    72, 88, 108, 120,
+]
+
+pub const TNS_MAX_BANDS_1024: [u64; 13] = [
+    31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39,
+    39,
+]
+
+pub const TNS_MAX_BANDS_128: [u64; 13] = [
+    9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+    14,
+]
+
+/// TNS reflection coefficient table TNS_COEF_0_3 (ISO 14496-3 Table 4.A.13).
+pub const TNS_COEF_0_3: [f64; 8] = [
+    0.0, 0.4338837391, 0.7818314825, 0.9749279122, -0.984807753, -0.8660254038, -0.6427876097, -0.3420201433,
+]
+
+/// TNS reflection coefficient table TNS_COEF_0_4 (ISO 14496-3 Table 4.A.13).
+pub const TNS_COEF_0_4: [f64; 16] = [
+    0.0, 0.2079116908, 0.4067366431, 0.5877852523, 0.7431448255, 0.8660254038, 0.9510565163, 0.9945218954, -0.9957341763, -0.9618256432, -0.8951632914, -0.7980172273,
+    -0.6736956436, -0.5264321629, -0.3612416662, -0.1837495178,
+]
+
+/// TNS reflection coefficient table TNS_COEF_1_3 (ISO 14496-3 Table 4.A.13).
+pub const TNS_COEF_1_3: [f64; 4] = [
+    0.0, 0.4338837391, -0.6427876097, -0.3420201433,
+]
+
+/// TNS reflection coefficient table TNS_COEF_1_4 (ISO 14496-3 Table 4.A.13).
+pub const TNS_COEF_1_4: [f64; 8] = [
+    0.0, 0.2079116908, 0.4067366431, 0.5877852523, -0.6736956436, -0.5264321629, -0.3612416662, -0.1837495178,
+]
+
+// ---------------------------------------------------------------------------
+// Huffman symbol decoding
+// ---------------------------------------------------------------------------
+
+priv fn find_code(table: [u32], len: u64, code: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < table.len() {
+        let entry = table[i].to_u64()
+        let bits = entry >> 24
+        if bits == len {
+            let cw = entry & 0xFF_FFFF
+            if cw == code {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads one Huffman codeword, MSB first, and returns its table index. The
+/// longest codeword in the AAC tables is 19 bits (the scalefactor table).
+pub fn decode_huffman(mut r: zapfast_ui.aac.BitReader, table: [u32]) -> Option<u64> {
+    let code: u64 = 0
+    let len: u64 = 0
+    while len < 20 {
+        let .Some(bit) = r.read_bit() else { return .None }
+        code = (code << 1) | bit
+        len += 1
+        let found = find_code(table, len, code)
+        if found is .Some(index) {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+/// Decodes one Huffman symbol from a spectral codebook (1 through 11).
+pub fn decode_huffman_symbol(mut r: zapfast_ui.aac.BitReader, cb: u8) -> Option<u64> {
+    if cb == 1 { return decode_huffman(mut r, HUFFMAN_CB1) }
+    if cb == 2 { return decode_huffman(mut r, HUFFMAN_CB2) }
+    if cb == 3 { return decode_huffman(mut r, HUFFMAN_CB3) }
+    if cb == 4 { return decode_huffman(mut r, HUFFMAN_CB4) }
+    if cb == 5 { return decode_huffman(mut r, HUFFMAN_CB5) }
+    if cb == 6 { return decode_huffman(mut r, HUFFMAN_CB6) }
+    if cb == 7 { return decode_huffman(mut r, HUFFMAN_CB7) }
+    if cb == 8 { return decode_huffman(mut r, HUFFMAN_CB8) }
+    if cb == 9 { return decode_huffman(mut r, HUFFMAN_CB9) }
+    if cb == 10 { return decode_huffman(mut r, HUFFMAN_CB10) }
+    if cb == 11 { return decode_huffman(mut r, HUFFMAN_CB11) }
+    .None
+}
+
+/// Decodes one DPCM scalefactor delta (`hcb_sf`, range -60..60).
+pub fn decode_scale_factor(mut r: zapfast_ui.aac.BitReader) -> Option<i64> {
+    let .Some(symbol) = decode_huffman(mut r, HUFFMAN_SCALEFACTOR) else { return .None }
+    .Some(symbol.to_i64() - 60)
+}
+
+/// Reads the escape sequence of codebook 11, including its leading unary
+/// length. The caller has already read the sign bit.
+priv fn decode_escape(mut r: zapfast_ui.aac.BitReader) -> Option<i64> {
+    let i: u64 = 4
+    let done = false
+    while i < 16 && !done {
+        let .Some(bit) = r.read_bit() else { return .None }
+        if bit == 0 {
+            done = true
+        } else {
+            i += 1
+        }
+    }
+    if i >= 16 {
+        return .None
+    }
+    let .Some(offset) = r.read_bits(i) else { return .None }
+    let magnitude = (1 << i) | offset
+    .Some(magnitude.to_i64())
+}
+
+/// Decodes one spectral codeword into 2 (codebooks 5 to 11) or 4 (codebooks
+/// 1 to 4) signed quantized coefficients, resolving codebook 11 escapes.
+pub fn decode_spectrum_tuple(mut r: zapfast_ui.aac.BitReader, cb: u8) -> Option<Vec<i64>> {
+    if cb < 1 || cb > 11 {
+        return .None
+    }
+    if cb == 12 {
+        return .None
+    }
+    let .Some(index) = decode_huffman_symbol(mut r, cb) else { return .None }
+
+    let values: Vec<i64> = []
+    if cb == 1 || cb == 2 {
+        let a = index / 27
+        let b = (index / 9) % 3
+        let c = (index / 3) % 3
+        let d = index % 3
+        if cb == 1 || cb == 2 {
+            values.push(a.to_i64() - 1)
+            values.push(b.to_i64() - 1)
+            values.push(c.to_i64() - 1)
+            values.push(d.to_i64() - 1)
+        }
+    } else if cb == 3 || cb == 4 {
+        let a = index / 27
+        let b = (index / 9) % 3
+        let c = (index / 3) % 3
+        let d = index % 3
+        values.push(a.to_i64())
+        values.push(b.to_i64())
+        values.push(c.to_i64())
+        values.push(d.to_i64())
+    } else if cb == 5 || cb == 6 {
+        let a = index / 9
+        let b = index % 9
+        values.push(a.to_i64() - 4)
+        values.push(b.to_i64() - 4)
+    } else if cb == 7 || cb == 8 {
+        let a = index / 8
+        let b = index % 8
+        values.push(a.to_i64())
+        values.push(b.to_i64())
+    } else if cb == 9 || cb == 10 {
+        let a = index / 13
+        let b = index % 13
+        values.push(a.to_i64())
+        values.push(b.to_i64())
+    } else {
+        let a = index / 17
+        let b = index % 17
+        values.push(a.to_i64())
+        values.push(b.to_i64())
+    }
+
+    if cb == 3 || cb == 4 || cb >= 7 {
+        let i: u64 = 0
+        while i < values.len() {
+            if values[i] != 0 {
+                let .Some(sign) = r.read_bit() else { return .None }
+                if sign == 1 {
+                    values[i] = -values[i]
+                }
+            }
+            i += 1
+        }
+    }
+
+    if cb == 11 {
+        let i: u64 = 0
+        while i < values.len() {
+            if values[i] == 16 || values[i] == -16 {
+                let negative = values[i] < 0
+                let .Some(magnitude) = decode_escape(mut r) else { return .None }
+                if negative {
+                    values[i] = -magnitude
+                } else {
+                    values[i] = magnitude
+                }
+            }
+            i += 1
+        }
+    }
+    .Some(values)
+}
+
+// ---------------------------------------------------------------------------
+// Scalefactor band offsets
+// ---------------------------------------------------------------------------
+
+priv fn copy_offsets(table: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for value in table {
+        out.push(value)
+    }
+    out
+}
+
+/// Scalefactor band offsets for a long frame, chosen by the sampling
+/// frequency index. Only the 1024- and 960-sample layouts are defined.
+pub fn long_swb_offsets(freq_index: u8, frame_length: u64) -> Option<Vec<u64>> {
+    if frame_length == 1024 {
+        if freq_index == 0 || freq_index == 1 {
+            return .Some(copy_offsets(SWB_1024_96))
+        }
+        if freq_index == 2 {
+            return .Some(copy_offsets(SWB_1024_64))
+        }
+        if freq_index == 3 || freq_index == 4 {
+            return .Some(copy_offsets(SWB_1024_48))
+        }
+        if freq_index == 5 {
+            return .Some(copy_offsets(SWB_1024_32))
+        }
+        if freq_index == 6 || freq_index == 7 {
+            return .Some(copy_offsets(SWB_1024_24))
+        }
+        if freq_index == 8 || freq_index == 9 || freq_index == 10 {
+            return .Some(copy_offsets(SWB_1024_16))
+        }
+        if freq_index == 11 || freq_index == 12 {
+            return .Some(copy_offsets(SWB_1024_8))
+        }
+        return .None
+    }
+    if frame_length == 960 {
+        if freq_index == 0 || freq_index == 1 {
+            return .Some(copy_offsets(SWB_960_96))
+        }
+        if freq_index == 2 {
+            return .Some(copy_offsets(SWB_960_64))
+        }
+        if freq_index == 3 || freq_index == 4 || freq_index == 5 {
+            return .Some(copy_offsets(SWB_960_48))
+        }
+        if freq_index == 6 || freq_index == 7 {
+            return .Some(copy_offsets(SWB_960_24))
+        }
+        if freq_index == 8 || freq_index == 9 || freq_index == 10 {
+            return .Some(copy_offsets(SWB_960_16))
+        }
+        if freq_index == 11 || freq_index == 12 {
+            return .Some(copy_offsets(SWB_960_8))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Scalefactor band offsets for one short window.
+pub fn short_swb_offsets(freq_index: u8, short_length: u64) -> Option<Vec<u64>> {
+    if short_length == 128 {
+        if freq_index == 0 || freq_index == 1 || freq_index == 2 {
+            return .Some(copy_offsets(SWB_128_96))
+        }
+        if freq_index == 3 || freq_index == 4 || freq_index == 5 {
+            return .Some(copy_offsets(SWB_128_48))
+        }
+        if freq_index == 6 || freq_index == 7 {
+            return .Some(copy_offsets(SWB_128_24))
+        }
+        if freq_index == 8 || freq_index == 9 || freq_index == 10 {
+            return .Some(copy_offsets(SWB_128_16))
+        }
+        if freq_index == 11 || freq_index == 12 {
+            return .Some(copy_offsets(SWB_128_8))
+        }
+        return .None
+    }
+    if short_length == 120 {
+        if freq_index == 0 || freq_index == 1 || freq_index == 2 {
+            return .Some(copy_offsets(SWB_120_96))
+        }
+        if freq_index == 3 || freq_index == 4 || freq_index == 5 {
+            return .Some(copy_offsets(SWB_120_48))
+        }
+        if freq_index == 6 || freq_index == 7 {
+            return .Some(copy_offsets(SWB_120_24))
+        }
+        if freq_index == 8 || freq_index == 9 || freq_index == 10 {
+            return .Some(copy_offsets(SWB_120_16))
+        }
+        if freq_index == 11 || freq_index == 12 {
+            return .Some(copy_offsets(SWB_120_8))
+        }
+        return .None
+    }
+    .None
+}
+
+/// The band offsets for the given window sequence and frame length.
+pub fn swb_offsets(info: IcsInfo, freq_index: u8, frame_length: u64) -> Option<Vec<u64>> {
+    if info.window_sequence == .EightShort {
+        return short_swb_offsets(freq_index, frame_length / 8)
+    }
+    long_swb_offsets(freq_index, frame_length)
+}
+
+/// Maximum number of scalefactor bands TNS may touch at this rate.
+pub fn tns_max_bands(freq_index: u8, short: bool) -> u64 {
+    if freq_index.to_u64() >= 13 {
+        return 0
+    }
+    if short {
+        return TNS_MAX_BANDS_128[freq_index.to_u64()]
+    }
+    TNS_MAX_BANDS_1024[freq_index.to_u64()]
+}
+
+// ---------------------------------------------------------------------------
+// ICS information and section data
+// ---------------------------------------------------------------------------
+
+/// Parses `ics_info` (ISO 14496-3 Table 4.4.7). Prediction and LTP are not
+/// supported, so a predictor_data_present bit of one is rejected.
+pub fn parse_ics_info(mut r: zapfast_ui.aac.BitReader, frame_length: u64) -> Option<IcsInfo> {
+    let .Some(reserved) = r.read_bit() else { return .None }
+    if reserved != 0 {
+        return .None
+    }
+    let .Some(seq_bits) = r.read_bits(2) else { return .None }
+    let .Some(sequence) = zapfast_ui.aac.window_sequence(seq_bits.to_u8()) else { return .None }
+    let .Some(shape_bit) = r.read_bit() else { return .None }
+    let shape: zapfast_ui.aac.WindowShape = if shape_bit == 1 { .Kbd } else { .Sine }
+
+    let max_sfb: u64 = 0
+    let grouping: u64 = 0
+    let num_windows: u64 = 1
+    if sequence == .EightShort {
+        let .Some(m) = r.read_bits(4) else { return .None }
+        let .Some(g) = r.read_bits(7) else { return .None }
+        max_sfb = m
+        grouping = g
+        num_windows = 8
+    } else {
+        let .Some(m) = r.read_bits(6) else { return .None }
+        let .Some(predictor) = r.read_bit() else { return .None }
+        if predictor != 0 {
+            return .None
+        }
+        max_sfb = m
+    }
+
+    let group_lengths: Vec<u64> = []
+    group_lengths.push(1)
+    let num_groups: u64 = 1
+    if sequence == .EightShort {
+        let i: u64 = 0
+        while i < 7 {
+            let bit = (grouping >> (6 - i)) & 1
+            if bit == 1 {
+                let last = group_lengths.len() - 1
+                group_lengths[last] += 1
+            } else {
+                group_lengths.push(1)
+                num_groups += 1
+            }
+            i += 1
+        }
+    }
+
+    .Some(IcsInfo {
+        window_sequence: sequence,
+        window_shape: shape,
+        max_sfb: max_sfb,
+        scale_factor_grouping: grouping,
+        num_windows: num_windows,
+        num_window_groups: num_groups,
+        window_group_length: group_lengths,
+    })
+}
+
+/// Parses `section_data` for every window group.
+pub fn parse_section_data(mut r: zapfast_ui.aac.BitReader, info: IcsInfo) -> Option<Vec<Section>> {
+    let short = info.window_sequence == .EightShort
+    let sect_bits: u64 = if short { 3 } else { 5 }
+    let esc_val = (1 << sect_bits) - 1
+    let sections: Vec<Section> = []
+    let g: u64 = 0
+    while g < info.num_window_groups {
+        let k: u64 = 0
+        while k < info.max_sfb {
+            let .Some(cb_bits) = r.read_bits(4) else { return .None }
+            let cb = cb_bits.to_u8()
+            if cb == 12 {
+                return .None
+            }
+            let sect_len: u64 = 0
+            let more = true
+            while more {
+                let .Some(inc) = r.read_bits(sect_bits) else { return .None }
+                sect_len += inc
+                if inc != esc_val {
+                    more = false
+                }
+            }
+            if sect_len == 0 {
+                return .None
+            }
+            if k + sect_len > info.max_sfb {
+                return .None
+            }
+            sections.push(Section {
+                cb: cb,
+                start: k,
+                len: sect_len,
+                group: g,
+            })
+            k += sect_len
+        }
+        g += 1
+    }
+    .Some(sections)
+}
+
+priv fn build_band_cb(info: IcsInfo, sections: [Section]) -> Vec<Vec<u8>> {
+    let rows: Vec<Vec<u8>> = []
+    let g: u64 = 0
+    while g < info.num_window_groups {
+        let row: Vec<u8> = []
+        let sfb: u64 = 0
+        while sfb < info.max_sfb {
+            row.push(0)
+            sfb += 1
+        }
+        rows.push(row)
+        g += 1
+    }
+    for section in sections {
+        let group = section.group
+        if group < rows.len() {
+            let i: u64 = section.start
+            let end = section.start + section.len
+            while i < end && i < rows[group].len() {
+                rows[group][i] = section.cb
+                i += 1
+            }
+        }
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Scalefactors
+// ---------------------------------------------------------------------------
+
+/// Parses `scale_factor_data` for all groups and bands. Spectral bands use the
+/// DPCM run relative to `global_gain`; intensity bands get their own DPCM
+/// position, and noise bands their energy.
+pub fn parse_scale_factors(
+    mut r: zapfast_ui.aac.BitReader,
+    info: IcsInfo,
+    sections: [Section],
+    global_gain: u64,
+) -> Option<Scales> {
+    let band_cb = build_band_cb(info.clone(), sections)
+    let spectral: Vec<Vec<i64>> = []
+    let intensity: Vec<Vec<i64>> = []
+    let noise: Vec<Vec<i64>> = []
+    let g: u64 = 0
+    while g < info.num_window_groups {
+        let a: Vec<i64> = []
+        let b: Vec<i64> = []
+        let c: Vec<i64> = []
+        let sfb: u64 = 0
+        while sfb < info.max_sfb {
+            a.push(0)
+            b.push(0)
+            c.push(0)
+            sfb += 1
+        }
+        spectral.push(a)
+        intensity.push(b)
+        noise.push(c)
+        g += 1
+    }
+
+    let scale_factor: i64 = global_gain.to_i64()
+    let is_position: i64 = 0
+    let noise_energy: i64 = global_gain.to_i64() - 90
+    let noise_pcm_flag = true
+
+    let g2: u64 = 0
+    while g2 < info.num_window_groups {
+        let sfb: u64 = 0
+        while sfb < info.max_sfb {
+            let cb = band_cb[g2][sfb]
+            if cb == 0 {
+                spectral[g2][sfb] = 0
+            } else if cb == 14 || cb == 15 {
+                let .Some(delta) = decode_scale_factor(mut r) else { return .None }
+                is_position += delta
+                intensity[g2][sfb] = is_position
+            } else if cb == 13 {
+                let delta: i64 = 0
+                if noise_pcm_flag {
+                    noise_pcm_flag = false
+                    let .Some(raw) = r.read_bits(9) else { return .None }
+                    delta = raw.to_i64() - 256
+                } else {
+                    let .Some(symbol) = decode_scale_factor(mut r) else { return .None }
+                    delta = symbol
+                }
+                noise_energy += delta
+                noise[g2][sfb] = noise_energy
+            } else {
+                let .Some(delta) = decode_scale_factor(mut r) else { return .None }
+                scale_factor += delta
+                if scale_factor < 0 {
+                    scale_factor = 0
+                }
+                if scale_factor > 255 {
+                    scale_factor = 255
+                }
+                spectral[g2][sfb] = scale_factor
+            }
+            sfb += 1
+        }
+        g2 += 1
+    }
+
+    .Some(Scales {
+        spectral: spectral,
+        intensity: intensity,
+        noise: noise,
+        band_cb: band_cb,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Requantization and spectral decoding
+// ---------------------------------------------------------------------------
+
+/// The inverse quantization gain `2^((sf - 100) / 4)`.
+pub fn requant_gain(scale_factor: i64) -> f64 {
+    std.f64.pow(2.0, (scale_factor.to_f64() - 100.0) / 4.0)
+}
+
+/// Inverse-quantizes one coefficient: `sign(q) * |q|^(4/3) * gain`.
+pub fn requantize(q: i64, gain: f64) -> f32 {
+    if q == 0 {
+        return 0.0
+    }
+    let magnitude = std.f64.pow(std.f64.abs(q.to_f64()), 4.0 / 3.0) * gain
+    if q < 0 {
+        return (-magnitude).to_f32()
+    }
+    magnitude.to_f32()
+}
+
+/// Decodes `spectral_data` and deinterleaves it into the per-window spectral
+/// layout used by the filterbank. Bands coded as zero, noise or intensity
+/// carry no spectral values and stay silent (noise is a documented gap).
+pub fn decode_spectral_data(
+    mut r: zapfast_ui.aac.BitReader,
+    info: IcsInfo,
+    sections: [Section],
+    scales: Scales,
+    swb: [u64],
+    frame_length: u64,
+) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < frame_length {
+        out.push(0.0)
+        i += 1
+    }
+    let short = info.window_sequence == .EightShort
+    let short_len: u64 = if short { frame_length / 8 } else { frame_length }
+
+    let g: u64 = 0
+    let group_start: u64 = 0
+    while g < info.num_window_groups {
+        for section in sections {
+            if section.group == g {
+                let cb = section.cb
+                if cb != 0 && cb != 13 && cb != 14 && cb != 15 {
+                    let inc: u64 = if cb >= 5 { 2 } else { 4 }
+                    let sfb_end = section.start + section.len
+                    let sfb: u64 = section.start
+                    while sfb < sfb_end {
+                        let band_gain = requant_gain(scales.spectral[g][sfb])
+                        let bin_start = swb[sfb]
+                        let bin_end = swb[sfb + 1]
+                        let win: u64 = 0
+                        while win < info.window_group_length[g] {
+                            let win_base = (group_start + win) * short_len
+                            let bin: u64 = bin_start
+                            while bin < bin_end {
+                                let .Some(tuple) = decode_spectrum_tuple(mut r, cb) else { return .None }
+                                let j: u64 = 0
+                                while j < inc && j < tuple.len() {
+                                    let q = tuple[j]
+                                    let index = win_base + bin + j
+                                    if index < out.len() {
+                                        out[index] = requantize(q, band_gain)
+                                    }
+                                    j += 1
+                                }
+                                bin += inc
+                            }
+                            win += 1
+                        }
+                        sfb += 1
+                    }
+                }
+            }
+        }
+        group_start += info.window_group_length[g]
+        g += 1
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Temporal noise shaping
+// ---------------------------------------------------------------------------
+
+/// Converts reflected TNS coefficients to LPC coefficients (all-pole filter).
+pub fn tns_lpc(order: u64, coef_res: bool, coef_compress: bool, coef: [u64]) -> Vec<f64> {
+    let a: Vec<f64> = []
+    let b: Vec<f64> = []
+    let i: u64 = 0
+    while i <= order {
+        a.push(0.0)
+        b.push(0.0)
+        i += 1
+    }
+    if order == 0 {
+        return a
+    }
+    a[0] = 1.0
+    let m: u64 = 1
+    while m <= order {
+        let k = tns_coefficient(coef_res, coef_compress, coef[m - 1])
+        a[m] = k
+        let j: u64 = 1
+        while j < m {
+            b[j] = a[j] + k * a[m - j]
+            j += 1
+        }
+        let j2: u64 = 1
+        while j2 < m {
+            a[j2] = b[j2]
+            j2 += 1
+        }
+        m += 1
+    }
+    a
+}
+
+priv fn tns_coefficient(coef_res: bool, coef_compress: bool, index: u64) -> f64 {
+    if coef_compress {
+        if coef_res {
+            if index < TNS_COEF_1_4.len() {
+                return TNS_COEF_1_4[index]
+            }
+        } else {
+            if index < TNS_COEF_1_3.len() {
+                return TNS_COEF_1_3[index]
+            }
+        }
+    } else {
+        if coef_res {
+            if index < TNS_COEF_0_4.len() {
+                return TNS_COEF_0_4[index]
+            }
+        } else {
+            if index < TNS_COEF_0_3.len() {
+                return TNS_COEF_0_3[index]
+            }
+        }
+    }
+    0.0
+}
+
+/// Parses `tns_data` (ISO 14496-3 Table 4.4.27).
+pub fn parse_tns_data(mut r: zapfast_ui.aac.BitReader, info: IcsInfo) -> Option<Vec<TnsWindow>> {
+    let short = info.window_sequence == .EightShort
+    let n_filt_bits: u64 = if short { 1 } else { 2 }
+    let length_bits: u64 = if short { 4 } else { 6 }
+    let order_bits: u64 = if short { 3 } else { 5 }
+    let max_order: u64 = if short { 7 } else { 12 }
+
+    let windows: Vec<TnsWindow> = []
+    let w: u64 = 0
+    while w < info.num_windows {
+        let .Some(n_filt_bits_value) = r.read_bits(n_filt_bits) else { return .None }
+        let n_filt = n_filt_bits_value
+        let coef_res = false
+        if n_filt > 0 {
+            let .Some(res) = r.read_bit() else { return .None }
+            coef_res = res == 1
+        }
+
+        let filters: Vec<TnsFilter> = []
+        let f: u64 = 0
+        while f < n_filt {
+            let .Some(length) = r.read_bits(length_bits) else { return .None }
+            let .Some(order) = r.read_bits(order_bits) else { return .None }
+            if order > max_order {
+                return .None
+            }
+            let direction = false
+            let compress = false
+            let coef: Vec<u64> = []
+            if order > 0 {
+                let .Some(dir) = r.read_bit() else { return .None }
+                direction = dir == 1
+                let .Some(comp) = r.read_bit() else { return .None }
+                compress = comp == 1
+                let base: u64 = if coef_res { 4 } else { 3 }
+                let coef_bits: u64 = if compress {
+                    base - 1
+                } else {
+                    base
+                }
+                let i: u64 = 0
+                while i < order {
+                    let .Some(value) = r.read_bits(coef_bits) else { return .None }
+                    coef.push(value)
+                    i += 1
+                }
+            }
+            filters.push(TnsFilter {
+                length: length,
+                order: order,
+                direction: direction,
+                coef_compress: compress,
+                coef: coef,
+            })
+            f += 1
+        }
+        windows.push(TnsWindow {
+            coef_res: coef_res,
+            filters: filters,
+        })
+        w += 1
+    }
+    .Some(windows)
+}
+
+/// Applies the all-pole TNS filters to the requantized spectrum, in place
+/// semantics through a returned copy.
+pub fn apply_tns(
+    spectrum: Vec<f32>,
+    info: IcsInfo,
+    tns: [TnsWindow],
+    swb: [u64],
+    freq_index: u8,
+) -> Vec<f32> {
+    let out = spectrum.clone()
+    if tns.len() == 0 || swb.len() == 0 {
+        return out
+    }
+    let short = info.window_sequence == .EightShort
+    let short_len: u64 = if short {
+        out.len() / 8
+    } else {
+        out.len()
+    }
+    let max_order: u64 = if short { 7 } else { 12 }
+    let max_tns = tns_max_bands(freq_index, short)
+    let mmm = std.num.min(max_tns, info.max_sfb)
+    let num_swb = swb.len() - 1
+
+    let w: u64 = 0
+    while w < info.num_windows && w < tns.len() {
+        let window = tns[w]
+        let bottom_start = num_swb
+        let bottom: u64 = bottom_start
+        let f: u64 = 0
+        while f < window.filters.len() {
+            let filter = window.filters[f]
+            let top = bottom
+            if top > filter.length {
+                bottom = top - filter.length
+            } else {
+                bottom = 0
+            }
+            let order = std.num.min(filter.order, max_order)
+            if order > 0 {
+                let lpc = tns_lpc(order, window.coef_res, filter.coef_compress, filter.coef)
+                let start_sfb = std.num.min(bottom, mmm)
+                let end_sfb = std.num.min(top, mmm)
+                let start = swb[start_sfb]
+                let end = swb[end_sfb]
+                if end > start && start_sfb <= num_swb && end_sfb <= num_swb {
+                    let size = end - start
+                    let offset = w * short_len
+                    let state: Vec<f64> = []
+                    let s: u64 = 0
+                    while s < order {
+                        state.push(0.0)
+                        s += 1
+                    }
+                    let n: u64 = 0
+                    while n < size {
+                        let bin = if filter.direction {
+                            end - 1 - n
+                        } else {
+                            start + n
+                        }
+                        let index = offset + bin
+                        if index < out.len() {
+                            let x = out[index].to_f64()
+                            let acc: f64 = 0.0
+                            let j: u64 = 0
+                            while j < order {
+                                acc += state[j] * lpc[j + 1]
+                                j += 1
+                            }
+                            let y = x - acc
+                            let j2: u64 = order
+                            while j2 > 1 {
+                                state[j2 - 1] = state[j2 - 2]
+                                j2 -= 1
+                            }
+                            state[0] = y
+                            out[index] = y.to_f32()
+                        }
+                        n += 1
+                    }
+                }
+            }
+            f += 1
+        }
+        w += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Stereo tools (mid/side and intensity)
+// ---------------------------------------------------------------------------
+
+/// Applies mid/side and intensity stereo to two decoded channels. Returns the
+/// updated left and right spectra. `ms_used` is only consulted when
+/// `ms_present` is one; `ms_present` two means every band uses mid/side.
+pub fn apply_stereo(
+    left: DecodedIcs,
+    right: DecodedIcs,
+    info: IcsInfo,
+    ms_present: u64,
+    ms_used: Vec<Vec<bool>>,
+    swb: [u64],
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    if swb.len() == 0 {
+        return .None
+    }
+    let l: Vec<f32> = left.spectral.clone()
+    let r: Vec<f32> = right.spectral.clone()
+    if l.len() != r.len() {
+        return .None
+    }
+    let short = info.window_sequence == .EightShort
+    let short_len: u64 = if short {
+        l.len() / 8
+    } else {
+        l.len()
+    }
+
+    let g: u64 = 0
+    let group_start: u64 = 0
+    while g < info.num_window_groups {
+        let sfb: u64 = 0
+        while sfb < info.max_sfb && sfb + 1 < swb.len() {
+            let left_cb = left.band_cb[g][sfb]
+            let right_cb = right.band_cb[g][sfb]
+            let is_intensity = right_cb == 14 || right_cb == 15
+            let is_noise = left_cb == 13 || right_cb == 13
+            let any_intensity = is_intensity || left_cb == 14 || left_cb == 15
+            let ms_band = ms_present == 2 || (ms_present == 1 && ms_used[g][sfb])
+            let bin_start = swb[sfb]
+            let bin_end = swb[sfb + 1]
+            let win: u64 = 0
+            while win < info.window_group_length[g] {
+                let base = (group_start + win) * short_len
+                let bin: u64 = bin_start
+                while bin < bin_end {
+                    let index = base + bin
+                    if index < l.len() {
+                        if is_intensity {
+                            let sign: f64 = 1.0
+                            if right_cb == 14 {
+                                sign = -1.0
+                            }
+                            if ms_present != 0 && ms_band {
+                                sign = -sign
+                            }
+                            let position = std.num.max(
+                                std.num.min(right.intensity[g][sfb], 120),
+                                -120,
+                            )
+                            let scale = std.f64.pow(0.5, 0.25 * position.to_f64())
+                            r[index] = (l[index].to_f64() * scale * sign).to_f32()
+                        } else if ms_band && !is_noise && !any_intensity {
+                            let mid = l[index] + r[index]
+                            let side = l[index] - r[index]
+                            l[index] = mid
+                            r[index] = side
+                        }
+                    }
+                    bin += 1
+                }
+                win += 1
+            }
+            sfb += 1
+        }
+        group_start += info.window_group_length[g]
+        g += 1
+    }
+    .Some((l, r))
+}
+
+// ---------------------------------------------------------------------------
+// Raw data block and frame decoding
+// ---------------------------------------------------------------------------
+
+/// One decoded individual channel stream: its spectral coefficients and the
+/// band metadata needed by the stereo tools.
+pub struct DecodedIcs {
+    pub info: IcsInfo = IcsInfo {},
+    pub sections: Vec<Section> = [],
+    pub band_cb: Vec<Vec<u8>> = [],
+    pub scale_factors: Vec<Vec<i64>> = [],
+    pub intensity: Vec<Vec<i64>> = [],
+    pub noise: Vec<Vec<i64>> = [],
+    pub tns_present: bool = false,
+    pub tns: Vec<TnsWindow> = [],
+    pub spectral: Vec<f32> = [],
+}
+
+/// Parses the shared mid/side band mask for a channel pair.
+pub fn parse_ms_mask(mut r: zapfast_ui.aac.BitReader, info: IcsInfo, ms_present: u64) -> Option<Vec<Vec<bool>>> {
+    let mask: Vec<Vec<bool>> = []
+    let g: u64 = 0
+    while g < info.num_window_groups {
+        let row: Vec<bool> = []
+        let sfb: u64 = 0
+        while sfb < info.max_sfb {
+            if ms_present == 1 {
+                let .Some(bit) = r.read_bit() else { return .None }
+                row.push(bit == 1)
+            } else if ms_present == 2 {
+                row.push(true)
+            } else {
+                row.push(false)
+            }
+            sfb += 1
+        }
+        mask.push(row)
+        g += 1
+    }
+    .Some(mask)
+}
+
+/// Decodes one `individual_channel_stream` after its `ics_info` has been
+/// consumed (either here or by a common-window channel pair).
+pub fn decode_ics_body(
+    mut r: zapfast_ui.aac.BitReader,
+    info: IcsInfo,
+    freq_index: u8,
+    frame_length: u64,
+) -> Option<DecodedIcs> {
+    let .Some(global_gain_bits) = r.read_bits(8) else { return .None }
+    let global_gain = global_gain_bits
+    let sections = parse_section_data(mut r, info.clone())?
+    let scales = parse_scale_factors(mut r, info.clone(), sections.clone(), global_gain)?
+
+    let .Some(pulse_flag) = r.read_bit() else { return .None }
+    if pulse_flag == 1 {
+        return .None
+    }
+
+    let .Some(tns_flag) = r.read_bit() else { return .None }
+    let tns_present = tns_flag == 1
+    let tns_windows: Vec<TnsWindow> = if tns_present {
+        parse_tns_data(mut r, info.clone())?
+    } else {
+        []
+    }
+
+    let .Some(gain_control_flag) = r.read_bit() else { return .None }
+    if gain_control_flag == 1 {
+        return .None
+    }
+
+    let swb = swb_offsets(info.clone(), freq_index, frame_length)?
+    if swb.len() <= 1 {
+        return .None
+    }
+    if info.max_sfb > swb.len() - 1 {
+        return .None
+    }
+
+    let decoded = decode_spectral_data(
+        mut r,
+        info.clone(),
+        sections.clone(),
+        scales.clone(),
+        swb.clone(),
+        frame_length,
+    )?
+    let spectral = apply_tns(decoded, info.clone(), tns_windows.clone(), swb, freq_index)
+
+    .Some(DecodedIcs {
+        info: info.clone(),
+        sections: sections,
+        band_cb: scales.band_cb,
+        scale_factors: scales.spectral,
+        intensity: scales.intensity,
+        noise: scales.noise,
+        tns_present: tns_present,
+        tns: tns_windows,
+        spectral: spectral,
+    })
+}
+
+/// One decoded raw data block: channels as spectral coefficients plus the
+/// window sequence and shape the shared `ics_info` named.
+pub struct RawFrame {
+    pub channels: Vec<Vec<f32>> = [],
+    pub sequence: zapfast_ui.aac.WindowSequence = .OnlyLong,
+    pub shape: zapfast_ui.aac.WindowShape = .Sine,
+}
+
+/// Decodes a raw data block. Only single-channel and channel-pair elements
+/// (SCE and CPE) are supported; coupling, LFE, data, program-config and fill
+/// elements are rejected (see the gaps in the module comment).
+pub fn decode_raw_block(bytes: [u8], freq_index: u8, frame_length: u64) -> Option<RawFrame> {
+    let r = zapfast_ui.aac.BitReader.new(bytes)
+    let channels: Vec<Vec<f32>> = []
+    let sequence: zapfast_ui.aac.WindowSequence = .OnlyLong
+    let shape: zapfast_ui.aac.WindowShape = .Sine
+    let done = false
+    while !done {
+        let .Some(id_bits) = r.read_bits(3) else { return .None }
+        let id = id_bits
+        if id == 7 {
+            done = true
+        } else {
+            let .Some(tag) = r.read_bits(4) else { return .None }
+            if id == 0 {
+                let info = parse_ics_info(mut r, frame_length)?
+                let ics = decode_ics_body(mut r, info.clone(), freq_index, frame_length)?
+                sequence = ics.info.window_sequence
+                shape = ics.info.window_shape
+                channels.push(ics.spectral)
+            } else if id == 1 {
+                let .Some(common) = r.read_bit() else { return .None }
+                if common == 1 {
+                    let info = parse_ics_info(mut r, frame_length)?
+                    let .Some(ms_bits) = r.read_bits(2) else { return .None }
+                    if ms_bits == 3 {
+                        return .None
+                    }
+                    let ms_used = parse_ms_mask(mut r, info.clone(), ms_bits)?
+                    let left = decode_ics_body(mut r, info.clone(), freq_index, frame_length)?
+                    let right = decode_ics_body(mut r, info.clone(), freq_index, frame_length)?
+                    let swb = swb_offsets(info.clone(), freq_index, frame_length)?
+                    let .Some(pair) = apply_stereo(
+                        left,
+                        right,
+                        info.clone(),
+                        ms_bits,
+                        ms_used,
+                        swb,
+                    ) else {
+                        return .None
+                    }
+                    sequence = info.window_sequence
+                    shape = info.window_shape
+                    channels.push(pair.0)
+                    channels.push(pair.1)
+                } else {
+                    let left_info = parse_ics_info(mut r, frame_length)?
+                    let left = decode_ics_body(mut r, left_info.clone(), freq_index, frame_length)?
+                    let right_info = parse_ics_info(mut r, frame_length)?
+                    let right = decode_ics_body(mut r, right_info.clone(), freq_index, frame_length)?
+                    sequence = left_info.window_sequence
+                    shape = left_info.window_shape
+                    channels.push(left.spectral)
+                    channels.push(right.spectral)
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(RawFrame {
+        channels: channels,
+        sequence: sequence,
+        shape: shape,
+    })
+}
+
+/// Runs the inverse MDCT through the `aac` module's synthesis.
+pub fn imdct(coefficients: [f32]) -> Vec<f32> {
+    zapfast_ui.aac.imdct(coefficients)
+}
+
+/// Runs a decoded raw data block through the `aac` windowing and overlap-add.
+pub fn synthesize_frame(
+    frame: RawFrame,
+    mut decoder: zapfast_ui.aac.Decoder,
+) -> Option<zapfast_ui.aac.Pcm> {
+    if frame.channels.len() != decoder.channels {
+        return .None
+    }
+    .Some(decoder.decode_frame(frame.channels, frame.sequence, frame.shape))
+}
+
+/// Decodes one complete ADTS frame through the entropy decoder and the
+/// `aac` module's windowing and overlap-add. The header must match the
+/// decoder's stream and hold exactly one raw data block.
+pub fn decode_adts_frame(bytes: [u8], mut decoder: zapfast_ui.aac.Decoder) -> Option<zapfast_ui.aac.Pcm> {
+    let header = zapfast_ui.aac.parse_adts(bytes)?
+    if header.raw_blocks != 1 {
+        return .None
+    }
+    if header.frame_length.to_u64() > bytes.len() {
+        return .None
+    }
+    if decoder.rate != 0 && decoder.rate != header.sample_rate {
+        return .None
+    }
+    if header.channels.to_u64() != decoder.channels {
+        return .None
+    }
+    let payload = bytes[header.header_len..header.frame_length.to_u64()]
+    let frame = decode_raw_block(payload, header.freq_index, decoder.frame_length)?
+    if frame.channels.len() != decoder.channels {
+        return .None
+    }
+    .Some(decoder.decode_frame(frame.channels, frame.sequence, frame.shape))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv struct BitSink {
+    data: Vec<u8> = [],
+    count: u64 = 0,
+}
+
+priv fn BitSink.put_bit(mut w: BitSink, value: bool) {
+    if w.count % 8 == 0 {
+        w.data.push(0)
+    }
+    if value {
+        let index = w.count / 8
+        let shift = 7 - (w.count % 8)
+        w.data[index] = w.data[index] | (1 << shift).to_u8()
+    }
+    w.count += 1
+}
+
+priv fn BitSink.put_bits(mut w: BitSink, value: u64, count: u64) {
+    let left = count
+    while left > 0 {
+        left -= 1
+        let bit = (value >> left) & 1
+        w.put_bit(bit != 0)
+    }
+}
+
+priv fn BitSink.put_table(mut w: BitSink, entry: u32) {
+    let packed = entry.to_u64()
+    let bits = packed >> 24
+    let code = packed & 0xFF_FFFF
+    w.put_bits(code, bits)
+}
+
+priv fn BitSink.finish(w: BitSink) -> Vec<u8> {
+    w.data.clone()
+}
+
+priv fn table_entry(table: [u32], index: u64) -> u32 {
+    if index < table.len() {
+        return table[index]
+    }
+    0
+}
+
+priv fn sample_info_long(max_sfb: u64) -> IcsInfo {
+    let groups: Vec<u64> = []
+    groups.push(1)
+    IcsInfo {
+        window_sequence: .OnlyLong,
+        window_shape: .Sine,
+        max_sfb: max_sfb,
+        scale_factor_grouping: 0,
+        num_windows: 1,
+        num_window_groups: 1,
+        window_group_length: groups,
+    }
+}
+
+test "Huffman codebooks decode signed unsigned and escape tuples" {
+    // Codebook 1, index 40 is (0, 0, 0, 0) with the one-bit code 0.
+    let w = BitSink {}
+    w.put_bits(0, 1)
+    let r0 = zapfast_ui.aac.BitReader.new(w.finish())
+    let zeros = decode_spectrum_tuple(mut r0, 1) ?? []
+    assert zeros.len() == 4
+    assert zeros[0] == 0 && zeros[1] == 0 && zeros[2] == 0 && zeros[3] == 0
+
+    // Codebook 1 index 0 is (-1, -1, -1, -1); index 80 is (1, 1, 1, 1).
+    let w2 = BitSink {}
+    w2.put_table(table_entry(HUFFMAN_CB1, 0))
+    let r1 = zapfast_ui.aac.BitReader.new(w2.finish())
+    let low = decode_spectrum_tuple(mut r1, 1) ?? []
+    assert low[0] == -1 && low[1] == -1 && low[2] == -1 && low[3] == -1
+    let w3 = BitSink {}
+    w3.put_table(table_entry(HUFFMAN_CB1, 80))
+    let r2 = zapfast_ui.aac.BitReader.new(w3.finish())
+    let high = decode_spectrum_tuple(mut r2, 1) ?? []
+    assert high[0] == 1 && high[1] == 1 && high[2] == 1 && high[3] == 1
+
+    // Codebook 3 index 80 is (2, 2, 2, 2) plus four sign bits -> all negative.
+    let w4 = BitSink {}
+    w4.put_table(table_entry(HUFFMAN_CB3, 80))
+    w4.put_bits(0b1111, 4)
+    let r3 = zapfast_ui.aac.BitReader.new(w4.finish())
+    let unsigned_quad = decode_spectrum_tuple(mut r3, 3) ?? []
+    assert unsigned_quad[0] == -2 && unsigned_quad[1] == -2
+    assert unsigned_quad[2] == -2 && unsigned_quad[3] == -2
+
+    // Codebook 5 is signed pairs in -4..4.
+    let w5 = BitSink {}
+    w5.put_table(table_entry(HUFFMAN_CB5, 0))
+    let r4 = zapfast_ui.aac.BitReader.new(w5.finish())
+    let pair = decode_spectrum_tuple(mut r4, 5) ?? []
+    assert pair.len() == 2
+    assert pair[0] == -4 && pair[1] == -4
+
+    // Codebook 7 index 63 is (7, 7); sign bits make it (-7, 7).
+    let w6 = BitSink {}
+    w6.put_table(table_entry(HUFFMAN_CB7, 63))
+    w6.put_bits(0b10, 2)
+    let r5 = zapfast_ui.aac.BitReader.new(w6.finish())
+    let signed_pair = decode_spectrum_tuple(mut r5, 7) ?? []
+    assert signed_pair[0] == -7 && signed_pair[1] == 7
+
+    // Codebook 11 index 16 is (0, 16): one sign bit and an escape for 100.
+    let w7 = BitSink {}
+    w7.put_table(table_entry(HUFFMAN_CB11, 16))
+    w7.put_bits(0, 1)
+    w7.put_bits(0b110, 3)
+    w7.put_bits(36, 6)
+    let r6 = zapfast_ui.aac.BitReader.new(w7.finish())
+    let escaped = decode_spectrum_tuple(mut r6, 11) ?? []
+    assert escaped[0] == 0
+    assert escaped[1] == 100
+}
+
+test "scalefactors are DPCM decoded for spectral intensity and noise bands" {
+    let info = sample_info_long(3)
+    let sections: Vec<Section> = [
+        Section { cb: 1, start: 0, len: 1, group: 0 },
+        Section { cb: 15, start: 1, len: 1, group: 0 },
+        Section { cb: 13, start: 2, len: 1, group: 0 },
+    ]
+    let w = BitSink {}
+    w.put_table(table_entry(HUFFMAN_SCALEFACTOR, 62))
+    w.put_table(table_entry(HUFFMAN_SCALEFACTOR, 65))
+    w.put_bits(0x100, 9)
+    let r7 = zapfast_ui.aac.BitReader.new(w.finish())
+    let scales = parse_scale_factors(mut r7, info, sections, 100) ?? Scales {}
+    assert scales.spectral[0][0] == 102
+    assert scales.intensity[0][1] == 5
+    assert scales.noise[0][2] == 100 - 90 + (0x100 - 256)
+    assert scales.band_cb[0][0] == 1
+    assert scales.band_cb[0][1] == 15
+    assert scales.band_cb[0][2] == 13
+}
+
+test "section data handles sections and length escapes" {
+    let info = sample_info_long(5)
+    let w = BitSink {}
+    w.put_bits(0b0001, 4)
+    w.put_bits(2, 5)
+    w.put_bits(0b1111, 4)
+    w.put_bits(3, 5)
+    let r8 = zapfast_ui.aac.BitReader.new(w.finish())
+    let sections = parse_section_data(mut r8, info) ?? []
+    assert sections.len() == 2
+    assert sections[0].cb == 1 && sections[0].start == 0 && sections[0].len == 2
+    assert sections[1].cb == 15 && sections[1].start == 2 && sections[1].len == 3
+
+    // A long section length equal to the escape value 31 continues.
+    let info2 = sample_info_long(33)
+    let w2 = BitSink {}
+    w2.put_bits(0b0010, 4)
+    w2.put_bits(31, 5)
+    w2.put_bits(2, 5)
+    let r9 = zapfast_ui.aac.BitReader.new(w2.finish())
+    let escaped = parse_section_data(mut r9, info2) ?? []
+    assert escaped.len() == 1
+    assert escaped[0].len == 33
+}
+
+test "ics info parses long and eight short layouts" {
+    let w = BitSink {}
+    w.put_bits(0, 1)
+    w.put_bits(0, 2)
+    w.put_bits(1, 1)
+    w.put_bits(10, 6)
+    w.put_bits(0, 1)
+    let r10 = zapfast_ui.aac.BitReader.new(w.finish())
+    let info = parse_ics_info(mut r10, 1024) ?? IcsInfo {}
+    assert info.window_sequence == .OnlyLong
+    assert info.window_shape == .Kbd
+    assert info.max_sfb == 10
+    assert info.num_windows == 1
+    assert info.num_window_groups == 1
+    assert info.window_group_length.len() == 1
+    assert info.window_group_length[0] == 1
+
+    let w2 = BitSink {}
+    w2.put_bits(0, 1)
+    w2.put_bits(2, 2)
+    w2.put_bits(0, 1)
+    w2.put_bits(8, 4)
+    w2.put_bits(0b1100000, 7)
+    let r11 = zapfast_ui.aac.BitReader.new(w2.finish())
+    let short = parse_ics_info(mut r11, 1024) ?? IcsInfo {}
+    assert short.window_sequence == .EightShort
+    assert short.window_shape == .Sine
+    assert short.max_sfb == 8
+    assert short.num_windows == 8
+    assert short.num_window_groups == 6
+    assert short.num_window_groups == short.window_group_length.len()
+    assert short.window_group_length[0] == 3
+    assert short.window_group_length[1] == 1
+}
+
+test "TNS coefficient tables and filters behave as all-pole filters" {
+    let single = tns_lpc(1, false, false, [1])
+    assert single.len() == 2
+    assert single[0] == 1.0
+    assert std.f64.abs(single[1] - 0.4338837391) < 0.000001
+
+    let compressed = tns_lpc(1, false, true, [2])
+    assert std.f64.abs(compressed[1] + 0.6427876097) < 0.000001
+
+    let second = tns_lpc(2, false, false, [0, 0])
+    assert second.len() == 3
+    assert second[0] == 1.0 && second[1] == 0.0 && second[2] == 0.0
+
+    // Parse a single long TNS filter: 1 filter, coef_res 1, length 5,
+    // order 2, forward, uncompressed, coefs [1, 2].
+    let w = BitSink {}
+    w.put_bits(1, 2)
+    w.put_bits(1, 1)
+    w.put_bits(5, 6)
+    w.put_bits(2, 5)
+    w.put_bits(0, 1)
+    w.put_bits(0, 1)
+    w.put_bits(1, 4)
+    w.put_bits(2, 4)
+    let r12 = zapfast_ui.aac.BitReader.new(w.finish())
+    let windows = parse_tns_data(mut r12, sample_info_long(8)) ?? []
+    assert windows.len() == 1
+    assert windows[0].coef_res
+    assert windows[0].filters.len() == 1
+    assert windows[0].filters[0].length == 5
+    assert windows[0].filters[0].order == 2
+    assert windows[0].filters[0].coef[0] == 1
+    assert windows[0].filters[0].coef[1] == 2
+
+    // Apply an order-1 filter to a small synthetic band layout.
+    let info = sample_info_long(2)
+    let swb: Vec<u64> = [0, 2, 4]
+    let spectrum: Vec<f32> = [1.0, 0.0, 0.0, 0.0]
+    let filters: Vec<TnsFilter> = [
+        TnsFilter {
+            length: 2,
+            order: 1,
+            direction: false,
+            coef_compress: false,
+            coef: [1],
+        },
+    ]
+    let tns: Vec<TnsWindow> = [TnsWindow { coef_res: false, filters: filters }]
+    let shaped = apply_tns(spectrum, info, tns, swb, 4)
+    assert std.f32.abs(shaped[0] - 1.0) < 0.000001
+    assert std.f32.abs(shaped[1] - (0.0 - 0.4338837 * shaped[0])) < 0.0001
+}
+
+test "stereo mid side and intensity transform the right channel" {
+    let info = sample_info_long(1)
+    let swb: Vec<u64> = [0, 4]
+    let left = DecodedIcs {
+        info: info.clone(),
+        band_cb: [[1]],
+        spectral: [2.0, 4.0, 6.0, 8.0],
+        intensity: [[0]],
+    }
+    let right = DecodedIcs {
+        info: info.clone(),
+        band_cb: [[1]],
+        spectral: [1.0, 2.0, 3.0, 4.0],
+        intensity: [[0]],
+    }
+    let mask: Vec<Vec<bool>> = [[true]]
+    let .Some(ms) = apply_stereo(left, right, info.clone(), 1, mask, swb.clone()) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(ms.0[0] - 3.0) < 0.0001
+    assert std.f32.abs(ms.0[3] - 12.0) < 0.0001
+    assert std.f32.abs(ms.1[0] - 1.0) < 0.0001
+    assert std.f32.abs(ms.1[3] - 4.0) < 0.0001
+
+    let left2 = DecodedIcs {
+        info: info.clone(),
+        band_cb: [[1]],
+        spectral: [1.0, 2.0, 3.0, 4.0],
+        intensity: [[0]],
+    }
+    let right2 = DecodedIcs {
+        info: info.clone(),
+        band_cb: [[15]],
+        spectral: [0.0, 0.0, 0.0, 0.0],
+        intensity: [[4]],
+    }
+    let empty_mask: Vec<Vec<bool>> = [[false]]
+    let .Some(is) = apply_stereo(left2, right2, info, 0, empty_mask, swb) else {
+        assert false
+        return
+    }
+    // HCB 15, position 4 -> scale 0.5, positive sign.
+    assert std.f32.abs(is.1[0] - 0.5) < 0.0001
+    assert std.f32.abs(is.1[3] - 2.0) < 0.0001
+}
+
+test "imdct wrapper matches the aac synthesis" {
+    let direct = zapfast_ui.aac.imdct([1.0, 0.0, 0.0, 0.0])
+    let wrapped = imdct([1.0, 0.0, 0.0, 0.0])
+    assert direct.len() == wrapped.len()
+    for i in 0..direct.len() {
+        assert direct[i] == wrapped[i]
+    }
+}
+
+test "a silent raw data block decodes to zero coefficients" {
+    let w = BitSink {}
+    w.put_bits(0, 3)   // ID_SCE
+    w.put_bits(0, 4)   // element instance tag
+    w.put_bits(0, 1)   // ics_reserved_bit
+    w.put_bits(0, 2)   // ONLY_LONG_SEQUENCE
+    w.put_bits(0, 1)   // sine window
+    w.put_bits(0, 6)   // max_sfb
+    w.put_bits(0, 1)   // predictor_data_present
+    w.put_bits(100, 8) // global_gain
+    w.put_bits(0, 1)   // pulse_data_present
+    w.put_bits(0, 1)   // tns_data_present
+    w.put_bits(0, 1)   // gain_control_data_present
+    w.put_bits(7, 3)   // ID_END
+    let frame = decode_raw_block(w.finish(), 4, 1024) ?? RawFrame {}
+    assert frame.channels.len() == 1
+    assert frame.channels[0].len() == 1024
+    for sample in frame.channels[0] {
+        assert sample == 0.0
+    }
+    assert frame.sequence == .OnlyLong
+    assert frame.shape == .Sine
+}
+
+test "a one band SCE frame runs through IMDCT and ADTS synthesis" {
+    let w = BitSink {}
+    w.put_bits(0, 3)   // ID_SCE
+    w.put_bits(0, 4)   // tag
+    w.put_bits(0, 1)   // reserved
+    w.put_bits(0, 2)   // ONLY_LONG_SEQUENCE
+    w.put_bits(0, 1)   // sine
+    w.put_bits(1, 6)   // max_sfb
+    w.put_bits(0, 1)   // predictor
+    w.put_bits(100, 8) // global_gain
+    w.put_bits(1, 4)   // section cb = 1
+    w.put_bits(1, 5)   // section length = 1 band
+    w.put_table(table_entry(HUFFMAN_SCALEFACTOR, 60)) // delta 0
+    w.put_bits(0, 1)   // pulse
+    w.put_bits(0, 1)   // tns
+    w.put_bits(0, 1)   // gain control
+    w.put_table(table_entry(HUFFMAN_CB1, 80)) // (1,1,1,1)
+    w.put_bits(7, 3)   // ID_END
+    let frame = decode_raw_block(w.finish(), 4, 1024) ?? RawFrame {}
+    assert frame.channels.len() == 1
+    assert std.f32.abs(frame.channels[0][0] - 1.0) < 0.0001
+    assert std.f32.abs(frame.channels[0][3] - 1.0) < 0.0001
+    assert frame.channels[0][4] == 0.0
+
+    let config = zapfast_ui.aac.AudioSpecificConfig {
+        object_type: 2,
+        core_object_type: 2,
+        freq_index: 4,
+        sample_rate: 44_100,
+        channel_config: 1,
+        channels: 1,
+        frame_length: 1024,
+    }
+    let decoder = zapfast_ui.aac.Decoder.new(config)
+    let .Some(pcm) = synthesize_frame(frame, mut decoder) else {
+        assert false
+        return
+    }
+    assert pcm.samples.len() == 1024
+    let nonzero = false
+    for sample in pcm.samples {
+        if std.f32.abs(sample) > 0.00001 {
+            nonzero = true
+        }
+    }
+    assert nonzero
+}
+
+test "byte aligned ADTS frames decode through the decoder" {
+    // Build a silent SCE raw block and wrap it in an ADTS header.
+    let raw = BitSink {}
+    raw.put_bits(0, 3)
+    raw.put_bits(0, 4)
+    raw.put_bits(0, 1)
+    raw.put_bits(0, 2)
+    raw.put_bits(0, 1)
+    raw.put_bits(0, 6)
+    raw.put_bits(0, 1)
+    raw.put_bits(100, 8)
+    raw.put_bits(0, 1)
+    raw.put_bits(0, 1)
+    raw.put_bits(0, 1)
+    raw.put_bits(7, 3)
+    let payload = raw.finish()
+    let frame_len = 7 + payload.len()
+    let bytes: Vec<u8> = [0xFF, 0xF1, 0x50, 0x80, 0x00, 0x00, 0x00]
+    bytes[3] = 0x40 | ((frame_len >> 11) & 0x03).to_u8()
+    bytes[4] = ((frame_len >> 3) & 0xFF).to_u8()
+    bytes[5] = ((frame_len & 0x07) << 5).to_u8() | 0x1F
+    bytes[6] = 0xFC
+    for byte in payload {
+        bytes.push(byte)
+    }
+    let config = zapfast_ui.aac.AudioSpecificConfig {
+        object_type: 2,
+        core_object_type: 2,
+        freq_index: 4,
+        sample_rate: 44_100,
+        channel_config: 1,
+        channels: 1,
+        frame_length: 1024,
+    }
+    let decoder = zapfast_ui.aac.Decoder.new(config)
+    let pcm = decode_adts_frame(bytes, mut decoder) ?? zapfast_ui.aac.Pcm {}
+    assert pcm.rate == 44_100
+    assert pcm.channels == 1
+    assert pcm.samples.len() == 1024
+    for sample in pcm.samples {
+        assert sample == 0.0
+    }
+}

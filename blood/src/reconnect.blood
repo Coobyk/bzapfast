@@ -1,0 +1,631 @@
+//! The connection phase and reconnect state machine.
+//!
+//! Ported from the reconnect rules of whatsapp-rust's connection
+//! (`wacore/src/protocol/reconnect.rs`, already mirrored by the bridge's
+//! `zapfast_bridge.conn`) and ZapFast's link watch
+//! (`src/backend/worker/link_watch.rs`, in `zapfast_ui.link_watch`), brought
+//! together so the Blood runtime drives one state machine per account:
+//!
+//! - connection phases: offline, connecting, connected, backing off, logged
+//!   out and stopped;
+//! - exponential backoff with capped growth (1 s doubling to 15 minutes) and
+//!   ±10% jitter, reset only after a connection stays up for 30 seconds;
+//! - keepalive pings with a jittered interval (20 s ± 5 s), a pong deadline
+//!   and an immediate reconnect when the deadline lapses;
+//! - an offline network suspends attempts without spending them, and the
+//!   network returning dials at once;
+//! - a phone logout stops every attempt until the account is relinked, and a
+//!   stop is terminal.
+//!
+//! Nothing here opens a socket, sleeps, keeps a clock, reads randomness, or
+//! talks to the protocol. The caller passes the current monotonic time in
+//! milliseconds (`now`), a jitter sample (`0..=2 * spread`, clamped), and the
+//! events it sees (connected, disconnected, a pong, ...), then acts on the
+//! returned [`Action`].
+//!
+//! Skipped, because they need the network, timers, power events or logging:
+//! - the WebSocket/Noise handshake and the WhatsApp registration exchange
+//!   (`zapfast_bridge.conn` owns framing and the handshake; `whatsapp-rust`
+//!   owns the real transport and its keepalive ping);
+//! - the timer loop and `tokio::time::sleep`, the system resume event
+//!   (`fastframe-power`'s `Resumed`), and `reconnect_immediately`;
+//! - the library's `logout()` call and the `Bot` lifecycle;
+//! - drawing jitter from a random source; the caller samples it and passes
+//!   it in so every rule is deterministic in tests;
+//! - logging, `LinkStatus` emission and the window's toasts.
+
+namespace zapfast_ui.reconnect
+
+/// Delay before the first retry after a failed attempt; doubles per failure.
+pub const FIRST_BACKOFF_MS: u64 = 1_000
+
+/// Longest backoff delay, fifteen minutes.
+pub const MAX_BACKOFF_MS: u64 = 900_000
+
+/// Upper bound on the consecutive-failure counter.
+pub const MAX_BACKOFF_ATTEMPTS: u32 = 16
+
+/// Jitter applied to a backoff delay, as a percentage of its base.
+pub const BACKOFF_JITTER_PERCENT: u64 = 10
+
+/// A connection that stayed up this long resets the backoff counter.
+pub const STABLE_CONNECTION_MS: i64 = 30_000
+
+/// Nominal interval between keepalive pings.
+pub const KEEPALIVE_BASE_MS: i64 = 20_000
+
+/// Half the jitter range applied to a keepalive interval (`±` this much).
+pub const KEEPALIVE_JITTER_MS: i64 = 5_000
+
+/// How long a sent keepalive ping waits for its pong before the link is dead.
+pub const KEEPALIVE_TIMEOUT_MS: i64 = 30_000
+
+/// Where the connection is in its life.
+@derive(Copy, Eq)
+pub enum ConnectionPhase {
+    /// No connection and no network; retries wait for [`Reconnect.network_online`].
+    Offline,
+    /// A dial or handshake is in flight.
+    Connecting,
+    /// The link is up.
+    Connected,
+    /// The last attempt failed; waiting out the backoff.
+    Backoff,
+    /// The phone unlinked this computer; retrying would fail.
+    LoggedOut,
+    /// The account was stopped here.
+    Stopped,
+}
+
+/// Whether the link is up.
+pub fn ConnectionPhase.is_connected(p: ConnectionPhase) -> bool {
+    p is .Connected
+}
+
+/// Whether the phase still allows reconnecting (at some point).
+pub fn ConnectionPhase.can_retry(p: ConnectionPhase) -> bool {
+    match p {
+        .Offline => true,
+        .Connecting => true,
+        .Connected => true,
+        .Backoff => true,
+        _ => false,
+    }
+}
+
+/// Why the state machine is in a terminal phase, or which attempt it is on.
+pub fn ConnectionPhase.label(p: ConnectionPhase) -> str {
+    match p {
+        .Offline => "offline",
+        .Connecting => "connecting",
+        .Connected => "connected",
+        .Backoff => "backoff",
+        .LoggedOut => "logged out",
+        .Stopped => "stopped",
+    }
+}
+
+/// What the caller should do after a transition or timer tick.
+@derive(Copy, Eq)
+pub enum Action {
+    /// Nothing to do until the next event or timer.
+    Idle,
+    /// Open a connection now.
+    Dial,
+    /// Send one keepalive ping on the live link.
+    Ping,
+    /// Drop the dead link and open a fresh connection immediately.
+    Reconnect,
+    /// Stop; no further attempts or timers are needed.
+    Stop,
+}
+
+/// One account's reconnect and keepalive state.
+pub struct Reconnect {
+    pub phase: ConnectionPhase = .Offline,
+    /// Consecutive failed connection attempts since the last stable link.
+    pub attempts: u32 = 0,
+    /// Earliest time the next dial may start, in monotonic milliseconds.
+    pub next_attempt_at_ms: i64 = 0,
+    /// When the link came up, for the stable-connection reset.
+    pub connected_at_ms: i64 = 0,
+    /// When the next keepalive ping is due.
+    pub ping_at_ms: i64 = 0,
+    /// Deadline for the outstanding ping's pong; `.None` when none is out.
+    pub pong_by_ms: Option<i64> = .None,
+}
+
+pub fn Reconnect.new() -> Reconnect {
+    Reconnect {}
+}
+
+/// Whether the link is up.
+pub fn Reconnect.is_connected(r: Reconnect) -> bool {
+    r.phase.is_connected()
+}
+
+/// Whether this account may try to connect again at some point.
+pub fn Reconnect.can_retry(r: Reconnect) -> bool {
+    r.phase.can_retry()
+}
+
+/// Advances the backoff counter, saturating at [`MAX_BACKOFF_ATTEMPTS`].
+pub fn next_attempt(previous: u32) -> u32 {
+    if previous >= MAX_BACKOFF_ATTEMPTS {
+        MAX_BACKOFF_ATTEMPTS
+    } else {
+        previous + 1
+    }
+}
+
+/// The exponential base delay for an attempt: 1 s, 2 s, 4 s, ... capped at
+/// fifteen minutes.
+pub fn backoff_base_ms(attempts: u32) -> u64 {
+    let exponent: u32 = if attempts > 10 { 10 } else { attempts }
+    let shift: u64 = exponent.to_u64()
+    let delay = FIRST_BACKOFF_MS << shift
+    if delay > MAX_BACKOFF_MS {
+        MAX_BACKOFF_MS
+    } else {
+        delay
+    }
+}
+
+fn jittered(base_ms: u64, spread_ms: u64, sample: u64) -> u64 {
+    let span = spread_ms.saturating_mul(2)
+    let taken = if sample > span { span } else { sample }
+    base_ms - spread_ms + taken
+}
+
+/// The backoff delay for `attempts` consecutive failures, with ±10% jitter.
+/// `sample` is in `0..=2 * spread`; a larger value clamps to the top of the
+/// range instead of overshooting the cap.
+pub fn backoff_delay_ms(attempts: u32, sample: u64) -> u64 {
+    let base = backoff_base_ms(attempts)
+    let spread = base / BACKOFF_JITTER_PERCENT
+    jittered(base, spread, sample)
+}
+
+/// The interval to the next keepalive ping, 20 s ± 5 s. `sample` is in
+/// `0..=10_000`; values outside clamp to the nearest end.
+pub fn keepalive_delay_ms(sample: i64) -> i64 {
+    let span = KEEPALIVE_JITTER_MS * 2
+    let taken = if sample < 0 {
+        0
+    } else if sample > span {
+        span
+    } else {
+        sample
+    }
+    KEEPALIVE_BASE_MS - KEEPALIVE_JITTER_MS + taken
+}
+
+/// The network came back. Leaves `Offline` by dialing at once, clearing the
+/// backoff so an outage is never charged to the account.
+pub fn Reconnect.network_online(mut r: Reconnect) -> Action {
+    if r.phase is .Offline {
+        r.phase = .Connecting
+        r.attempts = 0
+        r.next_attempt_at_ms = 0
+        r.connected_at_ms = 0
+        r.ping_at_ms = 0
+        r.pong_by_ms = .None
+        return .Dial
+    }
+    .Idle
+}
+
+/// The network went away. Suspends attempts (offline, connecting and backoff
+/// all become offline) without spending one, and reports whether a live link
+/// must be closed. A logged-out or stopped account stays where it is.
+pub fn Reconnect.network_offline(mut r: Reconnect) -> bool {
+    if r.phase is .LoggedOut || r.phase is .Stopped {
+        return false
+    }
+    let was_live = r.phase is .Connected || r.phase is .Connecting
+    r.phase = .Offline
+    r.next_attempt_at_ms = 0
+    r.ping_at_ms = 0
+    r.pong_by_ms = .None
+    was_live
+}
+
+/// A connection attempt succeeded. The failure counter is not cleared until
+/// the link has stayed up for [`STABLE_CONNECTION_MS`]; a link that drops
+/// straight away keeps its place in the backoff.
+pub fn Reconnect.connected(mut r: Reconnect, now_ms: i64, sample: i64) -> Action {
+    if r.phase is .LoggedOut || r.phase is .Stopped {
+        return .Idle
+    }
+    r.phase = .Connected
+    r.connected_at_ms = now_ms
+    r.next_attempt_at_ms = 0
+    r.ping_at_ms = now_ms + keepalive_delay_ms(sample)
+    r.pong_by_ms = .None
+    .Idle
+}
+
+/// The connection ended, or a dial failed. Schedules the next attempt with a
+/// doubling, jittered backoff. A duplicate report from an offline, backing
+/// off, logged-out or stopped phase is ignored.
+pub fn Reconnect.disconnected(mut r: Reconnect, now_ms: i64, sample: u64) -> Action {
+    let live = r.phase is .Connected || r.phase is .Connecting
+    if !live {
+        return .Idle
+    }
+    if r.phase is .Connected {
+        if now_ms - r.connected_at_ms >= STABLE_CONNECTION_MS {
+            r.attempts = 0
+        }
+    }
+    let delay = backoff_delay_ms(r.attempts, sample)
+    r.attempts = next_attempt(r.attempts)
+    r.phase = .Backoff
+    r.next_attempt_at_ms = now_ms + delay.to_i64()
+    r.ping_at_ms = 0
+    r.pong_by_ms = .None
+    .Idle
+}
+
+/// Drives the timers for the current phase: a due backoff dials, a live link
+/// pings on schedule, and an unanswered ping tears the link down for an
+/// immediate reconnect. `sample` is the keepalive jitter sample.
+pub fn Reconnect.tick(mut r: Reconnect, now_ms: i64, sample: i64) -> Action {
+    match r.phase {
+        .Backoff => {
+            if now_ms >= r.next_attempt_at_ms {
+                r.phase = .Connecting
+                r.next_attempt_at_ms = 0
+                return .Dial
+            }
+            .Idle
+        }
+        .Connected => {
+            if r.attempts > 0 && now_ms - r.connected_at_ms >= STABLE_CONNECTION_MS {
+                r.attempts = 0
+            }
+            if r.pong_by_ms is .Some(deadline) {
+                if now_ms >= deadline {
+                    // The link stopped answering keepalives: drop it and
+                    // dial again at once. The failed attempt next counts.
+                    r.attempts = next_attempt(r.attempts)
+                    r.phase = .Connecting
+                    r.connected_at_ms = 0
+                    r.ping_at_ms = 0
+                    r.pong_by_ms = .None
+                    return .Reconnect
+                }
+                return .Idle
+            }
+            if now_ms >= r.ping_at_ms {
+                r.pong_by_ms = .Some(now_ms + KEEPALIVE_TIMEOUT_MS)
+                r.ping_at_ms = now_ms + keepalive_delay_ms(sample)
+                return .Ping
+            }
+            .Idle
+        }
+        _ => .Idle,
+    }
+}
+
+/// A pong arrived for the outstanding keepalive ping. Returns false when
+/// there was nothing to answer.
+pub fn Reconnect.pong(mut r: Reconnect) -> bool {
+    if r.phase is .Connected {
+        if r.pong_by_ms is .Some(_) {
+            r.pong_by_ms = .None
+            return true
+        }
+    }
+    false
+}
+
+/// The machine woke from sleep while connected: reconnect immediately rather
+/// than waiting for the next keepalive.
+pub fn Reconnect.resumed(mut r: Reconnect) -> Action {
+    if r.phase is .Connected {
+        r.phase = .Connecting
+        r.connected_at_ms = 0
+        r.ping_at_ms = 0
+        r.pong_by_ms = .None
+        return .Reconnect
+    }
+    .Idle
+}
+
+/// The phone unlinked this computer. Every attempt stops until
+/// [`Reconnect.relinked`].
+pub fn Reconnect.logged_out(mut r: Reconnect) -> Action {
+    r.phase = .LoggedOut
+    r.attempts = 0
+    r.next_attempt_at_ms = 0
+    r.connected_at_ms = 0
+    r.ping_at_ms = 0
+    r.pong_by_ms = .None
+    .Stop
+}
+
+/// The account was linked again after a logout or a stop. Clears the backoff
+/// and dials at once.
+pub fn Reconnect.relinked(mut r: Reconnect) -> Action {
+    if r.phase is .LoggedOut || r.phase is .Stopped {
+        r.phase = .Connecting
+        r.attempts = 0
+        r.next_attempt_at_ms = 0
+        r.connected_at_ms = 0
+        r.ping_at_ms = 0
+        r.pong_by_ms = .None
+        return .Dial
+    }
+    .Idle
+}
+
+/// The user asked to reconnect: any live link is replaced, and a waiting
+/// backoff is abandoned in favour of an immediate dial.
+pub fn Reconnect.retry(mut r: Reconnect) -> Action {
+    match r.phase {
+        .Connected => {
+            r.phase = .Connecting
+            r.connected_at_ms = 0
+            r.next_attempt_at_ms = 0
+            r.ping_at_ms = 0
+            r.pong_by_ms = .None
+            .Reconnect
+        }
+        .Offline => {
+            r.phase = .Connecting
+            r.attempts = 0
+            r.next_attempt_at_ms = 0
+            r.connected_at_ms = 0
+            r.ping_at_ms = 0
+            r.pong_by_ms = .None
+            .Dial
+        }
+        .Backoff => {
+            r.phase = .Connecting
+            r.attempts = 0
+            r.next_attempt_at_ms = 0
+            r.ping_at_ms = 0
+            r.pong_by_ms = .None
+            .Dial
+        }
+        .Connecting => .Idle,
+        _ => .Idle,
+    }
+}
+
+/// Stops the account here. No event revives it except [`Reconnect.relinked`].
+pub fn Reconnect.stop(mut r: Reconnect) -> Action {
+    r.phase = .Stopped
+    r.attempts = 0
+    r.next_attempt_at_ms = 0
+    r.connected_at_ms = 0
+    r.ping_at_ms = 0
+    r.pong_by_ms = .None
+    .Stop
+}
+
+test "backoff doubles from one second and caps at fifteen minutes" {
+    assert backoff_base_ms(0) == 1_000
+    assert backoff_base_ms(1) == 2_000
+    assert backoff_base_ms(2) == 4_000
+    assert backoff_base_ms(3) == 8_000
+    assert backoff_base_ms(4) == 16_000
+    assert backoff_base_ms(5) == 32_000
+    assert backoff_base_ms(6) == 64_000
+    assert backoff_base_ms(7) == 128_000
+    assert backoff_base_ms(8) == 256_000
+    assert backoff_base_ms(9) == 512_000
+    assert backoff_base_ms(10) == MAX_BACKOFF_MS
+    assert backoff_base_ms(100) == MAX_BACKOFF_MS
+
+    assert next_attempt(0) == 1
+    assert next_attempt(MAX_BACKOFF_ATTEMPTS - 1) == MAX_BACKOFF_ATTEMPTS
+    assert next_attempt(MAX_BACKOFF_ATTEMPTS) == MAX_BACKOFF_ATTEMPTS
+    assert next_attempt(0xffff_ffff) == MAX_BACKOFF_ATTEMPTS
+}
+
+test "backoff and keepalive jitter stay within their bounds" {
+    // 8 s base ± 800 ms.
+    assert backoff_delay_ms(3, 0) == 7_200
+    assert backoff_delay_ms(3, 800) == 8_000
+    assert backoff_delay_ms(3, 1_600) == 8_800
+    assert backoff_delay_ms(3, 9_999) == 8_800
+
+    // The cap has no jitter above fifteen minutes.
+    assert backoff_delay_ms(10, 90_000) == 900_000
+
+    assert keepalive_delay_ms(0) == 15_000
+    assert keepalive_delay_ms(5_000) == 20_000
+    assert keepalive_delay_ms(10_000) == 25_000
+    assert keepalive_delay_ms(99_999) == 25_000
+    assert keepalive_delay_ms(-1) == 15_000
+}
+
+test "failed dials back off exponentially and wait for their timer" {
+    let r = Reconnect.new()
+    assert r.phase is .Offline
+    assert !r.is_connected()
+    assert r.can_retry()
+
+    assert r.network_online() is .Dial
+    assert r.phase is .Connecting
+    assert r.disconnected(10_000, 100) is .Idle
+    assert r.phase is .Backoff
+    assert r.attempts == 1
+    assert r.next_attempt_at_ms == 11_000
+
+    assert r.tick(10_999, 0) is .Idle
+    assert r.tick(11_000, 0) is .Dial
+    assert r.phase is .Connecting
+    assert r.disconnected(20_000, 200) is .Idle
+    assert r.attempts == 2
+    assert r.next_attempt_at_ms == 22_000
+
+    assert r.tick(22_000, 0) is .Dial
+    assert r.disconnected(30_000, 400) is .Idle
+    assert r.attempts == 3
+    assert r.next_attempt_at_ms == 34_000
+}
+
+test "a stable connection clears the backoff, a quick drop does not" {
+    let r = Reconnect.new()
+    r.network_online()
+    r.disconnected(10_000, 100)
+    r.tick(11_000, 0)
+    assert r.connected(20_000, 0) is .Idle
+    assert r.phase is .Connected
+    assert r.attempts == 1
+
+    // The link drops before the stable window: keep counting.
+    assert r.disconnected(21_000, 200) is .Idle
+    assert r.attempts == 2
+    assert r.next_attempt_at_ms == 23_000
+
+    // Next attempt lasts thirty seconds: the counter resets on the tick.
+    assert r.tick(23_000, 0) is .Dial
+    assert r.connected(30_000, 0) is .Idle
+    assert r.tick(59_999, 0) is .Ping
+    assert r.attempts == 2
+    assert r.tick(60_000, 0) is .Idle
+    assert r.attempts == 0
+
+    // A disconnect after the stable window starts from one second again.
+    assert r.disconnected(61_000, 100) is .Idle
+    assert r.attempts == 1
+    assert r.next_attempt_at_ms == 62_000
+}
+
+test "keepalive pings jitter, wait for a pong, and recover a dead link" {
+    let r = Reconnect.new()
+    r.network_online()
+    r.connected(100_000, 0)
+    assert r.phase is .Connected
+    assert r.ping_at_ms == 115_000
+
+    assert r.tick(114_999, 5_000) is .Idle
+    assert r.tick(115_000, 5_000) is .Ping
+    assert r.pong_by_ms is .Some(145_000)
+    assert r.ping_at_ms == 135_000
+
+    assert r.pong()
+    assert r.pong_by_ms is .None
+    assert !r.pong()
+
+    // An unanswered ping keeps its deadline even as another goes out.
+    assert r.tick(135_000, 5_000) is .Ping
+    assert r.pong_by_ms is .Some(165_000)
+    assert r.tick(164_999, 5_000) is .Idle
+    assert r.tick(165_000, 5_000) is .Reconnect
+    assert r.phase is .Connecting
+    assert r.pong_by_ms is .None
+
+    // The attempt that follows is charged to the backoff.
+    assert r.disconnected(170_000, 200) is .Idle
+    assert r.phase is .Backoff
+    assert r.attempts == 2
+    assert r.next_attempt_at_ms == 172_000
+}
+
+test "offline pauses the backoff and returning dials at once" {
+    let r = Reconnect.new()
+    assert r.network_online() is .Dial
+    assert r.disconnected(10_000, 100) is .Idle
+    assert r.phase is .Backoff
+    assert r.attempts == 1
+
+    assert !r.network_offline()
+    assert r.phase is .Offline
+    assert r.attempts == 1
+    assert r.next_attempt_at_ms == 0
+    assert r.tick(1_000_000, 0) is .Idle
+
+    assert r.network_online() is .Dial
+    assert r.phase is .Connecting
+    assert r.attempts == 0
+
+    // A live link is reported so the caller can close it.
+    r.connected(2_000_000, 0)
+    assert r.network_offline()
+    assert r.phase is .Offline
+    assert r.pong_by_ms is .None
+    assert r.network_online() is .Dial
+}
+
+test "a logout is terminal until the account is relinked" {
+    let r = Reconnect.new()
+    r.network_online()
+    r.connected(100_000, 0)
+    assert r.logged_out() is .Stop
+    assert r.phase is .LoggedOut
+    assert r.ping_at_ms == 0
+    assert r.pong_by_ms is .None
+    assert !r.is_connected()
+    assert !r.can_retry()
+
+    assert r.network_online() is .Idle
+    assert r.tick(1_000_000, 0) is .Idle
+    assert r.disconnected(1_000_000, 0) is .Idle
+    assert r.pong() == false
+    assert r.resumed() is .Idle
+    assert r.retry() is .Idle
+    assert !r.network_offline()
+    assert r.phase is .LoggedOut
+
+    assert r.relinked() is .Dial
+    assert r.phase is .Connecting
+    assert r.attempts == 0
+}
+
+test "stopping is terminal and relinking starts a fresh connection" {
+    let r = Reconnect.new()
+    r.network_online()
+    assert r.stop() is .Stop
+    assert r.phase is .Stopped
+    assert !r.can_retry()
+    assert r.tick(1_000_000, 0) is .Idle
+    assert r.network_online() is .Idle
+    assert r.resumed() is .Idle
+    assert r.retry() is .Idle
+    assert !r.network_offline()
+
+    assert r.relinked() is .Dial
+    assert r.phase is .Connecting
+    assert r.attempts == 0
+}
+
+test "a wake or a manual retry replaces a live link" {
+    let r = Reconnect.new()
+    r.network_online()
+    r.connected(100_000, 0)
+    assert r.resumed() is .Reconnect
+    assert r.phase is .Connecting
+    assert r.pong_by_ms is .None
+
+    r.connected(200_000, 0)
+    assert r.retry() is .Reconnect
+    assert r.phase is .Connecting
+
+    // A manual retry abandons a waiting backoff.
+    r.disconnected(210_000, 100)
+    assert r.phase is .Backoff
+    assert r.retry() is .Dial
+    assert r.phase is .Connecting
+    assert r.attempts == 0
+}
+
+test "phase labels and predicates stay distinct" {
+    assert ConnectionPhase.Offline.label() == "offline"
+    assert ConnectionPhase.Connecting.label() == "connecting"
+    assert ConnectionPhase.Connected.label() == "connected"
+    assert ConnectionPhase.Backoff.label() == "backoff"
+    assert ConnectionPhase.LoggedOut.label() == "logged out"
+    assert ConnectionPhase.Stopped.label() == "stopped"
+
+    assert ConnectionPhase.Connected.is_connected()
+    assert !ConnectionPhase.Connecting.is_connected()
+    assert ConnectionPhase.Offline.can_retry()
+    assert ConnectionPhase.Backoff.can_retry()
+    assert !ConnectionPhase.LoggedOut.can_retry()
+    assert !ConnectionPhase.Stopped.can_retry()
+}

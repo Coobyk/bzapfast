@@ -1,0 +1,1121 @@
+//! The info panel's controller: whether it is open, the chat and section it
+//! shows, the overview's metadata rows and the actions their controls send.
+//!
+//! Built on the pure shaping in `zapfast_ui.ui_info` and
+//! `zapfast_ui.ui_chat_info`: a requested section the chat does not allow
+//! settles back on the overview, the keyboard focus follows the view (Back
+//! after opening a section, the row that opened it after closing one), and
+//! the overview's details and buttons turn clicks into `Action`s.
+//!
+//! Skipped, since they draw egui widgets or read the live app:
+//!
+//! - drawing the panel, its headers, the identity block, the media grid and
+//!   lists, the group editors, the member rows, menus and invitation link;
+//! - avatar, thumbnail and image-cache bookkeeping, and the invite link's
+//!   request state;
+//! - the translation catalog: strings here are the English source strings;
+//! - the app's handling of the pushed `Action`s.
+
+namespace zapfast_ui.ui_info_ctl
+
+/// The headers of the sections beneath the overview.
+pub const TITLE_MEMBERS: str = "Members"
+pub const TITLE_PERMISSIONS: str = "Group permissions"
+
+/// Source strings for the metadata rows and identity buttons.
+pub const PHONE: str = "Phone"
+pub const MEMBERS: str = "Members"
+pub const DESCRIPTION: str = "Description"
+pub const DISAPPEARING: str = "Disappearing messages"
+pub const OFF: str = "Off"
+pub const MUTED: str = "Muted"
+pub const MUTED_UNTIL: str = "Muted until {when}"
+pub const MEMBER_ONE: str = "{n} member"
+pub const MEMBER_MANY: str = "{n} members"
+pub const MESSAGE: str = "Message"
+pub const RENAME: str = "Rename"
+pub const ADD_TO_CONTACTS: str = "Add to contacts"
+pub const COPY_NUMBER: str = "Copy number"
+
+/// The other labels are shared with the chat-info rows.
+pub const MUTE: str = zapfast_ui.ui_chat_info.MUTE
+pub const UNMUTE: str = zapfast_ui.ui_chat_info.UNMUTE
+pub const PIN: str = zapfast_ui.ui_chat_info.PIN
+pub const UNPIN: str = zapfast_ui.ui_chat_info.UNPIN
+pub const ARCHIVE: str = zapfast_ui.ui_chat_info.ARCHIVE
+pub const UNARCHIVE: str = zapfast_ui.ui_chat_info.UNARCHIVE
+pub const LEAVE_GROUP: str = zapfast_ui.ui_chat_info.LEAVE
+pub const LEAVE_CHANNEL: str = "Leave channel"
+
+/// The metadata rows' stable keys.
+pub const PHONE_ROW: str = "phone"
+pub const MEMBERS_ROW: str = "members"
+pub const PRESENCE_ROW: str = "presence"
+pub const MUTED_ROW: str = "muted"
+pub const TIMER_ROW: str = "timer"
+pub const DESCRIPTION_ROW: str = "description"
+
+/// Where the keyboard goes when the view changes.
+@derive(Copy, Eq)
+pub enum Focus {
+    None,
+    /// The Back button of a section just opened.
+    Back,
+    /// The media row after the media section closed.
+    MediaRow,
+    /// The View all row after the members section closed.
+    MembersRow,
+}
+
+/// The info panel's own state: whether it is open, the chat and section it
+/// shows, where the keyboard goes next, and what the person expanded.
+pub struct Controller {
+    pub open: bool = false,
+    pub chat: str = "",
+    pub view: zapfast_ui.model.InfoView = .Overview,
+    pub focus: Focus = .None,
+    /// The group description's first lines were expanded with Read more.
+    pub expanded_description: bool = false,
+    /// The groups in common were expanded with View all.
+    pub expanded_groups: bool = false,
+}
+
+/// What the chat allows the panel to show.
+@derive(Copy, Eq)
+pub struct Caps {
+    /// A locked chat's media stays in the locked folder.
+    pub media_allowed: bool = false,
+    pub group: bool = false,
+    pub channel: bool = false,
+    pub left: bool = false,
+    pub participants: u64 = 0,
+    pub can_manage: bool = false,
+}
+
+/// What the panel reads from the app for one frame, to shape its rows and
+/// actions.
+pub struct Snapshot {
+    pub shown: zapfast_ui.ui_info.Shown = zapfast_ui.ui_info.Shown {},
+    /// This is our own chat: no Message button and no contact edit.
+    pub mine: bool = false,
+    /// The contact is saved, so its button says Rename.
+    pub contact_known: bool = false,
+    /// Whether a locked chat's media may be listed.
+    pub media_allowed: bool = true,
+    /// Every id that names us in a member list, so we do not open our own
+    /// member panel.
+    pub ours: Vec<str> = [],
+}
+
+/// A fresh, closed panel.
+pub fn start() -> Controller {
+    Controller {}
+}
+
+/// Opens the panel on `chat`'s overview. Opening the same chat again only
+/// returns to the overview and keeps what was expanded; another chat, or a
+/// closing panel, starts fresh.
+pub fn open(ctl: Controller, chat: str) -> Controller {
+    if ctl.open && ctl.chat == chat {
+        return Controller {
+            open: true,
+            chat: chat.clone(),
+            view: .Overview,
+            focus: ctl.focus,
+            expanded_description: ctl.expanded_description,
+            expanded_groups: ctl.expanded_groups,
+        }
+    }
+    Controller { open: true, chat: chat.clone() }
+}
+
+/// Closes the panel and forgets the chat, the section and what was expanded.
+pub fn close(ctl: Controller) -> Controller {
+    Controller {}
+}
+
+/// Whether the panel is on screen: it belongs to the open chat and shows
+/// only in the chat view.
+pub fn visible(ctl: Controller, chat_open: bool, chat_view: bool) -> bool {
+    ctl.open && chat_open && chat_view
+}
+
+pub fn Caps.of(s: Snapshot) -> Caps {
+    Caps {
+        media_allowed: s.media_allowed,
+        group: s.shown.group,
+        channel: s.shown.channel,
+        left: s.shown.left,
+        participants: s.shown.members,
+        can_manage: s.shown.can_manage,
+    }
+}
+
+/// The section the panel actually shows: a requested view the chat does not
+/// allow falls back to the overview.
+pub fn section(ctl: Controller, caps: Caps) -> zapfast_ui.model.InfoView {
+    zapfast_ui.ui_info.resolved_view(
+        zapfast_ui.model.InfoPanel { chat: ctl.chat.clone(), view: ctl.view },
+        caps.media_allowed,
+        caps.group,
+        caps.left,
+        caps.participants,
+        caps.can_manage,
+    )
+}
+
+/// Whether the panel shows the overview.
+pub fn at_overview(ctl: Controller, caps: Caps) -> bool {
+    section(ctl, caps) is .Overview
+}
+
+/// Navigates to a view. The keyboard's focus moves as the Rust panel's did:
+/// Back after opening a section, the row that opened it after closing one.
+pub fn show(ctl: Controller, view: zapfast_ui.model.InfoView) -> Controller {
+    let focus: Focus = match (ctl.view, view) {
+        (.Overview, .Media(_)) => .Back,
+        (.Overview, .Permissions) => .Back,
+        (.Overview, .Members) => .Back,
+        (.Media(_), .Overview) => .MediaRow,
+        (.Members, .Overview) => .MembersRow,
+        _ => .None,
+    }
+    Controller {
+        open: ctl.open,
+        chat: ctl.chat.clone(),
+        view: view,
+        focus: focus,
+        expanded_description: ctl.expanded_description,
+        expanded_groups: ctl.expanded_groups,
+    }
+}
+
+/// Returns from a section to the overview.
+pub fn back(ctl: Controller) -> Controller {
+    show(ctl, .Overview)
+}
+
+/// Settles the controller on the section the chat allows, returning to the
+/// overview when the current one cannot be shown.
+pub fn settle(ctl: Controller, snap: Snapshot) -> Controller {
+    if ctl.view != .Overview && section(ctl.clone(), Caps.of(snap)) is .Overview {
+        show(ctl, .Overview)
+    } else {
+        ctl.clone()
+    }
+}
+
+/// The title the panel's header shows for the resolved section.
+pub fn heading(ctl: Controller, snap: Snapshot, is_announcements: bool) -> str {
+    let caps = Caps.of(snap)
+    match section(ctl, caps.clone()) {
+        .Overview => zapfast_ui.ui_info.overview_title(
+            is_announcements,
+            caps.group,
+            caps.channel,
+        ),
+        .Media(_) => zapfast_ui.ui_info.MEDIA_TITLE,
+        .Permissions => TITLE_PERMISSIONS,
+        .Members => TITLE_MEMBERS,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata rows
+// ---------------------------------------------------------------------------
+
+/// One line of the overview's details.
+@derive(Eq)
+pub struct MetaRow {
+    /// A stable key for the row's widgets.
+    pub id: str = "",
+    pub label: str = "",
+    pub value: str = "",
+    /// Whether the row opens an editor when clicked.
+    pub editable: bool = false,
+}
+
+/// The muted line under the name: "Muted" for an indefinite mute, "Muted
+/// until {when}" when the caller's `stamp` names its end.
+pub fn muted_line(muted_until: Option<i64>, stamp: str) -> str {
+    if muted_until is .Some(until) {
+        if until == 0 {
+            return MUTED.clone()
+        }
+        return MUTED_UNTIL.replace("{when}", stamp.clone())
+    }
+    "".clone()
+}
+
+/// "1 member" or "{n} members".
+pub fn member_count(total: u64) -> str {
+    if total == 1 {
+        MEMBER_ONE.replace("{n}", "1")
+    } else {
+        MEMBER_MANY.replace("{n}", "${total}")
+    }
+}
+
+/// The overview's details, top to bottom: phone, group size, presence, muted
+/// line, the disappearing timer and the description. The caller formats
+/// `presence`, `muted` and the known `timer` line (they need the locale and
+/// the clock). `saving` suppresses the group editors; `timer_saving` keeps
+/// the timer row visible but read-only while a change is on its way.
+pub fn metadata(
+    shown: zapfast_ui.ui_info.Shown,
+    presence: str,
+    muted: str,
+    timer: Option<str>,
+    saving: bool,
+    timer_saving: bool
+) -> Vec<MetaRow> {
+    let rows: Vec<MetaRow> = []
+    if shown.phone is .Some(phone) {
+        rows.push(MetaRow {
+            id: PHONE_ROW,
+            label: PHONE,
+            value: "+${phone}",
+            editable: false,
+        })
+    }
+    if shown.group && shown.members > 0 {
+        rows.push(MetaRow {
+            id: MEMBERS_ROW,
+            label: MEMBERS,
+            value: member_count(shown.members),
+            editable: false,
+        })
+    }
+    if !presence.is_empty() {
+        rows.push(MetaRow {
+            id: PRESENCE_ROW,
+            label: "",
+            value: presence.clone(),
+            editable: false,
+        })
+    }
+    if !muted.is_empty() {
+        rows.push(MetaRow {
+            id: MUTED_ROW,
+            label: "",
+            value: muted.clone(),
+            editable: false,
+        })
+    }
+    // A known timer stays visible even when a group's permissions make it
+    // read-only; a chat with no known timer still offers the choice.
+    let eligible = !shown.channel && !shown.left
+    let changeable = eligible && (!shown.group || shown.can_edit_info) && !timer_saving
+    if eligible && (changeable || timer is .Some(_)) {
+        let value = match timer {
+            .Some(line) => line.clone(),
+            .None => OFF.clone(),
+        }
+        rows.push(MetaRow {
+            id: TIMER_ROW,
+            label: DISAPPEARING,
+            value: value,
+            editable: changeable,
+        })
+    }
+    if shown.group && shown.description is .Some(text) {
+        rows.push(MetaRow {
+            id: DESCRIPTION_ROW,
+            label: DESCRIPTION,
+            value: text.clone(),
+            editable: shown.can_edit_info && !saving,
+        })
+    }
+    rows
+}
+
+/// The media row's trailing count when the listing is loaded: `0`, `12`, or
+/// `12+` when the archive cut the lists.
+pub fn media_detail(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> Option<str> {
+    if listing is .Some(media) {
+        if media.chat == chat {
+            let count = media.media.len() + media.docs.len() + media.links.len()
+            if media.media_truncated || media.docs_truncated || media.links_truncated {
+                return .Some("${count}+")
+            }
+            return .Some("${count}")
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+/// The buttons the overview offers in its action row.
+@derive(Copy, Eq)
+pub enum IdentityAct {
+    Message,
+    Contact,
+    CopyNumber,
+    Mute,
+    Pin,
+    Archive,
+}
+
+/// One action button: what it does and the label it carries.
+@derive(Eq)
+pub struct ActionButton {
+    pub act: IdentityAct = .Message,
+    pub label: str = "",
+}
+
+/// The action buttons the overview offers, in reading order: Message (a
+/// person other than us), Rename or Add to contacts, Copy number, then
+/// Mute/Unmute, Pin/Unpin and Archive/Unarchive for a chat we have not left.
+pub fn buttons(
+    shown: zapfast_ui.ui_info.Shown,
+    mine: bool,
+    contact_known: bool
+) -> Vec<ActionButton> {
+    let out: Vec<ActionButton> = []
+    if !shown.group && !shown.channel && !mine {
+        out.push(ActionButton { act: .Message, label: MESSAGE })
+    }
+    if shown.phone is .Some(_) && !mine {
+        out.push(ActionButton {
+            act: .Contact,
+            label: if contact_known { RENAME } else { ADD_TO_CONTACTS },
+        })
+    }
+    if shown.phone is .Some(_) {
+        out.push(ActionButton { act: .CopyNumber, label: COPY_NUMBER })
+    }
+    if !shown.left {
+        out.push(ActionButton {
+            act: .Mute,
+            label: if shown.muted { UNMUTE } else { MUTE },
+        })
+        out.push(ActionButton {
+            act: .Pin,
+            label: if shown.pinned { UNPIN } else { PIN },
+        })
+        out.push(ActionButton {
+            act: .Archive,
+            label: if shown.archived { UNARCHIVE } else { ARCHIVE },
+        })
+    }
+    out
+}
+
+/// The action an identity button sends, or None when the chat does not allow
+/// it.
+pub fn identity_action(
+    act: IdentityAct,
+    shown: zapfast_ui.ui_info.Shown,
+    mine: bool
+) -> Option<zapfast_ui.model.Action> {
+    match act {
+        .Message => {
+            if shown.group || shown.channel || mine {
+                return .None
+            }
+            .Some(.StartChat {
+                id: shown.id.clone(),
+                name: shown.name.clone(),
+                dismiss_dialog: false,
+            })
+        }
+        .Contact => {
+            if mine || shown.phone is .None {
+                return .None
+            }
+            .Some(.EditContact {
+                id: shown.id.clone(),
+                name: without_tilde(shown.name.clone()),
+            })
+        }
+        .CopyNumber => {
+            if shown.phone is .Some(phone) {
+                return .Some(.CopyText("+${phone}"))
+            }
+            .None
+        }
+        .Mute => {
+            if shown.left {
+                return .None
+            }
+            if shown.muted {
+                .Some(.SetMuted(shown.id.clone(), .None))
+            } else {
+                .Some(.SetMuted(shown.id.clone(), .Some(0)))
+            }
+        }
+        .Pin => {
+            if shown.left {
+                return .None
+            }
+            .Some(.SetPinned(shown.id.clone(), !shown.pinned))
+        }
+        .Archive => {
+            if shown.left {
+                return .None
+            }
+            .Some(.SetArchived(shown.id.clone(), !shown.archived))
+        }
+    }
+}
+
+/// The action a chosen disappearing duration sends.
+pub fn timer_action(chat: str, seconds: u32) -> zapfast_ui.model.Action {
+    .SetDisappearingTimer { chat: chat.clone(), seconds: seconds }
+}
+
+/// The label a leave button carries for a channel or a group.
+pub fn leave_label(channel: bool) -> str {
+    if channel {
+        LEAVE_CHANNEL
+    } else {
+        LEAVE_GROUP
+    }
+}
+
+/// The actions a clicked control sends, or None when the chat does not allow
+/// the change.
+pub fn action_for_row(
+    kind: zapfast_ui.ui_chat_info.InfoRowKind,
+    state: zapfast_ui.ui_chat_info.InfoState
+) -> Option<zapfast_ui.model.Action> {
+    zapfast_ui.ui_chat_info.row_action(state, kind)
+}
+
+fn without_tilde(name: str) -> str {
+    let start: u64 = 0
+    while start < name.len() && name.byte(start) == '~' {
+        start += 1
+    }
+    if start == 0 {
+        name.clone()
+    } else {
+        name[start..name.len()].clone()
+    }
+}
+
+fn listed(ids: Vec<str>, member: str) -> bool {
+    for id in ids {
+        if id == member {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// What a clicked control asks the controller to do.
+@derive(Eq)
+pub enum Msg {
+    Close,
+    Show(zapfast_ui.model.InfoView),
+    Back,
+    ChooseTab(zapfast_ui.model.MediaTab),
+    ToggleDescription,
+    ToggleGroups,
+    Act(IdentityAct),
+    SetDisappearing(u32),
+    OpenMember(str),
+    AddMembers,
+    FetchInviteLink,
+    CopyInviteLink,
+    ResetInviteLink,
+    Leave,
+    ChangeMember {
+        member: str,
+        change: zapfast_ui.group_admin.MemberChange,
+    },
+}
+
+/// What a message did: the updated controller and the action the shell or
+/// worker runs, if any.
+pub struct Outcome {
+    pub controller: Controller = Controller {},
+    pub action: Option<zapfast_ui.model.Action> = .None,
+}
+
+/// Applies a control's message with the chat's current snapshot.
+pub fn apply(ctl: Controller, msg: Msg, snap: Snapshot) -> Outcome {
+    match msg {
+        .Close => Outcome { controller: close(ctl), action: .Some(.CloseInfo) },
+        .Show(view) => Outcome {
+            controller: settle(show(ctl, view), snap),
+            action: .None,
+        },
+        .Back => Outcome { controller: back(ctl), action: .None },
+        .ChooseTab(tab) => Outcome {
+            controller: settle(show(ctl, .Media(tab)), snap),
+            action: .None,
+        },
+        .ToggleDescription => {
+            let out = ctl.clone()
+            out.expanded_description = !out.expanded_description
+            Outcome { controller: out, action: .None }
+        }
+        .ToggleGroups => {
+            let out = ctl.clone()
+            out.expanded_groups = !out.expanded_groups
+            Outcome { controller: out, action: .None }
+        }
+        .Act(act) => {
+            let action = identity_action(act, snap.shown.clone(), snap.mine)
+            let closes = act == .Message || act == .Archive
+            Outcome {
+                controller: if closes { close(ctl) } else { ctl.clone() },
+                action: action,
+            }
+        }
+        .SetDisappearing(seconds) => Outcome {
+            controller: ctl.clone(),
+            action: .Some(timer_action(ctl.chat.clone(), seconds)),
+        },
+        .OpenMember(member) => {
+            if listed(snap.ours.clone(), member.clone()) {
+                return Outcome { controller: ctl.clone(), action: .None }
+            }
+            Outcome {
+                controller: ctl.clone(),
+                action: .Some(.OpenInfo(member.clone())),
+            }
+        }
+        .AddMembers => {
+            if !snap.shown.can_add || snap.shown.left {
+                return Outcome { controller: ctl.clone(), action: .None }
+            }
+            Outcome {
+                controller: ctl.clone(),
+                action: .Some(.ShowDialog(.AddGroupMembers(ctl.chat.clone()))),
+            }
+        }
+        .FetchInviteLink => Outcome {
+            controller: ctl.clone(),
+            action: .Some(.FetchInviteLink(ctl.chat.clone())),
+        },
+        .CopyInviteLink => Outcome {
+            controller: ctl.clone(),
+            action: .Some(.CopyInviteLink(ctl.chat.clone())),
+        },
+        .ResetInviteLink => Outcome {
+            controller: ctl.clone(),
+            action: .Some(.ShowDialog(.ConfirmResetInviteLink(ctl.chat.clone()))),
+        },
+        .Leave => {
+            if !snap.shown.can_leave || snap.shown.left {
+                return Outcome { controller: ctl.clone(), action: .None }
+            }
+            Outcome {
+                controller: ctl.clone(),
+                action: .Some(.ShowDialog(.ConfirmLeaveGroup(ctl.chat.clone()))),
+            }
+        }
+        .ChangeMember { member, change } => {
+            if !snap.shown.can_manage || snap.shown.left {
+                return Outcome { controller: ctl.clone(), action: .None }
+            }
+            if change == .Remove {
+                return Outcome {
+                    controller: ctl.clone(),
+                    action: .Some(.ShowDialog(.ConfirmRemoveMember {
+                        chat: ctl.chat.clone(),
+                        member: member.clone(),
+                    })),
+                }
+            }
+            Outcome {
+                controller: ctl.clone(),
+                action: .Some(.ChangeGroupMember {
+                    chat: ctl.chat.clone(),
+                    member: member.clone(),
+                    change: change,
+                }),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn me() -> str {
+    "490000000000@s.whatsapp.net".clone()
+}
+
+priv fn group() -> zapfast_ui.model.Chat {
+    let chat = zapfast_ui.model.Chat.new("120363000000000001@g.us", "Testers")
+    chat.admin = true
+    chat.participants = [me().clone(), "490000000001@s.whatsapp.net".clone()]
+    chat
+}
+
+priv fn group_shown() -> zapfast_ui.ui_info.Shown {
+    zapfast_ui.ui_info.Shown.of(group(), [me().clone()], 100)
+}
+
+priv fn group_snapshot() -> Snapshot {
+    Snapshot {
+        shown: group_shown(),
+        ours: [me().clone()],
+    }
+}
+
+priv fn person_chat() -> zapfast_ui.model.Chat {
+    zapfast_ui.model.Chat.new("490000000001@s.whatsapp.net", "~Ada")
+}
+
+priv fn person_snapshot() -> Snapshot {
+    Snapshot {
+        shown: zapfast_ui.ui_info.Shown.of(person_chat(), [me().clone()], 100),
+    }
+}
+
+test "opening starts on the overview; reopening keeps the same chat's expansions" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    assert ctl.open
+    assert ctl.chat == "490000000001@s.whatsapp.net"
+    assert ctl.view is .Overview
+    assert ctl.focus is .None
+
+    let expanded = show(ctl, .Media(.Docs))
+    expanded.expanded_description = true
+    expanded.expanded_groups = true
+    let again = open(expanded, "490000000001@s.whatsapp.net")
+    assert again.view is .Overview
+    assert again.expanded_description
+    assert again.expanded_groups
+
+    let other = open(again, "490000000002@s.whatsapp.net")
+    assert other.chat == "490000000002@s.whatsapp.net"
+    assert !other.expanded_description
+    assert !other.expanded_groups
+    assert other.focus is .None
+
+    let shut = close(other)
+    assert !shut.open
+    assert shut.chat.is_empty()
+    assert shut.view is .Overview
+}
+
+test "the panel is visible only over the open chat in the chat view" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    assert visible(ctl.clone(), true, true)
+    assert !visible(ctl.clone(), false, true)
+    assert !visible(ctl.clone(), true, false)
+    assert !visible(start(), true, true)
+}
+
+test "a section the chat does not allow falls back to the overview" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    let locked = person_snapshot()
+    locked.media_allowed = false
+    let media = show(ctl.clone(), .Media(.Media))
+    assert section(media.clone(), Caps.of(locked.clone())) is .Overview
+    assert settle(media, locked).view is .Overview
+
+    let allowed = person_snapshot()
+    let media = show(ctl.clone(), .Media(.Media))
+    let settled = settle(media, allowed.clone())
+    assert settled.view is .Media
+    assert at_overview(ctl.clone(), Caps.of(allowed))
+
+    let people = settle(show(ctl.clone(), .Permissions), person_snapshot())
+    assert people.view is .Overview
+    let members = settle(show(ctl.clone(), .Members), person_snapshot())
+    assert members.view is .Overview
+
+    let group = group_snapshot()
+    assert settle(show(ctl.clone(), .Permissions), group.clone()).view is .Permissions
+    assert settle(show(ctl, .Members), group).view is .Members
+}
+
+test "navigating moves the keyboard's focus to Back and back to the row" {
+    let ctl = open(start(), "120363000000000001@g.us")
+    let media = show(ctl.clone(), .Media(.Media))
+    assert media.focus is .Back
+    let back_media = back(media)
+    assert back_media.view is .Overview
+    assert back_media.focus is .MediaRow
+
+    let members = show(ctl.clone(), .Members)
+    assert members.focus is .Back
+    assert back(members).focus is .MembersRow
+
+    let permissions = show(ctl.clone(), .Permissions)
+    assert permissions.focus is .Back
+    assert back(permissions).focus is .None
+
+    assert show(ctl.clone(), .Overview).focus is .None
+    assert show(show(ctl, .Media(.Links)), .Media(.Docs)).focus is .None
+}
+
+test "the heading names the chat's kind and the open section" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    let person = person_snapshot()
+    assert heading(ctl.clone(), person.clone(), false) == zapfast_ui.ui_info.TITLE_CONTACT
+    assert heading(ctl.clone(), person.clone(), true) == zapfast_ui.ui_info.TITLE_COMMUNITY
+
+    let group = group_snapshot()
+    assert heading(ctl.clone(), group.clone(), false) == zapfast_ui.ui_info.TITLE_GROUP
+    let channel_chat = zapfast_ui.model.Chat.new("120363000000000002@newsletter", "News")
+    let channel = Snapshot { shown: zapfast_ui.ui_info.Shown.of(channel_chat, [], 100) }
+    assert heading(ctl.clone(), channel, false) == zapfast_ui.ui_info.TITLE_CHANNEL
+
+    let media = Snapshot { media_allowed: true, ..group.clone() }
+    assert heading(show(ctl.clone(), .Media(.Links)), media, false) == zapfast_ui.ui_info.MEDIA_TITLE
+    assert heading(show(ctl.clone(), .Permissions), group.clone(), false) == TITLE_PERMISSIONS
+    assert heading(show(ctl, .Members), group, false) == TITLE_MEMBERS
+}
+
+test "metadata lists the chat's details in order" {
+    let snap = person_snapshot().shown
+    let rows = metadata(snap.clone(), "online", "Muted until 12:00", .None, false, false)
+    assert rows.len() == 4
+    assert rows[0].id == PHONE_ROW
+    assert rows[0].label == PHONE
+    assert rows[0].value == "+490000000001"
+    assert rows[1].id == PRESENCE_ROW
+    assert rows[1].value == "online"
+    assert rows[2].id == MUTED_ROW
+    assert rows[2].value == "Muted until 12:00"
+    assert rows[3].id == TIMER_ROW
+    assert rows[3].value == OFF
+    assert rows[3].editable
+}
+
+test "a group's metadata shows members, the timer and the description" {
+    let chat = group()
+    chat.group_description = .Some("Hello")
+    chat.ephemeral_expiration = .Some(86400)
+    let snap = zapfast_ui.ui_info.Shown.of(chat, [me().clone()], 100)
+    let rows = metadata(snap, "", "Muted", .Some("24 hours"), false, false)
+    assert rows.len() == 4
+    assert rows[0].id == MEMBERS_ROW
+    assert rows[0].value == "2 members"
+    assert rows[1].id == MUTED_ROW
+    assert rows[2].id == TIMER_ROW
+    assert rows[2].value == "24 hours"
+    assert rows[2].editable
+    assert rows[3].id == DESCRIPTION_ROW
+    assert rows[3].value == "Hello"
+    assert rows[3].editable
+
+    // A group we cannot edit keeps a known timer, read-only.
+    let read_only = zapfast_ui.model.Chat.new("120363000000000003@g.us", "Read only")
+    read_only.participants = [me().clone()]
+    read_only.group_description = .Some("Rules")
+    read_only.ephemeral_expiration = .Some(604800)
+    let fixed = zapfast_ui.ui_info.Shown.of(read_only, [me().clone()], 100)
+    let rows = metadata(fixed, "", "", .Some("7 days"), false, false)
+    assert rows.len() == 3
+    assert rows[1].id == TIMER_ROW
+    assert rows[1].value == "7 days"
+    assert !rows[1].editable
+    assert rows[2].id == DESCRIPTION_ROW
+    assert !rows[2].editable
+
+    // Saving a timer keeps the row but stops editing; no timer known hides it.
+    let saving = zapfast_ui.ui_info.Shown.of(group(), [me().clone()], 100)
+    let none = metadata(saving.clone(), "", "", .None, false, true)
+    assert none.len() == 1
+    assert none[0].id == MEMBERS_ROW
+    let known = metadata(saving, "", "", .Some("24 hours"), false, true)
+    assert known[1].id == TIMER_ROW
+    assert !known[1].editable
+}
+
+test "a muted line says when a mute ends, or Muted forever" {
+    assert muted_line(.None, "12:00").is_empty()
+    assert muted_line(.Some(0), "12:00") == MUTED
+    assert muted_line(.Some(100), "12:00") == "Muted until 12:00"
+    assert member_count(1) == "1 member"
+    assert member_count(12) == "12 members"
+}
+
+test "a person's overview offers message, contact and number actions" {
+    let snap = person_snapshot()
+    let shown = snap.shown.clone()
+    let list = buttons(shown.clone(), false, false)
+    assert list.len() == 6
+    assert list[0].act is .Message
+    assert list[0].label == MESSAGE
+    assert list[1].act is .Contact
+    assert list[1].label == ADD_TO_CONTACTS
+    assert list[2].act is .CopyNumber
+    assert list[2].label == COPY_NUMBER
+    assert list[3].label == MUTE
+    assert list[4].label == PIN
+    assert list[5].label == ARCHIVE
+
+    match identity_action(.Message, shown.clone(), false) {
+        .Some(.StartChat { id, name, dismiss_dialog }) => {
+            assert id == "490000000001@s.whatsapp.net"
+            assert name == "~Ada"
+            assert !dismiss_dialog
+        }
+        _ => assert false,
+    }
+    match identity_action(.Contact, shown.clone(), false) {
+        .Some(.EditContact { id, name }) => {
+            assert id == "490000000001@s.whatsapp.net"
+            assert name == "Ada"
+        }
+        _ => assert false,
+    }
+    match identity_action(.CopyNumber, shown.clone(), false) {
+        .Some(.CopyText(text)) => assert text == "+490000000001",
+        _ => assert false,
+    }
+    match identity_action(.Mute, shown.clone(), false) {
+        .Some(.SetMuted(id, until)) => {
+            assert id == "490000000001@s.whatsapp.net"
+            assert until is .Some(0)
+        }
+        _ => assert false,
+    }
+    match identity_action(.Pin, shown.clone(), false) {
+        .Some(.SetPinned(id, pinned)) => {
+            assert id == "490000000001@s.whatsapp.net"
+            assert pinned
+        }
+        _ => assert false,
+    }
+    match identity_action(.Archive, shown, false) {
+        .Some(.SetArchived(id, archived)) => {
+            assert id == "490000000001@s.whatsapp.net"
+            assert archived
+        }
+        _ => assert false,
+    }
+
+    // Our own chat has no Message or contact edit, only the number.
+    let mine = buttons(snap.shown, true, false)
+    assert mine.len() == 4
+    assert mine[0].act is .CopyNumber
+    assert identity_action(.Message, snap.shown.clone(), true) is .None
+    assert identity_action(.Contact, snap.shown, true) is .None
+}
+
+test "a saved contact says Rename; a group has no message or contact button" {
+    let snap = person_snapshot()
+    let saved = buttons(snap.shown, false, true)
+    assert saved[1].label == RENAME
+
+    let group = group_snapshot()
+    let list = buttons(group.shown.clone(), false, false)
+    assert list.len() == 3
+    assert list[0].act is .Mute
+    assert identity_action(.Message, group.shown.clone(), false) is .None
+    assert identity_action(.Contact, group.shown, false) is .None
+}
+
+test "a left chat takes no new settings" {
+    let chat = person_chat()
+    chat.left = true
+    let shown = zapfast_ui.ui_info.Shown.of(chat, [me().clone()], 100)
+    let list = buttons(shown.clone(), false, false)
+    assert list.len() == 3
+    assert list[0].act is .Message
+    assert list[1].act is .Contact
+    assert list[2].act is .CopyNumber
+    assert identity_action(.Mute, shown.clone(), false) is .None
+    assert identity_action(.Pin, shown.clone(), false) is .None
+    assert identity_action(.Archive, shown, false) is .None
+    assert leave_label(false) == LEAVE_GROUP
+    assert leave_label(true) == LEAVE_CHANNEL
+}
+
+test "message and archive close the panel; other buttons keep it open" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    let snap = person_snapshot()
+
+    let messaged = apply(ctl.clone(), .Act(.Message), snap.clone())
+    assert !messaged.controller.open
+    match messaged.action {
+        .Some(.StartChat { .. }) => {}
+        _ => assert false,
+    }
+
+    let archived = apply(ctl.clone(), .Act(.Archive), snap.clone())
+    assert !archived.controller.open
+    match archived.action {
+        .Some(.SetArchived(id, archived)) => {
+            assert id == "490000000001@s.whatsapp.net"
+            assert archived
+        }
+        _ => assert false,
+    }
+
+    let muted = apply(ctl.clone(), .Act(.Mute), snap.clone())
+    assert muted.controller.open
+    match muted.action {
+        .Some(.SetMuted(_, _)) => {}
+        _ => assert false,
+    }
+    let copied = apply(ctl.clone(), .Act(.CopyNumber), snap)
+    assert copied.controller.open
+    match copied.action {
+        .Some(.CopyText(text)) => assert text == "+490000000001",
+        _ => assert false,
+    }
+}
+
+test "section messages follow the allowed view and the focus" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    let locked = person_snapshot()
+    locked.media_allowed = false
+    let denied = apply(ctl.clone(), .Show(.Media(.Media)), locked.clone())
+    assert denied.controller.view is .Overview
+    assert denied.action is .None
+
+    let allowed = person_snapshot()
+    let opened = apply(ctl.clone(), .Show(.Media(.Media)), allowed.clone())
+    assert opened.controller.view is .Media
+    assert opened.controller.focus is .Back
+    let chosen = apply(opened.controller, .ChooseTab(.Docs), allowed.clone())
+    match chosen.controller.view {
+        .Media(tab) => assert tab is .Docs,
+        _ => assert false,
+    }
+    let back_out = apply(chosen.controller, .Back, allowed)
+    assert back_out.controller.view is .Overview
+    assert back_out.controller.focus is .MediaRow
+
+    let closed = apply(ctl, .Close, person_snapshot())
+    assert !closed.controller.open
+    assert closed.action is .Some(.CloseInfo)
+}
+
+test "the group rows ask before leaving or removing, and add opens the picker" {
+    let ctl = open(start(), "120363000000000001@g.us")
+    let snap = group_snapshot()
+
+    match apply(ctl.clone(), .AddMembers, snap.clone()).action {
+        .Some(.ShowDialog(.AddGroupMembers(id))) => {
+            assert id == "120363000000000001@g.us"
+        }
+        _ => assert false,
+    }
+    match apply(ctl.clone(), .FetchInviteLink, snap.clone()).action {
+        .Some(.FetchInviteLink(id)) => assert id == "120363000000000001@g.us",
+        _ => assert false,
+    }
+    match apply(ctl.clone(), .CopyInviteLink, snap.clone()).action {
+        .Some(.CopyInviteLink(id)) => assert id == "120363000000000001@g.us",
+        _ => assert false,
+    }
+    match apply(ctl.clone(), .ResetInviteLink, snap.clone()).action {
+        .Some(.ShowDialog(.ConfirmResetInviteLink(id))) => {
+            assert id == "120363000000000001@g.us"
+        }
+        _ => assert false,
+    }
+    match apply(ctl.clone(), .Leave, snap.clone()).action {
+        .Some(.ShowDialog(.ConfirmLeaveGroup(id))) => {
+            assert id == "120363000000000001@g.us"
+        }
+        _ => assert false,
+    }
+    match apply(ctl.clone(), .OpenMember("490000000001@s.whatsapp.net".clone()), snap.clone()).action {
+        .Some(.OpenInfo(id)) => assert id == "490000000001@s.whatsapp.net",
+        _ => assert false,
+    }
+    assert apply(ctl.clone(), .OpenMember(me()), snap.clone()).action is .None
+
+    let member = "490000000001@s.whatsapp.net".clone()
+    match apply(
+        ctl.clone(),
+        .ChangeMember { member: member.clone(), change: .Remove },
+        snap.clone(),
+    ).action {
+        .Some(.ShowDialog(.ConfirmRemoveMember { chat, member: removed })) => {
+            assert chat == "120363000000000001@g.us"
+            assert removed == member
+        }
+        _ => assert false,
+    }
+    match apply(
+        ctl.clone(),
+        .ChangeMember { member: member.clone(), change: .Promote },
+        snap.clone(),
+    ).action {
+        .Some(.ChangeGroupMember { chat, member: changed, change }) => {
+            assert chat == "120363000000000001@g.us"
+            assert changed == member
+            assert change is .Promote
+        }
+        _ => assert false,
+    }
+}
+
+test "a non-manager cannot remove members and a person cannot leave" {
+    let member = "490000000001@s.whatsapp.net".clone()
+    let person_ctl = open(start(), "490000000001@s.whatsapp.net")
+    assert apply(person_ctl, .Leave, person_snapshot()).action is .None
+
+    let read_only = zapfast_ui.model.Chat.new("120363000000000004@g.us", "Read only")
+    read_only.participants = [me().clone(), member.clone()]
+    let snap = Snapshot { shown: zapfast_ui.ui_info.Shown.of(read_only, [me().clone()], 100) }
+    let ctl = open(start(), "120363000000000004@g.us")
+    assert apply(
+        ctl.clone(),
+        .ChangeMember { member: member.clone(), change: .Remove },
+        snap.clone(),
+    ).action is .None
+    assert apply(ctl, .AddMembers, snap).action is .None
+}
+
+test "the timer choice sends the duration for the panel's chat" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    let out = apply(ctl, .SetDisappearing(604800), person_snapshot())
+    match out.action {
+        .Some(.SetDisappearingTimer { chat, seconds }) => {
+            assert chat == "490000000001@s.whatsapp.net"
+            assert seconds == 604800
+        }
+        _ => assert false,
+    }
+    match timer_action("a", 0) {
+        .SetDisappearingTimer { chat, seconds } => {
+            assert chat == "a"
+            assert seconds == 0
+        }
+        _ => assert false,
+    }
+}
+
+test "expanding the description and groups is local to the controller" {
+    let ctl = open(start(), "490000000001@s.whatsapp.net")
+    let out = apply(ctl.clone(), .ToggleDescription, person_snapshot())
+    assert out.controller.expanded_description
+    assert out.action is .None
+    let out = apply(out.controller, .ToggleDescription, person_snapshot())
+    assert !out.controller.expanded_description
+    let groups = apply(ctl, .ToggleGroups, person_snapshot())
+    assert groups.controller.expanded_groups
+}
+
+test "the media row counts the loaded listing and marks a cut" {
+    let listing = zapfast_ui.model.ChatMedia {
+        chat: "a",
+        media: [
+            zapfast_ui.model.Message { id: "m1" },
+            zapfast_ui.model.Message { id: "m2" },
+        ],
+        docs: [zapfast_ui.model.Message { id: "d1" }],
+        links: [],
+        media_truncated: true,
+    }
+    assert media_detail(.Some(listing.clone()), "a") is .Some("3+")
+    assert media_detail(.Some(listing.clone()), "b") is .None
+    assert media_detail(.None, "a") is .None
+    assert media_detail(.Some(zapfast_ui.model.ChatMedia { chat: "a" }), "a") is .Some("0")
+}

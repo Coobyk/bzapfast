@@ -1,0 +1,1450 @@
+//! Archive message store: message upserts, lookup, paging, search and the
+//! read and delivery receipt bookkeeping around them.
+//!
+//! Ported from the message queries in `src/archive.rs`: `insert_message`,
+//! `message`, `messages`, `messages_range`, `oldest`, `search_chat_messages`,
+//! `search_messages`, `unread_incoming`, the read/unread columns
+//! (`mark_read`, `mark_read_through`, `mark_read_to`, `read_through`,
+//! `queue_read_sync`, `pending_reads`, `finish_read_sync`, `history_unread`,
+//! `set_unread`, `mark_unread`, `set_marked_unread`, `history_marked_unread`,
+//! `pending_unreads`, `finish_unread_sync`, `bump_unread`) and delivery
+//! receipts (`set_status`, `advance_statuses`, `mark_played`).
+//!
+//! No `bsqlite` package is declared in `package.blood`, so the `messages`
+//! table and each chat's receipt columns live in memory, keyed as SQLite's
+//! rows are: chat, then message id. The SQL's merge, filter, order and limit
+//! rules are applied directly in Blood. Message content stays an opaque JSON
+//! string (as `archive_store` keeps it); searches read its searchable fields
+//! in memory instead of through `json_extract`.
+//!
+//! Skipped, because they need SQLite, files, the deletion barrier tables, the
+//! clock or the worker:
+//! - opening the archive, executing SQL, indexes, and
+//!   `json_valid`/`json_extract` (replaced by `content_fields`);
+//! - message deletion and its replay barriers (`message_removed`,
+//!   `message_removals`), raw protobuf and attachment columns (`raw`,
+//!   `quoted`, `thumbnail`, `mentions`, `forwarded`), media path updates and
+//!   motion clip marking;
+//! - `restamp_sent`'s activity repair and its `Batch` savepoint;
+//! - `jiff::Timestamp::now()`: `mark_unread` takes `at` from the caller;
+//! - `rusqlite::Error` plumbing and the worker's calls into the archive.
+
+namespace zapfast_ui.archive_messages_store
+
+/// One row of the `messages` table plus SQLite's rowid, which orders messages
+/// that share a timestamp.
+@derive(Eq)
+pub struct MessageRow {
+    pub chat: str = ""
+    pub id: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None
+    pub from_me: bool = false
+    pub timestamp: i64 = 0
+    /// The serialized content, kept opaque here.
+    pub content: str = ""
+    pub status: zapfast_ui.model.Delivery = .None
+    /// The serialized reactions list; `"[]"` means none arrived.
+    pub reactions: str = "[]"
+    pub edited: bool = false
+    /// Phone order within the same second, when the history snapshot has one.
+    pub history_order: Option<i64> = .None
+    /// The first time the message was delivered.
+    pub delivered_at: Option<i64> = .None
+    /// The first time the message was read or played.
+    pub read_at: Option<i64> = .None
+    /// Insertion order, set by the store and kept across upserts.
+    pub rowid: u64 = 0
+}
+
+/// A chat's unread count and read/unread sync columns.
+@derive(Eq)
+pub struct ChatReceipts {
+    pub unread: u32 = 0
+    pub marked_unread: bool = false
+    /// The phone's read position, never moving backwards.
+    pub read_through: Option<i64> = .None
+    /// The read position queued for the phone.
+    pub pending_read: Option<i64> = .None
+    /// When an unread mark was made, while it waits for the phone.
+    pub pending_unread: Option<i64> = .None
+}
+
+/// The in-memory `messages` table, each chat's activity time and its receipt
+/// columns. Messages are filed by chat, then by message id.
+pub struct Store {
+    pub messages: Map<str, Map<str, MessageRow>> = Map.new()
+    pub last_activity: Map<str, i64> = Map.new()
+    pub receipts: Map<str, ChatReceipts> = Map.new()
+    pub next_rowid: u64 = 1
+}
+
+pub fn new() -> Store {
+    Store {}
+}
+
+/// Creates a chat's receipt row and activity, as `ensure_chat` does before
+/// messages are filed under it.
+pub fn ensure_chat(mut s: Store, chat: str) {
+    if s.receipts.lookup(chat.clone()) is .None {
+        let _ = s.receipts.put(chat.clone(), ChatReceipts {})
+    }
+    if s.last_activity.lookup(chat.clone()) is .None {
+        let _ = s.last_activity.put(chat.clone(), 0)
+    }
+}
+
+/// The position a row sorts at: timestamp, then the phone's history order
+/// (missing sorts last), then rowid.
+fn position(row: MessageRow) -> zapfast_ui.archive.MessagePosition {
+    zapfast_ui.archive.MessagePosition {
+        timestamp: row.timestamp,
+        history_order: row.history_order.clone(),
+        rowid: row.rowid.to_i64(),
+    }
+}
+
+fn newest_order(a: MessageRow, b: MessageRow) -> std.Ordering {
+    zapfast_ui.archive.position_order(position(b), position(a))
+}
+
+fn oldest_order(a: MessageRow, b: MessageRow) -> std.Ordering {
+    zapfast_ui.archive.position_order(position(a), position(b))
+}
+
+/// The archive's message upsert merge: the furthest delivery state, a stored
+/// sender name, stored reactions and the first delivery stamps survive a
+/// poorer row, while content and edit state follow the new one. Sender,
+/// direction, timestamp and rowid stay as first stored.
+fn merge_message(old: MessageRow, new: MessageRow) -> MessageRow {
+    let status = if new.status < old.status && new.status != .Failed {
+        old.status
+    } else {
+        new.status
+    }
+    let sender_name = if new.sender_name.clone() is .Some(name) {
+        Option.Some(name)
+    } else {
+        old.sender_name.clone()
+    }
+    let reactions = if new.reactions == "[]" {
+        old.reactions.clone()
+    } else {
+        new.reactions.clone()
+    }
+    let history_order = if new.history_order is .Some(order) {
+        Option.Some(order)
+    } else {
+        old.history_order
+    }
+    let delivered_at = if old.delivered_at is .None {
+        new.delivered_at
+    } else {
+        old.delivered_at
+    }
+    let read_at = if old.read_at is .None {
+        new.read_at
+    } else {
+        old.read_at
+    }
+    MessageRow {
+        chat: old.chat.clone(),
+        id: old.id.clone(),
+        sender: old.sender.clone(),
+        sender_name: sender_name,
+        from_me: old.from_me,
+        timestamp: old.timestamp,
+        content: new.content.clone(),
+        status: status,
+        reactions: reactions,
+        edited: new.edited,
+        history_order: history_order,
+        delivered_at: delivered_at,
+        read_at: read_at,
+        rowid: old.rowid,
+    }
+}
+
+/// Inserts or updates a message, keeping the furthest delivery state and
+/// stored reactions, and moves its chat's activity forward.
+pub fn insert_message(mut s: Store, message: MessageRow) {
+    let chat_id = message.chat.clone()
+    let message_id = message.id.clone()
+    let timestamp = message.timestamp
+    let by_id: Map<str, MessageRow> = Map.new()
+    if s.messages.lookup(chat_id.clone()) is .Some(existing) {
+        by_id = existing.clone()
+    }
+    if by_id.lookup(message_id.clone()) is .Some(old) {
+        by_id.put(message_id.clone(), merge_message(old, message))
+    } else {
+        let stored = message.clone()
+        stored.rowid = s.next_rowid
+        s.next_rowid = s.next_rowid + 1
+        by_id.put(message_id.clone(), stored)
+    }
+    let _ = s.messages.put(chat_id.clone(), by_id)
+    if s.last_activity.lookup(chat_id.clone()) is .Some(at) {
+        if timestamp > at {
+            let _ = s.last_activity.put(chat_id.clone(), timestamp)
+        }
+    }
+}
+
+/// A message by chat and id.
+pub fn message(s: Store, chat: str, id: str) -> Option<MessageRow> {
+    if s.messages.lookup(chat) is .Some(by_id) {
+        return by_id.lookup(id)
+    }
+    .None
+}
+
+/// How many messages a chat holds.
+pub fn message_count(s: Store, chat: str) -> u64 {
+    if s.messages.lookup(chat) is .Some(by_id) {
+        return by_id.len()
+    }
+    0
+}
+
+/// One chat's messages before an optional `(timestamp, id)` cursor, in
+/// ascending order. Only rows strictly older than the cursor are returned;
+/// `limit` bounds the rows taken from the newest end before reversing.
+pub fn messages(s: Store, chat: str, before: Option<(i64, str)>, limit: u64) -> Vec<MessageRow> {
+    let out: Vec<MessageRow> = []
+    if limit == 0 {
+        return out
+    }
+    if s.messages.lookup(chat) is .Some(by_id) {
+        let has_cursor = before is .Some(_)
+        let cursor_time = 0i64
+        let cursor_id = ""
+        if before is .Some(cursor) {
+            cursor_time = cursor.0
+            cursor_id = cursor.1.clone()
+        }
+        let anchor: Option<MessageRow> = if has_cursor {
+            by_id.lookup(cursor_id.clone())
+        } else {
+            .None
+        }
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                let include = true
+                if has_cursor {
+                    if anchor is .Some(found) {
+                        if !zapfast_ui.archive.paged_before(position(found), position(row.clone())) {
+                            include = false
+                        }
+                    } else if !(row.timestamp < cursor_time) {
+                        include = false
+                    }
+                }
+                if include {
+                    out.push(row.clone())
+                }
+            }
+        }
+        out.sort_by { a, b => newest_order(a, b) }
+        if out.len() > limit {
+            out.truncate(limit)
+        }
+        out.reverse()
+    }
+    out
+}
+
+/// Messages from `from` (inclusive) up to an exclusive `(timestamp, id)`
+/// boundary, ascending and limited, as `messages_range` does.
+pub fn messages_range(
+    s: Store,
+    chat: str,
+    from: i64,
+    before: (i64, str),
+    limit: u64,
+) -> Vec<MessageRow> {
+    let out: Vec<MessageRow> = []
+    if limit == 0 {
+        return out
+    }
+    if s.messages.lookup(chat) is .Some(by_id) {
+        let anchor: Option<MessageRow> = by_id.lookup(before.1.clone())
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                let include = true
+                if row.timestamp < from {
+                    include = false
+                } else if anchor is .Some(found) {
+                    if !zapfast_ui.archive.paged_before(position(found), position(row.clone())) {
+                        include = false
+                    }
+                } else if !(row.timestamp < before.0) {
+                    include = false
+                }
+                if include {
+                    out.push(row.clone())
+                }
+            }
+        }
+        out.sort_by { a, b => oldest_order(a, b) }
+        if out.len() > limit {
+            out.truncate(limit)
+        }
+    }
+    out
+}
+
+/// The earliest message for phone-history requests, skipping local call and
+/// timer notices.
+pub fn oldest(s: Store, chat: str) -> Option<MessageRow> {
+    let matching: Vec<MessageRow> = []
+    if s.messages.lookup(chat) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                if zapfast_ui.model.local_message_id(row.id.clone()) {
+                    continue
+                }
+                matching.push(row.clone())
+            }
+        }
+    }
+    matching.sort_by { a, b => oldest_order(a, b) }
+    if matching.len() > 0 {
+        return .Some(matching[0].clone())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+/// The searchable fields of one message's opaque JSON content, or none when
+/// it is not a valid JSON document.
+priv struct ContentFields {
+    pub kind: str = ""
+    pub searchable: str = ""
+}
+
+priv fn get_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let out: Option<std.json.Cursor> = try {
+        cursor.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    out
+}
+
+priv fn field_text(cursor: std.json.Cursor, key: str) -> Option<str> {
+    let value = get_field(cursor, key)
+    if value is .Some(field) {
+        let out: Option<str> = try {
+            Option.Some(field.as_str()?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        return out
+    }
+    .None
+}
+
+/// The content's kind, plus the text, caption, file name, poll question,
+/// contact display name and place or pack name joined by newlines, as
+/// `SEARCHED_TEXT` reads them. Invalid JSON has no fields.
+priv fn content_fields(content: str) -> Option<ContentFields> {
+    let fields: Option<ContentFields> = try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(content))
+        let checker = std.json.Cursor.new(std.bytes.of_str(content))
+        checker.skip_value()?
+        let kind = if field_text(cursor, "kind") is .Some(value) {
+            value.clone()
+        } else {
+            ""
+        }
+        let searchable = std.text.with_capacity(content.len() + 6)
+        for key in ["text", "caption", "file_name", "question", "display_name", "name"] {
+            if field_text(cursor, key.clone()) is .Some(value) {
+                searchable.push(value.clone())
+            }
+            searchable.push("\n")
+        }
+        Option.Some(ContentFields { kind: kind.clone(), searchable: searchable.clone() })
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    fields
+}
+
+priv struct PatternPart {
+    /// 0 literal, 1 any sequence, 2 any single character.
+    kind: u8 = 0,
+    literal: std.text.Char,
+}
+
+priv fn pattern_parts(pattern: str) -> Vec<PatternPart> {
+    let chars: Vec<std.text.Char> = []
+    for character in pattern.chars() {
+        chars.push(character)
+    }
+    let out: Vec<PatternPart> = []
+    let index = 0u64
+    while index < chars.len() {
+        let character = chars[index]
+        if character == '\\' && index + 1 < chars.len() {
+            out.push(PatternPart { kind: 0, literal: chars[index + 1] })
+            index += 2
+        } else if character == '%' {
+            out.push(PatternPart { kind: 1, literal: std.text.Char(0) })
+            index += 1
+        } else if character == '_' {
+            out.push(PatternPart { kind: 2, literal: std.text.Char(0) })
+            index += 1
+        } else {
+            out.push(PatternPart { kind: 0, literal: character })
+            index += 1
+        }
+    }
+    out
+}
+
+/// Matches `text` against a SQL `LIKE` pattern with `\` as the escape
+/// character (`%` any run, `_` any one character).
+priv fn like_match(text: str, pattern: str) -> bool {
+    let chars: Vec<std.text.Char> = []
+    for character in text.chars() {
+        chars.push(character)
+    }
+    let parts = pattern_parts(pattern.clone())
+    let ti = 0u64
+    let pi = 0u64
+    let star: i64 = -1
+    let star_ti = 0u64
+    while ti < chars.len() {
+        let matched = false
+        if pi < parts.len() {
+            let part = parts[pi]
+            if part.kind == 2 {
+                matched = true
+            } else if part.kind == 0 {
+                if part.literal == chars[ti] {
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            ti += 1
+            pi += 1
+        } else if pi < parts.len() && parts[pi].kind == 1 {
+            star = pi.to_i64()
+            star_ti = ti
+            pi += 1
+        } else if star >= 0 {
+            let start = star.to_u64()
+            pi = start + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < parts.len() {
+        if parts[pi].kind == 1 {
+            pi += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a row matches a folded `LIKE` pattern. Disappearing-timer notices
+/// and unreadable content are not searchable.
+priv fn content_matches(content: str, pattern: str) -> bool {
+    let fields = content_fields(content)
+    if fields is .Some(doc) {
+        if doc.kind == "disappearing_timer" {
+            return false
+        }
+        let folded = zapfast_ui.util.search_key(doc.searchable.clone())
+        return like_match(folded, pattern.clone())
+    }
+    false
+}
+
+/// Searches one chat, optionally inside a Unix-second range (`from`
+/// inclusive, `until` exclusive), newest first. An empty needle matches
+/// every real message in the range, so a day filter works on its own.
+pub fn search_chat_messages(
+    s: Store,
+    chat: str,
+    needle: str,
+    from: Option<i64>,
+    until: Option<i64>,
+    limit: u64,
+) -> Vec<MessageRow> {
+    let out: Vec<MessageRow> = []
+    if limit == 0 {
+        return out
+    }
+    let low = if from is .Some(value) { value } else { -9223372036854775807 }
+    let high = if until is .Some(value) { value } else { 9223372036854775807 }
+    let pattern = zapfast_ui.archive.search_pattern(needle)
+    if s.messages.lookup(chat) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                if row.timestamp < low || row.timestamp >= high {
+                    continue
+                }
+                let fields = content_fields(row.content.clone())
+                if fields is .Some(doc) {
+                    if doc.kind == "disappearing_timer" {
+                        continue
+                    }
+                    let matched = if pattern is .Some(found) {
+                        let folded = zapfast_ui.util.search_key(doc.searchable.clone())
+                        like_match(folded, found.clone())
+                    } else {
+                        true
+                    }
+                    if matched {
+                        out.push(row.clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => newest_order(a, b) }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Searches visible message text, captions, file names, poll questions,
+/// contacts and places across every chat, newest first. A blank needle
+/// matches nothing, as SQL's `LIKE NULL` does.
+pub fn search_messages(s: Store, needle: str, limit: u64) -> Vec<MessageRow> {
+    let out: Vec<MessageRow> = []
+    if limit == 0 {
+        return out
+    }
+    let pattern = zapfast_ui.archive.search_pattern(needle)
+    if pattern is .None {
+        return out
+    }
+    let found = pattern ?? ""
+    for chat in s.messages.keys() {
+        if s.messages.lookup(chat) is .Some(by_id) {
+            for id in by_id.keys() {
+                if by_id.lookup(id) is .Some(row) {
+                    if content_matches(row.content.clone(), found.clone()) {
+                        out.push(row.clone())
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => newest_order(a, b) }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Receipts
+// ---------------------------------------------------------------------------
+
+/// The newest timestamp of a real (non-timer) message at or before `through`.
+fn latest_real_message_timestamp(s: Store, chat: str, through: i64) -> Option<i64> {
+    let found = false
+    let best = 0
+    if s.messages.lookup(chat) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                if zapfast_ui.model.timer_notice_id(row.id.clone()) {
+                    continue
+                }
+                if row.timestamp <= through {
+                    if !found || row.timestamp > best {
+                        found = true
+                        best = row.timestamp
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        return .Some(best)
+    }
+    .None
+}
+
+/// Incoming real messages after `through`, as the read-position subqueries
+/// count them.
+fn incoming_after(s: Store, chat: str, through: i64) -> u32 {
+    let count = 0u32
+    if s.messages.lookup(chat) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                if row.from_me {
+                    continue
+                }
+                if zapfast_ui.model.timer_notice_id(row.id.clone()) {
+                    continue
+                }
+                if row.timestamp > through {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Incoming real messages after one boundary message in the full timestamp,
+/// history-order and rowid ordering.
+fn incoming_after_boundary(s: Store, chat: str, boundary: MessageRow) -> u32 {
+    let count = 0u32
+    if s.messages.lookup(chat) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                if row.from_me {
+                    continue
+                }
+                if zapfast_ui.model.timer_notice_id(row.id.clone()) {
+                    continue
+                }
+                if zapfast_ui.archive.paged_after(position(boundary.clone()), position(row.clone())) {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Reads a chat through its latest real message, clearing its unread count
+/// and its local unread mark.
+pub fn mark_read(mut s: Store, chat: str) {
+    let through = latest_real_message_timestamp(s.clone(), chat.clone(), 9223372036854775807) ?? 0
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.unread = 0
+        updated.marked_unread = false
+        updated.pending_unread = .None
+        updated.read_through = .Some(zapfast_ui.archive.read_through_after(current.read_through, through))
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// A zero-unread history snapshot reads real messages through its activity
+/// timestamp, but a protocol-only timer change is not a message position.
+pub fn mark_history_read_through(mut s: Store, chat: str, activity: i64) {
+    let through = latest_real_message_timestamp(s.clone(), chat.clone(), activity) ?? 0
+    mark_read_through(mut s, chat, through)
+}
+
+/// A read on another device covers messages up to its position, not newer
+/// arrivals. Keep the position across restarts and history replays.
+pub fn mark_read_through(mut s: Store, chat: str, timestamp: i64) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let through = zapfast_ui.archive.read_through_after(current.read_through.clone(), timestamp)
+        let remaining = incoming_after(s.clone(), chat.clone(), through)
+        let updated = current.clone()
+        updated.read_through = .Some(through)
+        updated.unread = zapfast_ui.archive.unread_after_read(current.unread, remaining)
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// A message id disambiguates rapid messages with the same second-level
+/// timestamp. A receipt for the first leaves the later messages unread.
+pub fn mark_read_to(mut s: Store, chat: str, message_id: str) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        if s.messages.lookup(chat.clone()) is .Some(by_id) {
+            if by_id.lookup(message_id.clone()) is .Some(boundary) {
+                let through = zapfast_ui.archive.read_through_for_message(
+                    current.read_through.clone(),
+                    boundary.timestamp,
+                )
+                let remaining = incoming_after_boundary(s.clone(), chat.clone(), boundary.clone())
+                let updated = current.clone()
+                updated.read_through = .Some(through)
+                updated.unread = zapfast_ui.archive.unread_after_read(current.unread, remaining)
+                let _ = s.receipts.put(chat.clone(), updated)
+            }
+        }
+    }
+}
+
+/// The chat's read position, if one has been recorded.
+pub fn read_through(s: Store, chat: str) -> Option<i64> {
+    if s.receipts.lookup(chat) is .Some(current) {
+        return current.read_through
+    }
+    .None
+}
+
+/// Queues the chat's read position for the phone.
+pub fn queue_read_sync(mut s: Store, chat: str) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.pending_read = current.read_through
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// Each chat whose read position still waits for the phone: the chat and the
+/// queued position.
+pub fn pending_reads(s: Store) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for chat in s.receipts.keys() {
+        if s.receipts.lookup(chat.clone()) is .Some(current) {
+            if current.pending_read is .Some(through) {
+                out.push((chat.clone(), through))
+            }
+        }
+    }
+    out
+}
+
+/// The phone has seen the read position; a later one stays queued.
+pub fn finish_read_sync(mut s: Store, chat: str, through: i64) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.pending_read = zapfast_ui.archive.pending_after_sync(current.pending_read.clone(), through)
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// Limits a phone snapshot's unread count to messages after any more recent
+/// read here.
+pub fn history_unread(s: Store, chat: str, unread: u32) -> u32 {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        if current.read_through is .Some(through) {
+            let remaining = incoming_after(s.clone(), chat.clone(), through)
+            return zapfast_ui.archive.history_unread(current.read_through, unread, remaining)
+        }
+    }
+    unread
+}
+
+/// A count above zero replaces the empty unread mark; a zero count leaves it
+/// alone, since the mark is its own sync action.
+pub fn set_unread(mut s: Store, chat: str, unread: u32) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.unread = unread
+        updated.marked_unread = zapfast_ui.archive.marked_unread_after_count(current.marked_unread, unread)
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// Marks a chat with nothing unread as unread and queues the mark for the
+/// phone. `at` is the time the mark was made. Returns whether it was set.
+pub fn mark_unread(mut s: Store, chat: str, at: i64) -> bool {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        if current.unread == 0 {
+            let updated = current.clone()
+            updated.marked_unread = true
+            updated.pending_unread = .Some(zapfast_ui.archive.pending_unread_after_mark(current.pending_unread.clone(), at))
+            let _ = s.receipts.put(chat.clone(), updated)
+            return true
+        }
+    }
+    false
+}
+
+/// The phone's own unread mark. It replaces a mark still waiting to reach the
+/// phone.
+pub fn set_marked_unread(mut s: Store, chat: str, marked: bool) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.marked_unread = marked
+        updated.pending_unread = .None
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// The unread mark in a history snapshot. A mark made here and not sent yet
+/// is newer, so it stays.
+pub fn history_marked_unread(mut s: Store, chat: str, marked: bool) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.marked_unread = zapfast_ui.archive.history_marked_unread(
+            current.pending_unread.clone(),
+            current.marked_unread,
+            marked,
+        )
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// Chats whose unread mark has not reached the phone yet: the chat, when the
+/// mark was made and the latest activity the mark covers.
+pub fn pending_unreads(s: Store) -> Vec<(str, i64, i64)> {
+    let out: Vec<(str, i64, i64)> = []
+    for chat in s.receipts.keys() {
+        if s.receipts.lookup(chat.clone()) is .Some(current) {
+            if current.pending_unread is .Some(pending) {
+                let activity = if s.last_activity.lookup(chat.clone()) is .Some(value) {
+                    value
+                } else {
+                    0
+                }
+                out.push((chat.clone(), pending, activity))
+            }
+        }
+    }
+    out
+}
+
+/// The phone has the unread mark; a mark made again since stays queued.
+pub fn finish_unread_sync(mut s: Store, chat: str, through: i64) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.pending_unread = zapfast_ui.archive.pending_after_sync(current.pending_unread.clone(), through)
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// Counts one new incoming message, clearing any empty unread mark.
+pub fn bump_unread(mut s: Store, chat: str) {
+    if s.receipts.lookup(chat.clone()) is .Some(current) {
+        let updated = current.clone()
+        updated.unread = current.unread + 1
+        updated.marked_unread = false
+        let _ = s.receipts.put(chat.clone(), updated)
+    }
+}
+
+/// Recent incoming real messages for read receipts: not ours, not local rows,
+/// at or after the read position, newest first.
+pub fn unread_incoming(s: Store, chat: str, limit: u64) -> Vec<(str, str)> {
+    let threshold = if s.receipts.lookup(chat.clone()) is .Some(current) {
+        if current.read_through is .Some(through) { through } else { -1 }
+    } else {
+        -1
+    }
+    let matching: Vec<MessageRow> = []
+    if s.messages.lookup(chat) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id) is .Some(row) {
+                if row.from_me {
+                    continue
+                }
+                if zapfast_ui.model.local_message_id(row.id.clone()) {
+                    continue
+                }
+                if row.timestamp < threshold {
+                    continue
+                }
+                matching.push(row.clone())
+            }
+        }
+    }
+    matching.sort_by { a, b => newest_order(a, b) }
+    if matching.len() > limit {
+        matching.truncate(limit)
+    }
+    let out: Vec<(str, str)> = []
+    for row in matching {
+        out.push((row.id.clone(), row.sender.clone()))
+    }
+    out
+}
+
+/// Advances delivery state, except that `Failed` may replace it. Stores the
+/// first timestamp for each delivery stage. Returns whether the row changed.
+pub fn set_status(
+    mut s: Store,
+    chat: str,
+    id: str,
+    status: zapfast_ui.model.Delivery,
+    at: i64,
+) -> bool {
+    if s.messages.lookup(chat.clone()) is .Some(by_id) {
+        if by_id.lookup(id.clone()) is .Some(row) {
+            let changes = status == .Failed || row.status < status
+            if changes {
+                let updated = row.clone()
+                updated.status = status
+                stamp_delivery(mut updated, status, at)
+                by_id.put(id.clone(), updated)
+                let _ = s.messages.put(chat.clone(), by_id)
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn stamp_delivery(mut row: MessageRow, status: zapfast_ui.model.Delivery, at: i64) {
+    if status == .Delivered {
+        if row.delivered_at is .None {
+            row.delivered_at = .Some(at)
+        }
+    } else if status == .Read || status == .Played {
+        if row.read_at is .None {
+            row.read_at = .Some(at)
+        }
+    }
+}
+
+/// Advances acknowledged outgoing messages through `timestamp` to `status`
+/// and returns the changed ids.
+pub fn advance_statuses(
+    mut s: Store,
+    chat: str,
+    up_to: i64,
+    status: zapfast_ui.model.Delivery,
+    at: i64,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.messages.lookup(chat.clone()) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id.clone()) is .Some(row) {
+                if !row.from_me || row.timestamp > up_to {
+                    continue
+                }
+                if !zapfast_ui.archive.advances_delivery(row.status, status) {
+                    continue
+                }
+                let updated = row.clone()
+                updated.status = status
+                stamp_delivery(mut updated, status, at)
+                by_id.put(id.clone(), updated)
+                out.push(id.clone())
+            }
+        }
+        let _ = s.messages.put(chat.clone(), by_id)
+    }
+    out
+}
+
+/// Marks an incoming message as played and returns whether it was not yet.
+pub fn mark_played(mut s: Store, chat: str, id: str) -> bool {
+    if s.messages.lookup(chat.clone()) is .Some(by_id) {
+        if by_id.lookup(id.clone()) is .Some(row) {
+            if !row.from_me && zapfast_ui.archive.can_mark_played(row.status) {
+                let updated = row.clone()
+                updated.status = .Played
+                by_id.put(id.clone(), updated)
+                let _ = s.messages.put(chat.clone(), by_id)
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn text_content(body: str) -> str {
+    "{\"kind\":\"text\",\"text\":\"${body}\"}"
+}
+
+fn timer_content() -> str {
+    "{\"kind\":\"disappearing_timer\",\"seconds\":86400}"
+}
+
+fn row(chat: str, id: str, timestamp: i64, from_me: bool, content: str) -> MessageRow {
+    MessageRow {
+        chat: chat.clone(),
+        id: id.clone(),
+        sender: if from_me { "me@s.whatsapp.net" } else { chat.clone() },
+        from_me: from_me,
+        timestamp: timestamp,
+        content: content.clone(),
+        status: if from_me { .Pending } else { .None },
+    }
+}
+
+fn receipts_of(s: Store, chat: str) -> ChatReceipts {
+    s.receipts.lookup(chat) ?? ChatReceipts {}
+}
+
+test "message upsert keeps the furthest state, stored reactions and first stamps" {
+    let s = new()
+    ensure_chat(mut s, "alice")
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        sender: "alice",
+        sender_name: .Some("Alice"),
+        timestamp: 100,
+        content: text_content("hi"),
+        status: .Sent,
+        reactions: "[\"x\"]",
+        history_order: .Some(1),
+        delivered_at: .Some(50),
+    })
+    let first = message(s.clone(), "alice", "m1") ?? MessageRow {}
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        sender: "someone-else",
+        timestamp: 200,
+        content: text_content("edited"),
+        status: .Delivered,
+        reactions: "[]",
+        delivered_at: .Some(70),
+        edited: true,
+    })
+    let stored = message(s.clone(), "alice", "m1") ?? MessageRow {}
+    assert stored.content == text_content("edited")
+    assert stored.status == .Delivered
+    assert stored.sender_name == .Some("Alice")
+    assert stored.reactions == "[\"x\"]"
+    assert stored.edited
+    assert stored.history_order == .Some(1)
+    assert stored.delivered_at == .Some(50)
+    assert stored.rowid == first.rowid
+    assert stored.sender == "alice"
+    assert stored.timestamp == 100
+
+    // A replay cannot lower the state, but an explicit failure shows.
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        timestamp: 100,
+        content: text_content("replay"),
+        status: .Pending,
+    })
+    assert (message(s.clone(), "alice", "m1") ?? MessageRow {}).status == .Delivered
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        timestamp: 100,
+        content: text_content("failure"),
+        status: .Failed,
+    })
+    assert (message(s.clone(), "alice", "m1") ?? MessageRow {}).status == .Failed
+
+    // A history snapshot with reactions replaces the stored list.
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        timestamp: 100,
+        content: text_content("snapshot"),
+        status: .Pending,
+        reactions: "[\"y\"]",
+    })
+    let last = message(s.clone(), "alice", "m1") ?? MessageRow {}
+    assert last.reactions == "[\"y\"]"
+    assert last.status == .Failed
+    assert message_count(s.clone(), "alice") == 1
+    assert message(s.clone(), "alice", "missing") is .None
+    assert message(s, "bob", "m1") is .None
+}
+
+test "a message moves its chat's activity forward" {
+    let s = new()
+    ensure_chat(mut s, "alice")
+    insert_message(mut s, row("alice", "m1", 50, false, text_content("a")))
+    insert_message(mut s, row("alice", "m2", 20, false, text_content("b")))
+    assert (s.last_activity.lookup("alice") ?? 0) == 50
+}
+
+test "messages page in ascending order with a before cursor" {
+    let s = new()
+    ensure_chat(mut s, "alice")
+    for index in 1..5 {
+        insert_message(mut s, row("alice", "m${index}", index.to_i64() * 10, false, text_content("m")))
+    }
+    let newest = messages(s.clone(), "alice", .None, 2)
+    assert newest.len() == 2
+    assert newest[0].id == "m3"
+    assert newest[1].id == "m4"
+    let older = messages(s.clone(), "alice", .Some((30, "m3")), 2)
+    assert older.len() == 2
+    assert older[0].id == "m1"
+    assert older[1].id == "m2"
+    assert messages(s.clone(), "alice", .None, 0).len() == 0
+    assert messages(s.clone(), "bob", .None, 5).len() == 0
+    assert messages(s, "alice", .Some((15, "missing")), 5).len() == 1
+}
+
+test "paging keeps every message of a second and honours history order" {
+    let s = new()
+    ensure_chat(mut s, "alice")
+    insert_message(mut s, row("alice", "before", 99, false, text_content("b")))
+    for index in 0..5 {
+        insert_message(mut s, row("alice", "a${index}", 100, false, text_content("a")))
+    }
+    let first = messages(s.clone(), "alice", .None, 3)
+    assert first.len() == 3
+    assert first[0].id == "a2"
+    assert first[1].id == "a3"
+    assert first[2].id == "a4"
+    let second = messages(s.clone(), "alice", .Some((100, "a2")), 3)
+    assert second.len() == 3
+    assert second[0].id == "before"
+    assert second[1].id == "a0"
+    assert second[2].id == "a1"
+    let range = messages_range(s.clone(), "alice", 100, (100, "a2"), 10)
+    assert range.len() == 2
+    assert range[0].id == "a0"
+    assert range[1].id == "a1"
+
+    let ordered = new()
+    ensure_chat(mut ordered, "chat")
+    let order_pairs: Vec<(str, i64)> = [("third", 3), ("first", 1), ("second", 2)]
+    for (id, order) in order_pairs {
+        let entry = row("chat", id, 100, false, text_content(id))
+        entry.history_order = .Some(order)
+        insert_message(mut ordered, entry)
+    }
+    insert_message(mut ordered, row("chat", "live", 100, false, text_content("live")))
+    let top = messages(ordered.clone(), "chat", .None, 2)
+    assert top.len() == 2
+    assert top[0].id == "third"
+    assert top[1].id == "live"
+    let rest = messages(ordered.clone(), "chat", .Some((100, "third")), 2)
+    assert rest[0].id == "first"
+    assert rest[1].id == "second"
+    let window = messages_range(ordered.clone(), "chat", 100, (100, "third"), 10)
+    assert window.len() == 2
+    assert window[0].id == "first"
+    assert window[1].id == "second"
+    assert (oldest(ordered.clone(), "chat") ?? MessageRow {}).id == "first"
+    assert (oldest(ordered, "missing") is .None)
+}
+
+test "ranges start at from and exclude the before boundary" {
+    let s = new()
+    ensure_chat(mut s, "alice")
+    for index in 0..6 {
+        insert_message(mut s, row("alice", "m${index}", 100 + index.to_i64(), false, text_content("m")))
+    }
+    let range = messages_range(s.clone(), "alice", 102, (105, "m5"), 10)
+    assert range.len() == 3
+    assert range[0].id == "m2"
+    assert range[1].id == "m3"
+    assert range[2].id == "m4"
+    assert messages_range(s.clone(), "alice", 102, (105, "m5"), 2).len() == 2
+    // Without an anchor, rows strictly before the boundary still fall inside
+    // the range; only rows sharing its timestamp are left out.
+    assert messages_range(s, "alice", 102, (105, "missing"), 10).len() == 3
+}
+
+test "chat search is scoped, ordered and escapes wildcards" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    ensure_chat(mut s, "other")
+    insert_message(mut s, row("chat", "m1", 10, false, text_content("The Difference Engine")))
+    insert_message(mut s, row("chat", "m2", 20, false, text_content("Nothing here")))
+    insert_message(mut s, row("chat", "m3", 30, false, text_content("the engine again")))
+    insert_message(mut s, row("other", "x1", 15, false, text_content("engine notes")))
+
+    let hits = search_chat_messages(s.clone(), "chat", "engine", .None, .None, 50)
+    assert hits.len() == 2
+    assert hits[0].id == "m3"
+    assert hits[1].id == "m1"
+    let newest = search_chat_messages(s.clone(), "chat", "engine", .None, .None, 1)
+    assert newest.len() == 1
+    assert newest[0].id == "m3"
+    assert search_chat_messages(s.clone(), "other", "nothing", .None, .None, 50).len() == 0
+    assert search_chat_messages(s.clone(), "chat", "%", .None, .None, 50).len() == 0
+    let day = search_chat_messages(s.clone(), "chat", "engine", .Some(25), .Some(100), 50)
+    assert day.len() == 1
+    assert day[0].id == "m3"
+    let day_only = search_chat_messages(s.clone(), "chat", "", .Some(25), .Some(100), 50)
+    assert day_only.len() == 1
+    assert day_only[0].id == "m3"
+    assert search_chat_messages(s.clone(), "chat", "engine", .None, .None, 0).len() == 0
+
+    let timer = row("chat", "zapfast-timer-1", 60, false, timer_content())
+    timer.sender = "chat"
+    insert_message(mut s, timer)
+    insert_message(mut s, row("chat", "hello", 70, false, text_content("hello")))
+    let all = search_chat_messages(s.clone(), "chat", "", .None, .None, 50)
+    assert all.len() == 4
+    let dated = search_chat_messages(s.clone(), "chat", "", .Some(0), .Some(200), 50)
+    for hit in dated {
+        assert hit.id != "zapfast-timer-1"
+    }
+    assert search_chat_messages(s, "chat", "disappearing", .None, .None, 50).len() == 0
+}
+
+test "global search finds text, captions and file names" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "m1", 10, false, text_content("The Difference Engine assembles")))
+    insert_message(mut s, row(
+        "chat",
+        "m2",
+        20,
+        true,
+        "{\"kind\":\"document\",\"file_name\":\"Notes on the Engine.pdf\",\"caption\":\"progress at 100% now\"}",
+    ))
+    insert_message(mut s, row("chat", "m3", 30, false, text_content("Nothing of note")))
+
+    let hits = search_messages(s.clone(), "ENGINE", 10)
+    assert hits.len() == 2
+    assert hits[0].id == "m2"
+    assert hits[1].id == "m1"
+    let literal = search_messages(s.clone(), "100%", 10)
+    assert literal.len() == 1
+    assert literal[0].id == "m2"
+    assert search_messages(s.clone(), "100&", 10).len() == 0
+    assert search_messages(s.clone(), "zebra", 10).len() == 0
+    let limited = search_messages(s.clone(), "e", 1)
+    assert limited.len() == 1
+    assert limited[0].id == "m3"
+    assert search_messages(s.clone(), "", 10).len() == 0
+    assert search_messages(s.clone(), "   ", 10).len() == 0
+    assert search_messages(s.clone(), "engine", 0).len() == 0
+    // Invalid JSON is not searchable.
+    insert_message(mut s, row("chat", "broken", 40, false, "not json"))
+    assert search_messages(s, "broken", 10).len() == 0
+}
+
+test "a timer notice is not a message position for reading" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "real", 100, false, text_content("real")))
+    insert_message(mut s, row("chat", "zapfast-timer-x", 300, false, timer_content()))
+    mark_read(mut s, "chat")
+    assert read_through(s.clone(), "chat") == .Some(100)
+    assert receipts_of(s.clone(), "chat").unread == 0
+
+    bump_unread(mut s, "chat")
+    mark_history_read_through(mut s, "chat", 300)
+    assert read_through(s.clone(), "chat") == .Some(100)
+    assert receipts_of(s.clone(), "chat").unread == 0
+
+    // Incoming-path counting ignores timer and call entries too.
+    insert_message(mut s, row("chat", "zapfast-call-x", 110, false, text_content("call")))
+    insert_message(mut s, row("chat", "newer", 150, false, text_content("newer")))
+    bump_unread(mut s, "chat")
+    mark_read_to(mut s, "chat", "real")
+    assert receipts_of(s.clone(), "chat").unread == 1
+    bump_unread(mut s, "chat")
+    mark_read_through(mut s, "chat", 100)
+    assert receipts_of(s.clone(), "chat").unread == 2
+    bump_unread(mut s, "chat")
+    mark_read(mut s, "chat")
+    assert receipts_of(s.clone(), "chat").unread == 0
+    assert read_through(s, "chat") == .Some(150)
+}
+
+test "same-second read receipts count from the boundary message" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "first", 100, false, text_content("1")))
+    insert_message(mut s, row("chat", "second", 100, false, text_content("2")))
+    insert_message(mut s, row("chat", "third", 100, false, text_content("3")))
+    set_unread(mut s, "chat", 4)
+    mark_read_to(mut s, "chat", "second")
+    assert receipts_of(s.clone(), "chat").unread == 1
+    assert read_through(s.clone(), "chat") == .Some(100)
+    // An unknown boundary changes nothing.
+    set_unread(mut s, "chat", 3)
+    mark_read_to(mut s, "chat", "missing")
+    assert receipts_of(s.clone(), "chat").unread == 3
+    assert read_through(s.clone(), "chat") == .Some(100)
+    // A receipt for a later message covers everything after the boundary.
+    mark_read_to(mut s, "chat", "third")
+    assert receipts_of(s.clone(), "chat").unread == 0
+    // mark_read_to leaves a chat without its own row alone.
+    mark_read_to(mut s, "missing", "third")
+    assert read_through(s, "chat") == .Some(100)
+}
+
+test "unread counts and incoming ids track the other side" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "m1", 100, false, text_content("1")))
+    bump_unread(mut s, "chat")
+    insert_message(mut s, row("chat", "mine", 150, true, text_content("2")))
+    insert_message(mut s, row("chat", "m2", 200, false, text_content("3")))
+    bump_unread(mut s, "chat")
+    assert receipts_of(s.clone(), "chat").unread == 2
+    let ids = unread_incoming(s.clone(), "chat", 2)
+    assert ids.len() == 2
+    assert ids[0].0 == "m2"
+    assert ids[1].0 == "m1"
+    assert ids[0].1 == "chat"
+    assert unread_incoming(s.clone(), "chat", 1).len() == 1
+    mark_read(mut s, "chat")
+    assert receipts_of(s.clone(), "chat").unread == 0
+    // The read position is inclusive: the boundary message is still listed.
+    let after_read = unread_incoming(s, "chat", 10)
+    assert after_read.len() == 1
+    assert after_read[0].0 == "m2"
+}
+
+test "synthetic rows stay out of receipts and history anchors" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "zapfast-call-1", 40, false, text_content("call")))
+    insert_message(mut s, row("chat", "zapfast-timer-1", 50, false, timer_content()))
+    insert_message(mut s, row("chat", "m1", 100, false, text_content("1")))
+    insert_message(mut s, row("chat", "m2", 200, false, text_content("2")))
+    assert (oldest(s.clone(), "chat") ?? MessageRow {}).id == "m1"
+    let ids = unread_incoming(s, "chat", 10)
+    assert ids.len() == 2
+    assert ids[0].0 == "m2"
+    assert ids[1].0 == "m1"
+}
+
+test "read positions, pending reads and history unread keep their bounds" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "a", 100, false, text_content("a")))
+    bump_unread(mut s, "chat")
+    mark_read(mut s, "chat")
+    queue_read_sync(mut s, "chat")
+    assert read_through(s.clone(), "chat") == .Some(100)
+    let queued = pending_reads(s.clone())
+    assert queued.len() == 1
+    assert queued[0].0 == "chat"
+    assert queued[0].1 == 100
+    finish_read_sync(mut s, "chat", 99)
+    assert pending_reads(s.clone()).len() == 1
+    finish_read_sync(mut s, "chat", 100)
+    assert pending_reads(s.clone()).len() == 0
+
+    insert_message(mut s, row("chat", "b", 200, false, text_content("b")))
+    insert_message(mut s, row("chat", "c", 300, false, text_content("c")))
+    assert history_unread(s.clone(), "chat", 5) == 2
+    assert history_unread(s.clone(), "chat", 1) == 1
+    assert history_unread(s.clone(), "other", 7) == 7
+
+    // Reading through a position never moves backwards.
+    mark_read_through(mut s, "chat", 50)
+    assert read_through(s.clone(), "chat") == .Some(100)
+    mark_read_through(mut s, "chat", 250)
+    assert read_through(s.clone(), "chat") == .Some(250)
+    assert receipts_of(s.clone(), "chat").unread == 0
+}
+
+test "the unread mark stays a dot until read or a real count" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    set_marked_unread(mut s, "chat", true)
+    let marked = receipts_of(s.clone(), "chat")
+    assert marked.marked_unread
+    assert marked.unread == 0
+    set_unread(mut s, "chat", 0)
+    assert receipts_of(s.clone(), "chat").marked_unread
+    bump_unread(mut s, "chat")
+    let counted = receipts_of(s.clone(), "chat")
+    assert counted.unread == 1
+    assert !counted.marked_unread
+    set_marked_unread(mut s, "chat", true)
+    set_unread(mut s, "chat", 4)
+    let snapshot = receipts_of(s.clone(), "chat")
+    assert snapshot.unread == 4
+    assert !snapshot.marked_unread
+
+    assert mark_unread(mut s, "chat", 500) == false
+    mark_read(mut s, "chat")
+    assert mark_unread(mut s, "chat", 500)
+    let queued = pending_unreads(s.clone())
+    assert queued.len() == 1
+    assert queued[0].0 == "chat"
+    assert queued[0].1 == 500
+    finish_unread_sync(mut s, "chat", 499)
+    assert pending_unreads(s.clone()).len() == 1
+    finish_unread_sync(mut s, "chat", 500)
+    assert pending_unreads(s.clone()).len() == 0
+
+    // A history mark applies once nothing of ours is still queued.
+    history_marked_unread(mut s, "chat", true)
+    assert receipts_of(s.clone(), "chat").marked_unread
+    history_marked_unread(mut s, "chat", false)
+    assert !receipts_of(s.clone(), "chat").marked_unread
+    assert mark_unread(mut s, "chat", 600)
+    history_marked_unread(mut s, "chat", false)
+    assert receipts_of(s.clone(), "chat").marked_unread
+    assert mark_unread(mut s, "chat", 700)
+    assert pending_unreads(s.clone())[0].1 == 700
+    set_marked_unread(mut s, "chat", false)
+    assert pending_unreads(s.clone()).len() == 0
+    assert !receipts_of(s, "chat").marked_unread
+}
+
+test "delivery states move forward, failures replace them and stamps keep the first time" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "m1", 100, true, text_content("mine")))
+    set_status(mut s, "chat", "m1", .Sent, 110)
+    assert set_status(mut s, "chat", "m1", .Delivered, 400)
+    let delivered = message(s.clone(), "chat", "m1") ?? MessageRow {}
+    assert delivered.status == .Delivered
+    assert delivered.delivered_at == .Some(400)
+    assert set_status(mut s, "chat", "m1", .Delivered, 500) == false
+    assert set_status(mut s, "chat", "m1", .Read, 500)
+    let read = message(s.clone(), "chat", "m1") ?? MessageRow {}
+    assert read.status == .Read
+    assert read.delivered_at == .Some(400)
+    assert read.read_at == .Some(500)
+    assert set_status(mut s, "chat", "m1", .Pending, 600) == false
+    assert set_status(mut s, "chat", "m1", .Failed, 700)
+    assert (message(s.clone(), "chat", "m1") ?? MessageRow {}).status == .Failed
+    assert set_status(mut s, "chat", "missing", .Read, 800) == false
+}
+
+test "a read receipt covers acknowledged sends before it" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    let timestamps: Vec<(str, i64)> = [("m1", 100), ("m2", 200), ("m3", 300)]
+    for (id, timestamp) in timestamps {
+        let entry = row("chat", id, timestamp, true, text_content(id))
+        entry.status = .Sent
+        insert_message(mut s, entry)
+    }
+    insert_message(mut s, row("chat", "theirs", 250, false, text_content("theirs")))
+    let changed = advance_statuses(mut s, "chat", 200, .Read, 400)
+    assert changed.len() == 2
+    assert changed[0] == "m1"
+    assert changed[1] == "m2"
+    let all = messages(s.clone(), "chat", .None, 10)
+    assert all.len() == 4
+    assert all[0].status == .Read
+    assert all[1].status == .Read
+    assert all[2].status == .None
+    assert all[3].status == .Sent
+    assert all[0].read_at == .Some(400)
+    assert advance_statuses(mut s, "chat", 200, .Delivered, 500).len() == 0
+    assert (message(s.clone(), "chat", "m3") ?? MessageRow {}).status == .Sent
+
+    // A later receipt leaves pending, failed and other chats alone.
+    let other = new()
+    ensure_chat(mut other, "chat")
+    ensure_chat(mut other, "elsewhere")
+    let states: Vec<(str, zapfast_ui.model.Delivery)> = [("pending", .Pending), ("failed", .Failed), ("sent", .Sent)]
+    for (id, status) in states {
+        let entry = row("chat", id, 100, true, text_content(id))
+        entry.status = status
+        insert_message(mut other, entry)
+    }
+    let elsewhere = row("elsewhere", "other", 100, true, text_content("other"))
+    elsewhere.status = .Sent
+    insert_message(mut other, elsewhere)
+    let advanced = advance_statuses(mut other, "chat", 200, .Read, 300)
+    assert advanced.len() == 1
+    assert advanced[0] == "sent"
+    assert (message(other.clone(), "chat", "pending") ?? MessageRow {}).status == .Pending
+    assert (message(other.clone(), "chat", "failed") ?? MessageRow {}).status == .Failed
+    assert (message(other.clone(), "chat", "sent") ?? MessageRow {}).status == .Read
+    assert (message(other.clone(), "elsewhere", "other") ?? MessageRow {}).status == .Sent
+}
+
+test "played receipts apply only to incoming messages once" {
+    let s = new()
+    ensure_chat(mut s, "chat")
+    insert_message(mut s, row("chat", "incoming", 100, false, text_content("hi")))
+    insert_message(mut s, row("chat", "mine", 110, true, text_content("mine")))
+    assert mark_played(mut s, "chat", "incoming")
+    assert (message(s.clone(), "chat", "incoming") ?? MessageRow {}).status == .Played
+    assert mark_played(mut s, "chat", "incoming") == false
+    assert mark_played(mut s, "chat", "mine") == false
+    assert (message(s.clone(), "chat", "mine") ?? MessageRow {}).status == .Pending
+    assert mark_played(mut s, "chat", "missing") == false
+}

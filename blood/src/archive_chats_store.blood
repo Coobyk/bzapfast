@@ -1,0 +1,419 @@
+//! The archive's chat queries: the chat list with its last message, unread,
+//! pinned and archived state, the chat upsert, and activity updates.
+//!
+//! Ported from the chats slice of `src/archive.rs`: `CHAT_COLUMNS`,
+//! `CHAT_JOIN`, `chat_from_row`, `Archive::chats`, `Archive::chat`,
+//! `Archive::upsert_chat` and `Archive::touch_activity`, plus the
+//! `last_activity` update `insert_message` performs.
+//!
+//! As in `archive_store`, this slice keeps the same interface against an
+//! in-memory store because no `bsqlite` package is declared in `package.blood`.
+//! The SQL rules are kept as in-memory merges: the latest message is chosen by
+//! the `CHAT_JOIN` ordering (timestamp, history order, rowid), the list is
+//! newest activity first, and the upsert keeps the same conflict rules
+//! (`last_activity` only moves forward, phone-number titles replace names,
+//! and a field with a newer synced timestamp is not overwritten).
+//!
+//! Skipped, because they need SQLite or the decoded message content:
+//! - the SQL statements themselves and row/column plumbing;
+//! - decoding `content`/`participants` JSON into `model.Content` and the
+//!   summary text of `LastMessage`; content stays opaque here, as in
+//!   `archive_store`;
+//! - fields outside this chat slice (group metadata, favorites, read and
+//!   unread sync marks, removal records and the community join);
+//! - the clock and worker error handling: callers supply timestamps and
+//!   upserts return nothing in memory.
+
+namespace zapfast_ui.archive_chats_store
+
+/// `COALESCE(history_order, 9223372036854775807)`: rows without a history
+/// order sort after those with one.
+pub const MAX_HISTORY_ORDER: i64 = 9223372036854775807
+
+/// One row of the `chats` table, with the sync timestamps the upsert checks.
+@derive(Eq)
+pub struct ChatRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = "direct"
+    pub last_activity: i64 = 0
+    pub unread: u64 = 0
+    pub archived: bool = false
+    pub pinned: bool = false
+    /// Pin time in Unix milliseconds; zero for older archives.
+    pub pinned_at: i64 = 0,
+    pub muted_until: Option<i64> = .None
+    pub locked: bool = false
+    /// When a synced archive state last arrived; an archived state is kept
+    /// when this is set.
+    pub archive_updated_at: Option<i64> = .None,
+    /// When a synced pin last arrived; a pinned state is kept when this is set.
+    pub pin_updated_at: Option<i64> = .None,
+    /// When a synced mute last arrived; a muted state is kept when this is set.
+    pub mute_updated_at: Option<i64> = .None,
+}
+
+/// The message columns the chat list joins on.
+@derive(Eq)
+pub struct MessageRow {
+    pub chat: str = ""
+    pub id: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+    pub from_me: bool = false,
+    pub timestamp: i64 = 0,
+    /// The serialized content, kept opaque here.
+    pub content: str = ""
+    /// Delivery state rank.
+    pub status: u64 = 0,
+    /// History order inside a timestamp, as stored.
+    pub history_order: Option<i64> = .None,
+    /// Insertion order, standing in for SQLite's rowid.
+    pub rowid: u64 = 0,
+}
+
+/// The message a chat's row carries as its latest.
+@derive(Eq)
+pub struct LastMessageRow {
+    pub id: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+    pub from_me: bool = false,
+    pub timestamp: i64 = 0,
+    pub content: str = ""
+    pub status: u64 = 0,
+}
+
+/// One row of the chat list: the chat's state plus its latest message.
+@derive(Eq)
+pub struct ChatListRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub last_activity: i64 = 0
+    pub unread: u64 = 0
+    pub archived: bool = false
+    pub pinned: bool = false
+    pub pinned_at: i64 = 0,
+    pub muted_until: Option<i64> = .None,
+    pub locked: bool = false,
+    pub last: Option<LastMessageRow> = .None,
+}
+
+/// The in-memory chat and message tables the queries read.
+pub struct Store {
+    pub chats: Map<str, ChatRow> = Map.new()
+    /// Messages are filed by chat, then by message id.
+    pub messages: Map<str, Map<str, MessageRow>> = Map.new()
+    pub next_rowid: u64 = 1
+}
+
+pub fn new() -> Store {
+    Store {}
+}
+
+/// Creates a chat or merges a snapshot into an existing one, following the
+/// archive's `ON CONFLICT` rules. The name is always replaced; `kind`, the
+/// unread count and the lock stay as stored; `last_activity` only moves
+/// forward; and archived, pinned and muted states are replaced only while no
+/// synced timestamp guards them.
+pub fn upsert_chat(mut s: Store, chat: ChatRow) {
+    if s.chats.lookup(chat.id.clone()) is .Some(old) {
+        let last_activity = if chat.last_activity > old.last_activity {
+            chat.last_activity
+        } else {
+            old.last_activity
+        }
+        let archived = if old.archive_updated_at is .None {
+            chat.archived
+        } else {
+            old.archived
+        }
+        let pinned = if old.pin_updated_at is .None {
+            chat.pinned
+        } else {
+            old.pinned
+        }
+        let pinned_at = if old.pin_updated_at is .None {
+            chat.pinned_at
+        } else {
+            old.pinned_at
+        }
+        let muted_until = if old.mute_updated_at is .None {
+            chat.muted_until.clone()
+        } else {
+            old.muted_until.clone()
+        }
+        let merged = ChatRow {
+            id: old.id.clone(),
+            name: chat.name.clone(),
+            kind: old.kind.clone(),
+            last_activity: last_activity,
+            unread: old.unread,
+            archived: archived,
+            pinned: pinned,
+            pinned_at: pinned_at,
+            muted_until: muted_until,
+            locked: old.locked,
+            archive_updated_at: old.archive_updated_at.clone(),
+            pin_updated_at: old.pin_updated_at.clone(),
+            mute_updated_at: old.mute_updated_at.clone(),
+        }
+        let _ = s.chats.put(merged.id.clone(), merged)
+    } else {
+        let _ = s.chats.put(chat.id.clone(), chat.clone())
+    }
+}
+
+/// Moves a chat's activity forward to `timestamp` (Unix seconds), never back.
+/// This is the `UPDATE chats SET last_activity = MAX(last_activity, ?2)` an
+/// arriving message runs.
+pub fn touch_activity(mut s: Store, id: str, timestamp: i64) {
+    if s.chats.lookup(id.clone()) is .Some(row) {
+        if timestamp > row.last_activity {
+            let touched = ChatRow {
+                id: row.id.clone(),
+                name: row.name.clone(),
+                kind: row.kind.clone(),
+                last_activity: timestamp,
+                unread: row.unread,
+                archived: row.archived,
+                pinned: row.pinned,
+                pinned_at: row.pinned_at,
+                muted_until: row.muted_until.clone(),
+                locked: row.locked,
+                archive_updated_at: row.archive_updated_at.clone(),
+                pin_updated_at: row.pin_updated_at.clone(),
+                mute_updated_at: row.mute_updated_at.clone(),
+            }
+            let _ = s.chats.put(id.clone(), touched)
+        }
+    }
+}
+
+fn history_key(order: Option<i64>) -> i64 {
+    if order is .Some(value) {
+        value
+    } else {
+        MAX_HISTORY_ORDER
+    }
+}
+
+/// The `CHAT_JOIN` ordering: newest timestamp, then history order, then rowid.
+fn message_newer(a: MessageRow, b: MessageRow) -> bool {
+    if a.timestamp != b.timestamp {
+        return a.timestamp > b.timestamp
+    }
+    let a_key = history_key(a.history_order)
+    let b_key = history_key(b.history_order)
+    if a_key != b_key {
+        return a_key > b_key
+    }
+    a.rowid > b.rowid
+}
+
+/// A chat's latest message, as the chat list's join picks it.
+pub fn latest_message(s: Store, chat: str) -> Option<MessageRow> {
+    let best: Option<MessageRow> = .None
+    if s.messages.lookup(chat.clone()) is .Some(by_id) {
+        for id in by_id.keys() {
+            if by_id.lookup(id.clone()) is .Some(row) {
+                if best is .None {
+                    best = .Some(row.clone())
+                } else if best is .Some(current) && message_newer(row.clone(), current) {
+                    best = .Some(row.clone())
+                }
+            }
+        }
+    }
+    best
+}
+
+fn last_from_message(row: MessageRow) -> LastMessageRow {
+    LastMessageRow {
+        id: row.id.clone(),
+        sender: row.sender.clone(),
+        sender_name: row.sender_name.clone(),
+        from_me: row.from_me,
+        timestamp: row.timestamp,
+        content: row.content.clone(),
+        status: row.status,
+    }
+}
+
+fn list_row(chat: ChatRow, last: Option<MessageRow>) -> ChatListRow {
+    let latest: Option<LastMessageRow> = .None
+    if last is .Some(message) {
+        latest = .Some(last_from_message(message))
+    }
+    ChatListRow {
+        id: chat.id.clone(),
+        name: chat.name.clone(),
+        kind: chat.kind.clone(),
+        last_activity: chat.last_activity,
+        unread: chat.unread,
+        archived: chat.archived,
+        pinned: chat.pinned,
+        pinned_at: chat.pinned_at,
+        muted_until: chat.muted_until.clone(),
+        locked: chat.locked,
+        last: latest,
+    }
+}
+
+/// Every chat with its latest message, newest activity first.
+pub fn chats(s: Store) -> Vec<ChatListRow> {
+    let rows: Vec<ChatRow> = []
+    for id in s.chats.keys() {
+        if s.chats.lookup(id.clone()) is .Some(row) {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b => b.last_activity.cmp(a.last_activity) }
+    let out: Vec<ChatListRow> = []
+    for row in rows {
+        out.push(list_row(row.clone(), latest_message(s.clone(), row.id.clone())))
+    }
+    out
+}
+
+/// One chat with its latest message.
+pub fn chat(s: Store, id: str) -> Option<ChatListRow> {
+    if s.chats.lookup(id.clone()) is .Some(row) {
+        return .Some(list_row(row.clone(), latest_message(s, id)))
+    }
+    .None
+}
+
+test "the chat list orders by activity and carries unread, pinned and archived state" {
+    let s = new()
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice",
+        last_activity: 100,
+        unread: 3,
+        pinned: true,
+    })
+    upsert_chat(mut s, ChatRow {
+        id: "bob",
+        name: "Bob",
+        last_activity: 200,
+        archived: true,
+    })
+    upsert_chat(mut s, ChatRow {
+        id: "carol",
+        name: "Carol",
+        last_activity: 200,
+        unread: 1,
+    })
+    let list = chats(s.clone())
+    assert list.len() == 3
+    assert list[0].id == "bob" || list[0].id == "carol"
+    assert list[2].id == "alice"
+    assert list[2].unread == 3
+    assert list[2].pinned
+    assert !list[2].archived
+    let bob = chat(s.clone(), "bob") ?? ChatListRow {}
+    assert bob.archived
+    assert !bob.pinned
+    assert bob.last is .None
+    assert chat(s, "missing") is .None
+}
+
+test "an upsert merges a chat snapshot like the archive's conflict clause" {
+    let s = new()
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice",
+        kind: "group",
+        last_activity: 100,
+        unread: 2,
+        archived: false,
+        pinned: false,
+        locked: true,
+        muted_until: .None,
+        archive_updated_at: .None,
+        pin_updated_at: .None,
+        mute_updated_at: .None,
+    })
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice Renamed",
+        kind: "direct",
+        last_activity: 50,
+        unread: 0,
+        archived: true,
+        pinned: true,
+        pinned_at: 500,
+        locked: false,
+        muted_until: .Some(900),
+    })
+    let row = s.chats.lookup("alice") ?? ChatRow {}
+    assert row.name == "Alice Renamed"
+    assert row.kind == "group"
+    assert row.last_activity == 100
+    assert row.unread == 2
+    assert row.archived
+    assert row.pinned
+    assert row.pinned_at == 500
+    assert row.muted_until == .Some(900)
+    assert row.locked
+}
+
+test "a synced timestamp guards archived, pinned and muted states from a stale snapshot" {
+    let s = new()
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice",
+        archived: true,
+        pinned: true,
+        pinned_at: 700,
+        muted_until: .Some(0),
+        archive_updated_at: .Some(1000),
+        pin_updated_at: .Some(1000),
+        mute_updated_at: .Some(1000),
+    })
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice",
+        archived: false,
+        pinned: false,
+        pinned_at: 0,
+        muted_until: .None,
+    })
+    let row = s.chats.lookup("alice") ?? ChatRow {}
+    assert row.archived
+    assert row.pinned
+    assert row.pinned_at == 700
+    assert row.muted_until == .Some(0)
+    assert row.archive_updated_at == .Some(1000)
+}
+
+test "activity only moves forward and a message updates its chat's last message" {
+    let s = new()
+    upsert_chat(mut s, ChatRow { id: "alice", name: "Alice", last_activity: 50 })
+    touch_activity(mut s, "alice", 100)
+    touch_activity(mut s, "alice", 20)
+    touch_activity(mut s, "missing", 500)
+    let row = s.chats.lookup("alice") ?? ChatRow {}
+    assert row.last_activity == 100
+    assert s.chats.lookup("missing") is .None
+
+    let chat_messages: Map<str, MessageRow> = Map.new()
+    chat_messages.put("m1", MessageRow {
+        chat: "alice",
+        id: "m1",
+        sender: "alice",
+        timestamp: 120,
+        content: "hi",
+    })
+    s.messages.put("alice", chat_messages)
+    // The message's chat activity advances, as `insert_message` does.
+    touch_activity(mut s, "alice", 120)
+    let list = chats(s)
+    assert list[0].last_activity == 120
+    let last = list[0].last ?? LastMessageRow {}
+    assert last.id == "m1"
+    assert last.timestamp == 120
+    assert last.content == "hi"
+}

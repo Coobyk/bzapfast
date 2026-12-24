@@ -1,0 +1,1042 @@
+//! The composer's attachment controller: the queue of staged files, the
+//! preview strip over the caption field, the caption sent with the first
+//! part and each attachment's upload state.
+//!
+//! Ported from the send and upload bookkeeping in the Rust
+//! `src/app.rs` (`stage`, `send_pending`, the `uploads` list) and laid out
+//! over [`zapfast_ui.ui_attachment_preview`]: the staged items keep their
+//! identity while they are queued, consecutive files of one kind travel
+//! together in the order they were staged, and the caption rides on the
+//! first part only.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - the strip and stage drawing, the file dialog, pasting, dragging,
+//!   hover, scrolling and keyboard focus;
+//! - starting the backend's send or upload commands and consuming its
+//!   progress and completion events;
+//! - resolving the caption's mentions, the draft store and the locale.
+
+namespace zapfast_ui.ui_attachment_ctl
+
+/// Room between two tiles in the strip, in points.
+pub const GAP: f32 = 6.0
+/// WhatsApp's caption limit, in characters.
+pub const CAPTION_MAX: u64 = 1024
+
+/// Where one queued attachment is in its send.
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Staged in the composer, nothing sent yet.
+    Queued,
+    /// Sent to the backend and uploading.
+    Uploading,
+    /// The backend confirmed the upload.
+    Sent,
+    /// The upload failed; the error names why.
+    Failed,
+}
+
+/// One attachment's upload state: its phase, the last reported percentage
+/// and time left, and the failure message when it stopped.
+@derive(Eq)
+pub struct Upload {
+    pub phase: Phase = .Queued
+    pub percent: u8 = 0
+    pub seconds_left: Option<u32> = .None
+    pub error: Option<str> = .None
+}
+
+/// One attachment in the queue, with the identity it keeps from staging to
+/// upload results.
+pub struct Entry {
+    pub id: u64 = 0
+    pub item: zapfast_ui.ui_attachment_preview.Pending = .File("")
+    pub upload: Upload = Upload {}
+}
+
+/// One chat's staged attachments, caption and view-once flag.
+pub struct Controller {
+    pub entries: Vec<Entry> = []
+    pub caption: str = ""
+    pub view_once: bool = false,
+    /// The next identity to hand a staged attachment. Never reused, so late
+    /// work can still name an attachment that has already left the queue.
+    pub next_id: u64 = 1,
+}
+
+/// One part of the send: a pasted picture, or a run of files of one kind
+/// (photos or documents) that the backend sends in one command.
+@derive(Eq)
+pub enum Part {
+    Picture { width: u64, height: u64 }
+    Files { documents: bool, paths: Vec<str> }
+}
+
+/// What a send will do: its parts, the caption, and whether the photos go
+/// as view-once.
+@derive(Eq)
+pub struct Plan {
+    pub parts: Vec<Part> = []
+    pub caption: Option<str> = .None
+    pub view_once: bool = false
+}
+
+/// The aggregate upload state shown above the chat's composer.
+@derive(Eq)
+pub struct Progress {
+    /// Whether any attachment is uploading now.
+    pub active: bool = false,
+    /// The percentage across the attachments that have started; sent ones
+    /// count as complete.
+    pub percent: u8 = 0,
+    /// The longest remaining estimate reported by an uploading attachment.
+    pub seconds_left: Option<u32> = .None,
+    /// Whether any attachment failed.
+    pub failed: bool = false,
+}
+
+/// Which tile a strip slot draws.
+@derive(Copy, Eq)
+pub enum TileKind {
+    Attachment,
+    Add,
+}
+
+/// One visible tile of the strip, positioned inside its clipped width.
+pub struct Tile {
+    pub kind: TileKind = .Attachment,
+    /// Index in the attachment queue for an attachment; the queue's length
+    /// for the add tile.
+    pub index: u64 = 0,
+    pub rect: zapfast_ui.ui_attachment_preview.Rect = zapfast_ui.ui_attachment_preview.Rect {}
+    pub selected: bool = false,
+    pub phase: Phase = .Queued,
+}
+
+/// The tiles the strip draws at one horizontal scroll offset.
+pub struct Strip {
+    pub tiles: Vec<Tile> = []
+    /// The width left for tiles after the Send button's room.
+    pub width: f32 = 0.0,
+    /// The width every tile needs, overflowing or not.
+    pub content_width: f32 = 0.0,
+    /// The scroll offset actually used, clamped to what exists.
+    pub scroll: f32 = 0.0,
+    pub overflow: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// The queue
+// ---------------------------------------------------------------------------
+
+/// Whether the queue has nothing staged.
+pub fn empty(ctl: Controller) -> bool {
+    ctl.entries.len() == 0
+}
+
+/// Stages an attachment at the end of the queue and returns the identity it
+/// was given.
+pub fn stage(ctl: Controller, item: zapfast_ui.ui_attachment_preview.Pending) -> (Controller, u64) {
+    let id = ctl.next_id
+    let entries = ctl.entries.clone()
+    entries.push(Entry { id: id, item: item.clone(), upload: Upload {} })
+    let updated = Controller {
+        entries: entries,
+        caption: ctl.caption.clone(),
+        view_once: ctl.view_once,
+        next_id: id + 1,
+    }
+    (updated, id)
+}
+
+/// Stages every item in order, returning the queue and the new identities.
+pub fn stage_all(
+    ctl: Controller,
+    items: Vec<zapfast_ui.ui_attachment_preview.Pending>,
+) -> (Controller, Vec<u64>) {
+    let current = ctl.clone()
+    let ids: Vec<u64> = []
+    for item in items {
+        let (next, id) = stage(current.clone(), item)
+        current = next
+        ids.push(id)
+    }
+    (current, ids)
+}
+
+/// The queue position of an attachment, or None when it has left.
+pub fn index_of(ctl: Controller, id: u64) -> Option<u64> {
+    let index: u64 = 0
+    for entry in ctl.entries {
+        if entry.id == id {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The attachment with `id`, when it is still queued.
+pub fn find(ctl: Controller, id: u64) -> Option<Entry> {
+    if index_of(ctl.clone(), id) is .Some(at) {
+        return .Some(ctl.entries[at].clone())
+    }
+    .None
+}
+
+/// Why an attachment cannot be removed from the queue. Only an upload in
+/// flight cannot: the caller cancels that upload before dropping it.
+pub fn removable(entry: Entry) -> bool {
+    entry.upload.phase != .Uploading
+}
+
+/// Removes the attachment with `id`, unless it is uploading right now.
+pub fn remove(ctl: Controller, id: u64) -> Controller {
+    let entries: Vec<Entry> = []
+    for entry in ctl.entries {
+        if entry.id == id && removable(entry.clone()) {
+            continue
+        }
+        entries.push(entry.clone())
+    }
+    with_entries(ctl, entries)
+}
+
+/// Removes an in-flight upload too, after its cancel has gone out.
+pub fn drop_entry(ctl: Controller, id: u64) -> Controller {
+    let entries: Vec<Entry> = []
+    for entry in ctl.entries {
+        if entry.id != id {
+            entries.push(entry.clone())
+        }
+    }
+    with_entries(ctl, entries)
+}
+
+/// Empties the queue, caption and view-once flag after a send or discard.
+/// The identity counter stays monotonic.
+pub fn clear(ctl: Controller) -> Controller {
+    Controller {
+        entries: [],
+        caption: "",
+        view_once: false,
+        next_id: ctl.next_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The caption and view-once
+// ---------------------------------------------------------------------------
+
+/// Sets the caption field's text verbatim; the view keeps its own edits and
+/// trimming happens when the send is planned.
+pub fn set_caption(ctl: Controller, text: str) -> Controller {
+    Controller {
+        entries: ctl.entries.clone(),
+        caption: text.clone(),
+        view_once: ctl.view_once,
+        next_id: ctl.next_id,
+    }
+}
+
+/// Whether the caption would be sent: whitespace alone is no caption.
+pub fn has_caption(ctl: Controller) -> bool {
+    !ctl.caption.trim().is_empty()
+}
+
+/// The caption as sent: trimmed, or None when it is empty.
+pub fn send_caption(ctl: Controller) -> Option<str> {
+    let text = ctl.caption.trim()
+    if text.is_empty() {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+/// The caption goes on the first part only, so a caption with several
+/// attachments stays on the first message.
+pub fn caption_for(plan: Plan, index: u64) -> Option<str> {
+    if index != 0 {
+        return .None
+    }
+    plan.caption.clone()
+}
+
+/// Whether a path is a photo WhatsApp accepts as view-once.
+pub fn view_once_photo_path(path: str) -> bool {
+    let extension = zapfast_ui.model.ascii_lower(zapfast_ui.model.file_extension(path))
+    extension == "jpg" || extension == "jpeg" || extension == "png" || extension == "webp"
+}
+
+/// Whether exactly one staged photo can go as view-once, as the Rust
+/// `pending_supports_view_once` requires.
+pub fn supports_view_once(ctl: Controller) -> bool {
+    if ctl.entries.len() != 1 {
+        return false
+    }
+    match ctl.entries[0].item.clone() {
+        .Picture { .. } => true,
+        .File(path) => view_once_photo_path(path),
+        .Document(_) => false,
+    }
+}
+
+/// Turns view-once on only when the queue holds one photo; turning it off
+/// always works.
+pub fn set_view_once(ctl: Controller, on: bool) -> Controller {
+    let allowed = on && supports_view_once(ctl.clone())
+    Controller {
+        entries: ctl.entries.clone(),
+        caption: ctl.caption.clone(),
+        view_once: allowed,
+        next_id: ctl.next_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The send plan
+// ---------------------------------------------------------------------------
+
+/// Splits the queue into backend send parts, in staging order. Consecutive
+/// files of the same kind are one part; a picture splits a file run.
+pub fn parts(ctl: Controller) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for entry in ctl.entries {
+        match entry.item {
+            .Picture { width, height } => {
+                out.push(.Picture { width: width, height: height })
+            }
+            .File(path) => append_file(mut out, false, path),
+            .Document(path) => append_file(mut out, true, path),
+        }
+    }
+    out
+}
+
+priv fn append_file(mut out: Vec<Part>, documents: bool, path: str) {
+    if out.len() > 0 {
+        let last = out.len() - 1
+        match out[last].clone() {
+            .Files { documents: kind, paths } => {
+                if kind == documents {
+                    let next = paths.clone()
+                    next.push(path.clone())
+                    out[last] = .Files { documents: kind, paths: next }
+                    return
+                }
+            }
+            _ => ()
+        }
+    }
+    out.push(.Files { documents: documents, paths: [path.clone()] })
+}
+
+/// The send to carry out, or None when the queue is empty or view-once is
+/// on without exactly one photo.
+pub fn plan(ctl: Controller) -> Option<Plan> {
+    if ctl.entries.len() == 0 {
+        return .None
+    }
+    if ctl.view_once && !supports_view_once(ctl.clone()) {
+        return .None
+    }
+    .Some(Plan {
+        parts: parts(ctl.clone()),
+        caption: send_caption(ctl.clone()),
+        view_once: ctl.view_once,
+    })
+}
+
+/// Takes the send plan and empties the composer for it. A refused plan
+/// (None) leaves the queue and caption in place so they can be fixed.
+pub fn take_plan(ctl: Controller) -> (Option<Plan>, Controller) {
+    let ready = plan(ctl.clone())
+    if ready is .None {
+        return (.None, ctl.clone())
+    }
+    (ready, clear(ctl))
+}
+
+// ---------------------------------------------------------------------------
+// Upload state
+// ---------------------------------------------------------------------------
+
+/// Returns a controller with `upload` stored on the entry named by `id`.
+priv fn with_upload(ctl: Controller, id: u64, upload: Upload) -> Controller {
+    let entries = ctl.entries.clone()
+    let index: u64 = 0
+    for entry in ctl.entries {
+        if entry.id == id {
+            entries[index].upload = upload.clone()
+        }
+        index += 1
+    }
+    with_entries(ctl, entries)
+}
+
+priv fn with_entries(ctl: Controller, entries: Vec<Entry>) -> Controller {
+    Controller {
+        entries: entries.clone(),
+        caption: ctl.caption.clone(),
+        view_once: ctl.view_once,
+        next_id: ctl.next_id,
+    }
+}
+
+/// Marks the attachment as started: an upload begins at zero.
+pub fn begin_upload(ctl: Controller, id: u64) -> Controller {
+    if find(ctl.clone(), id) is .Some(entry) {
+        if entry.upload.phase == .Sent {
+            return ctl.clone()
+        }
+        return with_upload(
+            ctl,
+            id,
+            Upload {
+                phase: .Uploading,
+                percent: 0,
+                seconds_left: .None,
+                error: .None,
+            },
+        )
+    }
+    ctl.clone()
+}
+
+/// Records the backend's progress report. Percentages are clamped to 100;
+/// a sent or failed attachment is never moved back to uploading.
+pub fn upload_progress(
+    ctl: Controller,
+    id: u64,
+    percent: u8,
+    seconds_left: Option<u32>,
+) -> Controller {
+    if find(ctl.clone(), id) is .Some(entry) {
+        if entry.upload.phase == .Sent || entry.upload.phase == .Failed {
+            return ctl.clone()
+        }
+        let clamped = std.num.min(percent, 100)
+        return with_upload(
+            ctl,
+            id,
+            Upload {
+                phase: .Uploading,
+                percent: clamped,
+                seconds_left: seconds_left.clone(),
+                error: .None,
+            },
+        )
+    }
+    ctl.clone()
+}
+
+/// The backend confirmed the upload: the attachment is complete.
+pub fn finish_upload(ctl: Controller, id: u64) -> Controller {
+    if find(ctl.clone(), id) is .Some(entry) {
+        if entry.upload.phase == .Failed {
+            return ctl.clone()
+        }
+        return with_upload(
+            ctl,
+            id,
+            Upload {
+                phase: .Sent,
+                percent: 100,
+                seconds_left: .None,
+                error: .None,
+            },
+        )
+    }
+    ctl.clone()
+}
+
+/// The upload stopped: the attachment keeps its last percentage and names
+/// the failure.
+pub fn fail_upload(ctl: Controller, id: u64, reason: str) -> Controller {
+    if find(ctl.clone(), id) is .Some(entry) {
+        if entry.upload.phase == .Sent {
+            return ctl.clone()
+        }
+        return with_upload(
+            ctl,
+            id,
+            Upload {
+                phase: .Failed,
+                percent: entry.upload.percent,
+                seconds_left: .None,
+                error: .Some(reason.clone()),
+            },
+        )
+    }
+    ctl.clone()
+}
+
+/// Puts a failed attachment back in line to upload again from zero.
+pub fn retry_upload(ctl: Controller, id: u64) -> Controller {
+    if find(ctl.clone(), id) is .Some(entry) {
+        if entry.upload.phase != .Failed {
+            return ctl.clone()
+        }
+        return with_upload(
+            ctl,
+            id,
+            Upload {
+                phase: .Queued,
+                percent: 0,
+                seconds_left: .None,
+                error: .None,
+            },
+        )
+    }
+    ctl.clone()
+}
+
+/// Drops every confirmed attachment from the queue, keeping the rest.
+pub fn clear_sent(ctl: Controller) -> Controller {
+    let entries: Vec<Entry> = []
+    for entry in ctl.entries {
+        if entry.upload.phase != .Sent {
+            entries.push(entry.clone())
+        }
+    }
+    with_entries(ctl, entries)
+}
+
+/// The aggregate state for the composer's upload strip.
+pub fn progress(ctl: Controller) -> Progress {
+    let active = false
+    let failed = false
+    let started: u64 = 0
+    let total: u64 = 0
+    let seconds: Option<u32> = .None
+    for entry in ctl.entries {
+        match entry.upload.phase {
+            .Uploading => {
+                active = true
+                started += 1
+                total += entry.upload.percent.to_u64()
+                if entry.upload.seconds_left is .Some(left) {
+                    if seconds is .Some(old) {
+                        if left > old {
+                            seconds = .Some(left)
+                        }
+                    } else {
+                        seconds = .Some(left)
+                    }
+                }
+            }
+            .Sent => {
+                started += 1
+                total += 100
+            }
+            .Failed => {
+                failed = true
+                started += 1
+                total += entry.upload.percent.to_u64()
+            }
+            .Queued => ()
+        }
+    }
+    let percent: u8 = 0
+    if started > 0 {
+        percent = (total / started).to_u8()
+    }
+    Progress {
+        active: active,
+        percent: percent,
+        seconds_left: seconds,
+        failed: failed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The preview strip
+// ---------------------------------------------------------------------------
+
+/// The width `count` tiles need, gaps included.
+pub fn content_width(count: u64) -> f32 {
+    if count == 0 {
+        return 0.0
+    }
+    let tile = zapfast_ui.ui_attachment_preview.TILE
+    let gaps = (count - 1).to_f32() * GAP
+    count.to_f32() * tile + gaps
+}
+
+/// The furthest the strip can scroll for `count` tiles in `available`
+/// width, after the Send button's room.
+pub fn max_scroll(count: u64, available: f32) -> f32 {
+    let width = zapfast_ui.ui_attachment_preview.strip_width(available)
+    std.f32.max(content_width(count) - width, 0.0)
+}
+
+/// The tile rectangle at `index` for a strip scrolled by `scroll`.
+pub fn tile_rect(index: u64, scroll: f32) -> zapfast_ui.ui_attachment_preview.Rect {
+    let tile = zapfast_ui.ui_attachment_preview.TILE
+    let x = index.to_f32() * (tile + GAP) - scroll
+    zapfast_ui.ui_attachment_preview.Rect.from_min_size(
+        zapfast_ui.ui_attachment_preview.Vec2.new(x, 0.0),
+        zapfast_ui.ui_attachment_preview.Vec2.splat(tile),
+    )
+}
+
+/// The visible tiles of the strip at `scroll`: every attachment tile that
+/// intersects the clipped width, then the add tile when it does too. A
+/// strip narrower than a tile shows nothing.
+pub fn strip(
+    ctl: Controller,
+    selected: Option<u64>,
+    available: f32,
+    scroll: f32,
+) -> Strip {
+    let width = zapfast_ui.ui_attachment_preview.strip_width(available)
+    let count = ctl.entries.len() + 1
+    let content = content_width(count)
+    let furthest = std.f32.max(content - width, 0.0)
+    let view = if scroll < 0.0 {
+        0.0
+    } else if scroll > furthest {
+        furthest
+    } else {
+        scroll
+    }
+    let tiles: Vec<Tile> = []
+    if width > 0.0 {
+        let index: u64 = 0
+        for entry in ctl.entries.clone() {
+            if visible(index, view, width) {
+                let chosen = selected is .Some(id) && id == entry.id
+                tiles.push(Tile {
+                    kind: .Attachment,
+                    index: index,
+                    rect: tile_rect(index, view),
+                    selected: chosen,
+                    phase: entry.upload.phase,
+                })
+            }
+            index += 1
+        }
+        if visible(index, view, width) {
+            tiles.push(Tile {
+                kind: .Add,
+                index: index,
+                rect: tile_rect(index, view),
+                selected: false,
+                phase: .Queued,
+            })
+        }
+    }
+    Strip {
+        tiles: tiles,
+        width: width,
+        content_width: content,
+        scroll: view,
+        overflow: content > width,
+    }
+}
+
+priv fn visible(index: u64, scroll: f32, width: f32) -> bool {
+    let tile = zapfast_ui.ui_attachment_preview.TILE
+    let x = index.to_f32() * (tile + GAP) - scroll
+    x + tile > 0.0 && x < width
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn photo() -> zapfast_ui.ui_attachment_preview.Pending {
+    .Picture { width: 100, height: 80 }
+}
+
+priv fn file(path: str) -> zapfast_ui.ui_attachment_preview.Pending {
+    .File(path.clone())
+}
+
+priv fn document(path: str) -> zapfast_ui.ui_attachment_preview.Pending {
+    .Document(path.clone())
+}
+
+test "staging appends in order and keeps a stable next identity" {
+    let (ctl, first) = stage(Controller {}, photo())
+    let (ctl, second) = stage(ctl, file("/tmp/report.pdf"))
+    assert first == 1
+    assert second == 2
+    assert ctl.entries.len() == 2
+    assert ctl.entries[0].id == 1
+    assert ctl.entries[1].id == 2
+    assert index_of(ctl.clone(), 2) is .Some(1)
+    assert index_of(ctl.clone(), 9) is .None
+    if find(ctl.clone(), 1) is .Some(entry) {
+        assert entry.item is .Picture { .. }
+    } else {
+        assert false
+    }
+    assert !empty(ctl.clone())
+    assert empty(Controller {})
+}
+
+test "stage_all hands out one identity per item" {
+    let (ctl, ids) = stage_all(
+        Controller { caption: "hi".clone() },
+        [photo(), file("a.png"), document("b.pdf")],
+    )
+    assert ids == [1, 2, 3]
+    assert ctl.entries.len() == 3
+    assert ctl.caption == "hi"
+}
+
+test "removing drops an attachment by identity and refuses uploading ones" {
+    let (ctl, a) = stage(Controller {}, photo())
+    let (ctl, b) = stage(ctl, file("a.pdf"))
+    let (ctl, c) = stage(ctl, file("b.pdf"))
+    let moved = begin_upload(ctl.clone(), b)
+    // An upload in flight stays until its cancel is acknowledged.
+    let kept = remove(moved.clone(), b)
+    assert kept.entries.len() == 3
+    let dropped = remove(ctl.clone(), b)
+    assert dropped.entries.len() == 2
+    assert index_of(dropped.clone(), a) is .Some(0)
+    assert index_of(dropped.clone(), c) is .Some(1)
+    assert index_of(dropped.clone(), b) is .None
+    // The explicit drop forgets even an uploading entry.
+    let after = drop_entry(moved, b)
+    assert after.entries.len() == 2
+}
+
+test "clearing empties the composer but never reuses an identity" {
+    let (ctl, id) = stage(Controller { caption: "note".clone(), view_once: true }, photo())
+    assert id == 1
+    let fresh = clear(ctl)
+    assert empty(fresh.clone())
+    assert fresh.caption.is_empty()
+    assert !fresh.view_once
+    let (again, next) = stage(fresh, photo())
+    assert next == 2
+    assert again.entries[0].id == 2
+}
+
+test "the caption is trimmed and rides only on the first part" {
+    let (ctl, _) = stage(Controller {}, photo())
+    let (ctl, _) = stage(ctl, file("b.pdf"))
+    assert !has_caption(ctl.clone())
+    assert send_caption(ctl.clone()) is .None
+    let spaced = set_caption(ctl.clone(), "  hello world  ")
+    assert has_caption(spaced.clone())
+    assert send_caption(spaced.clone()) is .Some("hello world")
+    let blank = set_caption(ctl, " \t ")
+    assert !has_caption(blank.clone())
+    assert send_caption(blank) is .None
+    // Whitespace-only captions send nothing, not even an empty string.
+    if plan(spaced) is .Some(ready) {
+        assert ready.caption is .Some("hello world")
+        assert caption_for(ready.clone(), 0) is .Some("hello world")
+        assert caption_for(ready, 1) is .None
+    } else {
+        assert false
+    }
+}
+
+test "view-once accepts exactly one photo" {
+    assert !supports_view_once(Controller {})
+    let (one_photo, _) = stage(Controller {}, photo())
+    assert supports_view_once(one_photo.clone())
+    let (one_jpg, _) = stage(Controller {}, file("IMG.JPG"))
+    assert supports_view_once(one_jpg.clone())
+    let (one_png, _) = stage(Controller {}, file("shot.png"))
+    assert supports_view_once(one_png)
+    let (one_clip, _) = stage(Controller {}, file("clip.mp4"))
+    assert !supports_view_once(one_clip)
+    let (one_doc, _) = stage(Controller {}, document("photo.png"))
+    assert !supports_view_once(one_doc)
+    let (two, _) = stage(photo_stage(), photo())
+    assert !supports_view_once(two)
+
+    let refused = set_view_once(one_clip.clone(), true)
+    assert !refused.view_once
+    let allowed = set_view_once(one_photo.clone(), true)
+    assert allowed.view_once
+    assert set_view_once(allowed.clone(), false).view_once == false
+    // A second attachment turns the flag into a refused plan, not a
+    // silent downgrade.
+    let (staged, _) = stage(allowed, file("b.pdf"))
+    assert staged.view_once
+    assert plan(staged.clone()) is .None
+}
+
+priv fn photo_stage() -> Controller {
+    let (ctl, _) = stage(Controller {}, photo())
+    ctl
+}
+
+test "parts keep order and group consecutive files of one kind" {
+    let (ctl, _) = stage(Controller {}, file("a.jpg"))
+    let (ctl, _) = stage(ctl, file("b.png"))
+    let (ctl, _) = stage(ctl, photo())
+    let (ctl, _) = stage(ctl, document("c.pdf"))
+    let (ctl, _) = stage(ctl, file("d.webp"))
+    let (ctl, _) = stage(ctl, document("e.txt"))
+    let (ctl, _) = stage(ctl, document("f.txt"))
+    let built = parts(ctl)
+    assert built.len() == 5
+    match built[0].clone() {
+        .Files { documents, paths } => {
+            assert !documents
+            assert paths == ["a.jpg", "b.png"]
+        }
+        _ => assert false
+    }
+    match built[1].clone() {
+        .Picture { width, height } => {
+            assert width == 100 && height == 80
+        }
+        _ => assert false
+    }
+    match built[2].clone() {
+        .Files { documents, paths } => {
+            assert documents
+            assert paths == ["c.pdf"]
+        }
+        _ => assert false
+    }
+    match built[3].clone() {
+        .Files { documents, paths } => {
+            assert !documents
+            assert paths == ["d.webp"]
+        }
+        _ => assert false
+    }
+    match built[4].clone() {
+        .Files { documents, paths } => {
+            assert documents
+            assert paths == ["e.txt", "f.txt"]
+        }
+        _ => assert false
+    }
+}
+
+test "a plan is refused when empty and taken once otherwise" {
+    assert plan(Controller {}) is .None
+    let (empty_taken, still) = take_plan(Controller { caption: "x".clone() })
+    assert empty_taken is .None
+    assert still.caption == "x"
+
+    let (ctl, _) = stage(Controller {}, photo())
+    let ctl = set_caption(ctl, "hello")
+    let (taken, fresh) = take_plan(ctl.clone())
+    if taken is .Some(ready) {
+        assert ready.parts.len() == 1
+        assert ready.caption is .Some("hello")
+        assert !ready.view_once
+    } else {
+        assert false
+    }
+    assert empty(fresh.clone())
+    assert fresh.caption.is_empty()
+    assert fresh.next_id == ctl.next_id
+    // The plan is a snapshot: taking it did not change the original.
+    if plan(ctl) is .Some(ready) {
+        assert ready.caption is .Some("hello")
+    } else {
+        assert false
+    }
+}
+
+test "upload progress moves an attachment through its phases" {
+    let (ctl, id) = stage(Controller {}, file("a.pdf"))
+    let queued = progress(ctl.clone())
+    assert !queued.active
+    assert queued.percent == 0
+    let started = begin_upload(ctl, id)
+    if find(started.clone(), id) is .Some(entry) {
+        assert entry.upload.phase == .Uploading
+        assert entry.upload.percent == 0
+    } else {
+        assert false
+    }
+    let half = upload_progress(started, id, 40, .Some(30))
+    if find(half.clone(), id) is .Some(entry) {
+        assert entry.upload.percent == 40
+        assert entry.upload.seconds_left is .Some(30)
+    } else {
+        assert false
+    }
+    // Percentages above 100 are clamped.
+    let clamped = upload_progress(half, id, 250, .None)
+    if find(clamped.clone(), id) is .Some(entry) {
+        assert entry.upload.percent == 100
+        assert entry.upload.seconds_left is .None
+    } else {
+        assert false
+    }
+    let done = finish_upload(clamped.clone(), id)
+    if find(done.clone(), id) is .Some(entry) {
+        assert entry.upload.phase == .Sent
+        assert entry.upload.percent == 100
+    } else {
+        assert false
+    }
+    // A late progress report never unsends a finished upload.
+    let late = upload_progress(done.clone(), id, 10, .Some(5))
+    if find(late, id) is .Some(entry) {
+        assert entry.upload.phase == .Sent
+        assert entry.upload.percent == 100
+    } else {
+        assert false
+    }
+    // Unknown ids change nothing.
+    if find(upload_progress(done, 99, 50, .None), id) is .Some(entry) {
+        assert entry.upload.phase == .Sent
+    } else {
+        assert false
+    }
+}
+
+test "a failed upload keeps its percentage and can retry" {
+    let (ctl, id) = stage(Controller {}, file("a.pdf"))
+    let ctl = begin_upload(ctl, id)
+    let ctl = upload_progress(ctl, id, 35, .Some(8))
+    let failed = fail_upload(ctl, id, "network lost")
+    if find(failed.clone(), id) is .Some(entry) {
+        assert entry.upload.phase == .Failed
+        assert entry.upload.percent == 35
+        assert entry.upload.seconds_left is .None
+        assert entry.upload.error is .Some("network lost")
+    } else {
+        assert false
+    }
+    let summary = progress(failed.clone())
+    assert summary.failed
+    assert !summary.active
+    assert summary.percent == 35
+    // A failed upload ignores late progress and completion.
+    let ignored_finish = finish_upload(failed.clone(), id)
+    if find(ignored_finish, id) is .Some(entry) {
+        assert entry.upload.phase == .Failed
+    } else {
+        assert false
+    }
+    let retried = retry_upload(failed, id)
+    if find(retried.clone(), id) is .Some(entry) {
+        assert entry.upload.phase == .Queued
+        assert entry.upload.percent == 0
+        assert entry.upload.error is .None
+    } else {
+        assert false
+    }
+    // Retrying is only for failures.
+    let started = begin_upload(retried, id)
+    let same = retry_upload(started.clone(), id)
+    if find(same, id) is .Some(entry) {
+        assert entry.upload.phase == .Uploading
+    } else {
+        assert false
+    }
+}
+
+test "the aggregate progress averages started uploads and keeps the longest wait" {
+    let (ctl, a) = stage(Controller {}, file("a.pdf"))
+    let (ctl, b) = stage(ctl, file("b.pdf"))
+    let (ctl, c) = stage(ctl, file("c.pdf"))
+    let ctl = begin_upload(ctl, a)
+    let ctl = upload_progress(ctl, a, 50, .Some(20))
+    let ctl = begin_upload(ctl, b)
+    let ctl = upload_progress(ctl, b, 100, .Some(5))
+    let ctl = finish_upload(ctl, b)
+    let summary = progress(ctl.clone())
+    assert summary.active
+    // Uploading (50) and sent (100) average to 75; the queued one is out.
+    assert summary.percent == 75
+    assert summary.seconds_left is .Some(20)
+    assert !summary.failed
+    // Once the uploads finish, nothing is active and the aggregate is 100.
+    let ctl = finish_upload(ctl, a)
+    let ctl = begin_upload(ctl, c)
+    let ctl = finish_upload(ctl, c)
+    let done = progress(ctl.clone())
+    assert !done.active
+    assert done.percent == 100
+    assert done.seconds_left is .None
+    // Dropping confirmed ones leaves the queue empty.
+    assert empty(clear_sent(ctl))
+}
+
+test "clearing sent attachments keeps queued and failed ones" {
+    let (ctl, a) = stage(Controller {}, file("a.pdf"))
+    let (ctl, b) = stage(ctl, file("b.pdf"))
+    let (ctl, c) = stage(ctl, file("c.pdf"))
+    let ctl = begin_upload(ctl, a)
+    let ctl = finish_upload(ctl, a)
+    let ctl = begin_upload(ctl, b)
+    let ctl = fail_upload(ctl, b, "denied")
+    let kept = clear_sent(ctl)
+    assert kept.entries.len() == 2
+    assert index_of(kept.clone(), a) is .None
+    assert index_of(kept.clone(), b) is .Some(0)
+    assert index_of(kept.clone(), c) is .Some(1)
+}
+
+test "the strip shows only the tiles that fit and clamps the scroll" {
+    // No attachments: just the add tile, which never overflows.
+    let none = strip(Controller {}, .None, 400.0, 0.0)
+    assert none.tiles.len() == 1
+    assert none.tiles[0].kind == .Add
+    assert none.tiles[0].index == 0
+    assert !none.overflow
+    assert none.width == 400.0 - zapfast_ui.ui_attachment_preview.SEND_ROOM
+    assert none.content_width == zapfast_ui.ui_attachment_preview.TILE
+
+    let (ctl, a) = stage(Controller {}, photo())
+    let (ctl, b) = stage(ctl, file("b.pdf"))
+    let (ctl, _) = stage(ctl, file("c.pdf"))
+    let roomy = strip(ctl.clone(), .Some(b), 1000.0, 0.0)
+    assert roomy.tiles.len() == 4
+    assert roomy.tiles[3].kind == .Add
+    assert !roomy.overflow
+    assert roomy.content_width == content_width(4)
+    assert max_scroll(4, 1000.0) == 0.0
+    assert roomy.tiles[0].selected == false
+    assert roomy.tiles[1].selected
+    assert roomy.tiles[1].index == 1
+    assert roomy.tiles[1].phase == .Queued
+    // The second tile starts a tile and a gap after the first.
+    let first = roomy.tiles[0].rect
+    let second = roomy.tiles[1].rect
+    assert second.min.x == first.min.x + zapfast_ui.ui_attachment_preview.TILE + GAP
+}
+
+test "a narrow strip clips its tiles and scrolls to the end" {
+    let (ctl, _) = stage(Controller {}, photo())
+    let (ctl, _) = stage(ctl, photo())
+    let (ctl, _) = stage(ctl, photo())
+    let (ctl, _) = stage(ctl, photo())
+    // 100px available leaves 40px for tiles, narrower than one tile.
+    let narrow = strip(ctl.clone(), .None, 100.0, 0.0)
+    assert narrow.width == 100.0 - zapfast_ui.ui_attachment_preview.SEND_ROOM
+    assert narrow.overflow
+    // Every tile intersects the 40px window, so the strip scrolls.
+    let far = max_scroll(5, 100.0)
+    assert far > 0.0
+    let end = strip(ctl.clone(), .None, 100.0, 10_000.0)
+    assert end.scroll == far
+    assert end.tiles.len() == 1
+    assert end.tiles[0].kind == .Add
+    // Clamping a negative offset brings it back to the start.
+    assert strip(ctl.clone(), .None, 100.0, -20.0).scroll == 0.0
+    // The Send room leaves zero room on a tiny window.
+    assert strip(ctl, .None, 20.0, 0.0).tiles.len() == 0
+}
+
+test "tile rectangles follow the gap and scroll offset" {
+    let tile = zapfast_ui.ui_attachment_preview.TILE
+    let first = tile_rect(0, 0.0)
+    assert first.min.x == 0.0
+    assert first.min.y == 0.0
+    assert first.width() == tile && first.height() == tile
+    let third = tile_rect(2, 10.0)
+    assert third.min.x == 2.0 * (tile + GAP) - 10.0
+    assert content_width(0) == 0.0
+    assert content_width(1) == tile
+    assert content_width(2) == 2.0 * tile + GAP
+}

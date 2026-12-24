@@ -1,0 +1,765 @@
+//! The sticker picker's pure rules: the pack shelf strip, the Recent list,
+//! the sticker grid's layout, pack search and shelf/tile selection.
+//!
+//! Ported from the sticker half of the Rust `src/ui/picker.rs`: the shelf
+//! entries, pack lookup, the sticker context menu and the motion-probe memo,
+//! with the picker's Recent ordering and pack search rules alongside. The
+//! drawing (`shelf_strip`, `sticker_grid`, `paint_tile`, the search box, the
+//! pack header, the Add page), the egui ids, file reads (content hashes,
+//! motion probes, metadata) and the `Action` pushes stay with the view.
+//! Pack-name matching reuses `zapfast_ui.sticker_search.search_key`, which
+//! folds case and accents.
+
+namespace zapfast_ui.ui_sticker_picker
+
+/// Side of one tab in the sticker tab strip, in points.
+pub const SHELF_TAB: f32 = 34.0
+/// Columns in the sticker grid.
+pub const COLUMNS: u64 = 5
+/// Gap between sticker tiles, in points.
+pub const GRID_GAP: f32 = 6.0
+/// Most stickers the Recent list keeps.
+pub const RECENT_LIMIT: u64 = 36
+
+// --- shelf ------------------------------------------------------------
+
+/// The icon drawn on a shelf tab; packs draw their cover picture instead.
+@derive(Copy, Eq)
+pub enum TabIcon {
+    Clock,
+    Star,
+    Chat,
+    Sticker,
+    Plus,
+}
+
+/// The icon for a shelf tab. Packs with a cover draw that instead.
+pub fn tab_icon(shelf: zapfast_ui.model.StickerShelf) -> TabIcon {
+    match shelf {
+        .Recent => .Clock,
+        .Favorites => .Star,
+        .Received => .Chat,
+        .Pack(_) => .Sticker,
+        .Add => .Plus,
+    }
+}
+
+/// The tab strip: Recent, Favorites, Received, every pack, then the page
+/// for adding stickers.
+pub fn shelf_entries(
+    packs: Vec<zapfast_ui.model.StickerPack>,
+) -> Vec<zapfast_ui.model.StickerShelf> {
+    let shelves: Vec<zapfast_ui.model.StickerShelf> = []
+    shelves.push(.Recent)
+    shelves.push(.Favorites)
+    shelves.push(.Received)
+    for pack in packs {
+        shelves.push(.Pack(pack.dir.clone()))
+    }
+    shelves.push(.Add)
+    shelves
+}
+
+/// The pack a shelf names, if that pack exists.
+pub fn pack_for_shelf(
+    packs: Vec<zapfast_ui.model.StickerPack>,
+    shelf: zapfast_ui.model.StickerShelf,
+) -> Option<zapfast_ui.model.StickerPack> {
+    if shelf is .Pack(dir) {
+        for pack in packs {
+            if pack.dir == dir {
+                return .Some(pack.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The cover picture on a pack's tab: its first sticker, if any.
+pub fn pack_cover(pack: zapfast_ui.model.StickerPack) -> Option<str> {
+    if pack.stickers.is_empty() {
+        return .None
+    }
+    .Some(pack.stickers[0].clone())
+}
+
+/// The packs a sticker can be filed into: local packs only.
+pub fn local_packs(
+    packs: Vec<zapfast_ui.model.StickerPack>,
+) -> Vec<zapfast_ui.model.StickerPack> {
+    let out: Vec<zapfast_ui.model.StickerPack> = []
+    for pack in packs {
+        if pack.local {
+            out.push(pack.clone())
+        }
+    }
+    out
+}
+
+/// The stickers a shelf shows when the search is empty.
+pub fn shelf_stickers(
+    shelf: zapfast_ui.model.StickerShelf,
+    packs: Vec<zapfast_ui.model.StickerPack>,
+    recent: Vec<str>,
+    favorites: Vec<str>,
+    received: Vec<str>,
+) -> Vec<str> {
+    match shelf {
+        .Recent => recent.clone(),
+        .Favorites => favorites.clone(),
+        .Received => received.clone(),
+        .Pack(dir) => {
+            for pack in packs {
+                if pack.dir == dir {
+                    return pack.stickers.clone()
+                }
+            }
+            []
+        }
+        .Add => [],
+    }
+}
+
+/// Keeps a selected pack shelf only while its pack exists; a pack deleted
+/// elsewhere falls back to Recent.
+pub fn settled_shelf(
+    shelf: zapfast_ui.model.StickerShelf,
+    packs: Vec<zapfast_ui.model.StickerPack>,
+) -> zapfast_ui.model.StickerShelf {
+    if shelf is .Pack(dir) {
+        for pack in packs {
+            if pack.dir == dir {
+                return shelf.clone()
+            }
+        }
+        return .Recent
+    }
+    shelf.clone()
+}
+
+/// The shelf a newly created local pack selects, once the backend lists it.
+/// Packs list newest first, so the first matching local pack wins.
+pub fn created_pack_shelf(
+    packs: Vec<zapfast_ui.model.StickerPack>,
+    name: str,
+) -> Option<zapfast_ui.model.StickerShelf> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for pack in packs {
+        if pack.local && pack.name == trimmed {
+            return .Some(.Pack(pack.dir.clone()))
+        }
+    }
+    .None
+}
+
+// --- recents ----------------------------------------------------------
+
+/// The Recent shelf's stickers in newest-first order, each once, capped at
+/// RECENT_LIMIT.
+pub fn recent_stickers(paths: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for path in paths {
+        if out.len() >= RECENT_LIMIT {
+            break
+        }
+        if seen.insert(path.clone()) {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// Puts a sent sticker at the front of the Recent list, moving a sticker
+/// already listed back to the top and keeping RECENT_LIMIT newest.
+pub fn remember_recent(recent: Vec<str>, path: str) -> Vec<str> {
+    let ordered: Vec<str> = [path.clone()]
+    for entry in recent {
+        if entry != path {
+            ordered.push(entry.clone())
+        }
+    }
+    recent_stickers(ordered)
+}
+
+/// Takes a sticker out of the Recent list.
+pub fn forget_recent(recent: Vec<str>, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in recent {
+        if entry != path {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+// --- grid -------------------------------------------------------------
+
+/// A tile's place in the sticker grid.
+@derive(Copy, Eq)
+pub struct Position {
+    pub row: u64 = 0
+    pub column: u64 = 0,
+}
+
+/// The width of one cell in the five-column sticker grid.
+pub fn sticker_cell(available_width: f32) -> f32 {
+    let gaps = GRID_GAP * (COLUMNS - 1).to_f32()
+    let width = (available_width - gaps) / COLUMNS.to_f32()
+    std.f32.max(width, 0.0)
+}
+
+/// Splits a sticker list into the rows the grid draws. At least one column
+/// is always used.
+pub fn grid_rows(stickers: Vec<str>, columns: u64) -> Vec<Vec<str>> {
+    let width = std.num.max(columns, 1)
+    let rows: Vec<Vec<str>> = []
+    let index: u64 = 0
+    while index < stickers.len() {
+        let end = std.num.min(index + width, stickers.len())
+        let row: Vec<str> = []
+        let i = index
+        while i < end {
+            row.push(stickers[i].clone())
+            i += 1
+        }
+        rows.push(row)
+        index = end
+    }
+    rows
+}
+
+/// The row and column a sticker sits in.
+pub fn tile_position(index: u64, columns: u64) -> Position {
+    let width = std.num.max(columns, 1)
+    Position {
+        row: index / width,
+        column: index % width,
+    }
+}
+
+/// The height of the grid for `count` tiles, gaps included.
+pub fn grid_height(available_width: f32, count: u64) -> f32 {
+    let rows = if count == 0 {
+        0
+    } else {
+        (count + COLUMNS - 1) / COLUMNS
+    }
+    if rows == 0 {
+        return 0.0
+    }
+    rows.to_f32() * sticker_cell(available_width)
+        + (rows - 1).to_f32() * GRID_GAP
+}
+
+// --- pack search ------------------------------------------------------
+
+/// Whether a pack's name matches `query`, case- and accent-insensitively.
+/// An empty query matches every pack.
+pub fn pack_matches(pack: zapfast_ui.model.StickerPack, query: str) -> bool {
+    let needle = zapfast_ui.sticker_search.search_key(query.trim())
+    if needle.is_empty() {
+        return true
+    }
+    zapfast_ui.sticker_search.search_key(pack.name).contains(needle)
+}
+
+/// The packs whose name matches `query`, in their current order.
+pub fn search_packs(
+    packs: Vec<zapfast_ui.model.StickerPack>,
+    query: str,
+) -> Vec<zapfast_ui.model.StickerPack> {
+    let out: Vec<zapfast_ui.model.StickerPack> = []
+    for pack in packs {
+        if pack_matches(pack.clone(), query.trim()) {
+            out.push(pack.clone())
+        }
+    }
+    out
+}
+
+/// The shelf of the first pack matching `query`, if any.
+pub fn first_pack_shelf(
+    packs: Vec<zapfast_ui.model.StickerPack>,
+    query: str,
+) -> Option<zapfast_ui.model.StickerShelf> {
+    let found = search_packs(packs, query.clone())
+    if found.is_empty() {
+        return .None
+    }
+    .Some(.Pack(found[0].dir.clone()))
+}
+
+// --- menu -------------------------------------------------------------
+
+/// Which list a sticker grid shows, which decides its right-click menu.
+@derive(Copy, Eq)
+pub enum MenuShelf {
+    Recent,
+    Favorites,
+    Pack,
+}
+
+/// The right-click menu shelf for a sticker shelf or search result.
+pub fn menu_shelf(shelf: zapfast_ui.model.StickerShelf) -> MenuShelf {
+    match shelf {
+        .Recent => .Recent,
+        .Favorites => .Favorites,
+        .Received | .Pack(_) | .Add => .Pack,
+    }
+}
+
+/// What a click or the right-click menu asked of a sticker tile.
+pub struct StickerChoices {
+    pub send: Option<str> = .None
+    pub save: Option<str> = .None
+    pub forget: Option<str> = .None
+    /// Taking a sticker out of Recent.
+    pub unrecent: Option<str> = .None
+    /// Filing a sticker into a local pack, or taking it out of one.
+    pub pack: Option<PackChoice> = .None,
+}
+
+/// One local pack's entry in the sticker menu: the pack, the sticker, and
+/// whether picking it makes the sticker a member (true) or takes it out.
+pub struct PackChoice {
+    pub pack: str = ""
+    pub sticker: str = ""
+    pub member: bool = false,
+}
+
+/// Whether a sticker tile can be sent: Lottie stickers are receive-only.
+pub fn sticker_sendable(path: str) -> bool {
+    zapfast_ui.model.file_extension(path) != "was"
+}
+
+/// The right-click choices for a sticker tile: a Lottie sticker has none;
+/// favorites offer removal, everything else offers saving, and Recent also
+/// offers taking it out of recents.
+pub fn sticker_menu(path: str, shelf: zapfast_ui.model.StickerShelf) -> StickerChoices {
+    let choices = StickerChoices {}
+    if !sticker_sendable(path.clone()) {
+        return choices
+    }
+    if menu_shelf(shelf.clone()) == .Favorites {
+        choices.forget = .Some(path.clone())
+    } else {
+        choices.save = .Some(path.clone())
+    }
+    if menu_shelf(shelf) == .Recent {
+        choices.unrecent = .Some(path.clone())
+    }
+    choices
+}
+
+/// A file's stem, as `Path::file_stem` reads it.
+pub fn file_stem(path: str) -> str {
+    let name = zapfast_ui.model.file_name_of(path)
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = .Some(i)
+        }
+        i += 1
+    }
+    if dot is .Some(at) {
+        if at > 0 {
+            return name[0..at].clone()
+        }
+    }
+    name
+}
+
+/// Whether a local pack holds the sticker with this content hash.
+pub fn pack_holds(pack: zapfast_ui.model.StickerPack, hash: str) -> bool {
+    for path in pack.stickers {
+        if file_stem(path) == hash {
+            return true
+        }
+    }
+    false
+}
+
+/// Picking a pack's menu entry adds the sticker when it is not a member and
+/// removes it when it is.
+pub fn pack_toggle(
+    pack: zapfast_ui.model.StickerPack,
+    path: str,
+    member: bool,
+) -> PackChoice {
+    PackChoice {
+        pack: pack.dir.clone(),
+        sticker: path.clone(),
+        member: !member,
+    }
+}
+
+// --- view and selection -----------------------------------------------
+
+/// What a sticker tab draws.
+@derive(Eq)
+pub enum StickerView {
+    AddPage,
+    Search(str),
+    Pack(str),
+    Shelf(zapfast_ui.model.StickerShelf),
+}
+
+/// The sticker tab's content: a non-empty query searches the library, the
+/// Add shelf shows its page, a pack shelf shows that pack, and the remaining
+/// shelves show their own list.
+pub fn sticker_view(
+    query: str,
+    shelf: zapfast_ui.model.StickerShelf,
+) -> StickerView {
+    let trimmed = query.trim()
+    if !trimmed.is_empty() {
+        return .Search(trimmed.clone())
+    }
+    if shelf is .Add {
+        return .AddPage
+    }
+    if shelf is .Pack(dir) {
+        return .Pack(dir.clone())
+    }
+    .Shelf(shelf.clone())
+}
+
+/// The sticker picker's own state: its chosen shelf, search text and the
+/// sticker chosen from the grid.
+pub struct Picker {
+    pub search: str = ""
+    pub shelf: zapfast_ui.model.StickerShelf = .Recent
+    pub selected: Option<str> = .None,
+}
+
+/// A shelf tab click: clears the sticker search and the tile selection and
+/// selects that shelf.
+pub fn Picker.select_shelf(
+    mut p: Picker,
+    shelf: zapfast_ui.model.StickerShelf,
+) {
+    p.search = ""
+    p.shelf = shelf.clone()
+    p.selected = .None
+}
+
+/// Records the sticker search text. Changing it clears the chosen tile,
+/// which may no longer be in the grid.
+pub fn Picker.set_search(mut p: Picker, text: str) -> bool {
+    if p.search == text {
+        return false
+    }
+    p.search = text.clone()
+    p.selected = .None
+    true
+}
+
+/// Keeps a selected pack shelf only while it exists, falling back to Recent
+/// when the pack was deleted elsewhere.
+pub fn Picker.settle_packs(
+    mut p: Picker,
+    packs: Vec<zapfast_ui.model.StickerPack>,
+) {
+    let settled = settled_shelf(p.shelf.clone(), packs)
+    if settled != p.shelf {
+        p.selected = .None
+    }
+    p.shelf = settled
+}
+
+/// Chooses a sticker tile to send. Lottie stickers are receive-only, so they
+/// cannot be chosen.
+pub fn Picker.choose(mut p: Picker, path: str) -> bool {
+    if !sticker_sendable(path.clone()) {
+        return false
+    }
+    p.selected = .Some(path.clone())
+    true
+}
+
+/// Clears the chosen sticker.
+pub fn Picker.clear_selection(mut p: Picker) {
+    p.selected = .None
+}
+
+// --- motion memo ------------------------------------------------------
+
+/// A file's size and modification time, used to notice when a sticker changed
+/// on disk so its memoized motion probe can be re-run. The caller reads the
+/// two values from the file's metadata.
+@derive(Eq)
+pub struct FileStamp {
+    pub len: u64 = 0
+    pub modified: Option<u64> = .None,
+}
+
+/// A memoized motion probe: the animated flag plus the file stamp it was read
+/// from.
+@derive(Eq)
+pub struct MotionEntry {
+    pub animated: bool = false
+    pub stamp: FileStamp = FileStamp {},
+}
+
+/// Caches one motion probe per sticker path, re-probing only when the file
+/// changes on disk.
+pub struct MotionMemo {
+    pub entries: Map<str, MotionEntry> = Map.new(),
+}
+
+/// Whether `path` moves. A cached answer is returned when the stamp matches;
+/// otherwise the caller's probe decides and a successful probe is memoized.
+/// A failed probe (`.None`) reports the sticker still for this frame without
+/// memoizing, so the next frame retries.
+pub fn MotionMemo.moves(
+    mut memo: MotionMemo,
+    path: str,
+    stamp: FileStamp,
+    probe: Option<bool>,
+) -> bool {
+    if memo.entries.lookup(path.clone()) is .Some(entry) {
+        if entry.stamp == stamp {
+            return entry.animated
+        }
+    }
+    if probe is .Some(animated) {
+        let entry = MotionEntry { animated: animated, stamp: stamp.clone() }
+        memo.entries.insert(path.clone(), entry)
+        return animated
+    }
+    false
+}
+
+// --- tests -----------------------------------------------------------
+
+priv fn test_pack(
+    name: str,
+    dir: str,
+    local: bool,
+) -> zapfast_ui.model.StickerPack {
+    zapfast_ui.model.StickerPack {
+        name: name.clone(),
+        dir: dir.clone(),
+        stickers: [],
+        local: local,
+    }
+}
+
+test "the shelf strip holds recent, favorites, received, every pack, then add" {
+    let packs: Vec<zapfast_ui.model.StickerPack> = [
+        test_pack("Bom dia", "/packs/Bom dia", true),
+        test_pack("Frogs", "/packs/Frogs", false),
+    ]
+    let found = shelf_entries(packs)
+    assert found.len() == 6
+    assert found[0] == .Recent
+    assert found[1] == .Favorites
+    assert found[2] == .Received
+    assert found[3] == .Pack("/packs/Bom dia")
+    assert found[4] == .Pack("/packs/Frogs")
+    assert found[5] == .Add
+}
+
+test "a pack is found by its shelf and shows its cover" {
+    let holder = test_pack("Bom dia", "/packs/Bom dia", true)
+    holder.stickers.push("/packs/Bom dia/one.webp")
+    let packs: Vec<zapfast_ui.model.StickerPack> = [
+        holder.clone(),
+        test_pack("Frogs", "/packs/Frogs", false),
+    ]
+    assert pack_for_shelf(packs.clone(), .Pack("/packs/Bom dia")) is .Some
+    assert pack_for_shelf(packs.clone(), .Pack("/packs/Gone")) is .None
+    assert pack_for_shelf(packs.clone(), .Recent) is .None
+    assert pack_cover(holder.clone()) == .Some("/packs/Bom dia/one.webp")
+    assert pack_cover(test_pack("Empty", "/packs/Empty", true)) is .None
+    assert local_packs(packs).len() == 1
+    assert tab_icon(.Recent) == .Clock
+    assert tab_icon(.Received) == .Chat
+    assert tab_icon(.Pack("/packs/Frogs")) == .Sticker
+}
+
+test "a shelf shows its own list and a pack shows its stickers" {
+    let holder = test_pack("Ducks", "/packs/Ducks", true)
+    holder.stickers.push("/packs/Ducks/one.webp")
+    let packs: Vec<zapfast_ui.model.StickerPack> = [holder.clone()]
+    assert shelf_stickers(.Recent, packs.clone(), ["/r"], ["/f"], ["/x"]) == ["/r"]
+    assert shelf_stickers(.Favorites, packs.clone(), [], ["/f"], ["/x"]) == ["/f"]
+    assert shelf_stickers(.Received, packs.clone(), [], [], ["/x"]) == ["/x"]
+    assert shelf_stickers(.Pack("/packs/Ducks"), packs.clone(), [], [], [])
+        == ["/packs/Ducks/one.webp"]
+    assert shelf_stickers(.Pack("/packs/Gone"), packs.clone(), [], [], []).len() == 0
+    assert shelf_stickers(.Add, packs, [], [], []).len() == 0
+}
+
+test "recents are newest first, deduplicated and capped" {
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < 40 {
+        paths.push("p${i}")
+        i += 1
+    }
+    let capped = recent_stickers(paths)
+    assert capped.len() == RECENT_LIMIT
+    assert capped[0] == "p0"
+    assert capped[RECENT_LIMIT - 1] == "p35"
+    assert recent_stickers(["/a", "/b", "/a", "/c"]) == ["/a", "/b", "/c"]
+}
+
+test "remembering brings a recent sticker back to the front and forgetting removes it" {
+    let moved = remember_recent(["/b", "/a"], "/a")
+    assert moved == ["/a", "/b"]
+    let grown = remember_recent(moved, "/c")
+    assert grown == ["/c", "/a", "/b"]
+    assert forget_recent(grown, "/a") == ["/c", "/b"]
+}
+
+test "the sticker grid splits into rows and positions" {
+    let stickers: Vec<str> = ["/1", "/2", "/3", "/4", "/5", "/6", "/7"]
+    let rows = grid_rows(stickers, 5)
+    assert rows.len() == 2
+    assert rows[0].len() == 5
+    assert rows[1].len() == 2
+    assert rows[1][1] == "/7"
+    assert grid_rows([], 5).len() == 0
+    assert grid_rows(["/1", "/2"], 0).len() == 2
+    assert tile_position(0, 5) == Position { row: 0, column: 0 }
+    assert tile_position(7, 5) == Position { row: 1, column: 2 }
+    assert tile_position(3, 0) == Position { row: 3, column: 0 }
+}
+
+test "the grid cell and height fit the available width" {
+    assert sticker_cell(124.0) == 20.0
+    assert sticker_cell(10.0) == 0.0
+    assert grid_height(124.0, 0) == 0.0
+    assert grid_height(124.0, 1) == 20.0
+    assert grid_height(124.0, 6) == 46.0
+}
+
+test "pack search folds case and accents and keeps pack order" {
+    let packs: Vec<zapfast_ui.model.StickerPack> = [
+        test_pack("Ducks", "/packs/Ducks", false),
+        test_pack("Bom dia", "/packs/Bom dia", true),
+        test_pack("Bom tarde", "/packs/Bom tarde", true),
+        test_pack("Café", "/packs/Café", false),
+    ]
+    assert search_packs(packs.clone(), "").len() == 4
+    assert search_packs(packs.clone(), "  ").len() == 4
+    assert search_packs(packs.clone(), "cafe").len() == 1
+    assert search_packs(packs.clone(), "CAFÉ")[0].name == "Café"
+    let bom = search_packs(packs.clone(), "bom")
+    assert bom.len() == 2
+    assert bom[0].dir == "/packs/Bom dia"
+    assert bom[1].dir == "/packs/Bom tarde"
+    assert search_packs(packs.clone(), "zzz").len() == 0
+    assert pack_matches(test_pack("Café", "/packs/Café", false), "cafe")
+    assert first_pack_shelf(packs.clone(), "bom") == .Some(.Pack("/packs/Bom dia"))
+    assert first_pack_shelf(packs, "zzz") is .None
+}
+
+test "pack selection settles on an existing pack or a newly created one" {
+    let packs: Vec<zapfast_ui.model.StickerPack> = [
+        test_pack("Bom dia", "/packs/Bom dia 2", true),
+        test_pack("Bom dia", "/packs/Bom dia", true),
+        test_pack("Frogs", "/packs/Frogs", false),
+    ]
+    assert settled_shelf(.Pack("/packs/Bom dia"), packs.clone()) == .Pack("/packs/Bom dia")
+    assert settled_shelf(.Pack("/packs/Gone"), packs.clone()) == .Recent
+    assert settled_shelf(.Favorites, packs.clone()) == .Favorites
+    assert created_pack_shelf(packs.clone(), "  Bom dia  ") == .Some(.Pack("/packs/Bom dia 2"))
+    assert created_pack_shelf(packs.clone(), "Frogs") is .None
+    assert created_pack_shelf(packs, "  ") is .None
+}
+
+test "selecting a shelf clears the search and tile selection" {
+    let p = Picker { search: "duck", shelf: .Favorites, selected: .Some("/a.webp") }
+    p.select_shelf(.Pack("/packs/Frogs"))
+    assert p.search.is_empty()
+    assert p.shelf == .Pack("/packs/Frogs")
+    assert p.selected is .None
+    assert p.set_search("duck")
+    assert p.search == "duck"
+    assert !p.set_search("duck")
+    assert p.choose("/a.webp")
+    assert p.selected == .Some("/a.webp")
+    assert !p.choose("/a.was")
+    assert p.selected == .Some("/a.webp")
+    p.clear_selection()
+    assert p.selected is .None
+    let frogs: Vec<zapfast_ui.model.StickerPack> = [
+        test_pack("Frogs", "/packs/Frogs", false),
+    ]
+    p.settle_packs(frogs)
+    assert p.shelf == .Pack("/packs/Frogs")
+    let none: Vec<zapfast_ui.model.StickerPack> = []
+    p.settle_packs(none)
+    assert p.shelf == .Recent
+}
+
+test "the sticker tab view follows its search and shelf" {
+    assert sticker_view(" duck ", .Recent) == .Search("duck")
+    assert sticker_view("", .Add) == .AddPage
+    assert sticker_view("", .Pack("/packs/Frogs")) == .Pack("/packs/Frogs")
+    assert sticker_view("", .Favorites) == .Shelf(.Favorites)
+}
+
+test "a local pack holds a sticker by its content hash" {
+    let hash = "abc123"
+    let holder = test_pack("Bom dia", "/packs/Bom dia", true)
+    assert !pack_holds(holder, hash)
+    holder.stickers.push("${holder.dir}/${hash}.webp")
+    assert pack_holds(holder, hash)
+    assert file_stem("/packs/Bom dia/${hash}.webp") == hash
+    assert file_stem(".hidden") == ".hidden"
+    assert file_stem("/packs/noext") == "noext"
+}
+
+test "a daily pack menu toggles membership" {
+    let pack = test_pack("Bom dia", "/packs/Bom dia", true)
+    let choice = pack_toggle(pack, "/packs/one.webp", false)
+    assert choice.member
+    assert choice.pack == "/packs/Bom dia"
+    let leave = pack_toggle(test_pack("Bom dia", "/packs/Bom dia", true), "/packs/one.webp", true)
+    assert !leave.member
+}
+
+test "the sticker menu follows the shelf and blocks a was sticker" {
+    assert !sticker_sendable("/packs/one.was")
+    assert sticker_sendable("/packs/one.webp")
+    let blocked = sticker_menu("/packs/one.was", .Favorites)
+    assert blocked.save is .None
+    assert blocked.forget is .None
+    assert blocked.unrecent is .None
+    let recent = sticker_menu("/packs/one.webp", .Recent)
+    assert recent.save == .Some("/packs/one.webp")
+    assert recent.unrecent == .Some("/packs/one.webp")
+    assert recent.forget is .None
+    let favorites = sticker_menu("/packs/one.webp", .Favorites)
+    assert favorites.forget == .Some("/packs/one.webp")
+    assert favorites.save is .None
+    let received = sticker_menu("/packs/one.webp", .Received)
+    assert received.save == .Some("/packs/one.webp")
+    assert received.unrecent is .None
+}
+
+test "sticker motion is probed once until the file changes" {
+    let memo = MotionMemo {}
+    let stamp = FileStamp { len: 16, modified: .Some(1) }
+    assert memo.moves("/a.webp", stamp.clone(), .Some(true))
+    assert memo.moves("/a.webp", stamp.clone(), .None)
+    let changed = FileStamp { len: 17, modified: .Some(1) }
+    assert !memo.moves("/a.webp", changed.clone(), .Some(false))
+    assert !memo.moves("/a.webp", changed, .None)
+}
+
+test "a failed motion probe is retried instead of memoized" {
+    let memo = MotionMemo {}
+    let stamp = FileStamp { len: 16, modified: .None }
+    assert !memo.moves("/a.webp", stamp.clone(), .None)
+    assert memo.moves("/a.webp", stamp.clone(), .Some(true))
+    assert memo.moves("/a.webp", stamp, .None)
+}

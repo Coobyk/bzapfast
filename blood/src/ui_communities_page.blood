@@ -1,0 +1,595 @@
+//! The Communities page controller: the archived communities and chats the
+//! page lists, the search that narrows them, which community has its groups
+//! expanded, the member counts on its rows, and the actions a click asks the
+//! worker for.
+//!
+//! Ported from the Communities list and overview logic in the Rust
+//! `src/ui/communities.rs`, over the grouping in
+//! `zapfast_ui.ui_communities`. The view draws the rows and sends [`Msg`];
+//! the controller never touches egui, the archive or the worker.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - drawing the list, overview, header switcher popup and info card:
+//!   avatars, badges, paints, scroll areas, hover, focus stops and clicks;
+//! - last-message previews and chat stamps, which the caller fills in;
+//! - translation catalogs: strings here are English source strings.
+
+namespace zapfast_ui.ui_communities_page
+
+/// Source strings, translated by the caller.
+pub const LOADING_TITLE: str = "Loading communities"
+pub const LOADING_BODY: str = "Fetching your WhatsApp Communities and subgroups…"
+pub const NO_COMMUNITIES: str = "No communities yet"
+pub const NO_COMMUNITIES_BODY: str = "Communities you participate in on WhatsApp appear here."
+pub const NO_MATCHES: str = "No matching communities"
+pub const NO_MATCHES_BODY: str = "Try another community or group name."
+pub const NO_GROUPS: str = "No groups in this community"
+
+pub const MEMBERS_ONE: str = "{} member"
+pub const MEMBERS_MANY: str = "{} members"
+
+/// The page's state: the phone's communities and chats, the search field,
+/// the one community whose groups are open and the load status.
+pub struct Controller {
+    pub communities: Vec<zapfast_ui.model.CommunityInfo> = []
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+    pub query: str = ""
+    pub expanded: Option<str> = .None
+    pub loading: bool = true,
+    pub loaded: bool = false,
+}
+
+/// What the page shows instead of rows.
+@derive(Eq)
+pub enum Status {
+    /// The phone's list has not arrived yet.
+    Loading,
+    /// No communities are linked on this account.
+    Empty,
+    /// There are communities, but none match the search.
+    NoMatches,
+    /// At least one community row is shown.
+    Listed,
+}
+
+/// What a click on the page asks for: the controller with the change
+/// applied and, when the click crosses out of the page, the worker action.
+pub struct Update {
+    pub controller: Controller = Controller {}
+    pub action: Option<zapfast_ui.model.Action> = .None
+}
+
+/// What the page's controls send to [`apply`].
+@derive(Eq)
+pub enum Msg {
+    /// The search field's text changed.
+    SearchChanged(str),
+    /// The community's row was clicked: expand or collapse its groups.
+    ToggleCommunity(str),
+    /// The community's overview was asked for.
+    OpenCommunity(str),
+    /// A joined group was clicked.
+    OpenSubgroup(str),
+    /// An unjoined group was clicked.
+    JoinSubgroup {
+        community: str,
+        subgroup: str,
+    },
+    /// Something outside the rows was clicked: close the expanded groups.
+    Collapse,
+    /// The empty or no-match state asked to load the list again.
+    RefreshCommunity,
+}
+
+/// A fresh page: the list is being fetched and nothing is open.
+pub fn start() -> Controller {
+    Controller {
+        communities: [],
+        chats: [],
+        query: "",
+        expanded: .None,
+        loading: true,
+        loaded: false,
+    }
+}
+
+/// The phone's list arrived: the rows and their subgroup membership.
+pub fn set_loaded(
+    ctl: Controller,
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    chats: Vec<zapfast_ui.model.Chat>,
+) -> Controller {
+    Controller {
+        communities: communities.clone(),
+        chats: chats.clone(),
+        query: ctl.query.clone(),
+        expanded: ctl.expanded.clone(),
+        loading: false,
+        loaded: true,
+    }
+}
+
+/// Marks the page as fetching, so an empty list says Loading rather than
+/// Empty.
+pub fn set_loading(ctl: Controller, loading: bool) -> Controller {
+    Controller {
+        communities: ctl.communities.clone(),
+        chats: ctl.chats.clone(),
+        query: ctl.query.clone(),
+        expanded: ctl.expanded.clone(),
+        loading: loading,
+        loaded: ctl.loaded,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search and list
+// ---------------------------------------------------------------------------
+
+/// Whether the search field holds any text.
+pub fn active(ctl: Controller) -> bool {
+    !ctl.query.trim().is_empty()
+}
+
+/// A new search text. The expanded community stays open while the search
+/// narrows the list.
+pub fn set_query(ctl: Controller, query: str) -> Controller {
+    Controller {
+        communities: ctl.communities.clone(),
+        chats: ctl.chats.clone(),
+        query: query.clone(),
+        expanded: ctl.expanded.clone(),
+        loading: ctl.loading,
+        loaded: ctl.loaded,
+    }
+}
+
+/// Clears the search field.
+pub fn clear_query(ctl: Controller) -> Controller {
+    set_query(ctl, "")
+}
+
+/// The community rows matching the search, in the order supplied.
+pub fn rows(ctl: Controller) -> Vec<zapfast_ui.ui_communities.ListRow> {
+    zapfast_ui.ui_communities.list_rows(
+        ctl.chats.clone(),
+        ctl.communities.clone(),
+        ctl.query.clone(),
+    )
+}
+
+/// What the page shows instead of rows: loading, no communities, no match,
+/// or the list itself.
+pub fn status(ctl: Controller) -> Status {
+    if rows(ctl.clone()).len() > 0 {
+        return .Listed
+    }
+    if ctl.communities.len() == 0 {
+        if ctl.loading {
+            return .Loading
+        }
+        return .Empty
+    }
+    if active(ctl) {
+        return .NoMatches
+    }
+    .Empty
+}
+
+/// The heading of a non-list status; empty for [`Status.Listed`].
+pub fn status_title(which: Status) -> str {
+    match which {
+        .Loading => LOADING_TITLE,
+        .Empty => NO_COMMUNITIES,
+        .NoMatches => NO_MATCHES,
+        .Listed => "",
+    }
+}
+
+/// The line under a non-list status's heading; empty for [`Status.Listed`].
+pub fn status_body(which: Status) -> str {
+    match which {
+        .Loading => LOADING_BODY,
+        .Empty => NO_COMMUNITIES_BODY,
+        .NoMatches => NO_MATCHES_BODY,
+        .Listed => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expand and collapse
+// ---------------------------------------------------------------------------
+
+/// Whether the community's groups are expanded under its row.
+pub fn expanded(ctl: Controller, community_id: str) -> bool {
+    ctl.expanded is .Some(open) && open == community_id
+}
+
+/// Opens the community's groups, closing any other community's.
+pub fn expand(ctl: Controller, community_id: str) -> Controller {
+    if expanded(ctl.clone(), community_id.clone()) {
+        return ctl.clone()
+    }
+    Controller {
+        communities: ctl.communities.clone(),
+        chats: ctl.chats.clone(),
+        query: ctl.query.clone(),
+        expanded: .Some(community_id.clone()),
+        loading: ctl.loading,
+        loaded: ctl.loaded,
+    }
+}
+
+/// Closes whichever community's groups are open.
+pub fn collapse(ctl: Controller) -> Controller {
+    if ctl.expanded is .None {
+        return ctl.clone()
+    }
+    Controller {
+        communities: ctl.communities.clone(),
+        chats: ctl.chats.clone(),
+        query: ctl.query.clone(),
+        expanded: .None,
+        loading: ctl.loading,
+        loaded: ctl.loaded,
+    }
+}
+
+/// Clicking a community: closes it when it is open, opens it otherwise,
+/// leaving any other community closed.
+pub fn toggle(ctl: Controller, community_id: str) -> Controller {
+    if expanded(ctl.clone(), community_id.clone()) {
+        return collapse(ctl)
+    }
+    expand(ctl, community_id)
+}
+
+/// The joined and unjoined subgroups of `community_id`, when that community
+/// is in the page's list.
+pub fn overview(ctl: Controller, community_id: str) -> Option<zapfast_ui.ui_communities.Overview> {
+    for community in ctl.communities.clone() {
+        if community.id == community_id {
+            return .Some(zapfast_ui.ui_communities.overview(ctl.chats.clone(), community))
+        }
+    }
+    .None
+}
+
+/// Whether an expanded community has no visible groups to show.
+pub fn groups_empty(view: zapfast_ui.ui_communities.Overview) -> bool {
+    view.joined.len() == 0 && view.unjoined.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Member counts
+// ---------------------------------------------------------------------------
+
+/// The member count with its noun: "1 member", "43 members".
+pub fn members_label(count: u32) -> str {
+    if count == 1 {
+        return MEMBERS_ONE.replace("{}", "${count}")
+    }
+    MEMBERS_MANY.replace("{}", "${count}")
+}
+
+/// The member count label for a count the phone may not have sent.
+pub fn members_text(count: Option<u32>) -> Option<str> {
+    if count is .Some(n) {
+        return .Some(members_label(n))
+    }
+    .None
+}
+
+/// The members a community reports, when the phone sent a count.
+pub fn community_members(community: zapfast_ui.model.CommunityInfo) -> Option<str> {
+    members_text(community.participant_count)
+}
+
+/// The members a subgroup reports, when the phone sent a count.
+pub fn subgroup_members(subgroup: zapfast_ui.model.CommunitySubgroup) -> Option<str> {
+    members_text(subgroup.participant_count)
+}
+
+/// The overview's header subtitle for `community_id`: Community, the visible
+/// group count and the member count when known.
+pub fn subtitle(ctl: Controller, community_id: str) -> Option<str> {
+    for community in ctl.communities.clone() {
+        if community.id == community_id {
+            return .Some(zapfast_ui.ui_communities.overview_subtitle(
+                ctl.chats.clone(),
+                community,
+            ))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+/// Applies a page message, returning the updated controller and the worker
+/// action the view pushes when one crosses out of the page.
+pub fn apply(ctl: Controller, msg: Msg) -> Update {
+    match msg {
+        .SearchChanged(text) => Update {
+            controller: set_query(ctl, text),
+            action: .None,
+        },
+        .ToggleCommunity(id) => Update {
+            controller: toggle(ctl, id),
+            action: .None,
+        },
+        .OpenCommunity(id) => Update {
+            controller: ctl.clone(),
+            action: .Some(zapfast_ui.model.Action.OpenCommunity(id.clone())),
+        },
+        .OpenSubgroup(id) => Update {
+            controller: ctl.clone(),
+            action: .Some(zapfast_ui.model.Action.OpenChat(id.clone())),
+        },
+        .JoinSubgroup { community, subgroup } => Update {
+            controller: ctl.clone(),
+            action: .Some(zapfast_ui.model.Action.JoinCommunitySubgroup {
+                community: community.clone(),
+                subgroup: subgroup.clone(),
+            }),
+        },
+        .Collapse => Update {
+            controller: collapse(ctl),
+            action: .None,
+        },
+        .RefreshCommunity => Update {
+            controller: ctl.clone(),
+            action: .Some(zapfast_ui.model.Action.RefreshCommunities),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn subgroup(
+    id: str,
+    name: str,
+    announcements: bool,
+    member_count: Option<u32>,
+) -> zapfast_ui.model.CommunitySubgroup {
+    zapfast_ui.model.CommunitySubgroup {
+        id: id.clone(),
+        name: name.clone(),
+        participant_count: member_count,
+        is_default_sub_group: announcements,
+    }
+}
+
+fn community(
+    id: str,
+    name: str,
+    members: Option<u32>,
+    subgroups: Vec<zapfast_ui.model.CommunitySubgroup>,
+) -> zapfast_ui.model.CommunityInfo {
+    zapfast_ui.model.CommunityInfo {
+        id: id.clone(),
+        name: name.clone(),
+        participant_count: members,
+        subgroups: subgroups.clone(),
+    }
+}
+
+fn sample() -> Controller {
+    let family = community(
+        "family",
+        "Family",
+        .Some(12),
+        [
+            subgroup("ann-family", "Announcements", true, .Some(40)),
+            subgroup("events", "Events", false, .Some(8)),
+        ],
+    )
+    let work = community(
+        "work",
+        "Work",
+        .Some(1),
+        [
+            subgroup("ann-work", "Announcements", true, .Some(20)),
+            subgroup("design", "Design", false, .Some(5)),
+        ],
+    )
+    set_loaded(
+        start(),
+        [family.clone(), work.clone()],
+        [
+            zapfast_ui.model.Chat {
+                id: "ann-family",
+                name: "Announcements",
+                kind: .Group,
+                is_default_sub_group: true,
+            },
+            zapfast_ui.model.Chat {
+                id: "events",
+                name: "Events",
+                kind: .Group,
+            },
+            zapfast_ui.model.Chat {
+                id: "ann-work",
+                name: "Announcements",
+                kind: .Group,
+                is_default_sub_group: true,
+            },
+        ],
+    )
+}
+
+test "page starts loading and lists the loaded communities with their member counts" {
+    let loading = start()
+    assert status(loading.clone()) == .Loading
+    assert status_title(status(loading.clone())) == LOADING_TITLE
+    assert status_body(.Loading) == LOADING_BODY
+
+    let empty = set_loading(start(), false)
+    assert status(empty.clone()) == .Empty
+    assert status_title(.Empty) == NO_COMMUNITIES
+
+    let ctl = sample()
+    assert ctl.loaded
+    assert !ctl.loading
+    assert status(ctl.clone()) == .Listed
+    let rows = rows(ctl.clone())
+    assert rows.len() == 2
+    assert rows[0].community.id == "family"
+    assert rows[0].meta == "2 groups · 12 members"
+    assert rows[1].meta == "2 groups · 1 member"
+    if subtitle(ctl.clone(), "family".clone()) is .Some(line) {
+        assert line == "Community · 2 groups · 12 members"
+    } else {
+        assert false
+    }
+    assert subtitle(ctl.clone(), "missing".clone()) is .None
+}
+
+test "search narrows the list and reports no matches" {
+    let ctl = sample()
+    let search = apply(ctl.clone(), Msg.SearchChanged("design".clone()))
+    assert search.action is .None
+    assert active(search.controller.clone())
+    assert rows(search.controller.clone()).len() == 1
+    assert rows(search.controller.clone())[0].community.id == "work"
+
+    let none = apply(ctl.clone(), Msg.SearchChanged("zzz".clone()))
+    assert rows(none.controller.clone()).len() == 0
+    assert status(none.controller.clone()) == .NoMatches
+    assert status_title(.NoMatches) == NO_MATCHES
+    assert status_body(.NoMatches) == NO_MATCHES_BODY
+
+    let cleared = clear_query(none.controller.clone())
+    assert rows(cleared.clone()).len() == 2
+}
+
+test "expanding one community collapses the other and lists its groups" {
+    let ctl = sample()
+    assert !expanded(ctl.clone(), "family".clone())
+
+    let open = apply(ctl.clone(), Msg.ToggleCommunity("family".clone()))
+    assert open.action is .None
+    assert expanded(open.controller.clone(), "family".clone())
+    if overview(open.controller.clone(), "family".clone()) is .Some(view) {
+        assert view.joined.len() == 2
+        assert view.unjoined.len() == 0
+        assert !groups_empty(view.clone())
+    } else {
+        assert false
+    }
+
+    if overview(open.controller.clone(), "work".clone()) is .Some(view) {
+        assert view.joined.len() == 1
+        assert view.unjoined.len() == 1
+    } else {
+        assert false
+    }
+
+    let moved = apply(open.controller.clone(), Msg.ToggleCommunity("work".clone()))
+    assert expanded(moved.controller.clone(), "work".clone())
+    assert !expanded(moved.controller.clone(), "family".clone())
+
+    let closed = apply(moved.controller.clone(), Msg.ToggleCommunity("work".clone()))
+    assert closed.controller.expanded is .None
+}
+
+test "collapsing, expanding and empty group overviews" {
+    let ctl = sample()
+    let opened = expand(ctl.clone(), "work".clone())
+    assert expanded(opened.clone(), "work".clone())
+    assert expanded(expand(opened.clone(), "work".clone()), "work".clone())
+    let shut = collapse(opened.clone())
+    assert shut.expanded is .None
+    assert collapse(shut.clone()).expanded is .None
+    let back = apply(opened.clone(), Msg.Collapse)
+    assert back.action is .None
+    assert back.controller.expanded is .None
+
+    let no_groups: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    let bare = community("bare", "Bare", .None, no_groups.clone())
+    let no_chats: Vec<zapfast_ui.model.Chat> = []
+    let with_bare = set_loaded(ctl.clone(), [bare.clone()], no_chats.clone())
+    if overview(with_bare.clone(), "bare".clone()) is .Some(view) {
+        assert groups_empty(view.clone())
+    } else {
+        assert false
+    }
+    assert community_members(bare.clone()) is .None
+    assert status(with_bare.clone()) == .Listed
+}
+
+test "member counts read singular and plural and keep unknown ones absent" {
+    assert members_label(1) == "1 member"
+    assert members_label(0) == "0 members"
+    assert members_label(43) == "43 members"
+    if members_text(.Some(1)) is .Some(one) {
+        assert one == "1 member"
+    } else {
+        assert false
+    }
+    assert members_text(.None) is .None
+    let no_groups: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    if community_members(community("c", "C", .Some(12), no_groups.clone())) is .Some(text) {
+        assert text == "12 members"
+    } else {
+        assert false
+    }
+    if subgroup_members(subgroup("g", "G", false, .Some(1))) is .Some(one_member) {
+        assert one_member == "1 member"
+    } else {
+        assert false
+    }
+    assert subgroup_members(subgroup("g", "G", false, .None)) is .None
+}
+
+test "page messages map to worker actions" {
+    let ctl = sample()
+    let opened = apply(ctl.clone(), Msg.OpenCommunity("work".clone()))
+    if opened.action is .Some(action) {
+        match action {
+            .OpenCommunity(id) => assert id == "work",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let subgroup_opened = apply(ctl.clone(), Msg.OpenSubgroup("events".clone()))
+    if subgroup_opened.action is .Some(action) {
+        match action {
+            .OpenChat(id) => assert id == "events",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let joined = apply(ctl.clone(), Msg.JoinSubgroup {
+        community: "work".clone(),
+        subgroup: "design".clone(),
+    })
+    if joined.action is .Some(action) {
+        match action {
+            .JoinCommunitySubgroup { community, subgroup } => {
+                assert community == "work"
+                assert subgroup == "design"
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let refreshed = apply(ctl.clone(), Msg.RefreshCommunity)
+    if refreshed.action is .Some(action) {
+        match action {
+            .RefreshCommunities => assert true,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert rows(refreshed.controller.clone()).len() == rows(ctl.clone()).len()
+}

@@ -1,0 +1,410 @@
+//! The login screen's QR code as a module grid: the pairing payload encoded
+//! into dark and light modules with the standard quiet zone around it, the
+//! runs to paint, and the Level-M error-correction figures behind it.
+//!
+//! `zapfast_ui.qr` turns the linking string into the bare matrix. This module
+//! pads it for drawing and answers what the screen asks before and while it
+//! paints: whether a payload fits, which version it needs, and how much of a
+//! code the error correction can still recover.
+//!
+//! Skipped, since they paint with `pkg/ui`:
+//!
+//! - filling the light square and each dark [`Run`] with the palette's code
+//!   colours;
+//! - turning [`Grid.place`]'s result into canvas strokes and textures.
+
+namespace zapfast_ui.ui_qr
+
+/// The QR standard's quiet zone around a code, in modules.
+pub const QUIET: u64 = 4
+
+/// The error-correction level `zapfast_ui.qr` encodes at: medium, which
+/// recovers roughly 15% of the code's codewords.
+pub const EC_LEVEL: str = "M"
+
+/// The lowest and highest QR versions.
+pub const MIN_VERSION: u64 = 1
+pub const MAX_VERSION: u64 = 40
+
+/// A rendered QR code: the encoded modules with the quiet zone around them.
+@derive(Eq)
+pub struct Grid {
+    /// Width of the encoded code without its quiet zone, in modules.
+    pub code_width: u64 = 0
+    /// Quiet zone on every side, in modules.
+    pub quiet: u64 = QUIET
+    /// Width of the whole grid including the quiet zone, in modules.
+    pub width: u64 = 0
+    /// Dark modules over the whole grid, row-major (`width * width`).
+    pub dark: Vec<bool> = []
+}
+
+/// One horizontal run of dark modules on a row of the grid.
+@derive(Copy, Eq)
+pub struct Run {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub len: u64 = 0
+}
+
+/// Where a grid lands when painted into a rectangle.
+@derive(Copy)
+pub struct Placement {
+    /// Top-left corner of the whole square, quiet zone included.
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    /// Side of the whole square, quiet zone included.
+    pub side: f32 = 0.0
+    /// Side of one module.
+    pub module: f32 = 0.0
+    /// Width of the quiet zone on each side, in points.
+    pub quiet: f32 = 0.0
+}
+
+/// The error-correction figures of one QR version at Level M.
+@derive(Copy, Eq)
+pub struct Ecc {
+    /// How many blocks the data is split into.
+    pub blocks: u64 = 0
+    /// Error-correction codewords in each block.
+    pub codewords: u64 = 0
+    /// Byte errors each block can still recover.
+    pub correctable: u64 = 0
+}
+
+/// Encodes a linking payload into a module grid with its quiet zone. `None`
+/// when the payload is empty or too large for a version-40 code.
+pub fn encode(payload: str) -> Option<Grid> {
+    if payload.is_empty() {
+        return .None
+    }
+    let code = zapfast_ui.qr.Qr.encode(payload.clone())
+    if code is .Some(qr) {
+        return .Some(with_quiet_zone(qr))
+    }
+    .None
+}
+
+/// Surrounds an already encoded QR matrix with the quiet zone.
+pub fn with_quiet_zone(code: zapfast_ui.qr.Qr) -> Grid {
+    let width = code.width + QUIET * 2
+    let dark: Vec<bool> = []
+    let y: u64 = 0
+    while y < width {
+        let x: u64 = 0
+        while x < width {
+            let inside = x >= QUIET && y >= QUIET && x < QUIET + code.width && y < QUIET + code.width
+            let value = if inside {
+                code.dark[(y - QUIET) * code.width + (x - QUIET)]
+            } else {
+                false
+            }
+            dark.push(value)
+            x += 1
+        }
+        y += 1
+    }
+    Grid { code_width: code.width, quiet: QUIET, width: width, dark: dark }
+}
+
+/// Whether the module at `(x, y)` is dark in the full grid, quiet zone
+/// included. Cells outside the grid are light.
+pub fn Grid.at(g: Grid, x: u64, y: u64) -> bool {
+    if x >= g.width || y >= g.width {
+        return false
+    }
+    g.dark[y * g.width + x]
+}
+
+/// Whether a module of the code itself, without the quiet zone, is dark.
+pub fn Grid.code_at(g: Grid, x: u64, y: u64) -> bool {
+    if x >= g.code_width || y >= g.code_width {
+        return false
+    }
+    g.at(x + g.quiet, y + g.quiet)
+}
+
+/// The dark runs of the whole grid, row by row, left to right.
+pub fn Grid.runs(g: Grid) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let y: u64 = 0
+    while y < g.width {
+        let x: u64 = 0
+        while x < g.width {
+            if !g.dark[y * g.width + x] {
+                x += 1
+                continue
+            }
+            let start = x
+            while x < g.width && g.dark[y * g.width + x] {
+                x += 1
+            }
+            out.push(Run { x: start, y: y, len: x - start })
+        }
+        y += 1
+    }
+    out
+}
+
+/// The side of one module, in points, when the whole grid fits a square of
+/// `side` points, snapped down to whole device pixels so runs do not seam.
+pub fn Grid.module(g: Grid, side: f32, pixels_per_point: f32) -> f32 {
+    if side <= 0.0 || g.width == 0 || pixels_per_point <= 0.0 {
+        return 0.0
+    }
+    std.f32.floor(side / g.width.to_f32() * pixels_per_point) / pixels_per_point
+}
+
+/// Places the grid centred in the rectangle at `(left, top)` of `width` by
+/// `height` points, with whole-device-pixel modules. `None` when not even one
+/// module fits.
+pub fn Grid.place(
+    g: Grid,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    pixels_per_point: f32,
+) -> Option<Placement> {
+    let side = std.f32.min(width, height)
+    let module = g.module(side, pixels_per_point)
+    if module <= 0.0 {
+        return .None
+    }
+    let total = module * g.width.to_f32()
+    .Some(Placement {
+        left: left + (width - total) / 2.0,
+        top: top + (height - total) / 2.0,
+        side: total,
+        module: module,
+        quiet: module * g.quiet.to_f32(),
+    })
+}
+
+/// The QR version of a code whose width, without the quiet zone, is
+/// `code_width` modules; zero when that is not a QR size.
+pub fn version_of(code_width: u64) -> u64 {
+    if code_width < 21 || code_width % 4 != 1 {
+        return 0
+    }
+    let version = (code_width - 17) / 4
+    if version > MAX_VERSION {
+        return 0
+    }
+    version
+}
+
+/// The smallest version whose Level-M byte capacity fits `bytes`, or `None`
+/// when a version-40 code cannot.
+pub fn version_for_len(bytes: u64) -> Option<u64> {
+    let version: u64 = MIN_VERSION
+    while version <= MAX_VERSION {
+        if bytes <= capacity_bytes(version) {
+            return .Some(version)
+        }
+        version += 1
+    }
+    .None
+}
+
+/// How many payload bytes a version holds at Level M.
+pub fn capacity_bytes(version: u64) -> u64 {
+    if version < MIN_VERSION || version > MAX_VERSION {
+        return 0
+    }
+    let data = TOTAL_CODWORDS[version] - ECC_PER_BLOCK[version] * BLOCKS[version]
+    let count = if version <= 9 { 8 } else { 16 }
+    (data * 8 - 4 - count) / 8
+}
+
+/// Whether a payload fits in any Level-M QR code.
+pub fn fits(payload: str) -> bool {
+    version_for_len(payload.len()) is .Some
+}
+
+/// The Level-M error-correction figures for `version`.
+pub fn ecc(version: u64) -> Option<Ecc> {
+    if version < MIN_VERSION || version > MAX_VERSION {
+        return .None
+    }
+    let codewords = ECC_PER_BLOCK[version]
+    .Some(Ecc {
+        blocks: BLOCKS[version],
+        codewords: codewords,
+        correctable: codewords / 2,
+    })
+}
+
+/// Whether the code of `version` can recover `errors` byte errors in one
+/// block at Level M.
+pub fn can_correct(version: u64, errors: u64) -> bool {
+    if ecc(version) is .Some(info) {
+        return errors <= info.correctable
+    }
+    false
+}
+
+// Level-M QR error-correction tables for versions 1 to 40, matching the
+// encoding `zapfast_ui.qr` produces.
+const ECC_PER_BLOCK: [u64; 41] = [
+    0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28,
+    28, 28, 28, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+]
+
+const BLOCKS: [u64; 41] = [
+    0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 18, 20, 22, 24, 28,
+    30, 33, 35, 38, 40, 43, 45, 48, 51, 54, 57, 60, 63, 66,
+]
+
+const TOTAL_CODWORDS: [u64; 41] = [
+    0, 26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733, 815, 901, 991,
+    1085, 1156, 1258, 1364, 1474, 1588, 1706, 1828, 1921, 2051, 2185, 2323, 2465, 2611, 2761,
+    2876, 3034, 3196, 3362, 3532, 3706,
+]
+
+test "a payload becomes a module grid with its quiet zone" {
+    let payload = "2@abcdefghijklmnopqrstuvwxyz,ABCDEFGHIJKLMNOPQRSTUVWXYZ,0123456789,="
+    let .Some(raw) = zapfast_ui.qr.Qr.encode(payload.clone()) else { return }
+    let .Some(g) = encode(payload.clone()) else { return }
+    assert g.quiet == QUIET
+    assert g.code_width == raw.width
+    assert g.width == raw.width + QUIET * 2
+    assert g.dark.len() == g.width * g.width
+    assert !g.at(0, 0)
+    assert !g.at(QUIET - 1, QUIET)
+    assert g.at(QUIET, QUIET) == raw.at(0, 0)
+    assert g.at(QUIET + 1, QUIET + 1) == raw.at(1, 1)
+    assert g.at(QUIET + 2, QUIET + 2) == raw.at(2, 2)
+    assert g.code_at(0, 0) == raw.at(0, 0)
+    assert g.code_at(raw.width - 1, raw.width - 1) == raw.at(raw.width - 1, raw.width - 1)
+    assert !g.at(g.width, 0)
+    assert !g.at(0, g.width)
+
+    let y: u64 = 0
+    while y < g.width {
+        let x: u64 = 0
+        while x < g.width {
+            let inside = x >= QUIET && y >= QUIET && x < g.width - QUIET && y < g.width - QUIET
+            if !inside {
+                assert !g.at(x, y)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "with_quiet_zone preserves the encoded modules" {
+    let .Some(raw) = zapfast_ui.qr.Qr.encode("hello") else { return }
+    let g = with_quiet_zone(raw.clone())
+    let y: u64 = 0
+    while y < raw.width {
+        let x: u64 = 0
+        while x < raw.width {
+            assert g.code_at(x, y) == raw.at(x, y)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "empty and oversized payloads have no grid" {
+    assert encode("") is .None
+    let big: str = ""
+    for _ in 0..2400 {
+        big.push("x")
+    }
+    assert encode(big.clone()) is .None
+    assert !fits(big.clone())
+    assert fits("hello")
+}
+
+test "dark runs cover every dark module once" {
+    let .Some(g) = encode("hello") else { return }
+    let runs = g.runs()
+    assert runs.len() > 0
+    let covered: Vec<bool> = []
+    while covered.len() < g.width * g.width {
+        covered.push(false)
+    }
+    for run in runs.clone() {
+        assert run.len > 0
+        assert run.y >= QUIET && run.y < g.width - QUIET
+        assert run.x >= QUIET && run.x + run.len <= g.width - QUIET
+        let i: u64 = 0
+        while i < run.len {
+            let at = run.y * g.width + run.x + i
+            assert !covered[at]
+            covered[at] = true
+            i += 1
+        }
+    }
+    let i: u64 = 0
+    while i < g.width * g.width {
+        assert covered[i] == g.dark[i]
+        i += 1
+    }
+}
+
+test "placement centres the grid and snaps modules to device pixels" {
+    let .Some(g) = encode("hello") else { return }
+    assert g.width == 29
+    let .Some(p) = g.place(10.0, 20.0, 400.0, 300.0, 1.0) else { return }
+    assert p.module == 10.0
+    assert p.side == 290.0
+    assert p.left == 65.0
+    assert p.top == 25.0
+    assert p.quiet == 40.0
+
+    let .Some(half) = g.place(0.0, 0.0, 200.0, 200.0, 2.0) else { return }
+    assert std.f32.abs(half.module - 6.5) < 0.0001
+    assert std.f32.abs(half.side - 188.5) < 0.0001
+    assert std.f32.abs(half.left - 5.75) < 0.0001
+    assert g.module(10.0, 1.0) == 0.0
+    assert g.place(0.0, 0.0, 10.0, 10.0, 1.0) is .None
+}
+
+test "error-correction helpers describe Level M" {
+    assert EC_LEVEL == "M"
+    assert version_of(21) == 1
+    assert version_of(25) == 2
+    assert version_of(177) == 40
+    assert version_of(20) == 0
+    assert version_of(22) == 0
+    assert version_of(181) == 0
+    assert capacity_bytes(1) == 14
+    assert capacity_bytes(9) == 180
+    assert capacity_bytes(10) == 213
+    assert capacity_bytes(40) == 1723
+    assert capacity_bytes(0) == 0
+    assert capacity_bytes(41) == 0
+
+    match version_for_len(14) {
+        .Some(v) => assert v == 1,
+        .None => assert false,
+    }
+    match version_for_len(15) {
+        .Some(v) => assert v == 2,
+        .None => assert false,
+    }
+    match version_for_len(1723) {
+        .Some(v) => assert v == 40,
+        .None => assert false,
+    }
+    assert version_for_len(1724) is .None
+
+    let e1 = ecc(1) ?? Ecc {}
+    assert e1.blocks == 1
+    assert e1.codewords == 10
+    assert e1.correctable == 5
+    assert can_correct(1, 5)
+    assert !can_correct(1, 6)
+
+    let e40 = ecc(40) ?? Ecc {}
+    assert e40.blocks == 66
+    assert e40.codewords == 30
+    assert e40.correctable == 15
+    assert ecc(0) is .None
+    assert ecc(41) is .None
+    assert !can_correct(0, 1)
+}

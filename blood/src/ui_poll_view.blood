@@ -1,0 +1,731 @@
+//! The poll message view: the poll card with its option bars, click-to-vote
+//! selection, the "Show votes" button and the results dialog.
+//!
+//! The module shapes the `PollState` the worker sends into the rows a view
+//! draws ([`card`], [`option_bars`]), decides which worker `Action` a click
+//! sends ([`vote_action`], [`refresh_action`], [`results_action`]) and builds
+//! the results dialog's ordered rows ([`dialog_for`], [`ordered_results`]).
+//! Drawing is read-only and never mutates the message or app state, matching
+//! the shell/view split in `view.blood`.
+//!
+//! Skipped, since they need the archive or the platform:
+//!
+//! - decrypting votes, polling the phone for older votes and sending the
+//!   ballot to the worker;
+//! - avatars, timestamps (`util::moment_stamp`) and the dialog's scroll
+//!   height;
+//! - the translation catalog: strings here are English source strings, and
+//!   the caller translates them.
+
+namespace zapfast_ui.ui_poll_view
+
+/// The thickness of an option's progress bar.
+pub const BAR_HEIGHT: f32 = 6.0
+/// The gap between the card's parts.
+pub const CARD_GAP: f32 = 6.0
+/// A poll card's corners.
+pub const CARD_RADIUS: f32 = 10.0
+/// The room inside a poll card.
+pub const CARD_PAD: f32 = 12.0
+
+/// What a clicked control asks the screen to do.
+@derive(Eq)
+pub enum Msg {
+    OpenResults {
+        chat: str,
+        message: str,
+    },
+    CloseResults,
+    Vote {
+        chat: str,
+        message: str,
+        choices: Vec<u64>,
+    },
+    Refresh {
+        chat: str,
+        message: str,
+    },
+}
+
+/// One option of a poll as the card draws it: its label, its count, whether
+/// this device selected it, and how full its progress bar is.
+pub struct OptionBar {
+    pub index: u64 = 0,
+    pub label: str = "",
+    pub count: u64 = 0,
+    pub selected: bool = false,
+    /// `count / voters`, clamped to 1.0; zero when nobody has voted.
+    pub fraction: f32 = 0.0,
+}
+
+/// The poll card's texts and option rows, ready to draw.
+pub struct PollCard {
+    pub question: str = "",
+    pub hint: str = "",
+    pub options: Vec<OptionBar> = [],
+    pub detail: str = "",
+    pub unavailable: Option<str> = .None,
+    pub refresh_wanted: bool = false,
+    pub show_results: bool = false,
+}
+
+/// The results dialog's state: the chat and message it is open for.
+pub struct State {
+    pub dialog: Option<zapfast_ui.ui_polls.Dialog> = .None,
+}
+
+/// The fill of an option's bar: its share of the voters, clamped to 1.
+pub fn bar_fraction(count: u64, voters: u64) -> f32 {
+    if voters == 0 || count == 0 {
+        return 0.0
+    }
+    let fraction = count.to_f32() / voters.to_f32()
+    if fraction > 1.0 {
+        return 1.0
+    }
+    fraction
+}
+
+/// Whether an option's bar draws any fill at all.
+pub fn bar_filled(count: u64, voters: u64) -> bool {
+    voters > 0 && count > 0
+}
+
+/// The card's option rows in the poll's option order, each with its count
+/// and its share of the voters.
+pub fn option_bars(options: Vec<str>, state: zapfast_ui.model.PollState) -> Vec<OptionBar> {
+    let bars: Vec<OptionBar> = []
+    let index: u64 = 0
+    for option in options {
+        let count = if index < state.counts.len() {
+            state.counts[index]
+        } else {
+            0
+        }
+        bars.push(OptionBar {
+            index: index,
+            label: option.clone(),
+            count: count,
+            selected: state.selected.contains(index),
+            fraction: bar_fraction(count, state.voters),
+        })
+        index = index + 1
+    }
+    bars
+}
+
+/// The card's status hint: the detail line, the unavailable note and
+/// whether a refresh is wanted.
+pub fn card(
+    question: str,
+    options: Vec<str>,
+    state: zapfast_ui.model.PollState,
+    enabled: bool,
+    pending: bool,
+) -> PollCard {
+    PollCard {
+        question: question.clone(),
+        hint: zapfast_ui.ui_polls.select_hint(state.selectable),
+        options: option_bars(options.clone(), state.clone()),
+        detail: zapfast_ui.ui_polls.ballot_detail(state.clone(), pending),
+        unavailable: zapfast_ui.ui_polls.unavailable(state.clone(), enabled),
+        refresh_wanted: enabled
+            && zapfast_ui.ui_polls.wants_refresh(state.clone(), pending),
+        show_results: zapfast_ui.ui_polls.show_results(state.clone()),
+    }
+}
+
+/// The selection a click on `index` would leave, or `.None` when the click
+/// cannot change the ballot.
+pub fn vote_choices(
+    state: zapfast_ui.model.PollState,
+    index: u64,
+) -> Option<Vec<u64>> {
+    zapfast_ui.ui_polls.selection_after_click(
+        state.selectable,
+        state.selected.clone(),
+        index,
+    )
+}
+
+/// The action a click on option `index` sends, or `.None` when the ballot
+/// is not accepting clicks (disabled, no voting key, or a vote pending).
+pub fn vote_action(
+    chat: str,
+    message: str,
+    state: zapfast_ui.model.PollState,
+    enabled: bool,
+    pending: bool,
+    index: u64,
+) -> Option<zapfast_ui.model.Action> {
+    if !enabled || !state.can_vote || pending {
+        return .None
+    }
+    if vote_choices(state, index) is .Some(choices) {
+        return .Some(zapfast_ui.model.Action.VotePoll {
+            chat: chat.clone(),
+            message: message.clone(),
+            choices: choices.clone(),
+        })
+    }
+    .None
+}
+
+/// The refresh action, only while the poll wants one, nothing is pending,
+/// the card is enabled, and its rectangle is visible.
+pub fn refresh_action(
+    chat: str,
+    message: str,
+    state: zapfast_ui.model.PollState,
+    enabled: bool,
+    pending: bool,
+    visible: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if !enabled || !visible {
+        return .None
+    }
+    if zapfast_ui.ui_polls.wants_refresh(state, pending) {
+        return .Some(zapfast_ui.model.Action.RefreshPoll {
+            chat: chat.clone(),
+            message: message.clone(),
+        })
+    }
+    .None
+}
+
+/// The action behind "Show votes", enabled only once someone has voted.
+pub fn results_action(
+    chat: str,
+    message: str,
+    state: zapfast_ui.model.PollState,
+) -> Option<zapfast_ui.model.Action> {
+    if !zapfast_ui.ui_polls.show_results(state) {
+        return .None
+    }
+    .Some(zapfast_ui.model.Action.ShowDialog(
+        zapfast_ui.model.Dialog.PollResults {
+            chat: chat.clone(),
+            message: message.clone(),
+        },
+    ))
+}
+
+/// The latest votes naming one option, in vote order.
+pub fn voters_for(state: zapfast_ui.model.PollState, index: u64) -> Vec<zapfast_ui.model.PollVoter> {
+    let voters: Vec<zapfast_ui.model.PollVoter> = []
+    for vote in state.votes {
+        if vote.choices.contains(index) {
+            voters.push(vote.clone())
+        }
+    }
+    voters
+}
+
+/// The results dialog's rows in option order (ascending option index),
+/// each keeping the order of its votes.
+pub fn ordered_results(message: zapfast_ui.ui_polls.PollMessage) -> zapfast_ui.ui_polls.Results {
+    let built = zapfast_ui.ui_polls.dialog_results(message)
+    let rows = built.rows.clone()
+    rows.sort_by { a, b => a.index.cmp(b.index) }
+    zapfast_ui.ui_polls.Results {
+        question: built.question.clone(),
+        history_complete: built.history_complete,
+        rows: rows,
+    }
+}
+
+/// The results dialog's rows for the poll message in `messages`, or `.None`
+/// when the message is gone or is not a poll.
+pub fn dialog_for(
+    messages: Vec<zapfast_ui.ui_polls.PollMessage>,
+    chat: str,
+    id: str,
+) -> Option<zapfast_ui.ui_polls.Results> {
+    if zapfast_ui.ui_polls.lookup(messages, chat, id) is .Some(message) {
+        return .Some(ordered_results(message))
+    }
+    .None
+}
+
+/// The line above an option's voters: its label and vote count.
+pub fn row_heading(row: zapfast_ui.ui_polls.ResultRow) -> str {
+    "${row.option}  ${zapfast_ui.ui_polls.option_votes_label(row.count)}"
+}
+
+/// Applies a screen message, updating the dialog state and returning the
+/// worker action when one crosses out of the screen.
+pub fn apply(mut s: State, msg: Msg) -> Option<zapfast_ui.model.Action> {
+    match msg {
+        .OpenResults { chat, message } => {
+            s.dialog = .Some(zapfast_ui.ui_polls.Dialog {
+                chat: chat.clone(),
+                message: message.clone(),
+            })
+            .Some(zapfast_ui.model.Action.ShowDialog(
+                zapfast_ui.model.Dialog.PollResults {
+                    chat: chat.clone(),
+                    message: message.clone(),
+                },
+            ))
+        }
+        .CloseResults => {
+            s.dialog = .None
+            .Some(zapfast_ui.model.Action.CloseDialog)
+        }
+        .Vote { chat, message, choices } => .Some(zapfast_ui.model.Action.VotePoll {
+            chat: chat.clone(),
+            message: message.clone(),
+            choices: choices.clone(),
+        }),
+        .Refresh { chat, message } => .Some(zapfast_ui.model.Action.RefreshPoll {
+            chat: chat.clone(),
+            message: message.clone(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(15.0),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn body_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.regular(13.5),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(12.0),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn card_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.panel)),
+        color: .Some(srgb(p.text)),
+        radius: CARD_RADIUS,
+        pad: ui.Insets {
+            left: CARD_PAD,
+            top: CARD_PAD,
+            right: CARD_PAD,
+            bottom: CARD_PAD,
+        },
+    })
+}
+
+fn option_style(selected: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let border = if selected { p.accent } else { p.outline }
+    v.style(ui.Style {
+        bg: .Some(srgb(p.surface)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.text)),
+        border: .Some(srgb(border)),
+        border_w: if selected { 1.5 } else { 1.0 },
+        radius: 6.0,
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
+    })
+}
+
+fn bar_style(selected: bool, filled: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if !filled {
+        p.outline
+    } else if selected {
+        p.accent
+    } else {
+        p.secondary
+    }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        radius: BAR_HEIGHT / 2.0,
+    })
+}
+
+fn action_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.panel)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.link)),
+        font: zapfast_ui.theme.regular(13.0),
+        radius: 6.0,
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 },
+    })
+}
+
+/// Draws one poll card: its question, hint, option rows with vote bars,
+/// status line, "Show votes" action and the messages a click sends.
+pub fn draw_card(
+    message: zapfast_ui.model.Message,
+    enabled: bool,
+    pending: bool,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    match message.content.clone() {
+        .Poll { question, options, state } => {
+            let built = card(question.clone(), options.clone(), state.clone(), enabled, pending)
+            let title = title_style(p.clone(), mut v)
+            let body = body_style(p.clone(), mut v)
+            let muted = muted_style(p.clone(), mut v)
+            let action = action_style(p.clone(), mut v)
+            let card_style = card_style(p.clone(), mut v)
+            let active = enabled && state.can_vote && !pending
+            v.col("poll-card-${message.id}", ui.Box {
+                w: .Fill,
+                h: .Hug,
+                gap: CARD_GAP,
+                style: card_style,
+            }) { mut v =>
+                v.label_styled(built.question.clone(), title)
+                v.label_styled(built.hint.clone(), muted)
+                for bar in built.options.clone() {
+                    let style = option_style(bar.selected, p.clone(), mut v)
+                    let count = std.text.show(bar.count)
+                    let label = "${bar.label}  ${count}"
+                    let choices = vote_choices(state.clone(), bar.index)
+                    if active && choices is .Some(selected) {
+                        v.button_styled(
+                            "poll-option-${bar.index}",
+                            label,
+                            style,
+                            Msg.Vote {
+                                chat: message.chat.clone(),
+                                message: message.id.clone(),
+                                choices: selected.clone(),
+                            },
+                        )
+                    } else {
+                        v.label_styled(label, body)
+                    }
+                    let filled = bar_filled(bar.count, state.voters)
+                    let track = bar_style(bar.selected, filled, p.clone(), mut v)
+                    v.rect("poll-bar-${bar.index}", ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: BAR_HEIGHT },
+                        style: track,
+                    })
+                }
+                v.label_styled(built.detail.clone(), muted)
+                if built.unavailable is .Some(note) {
+                    v.label_styled(note, muted)
+                }
+                if built.show_results {
+                    v.button_styled(
+                        "poll-show-votes",
+                        zapfast_ui.ui_polls.SHOW_VOTES,
+                        action,
+                        Msg.OpenResults {
+                            chat: message.chat.clone(),
+                            message: message.id.clone(),
+                        },
+                    )
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Draws the poll results dialog for `chat` and `id`: the question, the
+/// incomplete-history note, and each option's heading followed by its known
+/// voters.
+pub fn draw_results(
+    chat: str,
+    id: str,
+    messages: Vec<zapfast_ui.ui_polls.PollMessage>,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let title = title_style(p.clone(), mut v)
+    let body = body_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let action = action_style(p.clone(), mut v)
+    v.col("poll-results-dialog", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }) { mut v =>
+        v.row("poll-results-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.label_styled(zapfast_ui.ui_polls.POLL_RESULTS, title)
+            v.button_styled(
+                "poll-results-close",
+                zapfast_ui.ui_polls.CLOSE,
+                action,
+                Msg.CloseResults,
+            )
+        }
+        if dialog_for(messages, chat.clone(), id.clone()) is .Some(dialog) {
+            v.label_styled(dialog.question.clone(), title)
+            if !dialog.history_complete {
+                v.label_styled(zapfast_ui.ui_polls.HISTORY_INCOMPLETE, muted)
+            }
+            for row in dialog.rows.clone() {
+                v.label_styled(row_heading(row.clone()), body)
+                for voter in row.voters.clone() {
+                    v.label_styled(voter.name.clone(), muted)
+                }
+                if row.missing_details {
+                    v.label_styled(zapfast_ui.ui_polls.DETAILS_UNAVAILABLE, muted)
+                }
+            }
+        } else {
+            v.label_styled(zapfast_ui.ui_polls.POLL_GONE, muted)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn poll_message() -> zapfast_ui.ui_polls.PollMessage {
+    zapfast_ui.ui_polls.PollMessage {
+        chat: "alice".clone(),
+        id: "p1".clone(),
+        question: "Lunch?".clone(),
+        options: ["Pizza".clone(), "Pasta".clone()],
+        state: zapfast_ui.model.PollState {
+            selectable: 2,
+            counts: [1, 2],
+            voters: 3,
+            selected: [0],
+            votes: [
+                zapfast_ui.model.PollVoter {
+                    id: "bob".clone(),
+                    name: "Bob".clone(),
+                    timestamp: 10,
+                    choices: [1],
+                },
+                zapfast_ui.model.PollVoter {
+                    id: "alice".clone(),
+                    name: "Alice".clone(),
+                    timestamp: 20,
+                    choices: [0, 1],
+                },
+            ],
+        },
+    }
+}
+
+test "option bars keep poll order and share of voters" {
+    let state = zapfast_ui.model.PollState {
+        counts: [2, 0, 1, 9],
+        voters: 4,
+        selected: [1],
+    }
+    let bars = option_bars(["A".clone(), "B".clone(), "C".clone()], state.clone())
+    assert bars.len() == 3
+    assert bars[0].index == 0
+    assert bars[0].label == "A"
+    assert bars[0].count == 2
+    assert !bars[0].selected
+    assert std.f32.abs(bars[0].fraction - 0.5) < 0.001
+    assert bars[1].selected
+    assert bars[1].count == 0
+    assert bars[1].fraction == 0.0
+    assert bars[2].count == 1
+    assert bar_fraction(9, 4) == 1.0
+    assert bar_fraction(1, 0) == 0.0
+    assert bar_filled(1, 3)
+    assert !bar_filled(0, 3)
+    assert !bar_filled(1, 0)
+}
+
+test "card carries hint, detail, availability and refresh state" {
+    let state = zapfast_ui.model.PollState {
+        selectable: 1,
+        counts: [1, 0],
+        voters: 1,
+        history_complete: true,
+        can_vote: true,
+        refresh_needed: true,
+    }
+    let built = card("Lunch?".clone(), ["Pizza".clone(), "Pasta".clone()], state.clone(), true, false)
+    assert built.question == "Lunch?"
+    assert built.hint == zapfast_ui.ui_polls.SELECT_ONE
+    assert built.options.len() == 2
+    assert built.detail == "1 vote"
+    assert built.unavailable is .None
+    assert built.refresh_wanted
+    assert built.show_results
+    let offline = card("Lunch?".clone(), ["Pizza".clone(), "Pasta".clone()], state, false, false)
+    assert offline.unavailable is .Some
+    assert !offline.refresh_wanted
+}
+
+test "a click votes only while the ballot is live and not full" {
+    let live = zapfast_ui.model.PollState {
+        selectable: 2,
+        selected: [0],
+        can_vote: true,
+    }
+    let action = vote_action("alice", "p1", live.clone(), true, false, 1)
+    if action is .Some(got) {
+        match got {
+            .VotePoll { chat, message, choices } => {
+                assert chat == "alice"
+                assert message == "p1"
+                assert choices == [0, 1]
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let full = zapfast_ui.model.PollState {
+        selectable: 2,
+        selected: [0, 1],
+        can_vote: true,
+    }
+    assert vote_action("alice", "p1", full, true, false, 2) is .None
+    assert vote_action("alice", "p1", live.clone(), false, false, 1) is .None
+    assert vote_action("alice", "p1", live.clone(), true, true, 1) is .None
+    assert vote_action("alice", "p1", zapfast_ui.model.PollState {
+        selectable: 1,
+        can_vote: false,
+    }, true, false, 1) is .None
+}
+
+test "refresh is sent once, only when needed and visible" {
+    let needed = zapfast_ui.model.PollState {
+        refresh_needed: true,
+    }
+    assert refresh_action("alice", "p1", needed.clone(), true, false, true) is .Some
+    assert refresh_action("alice", "p1", needed.clone(), true, false, false) is .None
+    assert refresh_action("alice", "p1", needed.clone(), true, true, true) is .None
+    assert refresh_action("alice", "p1", needed.clone(), false, false, true) is .None
+    assert refresh_action("alice", "p1", zapfast_ui.model.PollState {
+        refresh_needed: true,
+        refreshing: true,
+    }, true, false, true) is .None
+}
+
+test "show votes waits for a voter and opens the results dialog" {
+    assert results_action("alice", "p1", zapfast_ui.model.PollState {}) is .None
+    let action = results_action("alice", "p1", zapfast_ui.model.PollState { voters: 1 })
+    if action is .Some(got) {
+        match got {
+            .ShowDialog(.PollResults { chat, message }) => {
+                assert chat == "alice"
+                assert message == "p1"
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "results rows keep option order and votes follow their option" {
+    let message = poll_message()
+    let rows = ordered_results(message.clone())
+    assert rows.question == "Lunch?"
+    assert rows.rows.len() == 2
+    assert rows.rows[0].index == 0
+    assert rows.rows[0].option == "Pizza"
+    assert rows.rows[0].count == 1
+    assert rows.rows[0].voters.len() == 1
+    assert rows.rows[0].voters[0].name == "Alice"
+    assert rows.rows[1].option == "Pasta"
+    assert rows.rows[1].count == 2
+    assert rows.rows[1].voters.len() == 2
+    assert rows.rows[1].voters[0].name == "Bob"
+    assert rows.rows[1].voters[1].name == "Alice"
+    assert row_heading(rows.rows[1].clone()) == "Pasta  2 votes"
+    let voters = voters_for(message.state.clone(), 1)
+    assert voters.len() == 2
+}
+
+test "ordered results sort descending indices back into option order" {
+    let rows: Vec<zapfast_ui.ui_polls.ResultRow> = [
+        zapfast_ui.ui_polls.ResultRow { index: 2, option: "C".clone(), count: 0 },
+        zapfast_ui.ui_polls.ResultRow { index: 0, option: "A".clone(), count: 1 },
+        zapfast_ui.ui_polls.ResultRow { index: 1, option: "B".clone(), count: 0 },
+    ]
+    rows.sort_by { a, b => a.index.cmp(b.index) }
+    assert rows[0].index == 0
+    assert rows[1].index == 1
+    assert rows[2].index == 2
+}
+
+test "dialog lookup finds only the named chat and fallback for nothing" {
+    let message = poll_message()
+    let found = dialog_for([message.clone()], "alice", "p1")
+    assert found is .Some
+    if found is .Some(dialog) {
+        assert dialog.rows.len() == 2
+        assert dialog.rows[0].option == "Pizza"
+    } else {
+        assert false
+    }
+    assert dialog_for([message.clone()], "bob", "p1") is .None
+    assert dialog_for([message], "alice", "p2") is .None
+}
+
+test "apply tracks the open dialog and emits worker actions" {
+    let s = State {}
+    let opened = apply(mut s, Msg.OpenResults { chat: "alice".clone(), message: "p1".clone() })
+    assert opened is .Some
+    assert s.dialog is .Some
+    let voted = apply(mut s, Msg.Vote {
+        chat: "alice".clone(),
+        message: "p1".clone(),
+        choices: [0],
+    })
+    assert voted is .Some
+    let refreshed = apply(mut s, Msg.Refresh { chat: "alice".clone(), message: "p1".clone() })
+    assert refreshed is .Some
+    let closed = apply(mut s, Msg.CloseResults)
+    assert closed is .Some
+    assert s.dialog is .None
+}
+
+test "draws the poll card and results dialog without trapping" {
+    let poll = zapfast_ui.model.Message {
+        id: "p1".clone(),
+        chat: "alice".clone(),
+        content: zapfast_ui.model.Content.Poll {
+            question: "Lunch?".clone(),
+            options: ["Pizza".clone(), "Pasta".clone()],
+            state: zapfast_ui.model.PollState {
+                selectable: 1,
+                counts: [2, 1],
+                selected: [0],
+                voters: 3,
+                can_vote: true,
+                history_complete: true,
+                refresh_needed: true,
+            },
+        },
+    }
+    let p = zapfast_ui.theme.Palette.dark()
+    let card_view = ui.View.new<Msg>(64, 500.0, 400.0)
+    draw_card(poll.clone(), true, false, p.clone(), mut card_view)
+    assert card_view.node_count() > 0
+    let other = zapfast_ui.model.Message {
+        id: "m1".clone(),
+        chat: "alice".clone(),
+        content: zapfast_ui.model.Content.text("hi"),
+    }
+    let plain = ui.View.new<Msg>(64, 500.0, 400.0)
+    draw_card(other, true, false, p.clone(), mut plain)
+    assert plain.node_count() == 0
+    let results = ui.View.new<Msg>(64, 500.0, 400.0)
+    draw_results("alice", "p1", [poll_message()], p.clone(), mut results)
+    assert results.node_count() > 0
+    let gone = ui.View.new<Msg>(64, 500.0, 400.0)
+    draw_results("alice", "p2", [], p, mut gone)
+    assert gone.node_count() > 0
+}
