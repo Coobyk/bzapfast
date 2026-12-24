@@ -1,23 +1,19 @@
 # ZapFast's Blood frontend
 
 A native [Blood](https://blood-lang.org) window that draws ZapFast and talks
-to the existing Rust worker through `zapfast-bridge`. This is the first slice
-of the move to Blood: the view and its state are Blood, the worker (link,
-archive, WhatsApp protocol) is still Rust behind a narrow JSON boundary that
-shrinks as more of the app moves over.
+to the Blood bridge (`blood-bridge`) through `zapfast-bridge`'s NDJSON
+protocol. Both the window and the bridge are Blood: the Rust crate has been
+removed.
 
 ## Run
 
 ```sh
-# Build the Rust side: the worker and the bridge binary.
-cargo build --bin zapfast-bridge
+# Build the Blood bridge (serves the mock account over the NDJSON files).
+cd blood-bridge && blood build zapfast_bridge.main -o /tmp/zapfast-bridge
 
-# In `blood/`, build and run the Blood window (Blood 0.0.20).
-blood build -o /tmp/zapfast-ui
-ZAPFAST_BRIDGE=../target/debug/zapfast-bridge /tmp/zapfast-ui
-
-# No linked account? The bridge can serve canned chats.
-ZAPFAST_BRIDGE=../target/debug/zapfast-bridge ZAPFAST_BRIDGE_ARGS=--mock /tmp/zapfast-ui
+# Build and run the Blood window (Blood 0.0.20).
+cd ../blood && blood build -o /tmp/zapfast-ui
+ZAPFAST_BRIDGE=/tmp/zapfast-bridge /tmp/zapfast-ui
 ```
 
 If the Blood cache is not writable, point `XDG_CACHE_HOME` at a temp folder

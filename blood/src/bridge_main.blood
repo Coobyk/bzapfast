@@ -1,0 +1,226 @@
+//! ZapFast's Blood bridge: serves the canned mock account over the same
+//! NDJSON files the Rust bridge used (`events.ndjson` / `commands.ndjson`).
+
+namespace zapfast_ui.bridge_main
+
+pub const DEFAULT_DIR: str = "/tmp/zapfast-blood"
+
+struct Thread {
+    chat: str = ""
+    rows: Vec<zapfast_ui.protocol.MessageRow> = []
+}
+
+fn dir() -> str needs { std.sys.Env } {
+    std.os.env("ZAPFAST_BRIDGE_DIR") ?? DEFAULT_DIR
+}
+
+fn events_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "events.ndjson")
+}
+
+fn commands_path() -> str needs { std.sys.Env } {
+    std.path.join(dir(), "commands.ndjson")
+}
+
+fn prepare() -> bool needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir())?
+        std.sys.Fs.write(events_path(), Vec.new<u8>())?
+        std.sys.Fs.write(commands_path(), Vec.new<u8>())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn emit_event(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte(10)
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(events_path(), std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if move opened is .Some(fd) {
+        let _ = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+fn mock_chats() -> Vec<zapfast_ui.protocol.ChatRow> {
+    [
+        zapfast_ui.protocol.ChatRow {
+            id: "alice@s.whatsapp.net",
+            name: "Alice",
+            preview: "Are we still on for lunch?",
+            unread: 2,
+            time: 1_765_000_000,
+        },
+        zapfast_ui.protocol.ChatRow {
+            id: "design@g.us",
+            name: "Design team",
+            preview: "Marta: pushed the new palette",
+            time: 1_764_999_000,
+        },
+        zapfast_ui.protocol.ChatRow {
+            id: "bob@s.whatsapp.net",
+            name: "Bob",
+            preview: "See you there",
+            time: 1_764_990_000,
+        },
+    ]
+}
+
+fn mock_threads() -> Vec<Thread> {
+    [
+        Thread {
+            chat: "alice@s.whatsapp.net",
+            rows: [
+                zapfast_ui.protocol.MessageRow {
+                    id: "m1",
+                    sender: "Alice",
+                    text: "Hey! Are we still on for lunch?",
+                    time: 1_764_999_900,
+                },
+                zapfast_ui.protocol.MessageRow {
+                    id: "m2",
+                    from_me: true,
+                    sender: "Me",
+                    text: "Yes, noon at the usual place.",
+                    time: 1_765_000_000,
+                },
+            ],
+        },
+        Thread {
+            chat: "design@g.us",
+            rows: [zapfast_ui.protocol.MessageRow {
+                id: "m3",
+                sender: "Marta",
+                text: "Pushed the new palette, have a look.",
+                time: 1_764_999_000,
+            }],
+        },
+        Thread {
+            chat: "bob@s.whatsapp.net",
+            rows: [zapfast_ui.protocol.MessageRow {
+                id: "m4",
+                sender: "Bob",
+                text: "See you there",
+                time: 1_764_990_000,
+            }],
+        },
+    ]
+}
+
+fn thread_rows(threads: Vec<Thread>, chat: str) -> Vec<zapfast_ui.protocol.MessageRow> {
+    for thread in threads {
+        if thread.chat == chat {
+            return thread.rows.clone()
+        }
+    }
+    Vec.new<zapfast_ui.protocol.MessageRow>()
+}
+
+fn clear_unread(mut chats: Vec<zapfast_ui.protocol.ChatRow>, chat: str) {
+    let index: u64 = 0
+    while index < chats.len() {
+        if chats[index].id == chat {
+            chats[index].unread = 0
+        }
+        index += 1
+    }
+}
+
+fn set_preview(mut chats: Vec<zapfast_ui.protocol.ChatRow>, chat: str, text: str) {
+    let index: u64 = 0
+    while index < chats.len() {
+        if chats[index].id == chat {
+            chats[index].preview = text.clone()
+        }
+        index += 1
+    }
+}
+
+fn push_message(mut threads: Vec<Thread>, chat: str, row: zapfast_ui.protocol.MessageRow) {
+    let index: u64 = 0
+    while index < threads.len() {
+        if threads[index].chat == chat {
+            threads[index].rows.push(row.clone())
+            return
+        }
+        index += 1
+    }
+    threads.push(Thread { chat: chat.clone(), rows: [row.clone()] })
+}
+
+fn command_line(line: str) -> Option<zapfast_ui.protocol.Envelope> {
+    try {
+        Option.Some(zapfast_ui.protocol.decode(line)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !prepare() {
+        return 1
+    }
+    let chats = mock_chats()
+    let threads = mock_threads()
+    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+    emit_event(zapfast_ui.protocol.link_event("connected"))
+    let next_id: u64 = 5
+    let offset: u64 = 0
+    loop {
+        let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
+        if bytes.len() > offset {
+            let fresh = bytes.slice(offset, bytes.len())
+            offset = bytes.len()
+            let text = std.text.from_utf8_lossy(fresh.view_of())
+            for line in std.text.split(text, "\n") {
+                if line.trim().is_empty() {
+                    continue
+                }
+                if command_line(line.clone()) is .Some(command) {
+                    if command.cmd == "shutdown" {
+                        return 0
+                    }
+                    if command.cmd == "open_chat" {
+                        clear_unread(mut chats, command.chat.clone())
+                        let rows = thread_rows(threads.clone(), command.chat.clone())
+                        emit_event(zapfast_ui.protocol.messages_event(command.chat.clone(), rows))
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    } else if command.cmd == "send_text" {
+                        let text_in = command.text.trim()
+                        if text_in.is_empty() || command.chat.is_empty() {
+                            continue
+                        }
+                        let row = zapfast_ui.protocol.MessageRow {
+                            id: "m${next_id}",
+                            from_me: true,
+                            sender: "Me",
+                            text: text_in.clone(),
+                            time: 1_765_000_100 + next_id.to_i64(),
+                        }
+                        next_id += 1
+                        push_message(mut threads, command.chat.clone(), row)
+                        set_preview(mut chats, command.chat.clone(), text_in.clone())
+                        let rows = thread_rows(threads.clone(), command.chat.clone())
+                        emit_event(zapfast_ui.protocol.messages_event(command.chat.clone(), rows))
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    } else if command.cmd == "mark_read" {
+                        clear_unread(mut chats, command.chat.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(15))
+    }
+}
