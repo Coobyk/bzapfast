@@ -1,0 +1,187 @@
+//! Paces sticker downloads so a burst of them never trips WhatsApp's rate
+//! limit.
+//!
+//! Ported from `src/backend/worker/sticker_pace.rs`: the favorite queue, the
+//! in-flight and per-tick limits, the exponential pause after a rate limit,
+//! and the error classification for rate limits and missing files.
+//!
+//! The worker's five-second clock, its timers, the download itself and the
+//! seven-day cleanup of gone favorites stay in Rust. Callers pass the current
+//! monotonic time in seconds (`now`) and the number of downloads in flight.
+
+namespace zapfast_ui.sticker_pace
+
+/// Favorites started per tick of the worker's five-second clock.
+pub const PER_TICK: u64 = 2
+
+/// Favorite downloads, and picker downloads (recent and chat stickers
+/// together), allowed in flight at once.
+pub const IN_FLIGHT: u64 = 2
+
+/// The first pause after the server says to slow down, doubled each time
+/// it says so again, in seconds.
+pub const FIRST_SECS: i64 = 30
+
+/// Longest pause after repeated rate limits, fifteen minutes.
+pub const LONGEST_SECS: i64 = 15 * 60
+
+/// How long a favorite whose file is gone from the servers rests before it
+/// is asked for again, seven days.
+pub const GONE_FOR_SECS: i64 = 7 * 24 * 60 * 60
+
+/// Favorites queued for fetching, plus the current rate-limit pause.
+pub struct Pace {
+    pub queue: Vec<str> = []
+    pub queued: Set<str> = Set.new()
+    /// When downloads may start again, as a monotonic time in seconds.
+    pub until: Option<i64> = .None,
+    /// The length of the most recent pause, in seconds.
+    pub pause: i64 = 0,
+}
+
+/// Queues a favorite for fetching, once.
+pub fn Pace.push(mut p: Pace, hash: str) {
+    if p.queued.insert(hash.clone()) {
+        p.queue.push(hash.clone())
+    }
+}
+
+/// Whether downloads may start now, or the server asked to wait.
+pub fn Pace.open(p: Pace, now: i64) -> bool {
+    if p.until is .Some(until) {
+        now >= until
+    } else {
+        true
+    }
+}
+
+/// The favorites to start now, given how many are already in flight.
+pub fn Pace.take(mut p: Pace, now: i64, in_flight: u64) -> Vec<str> {
+    if !p.open(now) {
+        return []
+    }
+    let room = std.num.min(PER_TICK, IN_FLIGHT.saturating_sub(in_flight))
+    let taken: Vec<str> = []
+    let started: u64 = 0
+    while started < room {
+        if p.queue.is_empty() {
+            break
+        }
+        let hash = p.queue.remove(0) ?? ""
+        p.queued.remove(hash.clone())
+        taken.push(hash.clone())
+        started += 1
+    }
+    taken
+}
+
+/// The server said to slow down: pause every sticker download, longer
+/// each time it says so again before a pause has passed.
+pub fn Pace.limited(mut p: Pace, now: i64) {
+    let again = false
+    if p.until is .Some(until) {
+        if now < until + p.pause {
+            again = true
+        }
+    }
+    if again {
+        p.pause = std.num.min(p.pause * 2, LONGEST_SECS)
+    } else {
+        p.pause = FIRST_SECS
+    }
+    p.until = .Some(now + p.pause)
+}
+
+pub fn Pace.is_empty(p: Pace) -> bool {
+    p.queue.is_empty()
+}
+
+/// Whether a download error names this HTTP status, in either of the
+/// library's spellings: `status: 403` in a plain message, or
+/// `http_status: Some(403)` in its `MediaFailure` diagnostic (#888).
+pub fn names_status(error: str, code: u16) -> bool {
+    error.contains("status: ${code}")
+        || error.contains("http_status: Some(${code})")
+}
+
+/// Whether a download error is the server's rate limit. A media session the
+/// server refuses carries the code as `iq_code`, with no HTTP status.
+pub fn rate_limited(error: str) -> bool {
+    error.contains("rate-overlimit")
+        || error.contains("code=429")
+        || error.contains("iq_code: Some(429)")
+        || names_status(error, 429)
+}
+
+/// Whether a download error means the file is gone from the servers, so
+/// asking again soon cannot help.
+pub fn gone(error: str) -> bool {
+    names_status(error, 403) || names_status(error, 404) || names_status(error, 410)
+}
+
+priv fn media_failure(status: str) -> str {
+    "the CDN rejected the media reference: MediaFailure { preparation: None, iq_kind: None, iq_code: None, http_status: ${status}, io_kind: None, media_validation: false, .. }"
+}
+
+priv fn refused_session(code: str) -> str {
+    "failed to obtain media session (forced refresh: false): MediaFailure { preparation: None, iq_kind: Some(\"server_rejection\"), iq_code: ${code}, http_status: None, io_kind: None, media_validation: false, .. }"
+}
+
+test "favorites start two at a time and only once each" {
+    let pace = Pace {}
+    let now: i64 = 100
+    for hash in ["a", "b", "c", "a"] {
+        pace.push(hash.clone())
+    }
+    assert pace.take(now, 0) == ["a", "b"]
+    assert pace.take(now, 2).is_empty()
+    assert pace.take(now, 1) == ["c"]
+    assert pace.is_empty()
+}
+
+test "a rate limit pauses and a second one pauses longer" {
+    let pace = Pace {}
+    pace.push("a")
+    let now: i64 = 1000
+    pace.limited(now)
+    assert !pace.open(now + 29)
+    assert pace.take(now + 29, 0).is_empty()
+    let later = now + 30
+    assert pace.open(later)
+    pace.limited(later)
+    assert !pace.open(later + 59)
+    assert pace.open(later + 60)
+    // Long after the last pause, the next one starts short again.
+    let much_later = later + 3600
+    pace.limited(much_later)
+    assert pace.open(much_later + FIRST_SECS)
+}
+
+test "errors are read the way the library writes them" {
+    assert rate_limited("received a server error response: code=429, text='rate-overlimit'")
+    assert gone("Download failed with status: 403")
+    assert gone("Download media not found/expired with status: 410")
+    assert !gone("received a server error response: code=429, text='rate-overlimit'")
+    assert !rate_limited("Download failed with status: 403")
+}
+
+test "media failure diagnostics are read too" {
+    for code in ["403", "404", "410"] {
+        let error = media_failure("Some(${code})")
+        assert gone(error)
+        assert !rate_limited(error)
+    }
+    let limited = "every media host failed: ${media_failure("Some(429)")}"
+    assert rate_limited(limited)
+    assert !gone(limited)
+    assert !gone(media_failure("Some(500)"))
+    assert !gone(media_failure("Some(4030)"))
+    assert !gone(media_failure("None"))
+    assert !rate_limited(media_failure("None"))
+}
+
+test "a refused media session is a rate limit" {
+    assert rate_limited(refused_session("Some(429)"))
+    assert !gone(refused_session("Some(429)"))
+    assert !rate_limited(refused_session("Some(500)"))
+}

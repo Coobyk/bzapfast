@@ -1,0 +1,420 @@
+//! Contact names: how a person's name is normalized and chosen for a chat.
+//!
+//! Ported from the pure parts of `src/backend/worker/contact_names.rs` (the
+//! archive marker and the state machine around the one-time contact replay)
+//! and the name rules in `src/backend/worker.rs` (`on_contact_update`,
+//! `contact_name`, `name_for`, `chat_name`, `fallback_name`,
+//! `keeps_its_name`) and `bot_names.rs` (`needs_bot_name`).
+//!
+//! Skipped, since they need the archive, the protocol or the network:
+//!
+//! - the CriticalUnblockLow resync itself (`Worker::recover_first_names`
+//!   spawns a task on `resync_app_state` and reports through
+//!   `Command::FirstNamesRecovered`); [`Recovery`] keeps only its guards;
+//! - writing the `FIRST_NAMES_RECOVERED` marker to the archive
+//!   (`Worker::first_names_recovered`);
+//! - storing contacts, renaming chats and emitting events;
+//! - formatting a number with libphonenumber metadata (`util::phone`): the
+//!   fallback grouping in [`fallback_name`] matches Rust's grouping only when
+//!   libphonenumber has no format of its own.
+
+namespace zapfast_ui.contact_names
+
+/// Archive marker: the contacts were replayed with their first names, and
+/// with whether each is saved (v2), which status audiences read.
+pub const FIRST_NAMES_RECOVERED: str = "contact_first_names_recovered_v2"
+
+/// Whether the one-time contact replay has run, or is running right now.
+pub struct Recovery {
+    pub recovered: bool = false
+    pub recovering: bool = false
+}
+
+/// The guards before the replay may be asked of the phone: not done or
+/// running already, connected, and with a client to ask.
+pub fn Recovery.begin(mut r: Recovery, connected: bool, has_client: bool) -> bool {
+    if r.recovered || r.recovering || !connected || !has_client {
+        return false
+    }
+    r.recovering = true
+    true
+}
+
+/// The replay's answer. An unfinished replay waits for the next connection;
+/// a finished one is recorded once and never asked again. Returns whether the
+/// archive should record [`FIRST_NAMES_RECOVERED`].
+pub fn Recovery.finish(mut r: Recovery, complete: bool) -> bool {
+    r.recovering = false
+    if !complete {
+        return false
+    }
+    r.recovered = true
+    true
+}
+
+/// The first name as kept with a contact: trimmed, and an empty one is none.
+/// A first name may hold several words (`My Dih`), so it is never cut at a
+/// space.
+pub fn normalize_first_name(first: Option<str>) -> Option<str> {
+    if first is .Some(name) {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// The full and first names a contact update leaves stored. The full name
+/// falls back to the first one; a first name is kept only beside a name and
+/// only when it is not empty (an empty first name is none).
+pub fn updated_names(full: Option<str>, first: Option<str>) -> (Option<str>, Option<str>) {
+    let name: Option<str> = .None
+    if full is .Some(value) {
+        if !value.is_empty() {
+            name = .Some(value.clone())
+        }
+    } else if first is .Some(value) {
+        if !value.is_empty() {
+            name = .Some(value.clone())
+        }
+    }
+    let kept_first: Option<str> = .None
+    if name is .Some(_) {
+        if first is .Some(value) {
+            if !value.is_empty() {
+                kept_first = .Some(value.clone())
+            }
+        }
+    }
+    (name, kept_first)
+}
+
+/// Whether a push name is worth remembering: not empty and never our own.
+pub fn remember_push_name(id: str, me: str, push_name: str) -> bool {
+    !push_name.is_empty() && id != me
+}
+
+/// The account id the worker answers to: its phone number when known, else
+/// its privacy id, else `me`.
+pub fn self_id(me_pn: Option<str>, me_lid: Option<str>) -> str {
+    if me_pn is .Some(id) {
+        return id.clone()
+    }
+    if me_lid is .Some(id) {
+        return id.clone()
+    }
+    "me"
+}
+
+/// A contact's WhatsApp label: its saved full name, else `~` and its push
+/// name.
+pub fn contact_name(contacts: Vec<zapfast_ui.model.Contact>, id: str) -> Option<str> {
+    for contact in contacts {
+        if contact.id == id {
+            return contact.label()
+        }
+    }
+    .None
+}
+
+/// A name for a quote or mention: `You` for ourselves (by phone number or
+/// privacy id), the contact's label, else the formatted number.
+pub fn name_for(
+    contacts: Vec<zapfast_ui.model.Contact>,
+    id: str,
+    me_pn: Option<str>,
+    me_lid: Option<str>,
+) -> Option<str> {
+    if me_pn is .Some(mine) {
+        if id == mine {
+            return .Some("You")
+        }
+    }
+    if me_lid is .Some(mine) {
+        if id == mine {
+            return .Some("You")
+        }
+    }
+    let name = contact_name(contacts.clone(), id)
+    if name is .Some(label) {
+        return .Some(label.clone())
+    }
+    if zapfast_ui.model.phone_of(id) is .Some(digits) {
+        return .Some(display_number(digits))
+    }
+    .None
+}
+
+/// The best current chat name: `You` for ourselves, a contact's full name,
+/// its formatted number, a `~`-prefixed push name (from the message, else the
+/// contact), and finally the id itself.
+pub fn chat_name(
+    contacts: Vec<zapfast_ui.model.Contact>,
+    id: str,
+    me: str,
+    push_name: Option<str>,
+) -> str {
+    if id == me {
+        return "You"
+    }
+    for contact in contacts.clone() {
+        if contact.id == id && contact.full_name is .Some(name) {
+            if !name.is_empty() {
+                return name.clone()
+            }
+        }
+    }
+    if zapfast_ui.model.phone_of(id) is .Some(digits) {
+        return display_number(digits)
+    }
+    if push_name is .Some(name) {
+        if !name.is_empty() {
+            return "~${name}"
+        }
+    }
+    for contact in contacts {
+        if contact.id == id && contact.push_name is .Some(name) {
+            if !name.is_empty() {
+                return "~${name}"
+            }
+        }
+    }
+    fallback_name(id)
+}
+
+/// Fallback chat name from a phone number or bare id: the formatted number, a
+/// group's empty subject, or the id's user part.
+pub fn fallback_name(id: str) -> str {
+    if zapfast_ui.model.phone_of(id) is .Some(digits) {
+        return display_number(digits)
+    }
+    if zapfast_ui.model.ChatKind.from_id(id) == .Group {
+        return ""
+    }
+    let parts = id.split("@")
+    if parts.len() > 0 {
+        return parts[0].clone()
+    }
+    id.clone()
+}
+
+/// Whether a bot chat is still showing no name from its profile: none, its
+/// bare id, a push name (`~Name`), or the generic placeholder.
+pub fn needs_bot_name(id: str, name: str) -> bool {
+    if !zapfast_ui.model.is_bot(id) {
+        return false
+    }
+    name.trim().is_empty()
+        || name == fallback_name(id)
+        || name.starts_with("~")
+        || std.text.ascii_lower_str(name) == "ai assistant"
+}
+
+/// Whether a chat's stored name outranks one rebuilt from contacts: a group's
+/// subject, a channel renamed from its bare id, or a bot named from its
+/// profile.
+pub fn keeps_its_name(chat: zapfast_ui.model.Chat) -> bool {
+    if chat.kind == .Group {
+        return true
+    }
+    if chat.is_channel() && chat.name != fallback_name(chat.id) {
+        return true
+    }
+    zapfast_ui.model.is_bot(chat.id) && !needs_bot_name(chat.id, chat.name)
+}
+
+/// A number as [`fallback_name`] shows it: `+`, the country calling code, and
+/// the national number in groups of three, the last taking four digits when
+/// one would remain. This is the grouping Rust falls back to when
+/// libphonenumber has no format; the metadata-driven format stays in Rust.
+priv fn display_number(digits: str) -> str {
+    let code_len = std.num.min(country_code_len(digits), digits.len())
+    let country = digits[0..code_len].clone()
+    let national = digits[code_len..digits.len()].clone()
+    let out = std.text.with_capacity(digits.len() + 4)
+    out.push("+")
+    out.push(country)
+    let start: u64 = 0
+    while start < national.len() {
+        let end = if national.len() - start == 4 {
+            national.len()
+        } else {
+            std.num.min(start + 3, national.len())
+        }
+        out.push(" ")
+        out.push(national[start..end])
+        start = end
+    }
+    out
+}
+
+/// Length of the ITU-T E.164 country calling code the number starts with.
+priv fn country_code_len(digits: str) -> u64 {
+    let two_digits: [str; 44] = [
+        "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46",
+        "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63",
+        "64", "65", "66", "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
+    ]
+    if digits.starts_with("1") || digits.starts_with("7") {
+        return 1
+    }
+    for code in two_digits {
+        if digits.starts_with(code) {
+            return 2
+        }
+    }
+    3
+}
+
+test "contact replay asks once and records only a finished replay" {
+    let r = Recovery {}
+    assert !Recovery.begin(mut r, false, true)
+    assert !Recovery.begin(mut r, true, false)
+    assert Recovery.begin(mut r, true, true)
+    assert r.recovering
+    assert !Recovery.begin(mut r, true, true)
+    assert !Recovery.finish(mut r, false)
+    assert !r.recovered && !r.recovering
+    // An unfinished replay is asked again on the next connection.
+    assert Recovery.begin(mut r, true, true)
+    assert Recovery.finish(mut r, true)
+    assert r.recovered && !r.recovering
+    // A finished replay is never asked again.
+    assert !Recovery.begin(mut r, true, true)
+}
+
+test "first names normalize without cutting several words" {
+    assert normalize_first_name(.Some("  Mary Ann  ")) == .Some("Mary Ann")
+    assert normalize_first_name(.Some("My Dih")) == .Some("My Dih")
+    assert normalize_first_name(.Some("")) is .None
+    assert normalize_first_name(.Some("   ")) is .None
+    assert normalize_first_name(.None) is .None
+}
+
+test "a contact update keeps its whole first name" {
+    let (name, first) = updated_names(.Some("My Dih"), .Some("My Dih"))
+    assert name == .Some("My Dih")
+    assert first == .Some("My Dih")
+
+    // An empty first name is none.
+    let (name, first) = updated_names(.Some("My Dih"), .Some(""))
+    assert name == .Some("My Dih")
+    assert first is .None
+
+    // Without a full name, only the first name is taken.
+    let (name, first) = updated_names(.None, .Some("Ada"))
+    assert name == .Some("Ada")
+    assert first == .Some("Ada")
+
+    // Nothing to store.
+    let (name, first) = updated_names(.Some(""), .None)
+    assert name is .None
+    assert first is .None
+}
+
+test "push names are kept only for other people" {
+    assert remember_push_name("alice@s.whatsapp.net", "me@s.whatsapp.net", "Alice")
+    assert !remember_push_name("me@s.whatsapp.net", "me@s.whatsapp.net", "Me")
+    assert !remember_push_name("alice@s.whatsapp.net", "me@s.whatsapp.net", "")
+}
+
+test "self id prefers the phone number" {
+    assert self_id(.Some("15550001111@s.whatsapp.net"), .Some("lid@lid")) == "15550001111@s.whatsapp.net"
+    assert self_id(.None, .Some("lid@lid")) == "lid@lid"
+    assert self_id(.None, .None) == "me"
+}
+
+test "fallback names read as phones or ids" {
+    assert fallback_name("393331234567@s.whatsapp.net") == "+39 333 123 4567"
+    assert fallback_name("15551234567@s.whatsapp.net") == "+1 555 123 4567"
+    assert fallback_name("1-2@g.us") == ""
+    assert fallback_name("42@lid") == "42"
+}
+
+test "names resolve contacts, themselves and numbers" {
+    let contacts: Vec<zapfast_ui.model.Contact> = [
+        zapfast_ui.model.Contact {
+            id: "alice@s.whatsapp.net",
+            full_name: .Some("Alice"),
+        },
+        zapfast_ui.model.Contact {
+            id: "bob@s.whatsapp.net",
+            push_name: .Some("Bob"),
+        },
+    ]
+    assert contact_name(contacts.clone(), "alice@s.whatsapp.net") == .Some("Alice")
+    assert contact_name(contacts.clone(), "bob@s.whatsapp.net") == .Some("~Bob")
+    assert contact_name(contacts.clone(), "carol@s.whatsapp.net") is .None
+
+    assert name_for(contacts.clone(), "me@s.whatsapp.net", .Some("me@s.whatsapp.net"), .None) == .Some("You")
+    assert name_for(contacts.clone(), "lid@lid", .Some("me@s.whatsapp.net"), .Some("lid@lid")) == .Some("You")
+    assert name_for(contacts.clone(), "alice@s.whatsapp.net", .Some("me@s.whatsapp.net"), .None) == .Some("Alice")
+    assert name_for(contacts.clone(), "15550002222@s.whatsapp.net", .Some("me@s.whatsapp.net"), .None) == .Some("+1 555 000 2222")
+    assert name_for(contacts.clone(), "42@lid", .Some("me@s.whatsapp.net"), .None) is .None
+}
+
+test "chat names prefer the full name and keep push names marked" {
+    let contacts: Vec<zapfast_ui.model.Contact> = [
+        zapfast_ui.model.Contact {
+            id: "alice@s.whatsapp.net",
+            full_name: .Some("Alice"),
+            first_name: .Some("Alice"),
+        },
+        zapfast_ui.model.Contact {
+            id: "bob@s.whatsapp.net",
+            push_name: .Some("Bobby"),
+        },
+    ]
+    assert chat_name(contacts.clone(), "me@s.whatsapp.net", "me@s.whatsapp.net", .None) == "You"
+    assert chat_name(contacts.clone(), "alice@s.whatsapp.net", "me@s.whatsapp.net", .None) == "Alice"
+    assert chat_name(contacts.clone(), "bob@s.whatsapp.net", "me@s.whatsapp.net", .None) == "~Bobby"
+    assert chat_name(contacts.clone(), "bob@s.whatsapp.net", "me@s.whatsapp.net", .Some("Rob")) == "~Rob"
+    assert chat_name(contacts.clone(), "carol@s.whatsapp.net", "me@s.whatsapp.net", .Some("Carol")) == "~Carol"
+    assert chat_name(contacts.clone(), "15551234567@s.whatsapp.net", "me@s.whatsapp.net", .None) == "+1 555 123 4567"
+    assert chat_name(contacts.clone(), "42@lid", "me@s.whatsapp.net", .None) == "42"
+    assert chat_name(contacts.clone(), "1-2@g.us", "me@s.whatsapp.net", .None) == ""
+}
+
+test "a chat keeps its own name unless only a fallback is stored" {
+    let group = zapfast_ui.model.Chat {
+        id: "1-2@g.us",
+        name: "",
+        kind: .Group,
+    }
+    assert keeps_its_name(group)
+
+    let channel = zapfast_ui.model.Chat {
+        id: "123@newsletter",
+        name: "News",
+        kind: .Broadcast,
+    }
+    assert keeps_its_name(channel)
+
+    let bare_channel = zapfast_ui.model.Chat {
+        id: "123@newsletter",
+        name: "123",
+        kind: .Broadcast,
+    }
+    assert !keeps_its_name(bare_channel)
+
+    let named_bot = zapfast_ui.model.Chat {
+        id: "meta@bot",
+        name: "Meta AI",
+        kind: .Direct,
+    }
+    assert keeps_its_name(named_bot)
+
+    let unnamed_bot = zapfast_ui.model.Chat {
+        id: "meta@bot",
+        name: "AI assistant",
+        kind: .Direct,
+    }
+    assert !keeps_its_name(unnamed_bot)
+    assert needs_bot_name("meta@bot", "AI assistant")
+    assert needs_bot_name("meta@bot", "~Meta")
+    assert needs_bot_name("meta@bot", "")
+    assert needs_bot_name("meta@bot", "meta")
+    assert !needs_bot_name("meta@bot", "Meta AI")
+    assert !needs_bot_name("alice@s.whatsapp.net", "AI assistant")
+}

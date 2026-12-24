@@ -1,0 +1,313 @@
+//! Notice a link that is still open but no longer carries anything.
+//!
+//! Ported from `src/backend/worker/link_watch.rs`: the link-watch timers and
+//! the suppression rules before a reconnect is asked for. The TCP socket, the
+//! library's keepalive and received-frame counter, and the worker's reconnect
+//! call stay in Rust.
+//!
+//! After a suspend, or a network change underneath it, a TCP connection can
+//! stay established while nothing arrives, and a write into it can wait
+//! forever for buffer space. whatsapp-rust's keepalive sends its ping through
+//! that same write, and its answer deadline only starts once the write has
+//! finished, so a wedged write silences the keepalive and its dead-socket
+//! watchdog alike: no error, no disconnect, no reconnect (issue #177).
+//!
+//! On Linux and Windows the system says when it woke up (fastframe-power's
+//! `Event::Resumed`, which the app hands every account as
+//! `Command::Resumed`), and the worker reconnects then. The worker's tick
+//! also asks this watch and reconnects through the library when it says so:
+//!
+//! - Did the machine sleep since the last tick? Only asked on macOS, where
+//!   the wake is not reported yet. The wall clock keeps running through a
+//!   suspend, while the monotonic clock behind [`Instant`] stops there
+//!   (`CLOCK_UPTIME_RAW`).
+//! - Has nothing at all arrived for longer than a working link allows? The
+//!   library pings an idle link every 15 to 30 seconds, so its answers alone
+//!   keep the received-frame counter moving. A network change can wedge a
+//!   link without any sleep, and a wake the system did not report is caught
+//!   here too.
+//! - Does the interface still say connected after the client's socket went
+//!   away? Request a reconnect on the first check, even if buffered traffic
+//!   keeps the received-frame counter moving.
+//!
+//! Timestamps are seconds supplied by the caller: `now` is the monotonic
+//! clock and `wall` the wall clock. Every rule is testable without a clock.
+
+namespace zapfast_ui.link_watch
+
+/// Wall-clock time that must pass beyond the monotonic clock between two ticks
+/// before the machine counts as having slept. Ticks are five seconds apart; a
+/// busy worker delays both clocks alike, so only a suspend opens this gap.
+pub const SLEEP_GAP: i64 = 30
+
+/// Longest a connected link may go without receiving a single frame. A
+/// working one answers a keepalive at least every minute or so.
+pub const SILENCE_LIMIT: i64 = 120
+
+/// Check the link every five seconds, without another delay after socket loss.
+pub const CHECK_INTERVAL: i64 = 5
+
+@derive(Copy, Eq)
+pub enum Verdict {
+    Healthy,
+    /// The machine slept at least this long since the last tick.
+    Slept(i64),
+    /// Nothing arrived for this long.
+    Silent(i64),
+    /// The interface still says connected, but the client's socket is gone.
+    SocketLost,
+}
+
+/// The two clocks at one tick.
+pub struct Tick {
+    pub now: i64 = 0,
+    pub wall: i64 = 0,
+}
+
+/// The received-frame count, and when it was first seen at that value.
+pub struct FrameMark {
+    pub frames: u64 = 0,
+    pub since: i64 = 0,
+}
+
+pub struct LinkWatch {
+    /// Whether a wall clock running ahead of the monotonic one counts as a
+    /// sleep: only where the system does not report the wake (macOS).
+    pub clock_check: bool = false,
+    /// The two clocks at the previous tick.
+    pub last_tick: Option<Tick> = .None,
+    /// The received-frame count, and when it was first seen at that value.
+    pub frames: Option<FrameMark> = .None,
+}
+
+fn elapsed(from: i64, to: i64) -> i64 {
+    if to > from {
+        to - from
+    } else {
+        0
+    }
+}
+
+/// How far the wall clock ran ahead of the monotonic clock since `then`, if it
+/// did at all and by at least [`SLEEP_GAP`].
+fn slept_since(then: Tick, now: i64, wall: i64) -> Option<i64> {
+    let awake = elapsed(then.now, now)
+    let passed = elapsed(then.wall, wall)
+    if passed <= awake {
+        return .None
+    }
+    let gap = passed - awake
+    if gap >= SLEEP_GAP {
+        .Some(gap)
+    } else {
+        .None
+    }
+}
+
+/// Checks the link at a tick. `frames_received` is the library's
+/// cumulative received-frame count while the link is connected, `None`
+/// otherwise. `socket_connected` is the client's current transport state,
+/// independent of the last connection event. A verdict other than `Healthy`
+/// asks for a reconnect and restarts the corresponding timer.
+pub fn LinkWatch.check(
+    mut w: LinkWatch,
+    now: i64,
+    wall: i64,
+    frames_received: Option<u64>,
+    socket_connected: bool,
+) -> Verdict {
+    let previous = w.last_tick
+    w.last_tick = .Some(Tick { now: now, wall: wall })
+    let slept: Option<i64> = if w.clock_check {
+        if previous is .Some(then) {
+            slept_since(then, now, wall)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(frames) = frames_received else {
+        w.frames = .None
+        return .Healthy
+    }
+    if !socket_connected {
+        // Buffered inbound traffic must not postpone recovery of a socket
+        // that the send guard already considers disconnected.
+        w.frames = .Some(FrameMark { frames: frames, since: now })
+        return .SocketLost
+    }
+    if slept is .Some(gap) {
+        w.frames = .Some(FrameMark { frames: frames, since: now })
+        return .Slept(gap)
+    }
+    if w.frames is .Some(seen) {
+        if seen.frames == frames {
+            let quiet = elapsed(seen.since, now)
+            if quiet >= SILENCE_LIMIT {
+                w.frames = .Some(FrameMark { frames: frames, since: now })
+                return .Silent(quiet)
+            }
+        } else {
+            w.frames = .Some(FrameMark { frames: frames, since: now })
+        }
+    } else {
+        w.frames = .Some(FrameMark { frames: frames, since: now })
+    }
+    .Healthy
+}
+
+fn macos_watch() -> LinkWatch {
+    LinkWatch { clock_check: true }
+}
+
+/// Two clocks that advance together unless the test suspends the machine.
+struct Clocks {
+    now: i64 = 1_800_000_000,
+    wall: i64 = 1_800_000_000,
+}
+
+fn awake(mut c: Clocks, by: i64) {
+    c.now += by
+    c.wall += by
+}
+
+/// A suspend as Linux and macOS see it: only the wall clock moves.
+fn suspend(mut c: Clocks, by: i64) {
+    c.wall += by
+}
+
+fn check_on(c: Clocks, mut w: LinkWatch, frames: Option<u64>) -> Verdict {
+    w.check(c.now, c.wall, frames, true)
+}
+
+test "a link that keeps receiving stays healthy" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    let frames: u64 = 0
+    while frames < 100 {
+        assert check_on(clocks, mut watch, .Some(frames)) == .Healthy
+        awake(mut clocks, CHECK_INTERVAL)
+        frames += 1
+    }
+}
+
+test "a lost socket recovers on the next tick even with buffered frames" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert CHECK_INTERVAL == 5
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    // A loss just after a healthy check is caught at the next tick.
+    awake(mut clocks, CHECK_INTERVAL)
+    assert watch.check(clocks.now, clocks.wall, .Some(2), false) == .SocketLost
+}
+
+test "a lost socket on the first check needs no previous tick" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert watch.check(clocks.now, clocks.wall, .Some(1), false) == .SocketLost
+}
+
+test "a known disconnect leaves recovery to the library" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    let ticks: u64 = 0
+    while ticks < 3 {
+        awake(mut clocks, CHECK_INTERVAL)
+        assert watch.check(clocks.now, clocks.wall, .None, false) == .Healthy
+        ticks += 1
+    }
+    assert check_on(clocks, mut watch, .Some(2)) == .Healthy
+}
+
+test "a link that receives nothing is reconnected once per limit" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(7)) == .Healthy
+    let waited = 0
+    while waited + CHECK_INTERVAL < SILENCE_LIMIT {
+        awake(mut clocks, CHECK_INTERVAL)
+        waited += CHECK_INTERVAL
+        assert check_on(clocks, mut watch, .Some(7)) == .Healthy
+    }
+    awake(mut clocks, CHECK_INTERVAL)
+    assert check_on(clocks, mut watch, .Some(7)) == .Silent(SILENCE_LIMIT)
+    // The reconnect gets a full limit of its own before the next verdict.
+    awake(mut clocks, CHECK_INTERVAL)
+    assert check_on(clocks, mut watch, .Some(7)) == .Healthy
+}
+
+test "silence is only counted while connected" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(3)) == .Healthy
+    awake(mut clocks, SILENCE_LIMIT)
+    assert check_on(clocks, mut watch, .None) == .Healthy
+    // Connecting again starts the count afresh, even at the same total.
+    awake(mut clocks, CHECK_INTERVAL)
+    assert check_on(clocks, mut watch, .Some(3)) == .Healthy
+    awake(mut clocks, SILENCE_LIMIT - CHECK_INTERVAL)
+    assert check_on(clocks, mut watch, .Some(3)) == .Healthy
+}
+
+test "a suspend is noticed on the first tick after resume" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    awake(mut clocks, CHECK_INTERVAL)
+    suspend(mut clocks, 1_560)
+    assert check_on(clocks, mut watch, .Some(1)) == .Slept(1_560)
+    awake(mut clocks, CHECK_INTERVAL)
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+}
+
+test "where the wake is reported the clock is not asked" {
+    let clocks = Clocks {}
+    let watch = LinkWatch { clock_check: false }
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    awake(mut clocks, CHECK_INTERVAL)
+    suspend(mut clocks, 1_560)
+    assert check_on(clocks, mut watch, .Some(2)) == .Healthy
+    assert !LinkWatch {}.clock_check
+}
+
+test "a short suspend or a small clock step is not a sleep" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    awake(mut clocks, CHECK_INTERVAL)
+    suspend(mut clocks, SLEEP_GAP - 1)
+    assert check_on(clocks, mut watch, .Some(2)) == .Healthy
+    // The wall clock stepping back never reads as a sleep.
+    awake(mut clocks, CHECK_INTERVAL)
+    clocks.wall -= 3_600
+    assert check_on(clocks, mut watch, .Some(3)) == .Healthy
+}
+
+test "a slow worker is not a sleep" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    awake(mut clocks, 300)
+    assert check_on(clocks, mut watch, .Some(2)) == .Healthy
+}
+
+test "a sleep while disconnected leaves the library to reconnect" {
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .None) == .Healthy
+    suspend(mut clocks, 600)
+    assert check_on(clocks, mut watch, .None) == .Healthy
+    awake(mut clocks, CHECK_INTERVAL)
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+}
+
+test "a suspend counted by the monotonic clock is caught as silence" {
+    // Windows: `Instant` keeps counting through the suspend.
+    let clocks = Clocks {}
+    let watch = macos_watch()
+    assert check_on(clocks, mut watch, .Some(1)) == .Healthy
+    awake(mut clocks, 1_560)
+    assert check_on(clocks, mut watch, .Some(1)) == .Silent(1_560)
+}

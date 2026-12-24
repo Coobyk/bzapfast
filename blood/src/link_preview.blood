@@ -1,0 +1,1439 @@
+//! Link-preview metadata and fetch decisions.
+//!
+//! Ported from the pure logic of the Rust `src/backend/worker/link_preview.rs`:
+//! reading a page's title, description and picture from its HTML head, the
+//! literal-host checks that keep a preview off the reader's own machine, and
+//! the decisions a preview request makes around them.
+//!
+//! Skipped because they need the network, the image codecs or the runtime:
+//! - `fetch`, `fetch_inner` and `preview_from`: the HTTP request, its redirects
+//!   and deadlines;
+//! - `client` and `GuardedResolver`: the reqwest client, proxy pick and the
+//!   DNS resolver that refuses local addresses;
+//! - `read_head` and `read_body`: streaming the response up to a byte cap
+//!   (the cap itself is `MAX_PAGE` / `MAX_IMAGE` below);
+//! - `thumbnail`: decoding, laying on white and re-encoding a picture with the
+//!   `image` crate (its limits are kept as constants here).
+
+namespace zapfast_ui.link_preview
+
+/// Reading stops where the head ends; this bounds a page whose head does not.
+/// Some heads are long: YouTube's tags start about 760 KiB in.
+pub const MAX_PAGE: u64 = 2 * 1024 * 1024
+/// A picture over this size is refused rather than decoded.
+pub const MAX_IMAGE: u64 = 2 * 1024 * 1024
+/// Redirects followed before a preview gives up.
+pub const MAX_REDIRECTS: u64 = 5
+/// The longest title a page may name, in characters.
+pub const TITLE_CHARS: u64 = 300
+/// The longest description a page may name, in characters.
+pub const DESCRIPTION_CHARS: u64 = 600
+
+/// What a page says about itself, for the preview under an outgoing link.
+@derive(Eq)
+pub struct PageMeta {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    /// Already resolved against the page's address; always http or https.
+    pub image: Option<str> = .None
+}
+
+/// Read the metadata from the part of `html` before `</head>` or `<body`.
+/// Open Graph wins over Twitter cards, which win over the plain tags.
+pub fn parse_page(html: str, base: str) -> PageMeta {
+    // ASCII lowercasing keeps byte offsets, so searches on `lower` index `html`.
+    let lower = std.text.ascii_lower_str(html)
+    let end: u64 = html.len()
+    if find_str(lower, 0, lower.len(), "</head>") is .Some(cut) {
+        end = cut
+    }
+    if find_str(lower, 0, end, "<body") is .Some(cut) && cut < end {
+        end = cut
+    }
+
+    let metas: Vec<(str, str)> = []
+    let title_tag: Option<str> = .None
+    let at: u64 = 0
+    while at < end {
+        let found = find_str(lower, at, end, "<")
+        if found is .None {
+            break
+        }
+        let .Some(start) = found else { break }
+        at = start + 1
+        let rest = lower[start..end]
+        if tag_is(rest, "<meta") {
+            let parsed = attributes(html[start + 5..end])
+            let attrs = parsed.0
+            let used = parsed.1
+            at = start + 5 + used
+            let key: Option<str> = .None
+            let content: Option<str> = .None
+            for (name, value) in attrs {
+                if (name == "property" || name == "name") && key is .None {
+                    key = .Some(value.clone())
+                } else if name == "content" && content is .None {
+                    content = .Some(value.clone())
+                }
+            }
+            if key is .Some(k) && content is .Some(c) {
+                let key_text = k.clone()
+                let lowered = std.text.ascii_lower_str(key_text.trim())
+                metas.push((lowered, c.clone()))
+            }
+        } else if title_tag is .None && tag_is(rest, "<title") {
+            let open = find_str(rest, 0, rest.len(), ">")
+            let .Some(open_at) = open else { break }
+            let body = start + open_at + 1
+            // An unclosed title runs to the end of the head.
+            let close_found = find_str(lower, body, end, "</title")
+            let close = close_found ?? end
+            title_tag = .Some(decode(html[body..close]))
+            at = close
+        }
+    }
+
+    let title: Option<str> = first_meta(metas, ["og:title", "twitter:title", ""], 2, TITLE_CHARS)
+    if title is .None && title_tag is .Some(text) {
+        title = clean(text, TITLE_CHARS)
+    }
+    let description = first_meta(
+        metas,
+        ["og:description", "twitter:description", "description"],
+        3,
+        DESCRIPTION_CHARS,
+    )
+    let image: Option<str> = .None
+    for wanted in ["og:image", "twitter:image"] {
+        if image is .None {
+            for entry in metas {
+                if entry.0 == wanted && image is .None {
+                    if resolve(entry.1, base) is .Some(url) {
+                        image = .Some(url)
+                    }
+                }
+            }
+        }
+    }
+    PageMeta { title: title, description: description, image: image }
+}
+
+/// The first value under any of the `count` keys in `keys` that cleans to
+/// something.
+priv fn first_meta(
+    metas: Vec<(str, str)>,
+    keys: [str; 3],
+    count: u64,
+    limit: u64,
+) -> Option<str> {
+    let i: u64 = 0
+    while i < count {
+        let wanted = keys[i].clone()
+        for entry in metas {
+            if entry.0 == wanted {
+                if clean(entry.1, limit) is .Some(text) {
+                    return .Some(text)
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether `rest` starts with the tag `name` followed by a name boundary.
+priv fn tag_is(rest: str, name: str) -> bool {
+    if !rest.starts_with(name) {
+        return false
+    }
+    let at = name.len()
+    if at >= rest.len() {
+        return false
+    }
+    let boundary = rest.byte(at)
+    is_ascii_whitespace_byte(boundary) || boundary == '>' || boundary == '/'
+}
+
+/// The attributes of a tag whose name has been read, with lowercase names and
+/// decoded values, and how many bytes of `input` the tag took.
+priv fn attributes(input: str) -> (Vec<(str, str)>, u64) {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let byte = input.byte(i)
+        if byte == '>' {
+            return (out, i + 1)
+        }
+        if is_ascii_whitespace_byte(byte) || byte == '/' {
+            i += 1
+            continue
+        }
+        let start = i
+        // A name always takes its first byte, even a stray '='.
+        i += 1
+        while i < input.len() {
+            let c = input.byte(i)
+            if is_ascii_whitespace_byte(c) || c == '=' || c == '>' || c == '/' {
+                break
+            }
+            i += 1
+        }
+        let name = std.text.ascii_lower_str(input[start..i].clone())
+        while i < input.len() && is_ascii_whitespace_byte(input.byte(i)) {
+            i += 1
+        }
+        if i >= input.len() || input.byte(i) != '=' {
+            continue
+        }
+        i += 1
+        while i < input.len() && is_ascii_whitespace_byte(input.byte(i)) {
+            i += 1
+        }
+        let value: str = ""
+        if i < input.len() && (input.byte(i) == '"' || input.byte(i) == '\'') {
+            let quote = input.byte(i)
+            let from = i + 1
+            let to_found = find_byte(input, from, quote)
+            let to = to_found ?? input.len()
+            value = input[from..to].clone()
+            if to + 1 < input.len() {
+                i = to + 1
+            } else {
+                i = input.len()
+            }
+        } else {
+            let from = i
+            while i < input.len() {
+                let c = input.byte(i)
+                if is_ascii_whitespace_byte(c) || c == '>' {
+                    break
+                }
+                i += 1
+            }
+            let raw = input[from..i].clone()
+            // A self-closing slash ends the tag, not the value.
+            if i < input.len() && input.byte(i) == '>' && raw.ends_with("/") {
+                value = raw[0..raw.len() - 1].clone()
+            } else {
+                value = raw
+            }
+        }
+        out.push((name, decode(value)))
+    }
+    (out, input.len())
+}
+
+/// Collapse whitespace and cap at `limit` characters; `None` if nothing is left.
+priv fn clean(text: str, limit: u64) -> Option<str> {
+    let words = std.text.join(text.split_whitespace(), " ")
+    // Cutting on a character boundary keeps multi-byte text whole.
+    let capped: str = ""
+    let count: u64 = 0
+    for c in words.chars() {
+        if count >= limit {
+            break
+        }
+        capped.push_scalar(c)
+        count += 1
+    }
+    let trimmed = capped.trim_end()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Replace the named entities pages use and numeric references.
+priv fn decode(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let len = text.len()
+    while at < len {
+        let amp_found = find_str(text, at, len, "&")
+        if amp_found is .Some(amp) {
+            out.push(text[at..amp])
+            // Only the next 11 bytes can hold the `;`, so a page full of `&`
+            // costs a constant each, not a scan of the rest.
+            let semi = find_byte_limited(text, amp + 1, 11, ';')
+            let code: Option<u32> = .None
+            let next: u64 = 0
+            if semi is .Some(s) {
+                if entity(text[amp + 1..s]) is .Some(c) {
+                    code = .Some(c)
+                    next = s + 1
+                }
+            }
+            if code is .Some(c) {
+                // `&#0;` and the like would put control characters in a title.
+                if !is_control(c) {
+                    out.push_scalar(c)
+                }
+                at = next
+            } else {
+                out.push("&")
+                at = amp + 1
+            }
+        } else {
+            out.push(text[at..len])
+            at = len
+        }
+    }
+    out
+}
+
+priv fn entity(name: str) -> Option<u32> {
+    if name == "amp" { return .Some(0x26) }
+    if name == "lt" { return .Some(0x3C) }
+    if name == "gt" { return .Some(0x3E) }
+    if name == "quot" { return .Some(0x22) }
+    if name == "apos" { return .Some(0x27) }
+    if name == "nbsp" { return .Some(0xA0) }
+    if name == "ndash" { return .Some(0x2013) }
+    if name == "mdash" { return .Some(0x2014) }
+    if name == "hellip" { return .Some(0x2026) }
+    if name == "lsquo" { return .Some(0x2018) }
+    if name == "rsquo" { return .Some(0x2019) }
+    if name == "ldquo" { return .Some(0x201C) }
+    if name == "rdquo" { return .Some(0x201D) }
+    if name == "laquo" { return .Some(0xAB) }
+    if name == "raquo" { return .Some(0xBB) }
+    if name == "middot" { return .Some(0xB7) }
+    if name == "bull" { return .Some(0x2022) }
+    if name == "copy" { return .Some(0xA9) }
+    if name == "reg" { return .Some(0xAE) }
+    if name == "trade" { return .Some(0x2122) }
+    if name == "euro" { return .Some(0x20AC) }
+    if name == "pound" { return .Some(0xA3) }
+    if name == "yen" { return .Some(0xA5) }
+    if name == "deg" { return .Some(0xB0) }
+    if name == "times" { return .Some(0xD7) }
+    if name == "eacute" { return .Some(0xE9) }
+    if name == "egrave" { return .Some(0xE8) }
+    if name == "aacute" { return .Some(0xE1) }
+    if name == "agrave" { return .Some(0xE0) }
+    if name == "uuml" { return .Some(0xFC) }
+    if name == "ouml" { return .Some(0xF6) }
+    if name == "auml" { return .Some(0xE4) }
+    if name == "Uuml" { return .Some(0xDC) }
+    if name == "Ouml" { return .Some(0xD6) }
+    if name == "Auml" { return .Some(0xC4) }
+    if name == "szlig" { return .Some(0xDF) }
+    if name == "ccedil" { return .Some(0xE7) }
+    if name == "ntilde" { return .Some(0xF1) }
+    if name.starts_with("#") {
+        let digits = name[1..name.len()]
+        if digits.is_empty() {
+            return .None
+        }
+        let hex = digits.byte(0) == 'x' || digits.byte(0) == 'X'
+        let body = if hex { digits[1..digits.len()] } else { digits }
+        if body.is_empty() {
+            return .None
+        }
+        let base: u64 = if hex { 16 } else { 10 }
+        let value: u64 = 0
+        for c in body.chars() {
+            let digit: u64 = 0
+            if c >= '0' && c <= '9' {
+                digit = (c - '0').to_u64()
+            } else if hex && c >= 'a' && c <= 'f' {
+                digit = (c - 'a').to_u64() + 10
+            } else if hex && c >= 'A' && c <= 'F' {
+                digit = (c - 'A').to_u64() + 10
+            } else {
+                return .None
+            }
+            value = value * base + digit
+            if value > 0x10FFFF {
+                return .None
+            }
+        }
+        if value >= 0xD800 && value <= 0xDFFF {
+            return .None
+        }
+        return .Some(value.to_u32())
+    }
+    .None
+}
+
+/// The picture's address against the page's, if it is a web address.
+priv fn resolve(value: str, base: str) -> Option<str> {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    join_url(base, trimmed)
+}
+
+/// The pieces of an absolute http(s) URL the preview logic needs.
+priv struct UrlParts {
+    scheme: str = ""
+    /// Host and optional user information and port, as written.
+    authority: str = ""
+    host: str = ""
+    path: str = ""
+    query: str = ""
+    fragment: str = ""
+    has_query: bool = false
+    has_fragment: bool = false
+}
+
+/// Where the `:` of a leading URL `scheme:` sits, if the text starts with one.
+priv fn scheme_colon(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ':' {
+            if i == 0 {
+                return .None
+            }
+            return .Some(i)
+        }
+        if i == 0 {
+            if !is_alpha_byte(b) {
+                return .None
+            }
+        } else if !(is_alpha_byte(b) || is_digit_byte(b) || b == '+' || b == '-' || b == '.') {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses an absolute `http` or `https` URL.
+priv fn parse_http_url(input: str) -> Option<UrlParts> {
+    let text = input.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let colon = scheme_colon(text)
+    let .Some(colon_at) = colon else { return .None }
+    let scheme = std.text.ascii_lower_str(text[0..colon_at].clone())
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let rest = text[colon_at + 1..text.len()]
+    let skip: u64 = 0
+    while skip < rest.len() && (rest.byte(skip) == '/' || rest.byte(skip) == '\\') {
+        skip += 1
+    }
+    if skip >= rest.len() {
+        return .None
+    }
+    let tail = rest[skip..rest.len()]
+    let auth_end = authority_end(tail)
+    let authority = tail[0..auth_end].clone()
+    if authority.is_empty() {
+        return .None
+    }
+    let host = host_of_authority(authority)
+    if host.is_empty() {
+        return .None
+    }
+    let remainder = tail[auth_end..tail.len()]
+    let fragment_at = find_str(remainder, 0, remainder.len(), "#")
+    let pre_end = fragment_at ?? remainder.len()
+    let pre = remainder[0..pre_end]
+    let query_at = find_str(pre, 0, pre.len(), "?")
+    let path_end = query_at ?? pre.len()
+    let path_raw = pre[0..path_end]
+    let path = if path_raw.is_empty() { "/".clone() } else { path_raw.clone() }
+    let query: str = ""
+    let has_query = false
+    if query_at is .Some(q) {
+        has_query = true
+        query = pre[q + 1..pre.len()].clone()
+    }
+    let fragment: str = ""
+    let has_fragment = false
+    if fragment_at is .Some(h) {
+        has_fragment = true
+        fragment = remainder[h + 1..remainder.len()].clone()
+    }
+    .Some(UrlParts {
+        scheme: scheme,
+        authority: authority,
+        host: host,
+        path: path,
+        query: query,
+        fragment: fragment,
+        has_query: has_query,
+        has_fragment: has_fragment,
+    })
+}
+
+priv fn authority_end(tail: str) -> u64 {
+    let i: u64 = 0
+    while i < tail.len() {
+        let b = tail.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == '\\' {
+            return i
+        }
+        i += 1
+    }
+    tail.len()
+}
+
+priv fn host_of_authority(authority: str) -> str {
+    let start: u64 = 0
+    if find_str(authority, 0, authority.len(), "@") is .Some(sign) {
+        start = sign + 1
+    }
+    let hostport = authority[start..authority.len()]
+    if hostport.starts_with("[") {
+        if find_str(hostport, 0, hostport.len(), "]") is .Some(close) {
+            return hostport[0..close + 1].clone()
+        }
+        return hostport.clone()
+    }
+    if find_last_byte(hostport, ':') is .Some(colon) {
+        return hostport[0..colon].clone()
+    }
+    hostport.clone()
+}
+
+priv fn url_to_str(u: UrlParts) -> str {
+    let out = "${u.scheme}://${u.authority}${u.path}"
+    if u.has_query {
+        out.push("?${u.query}")
+    }
+    if u.has_fragment {
+        out.push("#${u.fragment}")
+    }
+    out
+}
+
+/// Splits a reference into its path, query and fragment.
+priv fn split_reference(reference: str) -> (str, str, bool, str, bool) {
+    let fragment_at = find_str(reference, 0, reference.len(), "#")
+    let pre_end = fragment_at ?? reference.len()
+    let pre = reference[0..pre_end]
+    let query_at = find_str(pre, 0, pre.len(), "?")
+    let path_end = query_at ?? pre.len()
+    let path = pre[0..path_end].clone()
+    let query: str = ""
+    let has_query = false
+    if query_at is .Some(q) {
+        has_query = true
+        query = pre[q + 1..pre.len()].clone()
+    }
+    let fragment: str = ""
+    let has_fragment = false
+    if fragment_at is .Some(h) {
+        has_fragment = true
+        fragment = reference[h + 1..reference.len()].clone()
+    }
+    (path, query, has_query, fragment, has_fragment)
+}
+
+/// Joins a reference to an absolute base URL, as `Url::join` does for the
+/// relative paths and absolute web addresses a page names.
+priv fn join_url(base: str, reference: str) -> Option<str> {
+    let base_parsed = parse_http_url(base)
+    let .Some(b) = base_parsed else { return .None }
+    if scheme_colon(reference) is .Some(_) {
+        let parsed = parse_http_url(reference)
+        if parsed is .Some(u) {
+            return .Some(url_to_str(u))
+        }
+        return .None
+    }
+    if reference.starts_with("//") {
+        let combined = "${b.scheme}:${reference}"
+        let parsed = parse_http_url(combined)
+        if parsed is .Some(u) {
+            return .Some(url_to_str(u))
+        }
+        return .None
+    }
+    let parts = split_reference(reference)
+    let path = parts.0
+    let query = parts.1
+    let has_query = parts.2
+    let fragment = parts.3
+    let has_fragment = parts.4
+    let new_path: str = ""
+    if path.starts_with("/") {
+        new_path = normalize_path(path)
+    } else if path.is_empty() {
+        new_path = b.path.clone()
+    } else {
+        let dir_end = base_directory_end(b.path)
+        let combined = "${b.path[0..dir_end]}${path}"
+        new_path = normalize_path(combined)
+    }
+    let out = "${b.scheme}://${b.authority}${new_path}"
+    if has_query {
+        out.push("?${query}")
+    } else if path.is_empty() && b.has_query {
+        out.push("?${b.query}")
+    }
+    if has_fragment {
+        out.push("#${fragment}")
+    } else if path.is_empty() && !has_query && b.has_fragment {
+        out.push("#${b.fragment}")
+    }
+    .Some(out)
+}
+
+priv fn base_directory_end(path: str) -> u64 {
+    if find_last_byte(path, '/') is .Some(at) {
+        return at + 1
+    }
+    0
+}
+
+/// Removes `.` and `..` segments and settles the leading slash.
+priv fn normalize_path(path: str) -> str {
+    let out = Vec.new<str>()
+    for part in path.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            let _ = try { out.pop()?; () } catch { std.NotFound { .. } => () }
+            continue
+        }
+        out.push(part.clone())
+    }
+    let joined = std.text.join(out, "/")
+    "/${joined}"
+}
+
+/// Whether the text is an IPv4 address, in four decimal octets.
+priv fn parse_ipv4(text: str) -> Option<[u8; 4]> {
+    let parts = text.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: [u8; 4] = [0, 0, 0, 0]
+    let i: u64 = 0
+    for part in parts {
+        if part.is_empty() {
+            return .None
+        }
+        let value: u64 = 0
+        for c in part.chars() {
+            if c < '0' || c > '9' {
+                return .None
+            }
+            value = value * 10 + (c - '0').to_u64()
+            if value > 255 {
+                return .None
+            }
+        }
+        out[i] = value.to_u8()
+        i += 1
+    }
+    .Some(out)
+}
+
+/// The 16-bit groups of one side of an IPv6 address, allowing a trailing
+/// dotted IPv4 quad to fill the last two.
+priv fn ipv6_groups(part: str, allow_v4: bool) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if part.is_empty() {
+        return .Some(out)
+    }
+    let fields = part.split(":")
+    let last = fields.len() - 1
+    let i: u64 = 0
+    for field in fields {
+        if field.is_empty() {
+            return .None
+        }
+        if allow_v4 && i == last && field.contains(".") {
+            let v4 = parse_ipv4(field)
+            let .Some(o) = v4 else { return .None }
+            out.push(((o[0].to_u64() << 8) | o[1].to_u64()).to_u16())
+            out.push(((o[2].to_u64() << 8) | o[3].to_u64()).to_u16())
+        } else {
+            let group = parse_hex16(field)
+            let .Some(g) = group else { return .None }
+            out.push(g)
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_hex16(field: str) -> Option<u16> {
+    if field.is_empty() || field.len() > 4 {
+        return .None
+    }
+    let value: u64 = 0
+    for c in field.chars() {
+        if c >= '0' && c <= '9' {
+            value = value * 16 + (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            value = value * 16 + (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            value = value * 16 + (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+    }
+    .Some(value.to_u16())
+}
+
+/// Parses an IPv6 address, including `::` compression and an embedded IPv4
+/// quad.
+priv fn parse_ipv6(text: str) -> Option<[u16; 8]> {
+    let out: [u16; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if find_str(text, 0, text.len(), "::") is .Some(at) {
+        let head = text[0..at]
+        let tail = text[at + 2..text.len()]
+        let head_groups = ipv6_groups(head, false)
+        let .Some(hs) = head_groups else { return .None }
+        let tail_groups = ipv6_groups(tail, true)
+        let .Some(ts) = tail_groups else { return .None }
+        if hs.len() + ts.len() > 8 {
+            return .None
+        }
+        let i: u64 = 0
+        while i < hs.len() {
+            out[i] = hs[i]
+            i += 1
+        }
+        let offset = 8 - ts.len()
+        let j: u64 = 0
+        while j < ts.len() {
+            out[offset + j] = ts[j]
+            j += 1
+        }
+        return .Some(out)
+    }
+    let groups = ipv6_groups(text, true)
+    let .Some(gs) = groups else { return .None }
+    if gs.len() != 8 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < 8 {
+        out[i] = gs[i]
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Whether the text parses as a literal local address. A non-address is not
+/// one.
+pub fn is_local_ip(ip: str) -> bool {
+    let bare = strip_brackets(ip)
+    if parse_ipv4(bare) is .Some(o) {
+        return local_v4(o[0], o[1], o[2], o[3])
+    }
+    if parse_ipv6(bare) is .Some(seg) {
+        return local_v6(seg)
+    }
+    false
+}
+
+/// Whether `a.b.c.d` is the machine itself or a private, link-local or shared
+/// address, which a preview fetch must never reach.
+priv fn local_v4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    let unused = d
+    a == 127
+        || a == 10
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a >= 224 && a <= 239)
+        // 0.0.0.0/8, "this network", which includes the unspecified address.
+        || a == 0
+        // 240.0.0.0/4 reserved, which includes the broadcast address.
+        || a >= 240
+        // 100.64.0.0/10, carrier-grade NAT.
+        || (a == 100 && (b & 0xc0) == 64)
+        // 192.0.0.0/24, protocol assignments.
+        || (a == 192 && b == 0 && c == 0)
+        // 198.18.0.0/15, benchmarking.
+        || (a == 198 && (b & 0xfe) == 18)
+}
+
+priv fn embedded_v4(high: u16, low: u16) -> bool {
+    let a = (high >> 8).to_u8()
+    let b = (high & 0xff).to_u8()
+    let c = (low >> 8).to_u8()
+    let d = (low & 0xff).to_u8()
+    local_v4(a, b, c, d)
+}
+
+priv fn first_six_zero(seg: [u16; 8]) -> bool {
+    let i: u64 = 0
+    while i < 6 {
+        if seg[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn first_five_zero(seg: [u16; 8]) -> bool {
+    let i: u64 = 0
+    while i < 5 {
+        if seg[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn local_v6(seg: [u16; 8]) -> bool {
+    let first = seg[0]
+    let loopback = first_six_zero(seg) && seg[7] == 1
+    let unspecified = first_six_zero(seg) && seg[7] == 0
+    loopback
+        || unspecified
+        // fc00::/7 unique-local, fe80::/10 link-local and fec0::/10 site-local.
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xffc0) == 0xfec0
+        // ff00::/8 multicast.
+        || (first & 0xff00) == 0xff00
+        // ::ffff:a.b.c.d, an IPv4-mapped address.
+        || (first_five_zero(seg) && seg[5] == 0xffff && embedded_v4(seg[6], seg[7]))
+        // ::a.b.c.d, the deprecated IPv4-compatible form.
+        || first_six_zero(seg)
+        // 64:ff9b::/96 (NAT64) and 2002::/16 (6to4) reach their embedded address.
+        || (first == 0x64
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0
+            && embedded_v4(seg[6], seg[7]))
+        || (first == 0x2002 && embedded_v4(seg[1], seg[2]))
+}
+
+/// `localhost`, `*.localhost` and `*.local` (mDNS), in any case, with or
+/// without the root dot.
+pub fn is_local_name(host: str) -> bool {
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let trimmed = host[0..end].clone()
+    let lower = std.text.ascii_lower_str(trimmed)
+    lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
+}
+
+/// Whether a link may be fetched going by its text alone: a web address whose
+/// host is not a local name or a local address. Names that resolve to local
+/// addresses are the fetcher's to catch.
+pub fn literal_host_allowed(url: str) -> bool {
+    let parsed = parse_http_url(url)
+    if parsed is .None {
+        return false
+    }
+    let .Some(u) = parsed else { return false }
+    let bare = strip_brackets(u.host)
+    if parse_ipv4(bare) is .Some(o) {
+        return !local_v4(o[0], o[1], o[2], o[3])
+    }
+    if parse_ipv6(bare) is .Some(seg) {
+        return !local_v6(seg)
+    }
+    !is_local_name(u.host)
+}
+
+priv fn strip_brackets(host: str) -> str {
+    let start: u64 = 0
+    let end = host.len()
+    if start < end && host.byte(start) == '[' {
+        start += 1
+    }
+    if end > start && host.byte(end - 1) == ']' {
+        end -= 1
+    }
+    host[start..end].clone()
+}
+
+/// Makes SOCKS proxies resolve the target name themselves, so it is never
+/// looked up on this computer. Credentials and other schemes are unchanged.
+pub fn proxy_url_for_preview(url: str) -> str {
+    if url.starts_with("socks5://") {
+        return "socks5h://${url[9..url.len()]}"
+    }
+    if url.starts_with("socks4://") {
+        return "socks4a://${url[9..url.len()]}"
+    }
+    url.clone()
+}
+
+/// Where `</head>` or `<body` first starts in `body` after its first `scanned`
+/// bytes, including a marker split across that point.
+pub fn head_end_after(body: [u8], scanned: u64) -> Option<u64> {
+    let from = if scanned > 6 { scanned - 6 } else { 0 }
+    let at = from
+    while at < body.len() {
+        if marker_matches(body, at, "</head>") || marker_matches(body, at, "<body") {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn marker_matches(body: [u8], at: u64, marker: str) -> bool {
+    if at + marker.len() > body.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < marker.len() {
+        if ascii_lower_byte(body[at + i]) != ascii_lower_byte(marker.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// How much of `head` runs through the last `>` that closes a tag. A `>`
+/// inside a quoted attribute value closes nothing, so a cut there cannot leave
+/// half a value for `parse_page` to read as a title. The text of a script, a
+/// style, a title or a comment is not markup, so its `<` and quotes open
+/// nothing either.
+pub fn whole_tags_end(head: [u8]) -> u64 {
+    scan_tags(head).whole
+}
+
+/// Where a head's markup stands at its last byte.
+priv struct TagScan {
+    /// How much runs through the last `>` that closes a tag.
+    whole: u64 = 0
+    /// Where a tag still open at the end starts.
+    open_tag: Option<u64> = .None
+}
+
+priv fn scan_tags(head: [u8]) -> TagScan {
+    let whole: u64 = 0
+    let tag_start: Option<u64> = .None
+    // As `attributes` reads them: a quote opens a value only right after `=`.
+    let after_equals = false
+    // 0 stands for no open quote.
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < head.len() {
+        let byte = head[at]
+        if quote != 0 {
+            if byte == quote {
+                quote = 0
+            }
+        } else if tag_start is .Some(start) {
+            if byte == '>' {
+                tag_start = .None
+                after_equals = false
+                whole = at + 1
+                if text_element(head, start) is .Some(name) {
+                    // The rest is that element's text, not a tag.
+                    if end_tag_in(head, at + 1, name) is .Some(length) {
+                        at += length
+                    } else {
+                        break
+                    }
+                }
+            } else if after_equals && (byte == '"' || byte == '\'') {
+                quote = byte
+                after_equals = false
+            } else if byte == '=' {
+                after_equals = true
+            } else if !is_ascii_whitespace_byte(byte) {
+                after_equals = false
+            }
+        } else if starts_marker(head, at, "<!--") {
+            // A comment's text is not markup: skip it through its `-->`.
+            if comment_end(head, at + 2) is .Some(position) {
+                at = position + 3
+                whole = at
+                continue
+            } else {
+                break
+            }
+        } else if byte == '<' {
+            tag_start = .Some(at)
+        }
+        at += 1
+    }
+    TagScan { whole: whole, open_tag: tag_start }
+}
+
+/// The name of the element `tag`, from its `<`, starts if its text is not
+/// markup: `script` and `style` (raw text) and `title` (escapable raw text).
+priv fn text_element(head: [u8], start: u64) -> Option<str> {
+    if element_name_is(head, start, "script") {
+        return .Some("script")
+    }
+    if element_name_is(head, start, "style") {
+        return .Some("style")
+    }
+    if element_name_is(head, start, "title") {
+        return .Some("title")
+    }
+    .None
+}
+
+priv fn element_name_is(head: [u8], start: u64, name: str) -> bool {
+    let at = start + 1
+    if at + name.len() + 1 > head.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if ascii_lower_byte(head[at + i]) != ascii_lower_byte(name.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    ends_name_byte(head[at + name.len()])
+}
+
+/// Where the end tag `</name`, followed by the end of its name, first starts
+/// in `head[from..]`; `</scripture` does not end a script.
+priv fn end_tag_in(head: [u8], from: u64, name: str) -> Option<u64> {
+    let width = name.len() + 3
+    let at = from
+    while at + width <= head.len() {
+        if head[at] == '<'
+            && head[at + 1] == '/'
+            && bytes_name_is(head, at + 2, name)
+            && ends_name_byte(head[at + width - 1])
+        {
+            return .Some(at - from)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn bytes_name_is(head: [u8], at: u64, name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() {
+        if ascii_lower_byte(head[at + i]) != ascii_lower_byte(name.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ends_name_byte(byte: u8) -> bool {
+    is_ascii_whitespace_byte(byte) || byte == '>' || byte == '/'
+}
+
+priv fn starts_marker(head: [u8], at: u64, marker: str) -> bool {
+    if at + marker.len() > head.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < marker.len() {
+        if head[at + i] != marker.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The absolute position of the next `-->` at or after `from`.
+priv fn comment_end(head: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + 3 <= head.len() {
+        if head[at] == '-' && head[at + 1] == '-' && head[at + 2] == '>' {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Whether a response content type names an HTML page.
+pub fn is_html_content_type(value: str) -> bool {
+    std.text.ascii_lower_str(value.trim_start()).starts_with("text/html")
+}
+
+/// Whether the page says anything worth a preview at all.
+pub fn has_metadata(meta: PageMeta) -> bool {
+    meta.title.is_some() || meta.description.is_some() || meta.image.is_some()
+}
+
+/// Whether the page's picture should be fetched: it has one and time remains
+/// before the deadline.
+pub fn should_fetch_image(meta: PageMeta, time_left: bool) -> bool {
+    meta.image.is_some() && time_left
+}
+
+/// Whether a redirect may be followed: no more than `MAX_REDIRECTS` hops so
+/// far, and a destination whose literal host is public.
+pub fn redirect_allowed(url: str, previous: u64) -> bool {
+    previous <= MAX_REDIRECTS && literal_host_allowed(url)
+}
+
+/// The address a preview may fetch for `url`: the normalized web address whose
+/// literal host is not a local name or a local address.
+pub fn preview_request(url: str) -> Option<str> {
+    let requested = zapfast_ui.safety.preview_url(url)
+    if requested is .Some(value) {
+        if literal_host_allowed(value) {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_whitespace_byte(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == 0x0C || byte == '\r'
+}
+
+priv fn is_alpha_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+}
+
+priv fn is_digit_byte(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+priv fn ascii_lower_byte(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' {
+        byte + 32
+    } else {
+        byte
+    }
+}
+
+priv fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+priv fn find_str(text: str, from: u64, to: u64, needle: str) -> Option<u64> {
+    let at = from
+    while at + needle.len() <= to {
+        if text_starts_at(text, at, needle) {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn text_starts_at(text: str, at: u64, needle: str) -> bool {
+    let i: u64 = 0
+    while i < needle.len() {
+        if text.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn find_byte(text: str, from: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_byte_limited(text: str, from: u64, count: u64, target: u8) -> Option<u64> {
+    let limit = from + count
+    if limit > text.len() {
+        limit = text.len()
+    }
+    let i = from
+    while i < limit {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_last_byte(text: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == target {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+fn page_base() -> str {
+    "https://ex.com/a/b"
+}
+
+test "open graph wins over twitter cards and plain tags" {
+    let html = r#"<html><head>
+        <title>Tag title</title>
+        <meta name="twitter:title" content="Twitter title">
+        <meta name="description" content="Plain description">
+        <meta name="twitter:description" content="Twitter description">
+        <meta name="twitter:image" content="/twitter.png">
+        <meta property="og:title" content="OG title">
+        <meta property="og:description" content="OG description">
+        <meta property="og:image" content="/og.png">
+        </head><body></body></html>"#
+    let meta = parse_page(html, page_base())
+    assert meta.title == .Some("OG title")
+    assert meta.description == .Some("OG description")
+    assert meta.image == .Some("https://ex.com/og.png")
+
+    let html = r#"<head><title>Tag title</title>
+        <meta name="twitter:title" content="Twitter title">
+        <meta name="description" content="Plain description">
+        <meta name="twitter:description" content="Twitter description">
+        <meta name="twitter:image" content="/twitter.png"></head>"#
+    let meta = parse_page(html, page_base())
+    assert meta.title == .Some("Twitter title")
+    assert meta.description == .Some("Twitter description")
+    assert meta.image == .Some("https://ex.com/twitter.png")
+
+    let html = r#"<head><meta name="description" content="Plain description"></head>"#
+    let meta = parse_page(html, page_base())
+    assert meta.description == .Some("Plain description")
+}
+
+test "falls back to the title tag" {
+    let meta = parse_page("<TITLE> Hello &amp; welcome </TITLE>", page_base())
+    assert meta.title == .Some("Hello & welcome")
+}
+
+test "tolerates attribute order and quotes" {
+    let meta = parse_page(r#"<META content='A &#39;b&#39;' property="og:title">"#, page_base())
+    assert meta.title == .Some("A 'b'")
+    let meta = parse_page("<meta property=og:title content=Plain/>", page_base())
+    assert meta.title == .Some("Plain")
+    let meta = parse_page(r#"<meta property="og:title" content="x &#x41; &lt;">"#, page_base())
+    assert meta.title == .Some("x A <")
+    let meta = parse_page(r#"<meta property="og:title" content="a&#0;b&#7;c&#x1b;d">"#, page_base())
+    assert meta.title == .Some("abcd")
+}
+
+test "stops reading at the body" {
+    let html = r#"<head></head><body><meta property="og:title" content="late">"#
+    assert parse_page(html, page_base()).title == .None
+}
+
+test "collapses whitespace and caps length" {
+    let long_desc = "é".repeat(700)
+    let html = "<title>a\n\t  b</title><meta name=description content=\"${long_desc}\">"
+    let meta = parse_page(html, page_base())
+    assert meta.title == .Some("a b")
+    let description = meta.description ?? ""
+    assert description.len() > 590
+    assert std.text.char_count(description) == 600
+    let long_title = "x".repeat(400)
+    let html = "<title>${long_title}</title>"
+    let title = parse_page(html, page_base()).title ?? ""
+    assert std.text.char_count(title) == 300
+}
+
+test "resolves a relative picture" {
+    let meta = parse_page(r#"<meta property="og:image" content="/img.png">"#, page_base())
+    assert meta.image == .Some("https://ex.com/img.png")
+    let meta = parse_page(r#"<meta property="og:image" content="javascript:x">"#, page_base())
+    assert meta.image == .None
+    let meta = parse_page(r#"<meta property="og:image" content="pics/p.png">"#, page_base())
+    assert meta.image == .Some("https://ex.com/a/pics/p.png")
+    let meta = parse_page(
+        r#"<meta property="og:image" content="https://cdn.example.com/x.png">"#,
+        page_base(),
+    )
+    assert meta.image == .Some("https://cdn.example.com/x.png")
+}
+
+test "empty values are none" {
+    let meta = parse_page(r#"<meta property="og:title" content="">"#, page_base())
+    assert meta.title == .None
+    assert meta.description == .None
+    assert meta.image == .None
+    assert !has_metadata(meta)
+}
+
+test "survives junk" {
+    let meta = parse_page("<<<<<<<<<<meta meta meta", page_base())
+    assert meta.title == .None
+    assert meta.description == .None
+    assert meta.image == .None
+}
+
+test "common named entities decode" {
+    assert decode("Caf&eacute; &ndash; M&Uuml;ller&hellip; &copy; 2026 &Auml; &auml;")
+        == "Café – MÜller… © 2026 Ä ä"
+    assert decode("&nosuch; &AMP;") == "&nosuch; &AMP;"
+}
+
+test "a page of ampersands decodes in linear time" {
+    let text = "&".repeat(4000)
+    assert decode(text) == text
+}
+
+test "local addresses are refused" {
+    for ip in [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.74",
+        "169.254.1.1",
+        "0.0.0.0",
+        "0.0.0.1",
+        "0.1.2.3",
+        "0.255.255.255",
+        "::ffff:0.1.2.3",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:192.168.0.1",
+        "100.64.0.1",
+        "255.255.255.255",
+        "224.0.0.1",
+        "239.255.255.250",
+        "240.0.0.1",
+        "192.0.0.8",
+        "198.18.0.1",
+        "198.19.255.255",
+        "ff02::1",
+        "fec0::1",
+        "::192.168.0.1",
+        "::8.8.8.8",
+        "64:ff9b::c0a8:101",
+        "64:ff9b::7f00:1",
+        "2002:c0a8:101::1",
+        "2002:7f00:1::",
+    ] {
+        assert is_local_ip(ip)
+    }
+    for ip in [
+        "1.1.1.1",
+        "2606:4700::1111",
+        "100.128.0.1",
+        "198.20.0.1",
+        "192.0.1.1",
+        "64:ff9b::808:808",
+        "2002:808:808::1",
+    ] {
+        assert !is_local_ip(ip)
+    }
+}
+
+test "local names are refused" {
+    for name in ["localhost", "LOCALHOST.", "a.localhost", "printer.local"] {
+        assert is_local_name(name)
+    }
+    for name in ["example.com", "localhost.example.com"] {
+        assert !is_local_name(name)
+    }
+}
+
+test "literal hosts" {
+    assert !literal_host_allowed("http://192.168.1.1/")
+    assert !literal_host_allowed("https://[::1]/")
+    assert !literal_host_allowed("https://localhost/")
+    assert !literal_host_allowed("ftp://ex.com/")
+    assert literal_host_allowed("https://ex.com/")
+}
+
+test "socks proxies resolve names remotely" {
+    assert proxy_url_for_preview("socks5://u:p@127.0.0.1:1080")
+        == "socks5h://u:p@127.0.0.1:1080"
+    assert proxy_url_for_preview("socks4://127.0.0.1:1080") == "socks4a://127.0.0.1:1080"
+    for kept in ["socks5h://u:p@h:1", "socks4a://h:1", "http://u:p@h:8080"] {
+        assert proxy_url_for_preview(kept) == kept
+    }
+}
+
+test "whole tags end ignores a quoted close" {
+    assert whole_tags_end(bytes_of("<a><meta content=\"Tom > Jer")) == bytes_of("<a>").len()
+    assert whole_tags_end(bytes_of("<a><meta content='Tom > Jer")) == bytes_of("<a>").len()
+    assert whole_tags_end(bytes_of("<title>Tom > Jer")) == bytes_of("<title>").len()
+    assert whole_tags_end(bytes_of("<meta content=it's><b")) == bytes_of("<meta content=it's>").len()
+    assert whole_tags_end(bytes_of("<meta content = \"a>b\">x"))
+        == bytes_of("<meta content = \"a>b\">").len()
+    assert whole_tags_end(bytes_of("no tags")) == 0
+}
+
+test "whole tags end reads script text as text" {
+    let page = "<script>if (a<b) c = 'it\\'s';</script><meta content=\"ok\"><meta content=\"cut"
+    let kept = whole_tags_end(bytes_of(page))
+    let expected = bytes_of(page).len() - bytes_of("<meta content=\"cut").len()
+    assert kept == expected
+    assert whole_tags_end(bytes_of("<SCRIPT type=\"x\">a<b='</Script><a><b"))
+        == bytes_of("<SCRIPT type=\"x\">a<b='</Script><a>").len()
+    assert whole_tags_end(bytes_of("<script>a<b='<meta>")) == bytes_of("<script>").len()
+    assert whole_tags_end(bytes_of("<script>a</scripture><b c='</script><meta>"))
+        == bytes_of("<script>a</scripture><b c='</script><meta>").len()
+    assert whole_tags_end(bytes_of("<scripts><a x='>")) == bytes_of("<scripts>").len()
+    assert whole_tags_end(bytes_of("<script>a</script ><b c='"))
+        == bytes_of("<script>a</script >").len()
+}
+
+test "whole tags end reads style and title text as text" {
+    let page = "<style>a[href='x</style><meta content=\"ok\"><meta content=\"cut"
+    let kept = whole_tags_end(bytes_of(page))
+    let expected = bytes_of(page).len() - bytes_of("<meta content=\"cut").len()
+    assert kept == expected
+    assert whole_tags_end(bytes_of("<STYLE>a<b='</Style ><a><b"))
+        == bytes_of("<STYLE>a<b='</Style ><a>").len()
+    assert whole_tags_end(bytes_of("<title>a<b c='</title><a><b"))
+        == bytes_of("<title>a<b c='</title><a>").len()
+    assert whole_tags_end(bytes_of("<styles><a x='>")) == bytes_of("<styles>").len()
+}
+
+test "the head end is found across chunks" {
+    let html = "<html><head><title>x</title></head><body>"
+    let body = bytes_of(html)
+    let expected = bytes_of("<html><head><title>x</title>").len()
+    assert head_end_after(body, 0) == .Some(expected)
+    // A marker split across the last read resumes far enough back.
+    let scanned = bytes_of("<html><head></he").len()
+    assert head_end_after(body, scanned) == .Some(expected)
+    assert head_end_after(bytes_of("<BODY>"), 0) == .Some(0)
+    assert head_end_after(bytes_of("no markers here"), 0) == .None
+}
+
+test "request decisions" {
+    assert is_html_content_type(" text/html; charset=utf-8")
+    assert is_html_content_type("TEXT/HTML")
+    assert !is_html_content_type("application/json")
+    let meta = PageMeta { title: .Some("Hi"), image: .Some("https://ex.com/i.png") }
+    assert has_metadata(meta)
+    let meta = PageMeta { title: .Some("Hi"), image: .Some("https://ex.com/i.png") }
+    assert should_fetch_image(meta, true)
+    let meta = PageMeta { title: .Some("Hi"), image: .Some("https://ex.com/i.png") }
+    assert !should_fetch_image(meta, false)
+    let meta = PageMeta { title: .Some("Hi") }
+    assert !should_fetch_image(meta, true)
+    assert redirect_allowed("https://ex.com/next", 0)
+    assert redirect_allowed("https://ex.com/next", 5)
+    assert !redirect_allowed("https://ex.com/next", 6)
+    assert !redirect_allowed("http://127.0.0.1/next", 0)
+}
+
+test "preview requests refuse local hosts" {
+    assert preview_request("https://ex.com/page") == .Some("https://ex.com/page")
+    assert preview_request("example.com/page") == .Some("https://example.com/page")
+    assert preview_request("http://127.0.0.1:9/").is_none()
+    assert preview_request("http://printer.local/").is_none()
+    assert preview_request("javascript:alert(1)").is_none()
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(text.byte(i))
+        i += 1
+    }
+    out
+}

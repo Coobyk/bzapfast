@@ -1,0 +1,578 @@
+//! Interactive message reply classification.
+//!
+//! Ported from `src/backend/worker/interactive.rs` and
+//! `src/backend/worker/interactive/replies.rs`: the pure rules that decide
+//! which interactive buttons may reply, which list rows are known choices,
+//! and which button/choice index resolves to which reply.
+//!
+//! Skipped from the Rust modules (kept in the worker, protocol-side):
+//! decoding archived `wa::Message` protobufs and `MessageField`, building
+//! reply stanzas (`ButtonsResponseMessage`, `TemplateButtonReplyMessage`,
+//! `ListResponseMessage`, `InteractiveResponseMessage`), quote context,
+//! `send_outgoing`, `reply_interactive`, the `interactive_sending` dedupe
+//! map, archive backfill and persistence, and the presentation pass that
+//! collects `Text` parts, card bodies, images and carousels from protobufs.
+//! This module returns the protocol-neutral choices and ids those builders
+//! need; ids never reach the interface.
+
+namespace zapfast_ui.interactive
+
+/// Longest native button parameter JSON the worker will parse.
+pub const MAX_PARAMS_BYTES: u64 = 65536
+
+/// A known reply target: the visible label and the protocol id the worker
+/// keeps to build the reply stanza.
+@derive(Eq)
+pub struct Reply {
+    pub id: str = ""
+    pub label: str = ""
+}
+
+/// A classified native flow button.
+@derive(Eq)
+pub struct NativeButton {
+    pub label: str = ""
+    /// Validated HTTP(S) target, when the action is `cta_url`.
+    pub url: Option<str> = .None
+    pub action: zapfast_ui.model.InteractiveAction = .Unavailable
+    /// Reply targets in option order; empty when the action cannot reply.
+    pub replies: Vec<Reply> = []
+    /// The button could not be understood, so the message needs WhatsApp on
+    /// the phone.
+    pub omitted: bool = false
+}
+
+/// One row of a single-select list message.
+pub struct ListRow {
+    pub title: Option<str> = .None
+    pub row_id: Option<str> = .None
+    pub description: Option<str> = .None
+}
+
+/// One section of a single-select list message.
+pub struct ListSection {
+    pub title: Option<str> = .None
+    pub rows: Vec<ListRow> = []
+}
+
+/// The list-message fields reply classification reads.
+pub struct ListMessage {
+    pub single_select: bool = false
+    pub sections: Vec<ListSection> = []
+}
+
+/// A resolved click against a card: the button slot and the reply slot.
+@derive(Eq)
+pub struct ReplyChoice {
+    pub button: u64 = 0
+    pub choice: u64 = 0
+}
+
+/// A value is present only when it is not empty after trimming.
+priv fn present(value: Option<str>) -> Option<str> {
+    if value is .Some(text) {
+        if !text.trim().is_empty() {
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+/// Keeps URL actions within the same schemes as ordinary web links, and
+/// refuses embedded credentials just like the worker does.
+pub fn web_url(value: str) -> Option<str> {
+    let parsed = zapfast_ui.safety.external_url(value)
+    let .Some(url) = parsed else { return .None }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return .None
+    }
+    if has_userinfo(value) {
+        return .None
+    }
+    .Some(url)
+}
+
+priv fn has_userinfo(value: str) -> bool {
+    let scheme_end: Option<u64> = try {
+        .Some(value.find("://")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if scheme_end is .Some(at) {
+        let i: u64 = at + 3
+        while i < value.len() {
+            let b = value.byte(i)
+            if b == '/' || b == '?' || b == '#' || b == '\\' {
+                return false
+            }
+            if b == '@' {
+                return true
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+@derive(Eq)
+priv struct ParamRow {
+    pub title: Option<str> = .None
+    pub id: Option<str> = .None
+    pub description: Option<str> = .None
+}
+
+@derive(Eq)
+priv struct ParamSection {
+    pub title: Option<str> = .None
+    pub rows: Vec<ParamRow> = []
+}
+
+@derive(Eq)
+priv struct Params {
+    pub label: Option<str> = .None
+    pub id: Option<str> = .None
+    pub copy_code: Option<str> = .None
+    pub url: Option<str> = .None
+    pub sections: Vec<ParamSection> = []
+}
+
+priv fn get_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let out: Option<std.json.Cursor> = try {
+        cursor.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    out
+}
+
+priv fn field_str(cursor: std.json.Cursor, key: str) -> Option<str> {
+    let value = get_field(cursor, key)
+    if value is .Some(field) {
+        let out: Option<str> = try {
+            Option.Some(field.as_str()?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        return out
+    }
+    .None
+}
+
+priv fn parse_rows(section: std.json.Cursor) -> Vec<ParamRow> {
+    let rows: Vec<ParamRow> = []
+    let row_field = get_field(section, "rows")
+    if row_field is .Some(arr) {
+        let elems = arr
+        let done = false
+        while !done {
+            let next: Option<std.json.Cursor> = try {
+                elems.next_elem()?
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            if next is .Some(row) {
+                rows.push(ParamRow {
+                    title: field_str(row, "title"),
+                    id: field_str(row, "id"),
+                    description: field_str(row, "description"),
+                })
+            } else {
+                done = true
+            }
+        }
+    }
+    rows
+}
+
+priv fn parse_sections(root: std.json.Cursor) -> Vec<ParamSection> {
+    let sections: Vec<ParamSection> = []
+    let section_field = get_field(root, "sections")
+    if section_field is .Some(arr) {
+        let elems = arr
+        let done = false
+        while !done {
+            let next: Option<std.json.Cursor> = try {
+                elems.next_elem()?
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            if next is .Some(section) {
+                sections.push(ParamSection {
+                    title: field_str(section, "title"),
+                    rows: parse_rows(section),
+                })
+            } else {
+                done = true
+            }
+        }
+    }
+    sections
+}
+
+priv fn parse_params(json: str) -> Option<Params> {
+    let doc: Option<Params> = try {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(json))
+        // Reject malformed documents as a whole before reading fields.
+        let checker = std.json.Cursor.new(std.bytes.of_str(json))
+        checker.skip_value()?
+        let display = field_str(cursor, "display_text")
+        let title = field_str(cursor, "title")
+        let label: Option<str> = if display is .Some(text) { Option.Some(text.clone()) } else { title }
+        Option.Some(Params {
+            label: label,
+            id: field_str(cursor, "id"),
+            copy_code: field_str(cursor, "copy_code"),
+            url: field_str(cursor, "url"),
+            sections: parse_sections(cursor),
+        })
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    doc
+}
+
+priv fn native_action(
+    name: Option<str>,
+    label: Option<str>,
+    params: Params,
+) -> (zapfast_ui.model.InteractiveAction, Vec<Reply>) {
+    let empty: Vec<Reply> = []
+    if name is .Some(kind) {
+        if kind == "quick_reply" {
+            let shown = present(label)
+            let id = present(params.id)
+            if shown is .Some(text) && id is .Some(target) {
+                let replies: Vec<Reply> = [Reply { id: target.clone(), label: text.clone() }]
+                return (.Reply, replies)
+            }
+        } else if kind == "cta_copy" {
+            let code = present(params.copy_code)
+            if code is .Some(value) {
+                return (.Copy(value.clone()), empty)
+            }
+        } else if kind == "single_select" {
+            let options: Vec<zapfast_ui.model.InteractiveOption> = []
+            let replies: Vec<Reply> = []
+            for section in params.sections {
+                for row in section.rows {
+                    let title = present(row.title)
+                    let id = present(row.id)
+                    if title is .Some(shown) && id is .Some(target) {
+                        let section_title = if section.title is .Some(name) {
+                            name.clone()
+                        } else {
+                            ""
+                        }
+                        let description = if row.description is .Some(text) {
+                            text.clone()
+                        } else {
+                            ""
+                        }
+                        options.push(zapfast_ui.model.InteractiveOption {
+                            section: section_title,
+                            title: shown.clone(),
+                            description: description,
+                        })
+                        replies.push(Reply { id: target.clone(), label: shown.clone() })
+                    }
+                }
+            }
+            if options.len() == 0 {
+                return (.Unavailable, empty)
+            }
+            return (.Select(options), replies)
+        }
+    }
+    (.Unavailable, empty)
+}
+
+/// Classifies a native flow button from its name and parameter JSON.
+/// Unparseable, oversized or label-less buttons are marked `omitted`.
+pub fn native_button(name: Option<str>, json: Option<str>) -> NativeButton {
+    let omitted = NativeButton { omitted: true }
+    let .Some(text) = json else { return omitted }
+    if text.len() > MAX_PARAMS_BYTES {
+        return omitted
+    }
+    let parsed = parse_params(text)
+    let .Some(params) = parsed else { return omitted }
+    let shown = present(params.label)
+    let .Some(label) = shown else { return omitted }
+    let url_param = present(params.url)
+    let url: Option<str> = if name is .Some(kind) && kind == "cta_url" {
+        if url_param is .Some(link) {
+            web_url(link)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+    let result = native_action(name, params.label, params)
+    NativeButton {
+        label: label,
+        url: url,
+        action: result.0,
+        replies: result.1,
+        omitted: false,
+    }
+}
+
+/// Classifies a list message's rows into menu options and reply targets.
+/// Only single-select lists reply.
+pub fn classify_list(message: ListMessage) -> (Vec<zapfast_ui.model.InteractiveOption>, Vec<Reply>) {
+    let options: Vec<zapfast_ui.model.InteractiveOption> = []
+    let replies: Vec<Reply> = []
+    if !message.single_select {
+        return (options, replies)
+    }
+    for section in message.sections {
+        for row in section.rows {
+            let title = present(row.title)
+            let id = present(row.row_id)
+            if title is .Some(shown) && id is .Some(target) {
+                let section_title = if section.title is .Some(name) {
+                    name.clone()
+                } else {
+                    ""
+                }
+                let description = if row.description is .Some(text) {
+                    text.clone()
+                } else {
+                    ""
+                }
+                options.push(zapfast_ui.model.InteractiveOption {
+                    section: section_title,
+                    title: shown.clone(),
+                    description: description,
+                })
+                replies.push(Reply { id: target.clone(), label: shown.clone() })
+            }
+        }
+    }
+    (options, replies)
+}
+
+/// Resolves the reply slot for a button action and the UI's optional choice
+/// index: a quick reply takes none and uses slot 0; a select action takes a
+/// valid option index.
+pub fn choice_index(action: zapfast_ui.model.InteractiveAction, choice: Option<u64>) -> Option<u64> {
+    match action {
+        .Reply => {
+            if choice is .None {
+                return .Some(0)
+            }
+        }
+        .Select(options) => {
+            if choice is .Some(index) {
+                if index < options.len() {
+                    return .Some(index)
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Resolves a click against a card's buttons, refusing missing buttons,
+/// local-only actions and out-of-range choices.
+pub fn resolve_reply(
+    card: zapfast_ui.model.InteractiveCard,
+    button: u64,
+    choice: Option<u64>,
+) -> Option<ReplyChoice> {
+    if button >= card.buttons.len() {
+        return .None
+    }
+    let action = card.buttons[button].action.clone()
+    let slot = choice_index(action, choice)
+    if slot is .Some(index) {
+        return .Some(ReplyChoice { button: button, choice: index })
+    }
+    .None
+}
+
+test "web urls reject credentials and non-web schemes" {
+    assert web_url("https://example.com/") == .Some("https://example.com/")
+    assert web_url("http://example.com/") == .Some("http://example.com/")
+    assert web_url("https://name:password@example.com") is .None
+    assert web_url("javascript:alert(1)") is .None
+    assert web_url("file:///tmp/example") is .None
+    assert web_url("mailto:test@example.com") is .None
+    assert web_url("not a url") is .None
+}
+
+test "native quick reply, copy and url buttons classify" {
+    let quick = native_button(
+        .Some("quick_reply"),
+        .Some("{\"display_text\":\"Continue\",\"id\":\"private-choice\",\"secret\":\"must-not-echo\"}"),
+    )
+    assert !quick.omitted
+    assert quick.label == "Continue"
+    assert quick.action is .Reply
+    assert quick.replies.len() == 1
+    assert quick.replies[0].id == "private-choice"
+    assert quick.replies[0].label == "Continue"
+    assert quick.url is .None
+
+    let copy = native_button(
+        .Some("cta_copy"),
+        .Some("{\"display_text\":\"Copy code\",\"copy_code\":\"CEDAR20\"}"),
+    )
+    assert copy.action is .Copy
+    if copy.action is .Copy(code) {
+        assert code == "CEDAR20"
+    } else {
+        assert false
+    }
+    assert copy.replies.len() == 0
+
+    let website = native_button(
+        .Some("cta_url"),
+        .Some("{\"display_text\":\"Website\",\"url\":\"https://example.com/\"}"),
+    )
+    assert website.action is .Unavailable
+    assert website.url == .Some("https://example.com/")
+    assert website.replies.len() == 0
+
+    let bad_link = native_button(
+        .Some("cta_url"),
+        .Some("{\"display_text\":\"Bad link\",\"url\":\"javascript:alert(1)\"}"),
+    )
+    assert bad_link.url is .None
+    assert !bad_link.omitted
+
+    let credentials = native_button(
+        .Some("cta_url"),
+        .Some("{\"display_text\":\"Local file\",\"url\":\"https://name:password@example.com\"}"),
+    )
+    assert credentials.url is .None
+}
+
+test "unknown or incomplete native buttons never reply" {
+    let cases: Vec<(str, str)> = [
+        ("unknown", "{\"display_text\":\"Continue\",\"id\":\"private-choice\"}"),
+        ("quick_reply", "{\"display_text\":\"Continue\"}"),
+        ("quick_reply", "{\"display_text\":\"Continue\",\"id\":42}"),
+        ("cta_url", "{\"display_text\":\"Website\",\"url\":\"https://example.com/\"}"),
+        ("cta_copy", "{\"display_text\":\"Copy code\",\"copy_code\":\"CEDAR20\"}"),
+        ("payment_info", "{\"display_text\":\"Pay\",\"id\":\"private-choice\"}"),
+    ]
+    for case in cases {
+        let button = native_button(.Some(case.0.clone()), .Some(case.1.clone()))
+        assert button.replies.len() == 0
+        assert choice_index(button.action.clone(), .None) is .None
+        assert choice_index(button.action.clone(), .Some(0)) is .None
+    }
+}
+
+test "malformed, oversized and label-less buttons are omitted" {
+    let broken = native_button(.Some("quick_reply"), .Some("{broken"))
+    assert broken.omitted
+
+    let no_label = native_button(.Some("quick_reply"), .Some("{\"id\":\"private-choice\"}"))
+    assert no_label.omitted
+
+    // Credentials and whitespace-padded labels still follow the worker rules.
+    let padded = native_button(.Some("quick_reply"), .Some("{\"display_text\":\"   \",\"id\":\"x\"}"))
+    assert padded.omitted
+    let too_long = native_button(.Some("quick_reply"), .Some((" ".repeat(MAX_PARAMS_BYTES + 1))))
+    assert too_long.omitted
+    let missing = native_button(.Some("quick_reply"), .None)
+    assert missing.omitted
+}
+
+test "native single select filters rows with missing ids" {
+    let button = native_button(
+        .Some("single_select"),
+        .Some("{\"title\":\"Choose\",\"sections\":[{\"title\":\"Schedule\",\"rows\":[{\"title\":\"Missing id\"},{\"title\":\"Continue\",\"id\":\"private-choice\",\"description\":\"Morning 🎨\"}]}]}"),
+    )
+    assert !button.omitted
+    assert button.label == "Choose"
+    assert button.action is .Select
+    if button.action is .Select(options) {
+        assert options.len() == 1
+        assert options[0].section == "Schedule"
+        assert options[0].title == "Continue"
+        assert options[0].description == "Morning 🎨"
+    } else {
+        assert false
+    }
+    assert button.replies.len() == 1
+    assert button.replies[0].id == "private-choice"
+    assert button.replies[0].label == "Continue"
+}
+
+test "single select list keeps only rows with titles and ids" {
+    let message = ListMessage {
+        single_select: true,
+        sections: [
+            ListSection {
+                title: .Some("Morning"),
+                rows: [
+                    ListRow {
+                        title: .Some("Drawing"),
+                        row_id: .Some("private"),
+                        description: .Some("Materials included"),
+                    },
+                    ListRow { title: .Some("No id") },
+                ],
+            },
+            ListSection {
+                title: .None,
+                rows: [ListRow { title: .Some(""), row_id: .Some("blank") }],
+            },
+        ],
+    }
+    let result = classify_list(message)
+    assert result.0.len() == 1
+    assert result.0[0].section == "Morning"
+    assert result.0[0].title == "Drawing"
+    assert result.0[0].description == "Materials included"
+    assert result.1.len() == 1
+    assert result.1[0].id == "private"
+    assert result.1[0].label == "Drawing"
+
+    let multi = classify_list(ListMessage { single_select: false })
+    assert multi.0.len() == 0
+    assert multi.1.len() == 0
+}
+
+test "button and choice indices resolve only known replies" {
+    let quick = native_button(
+        .Some("quick_reply"),
+        .Some("{\"display_text\":\"First\",\"id\":\"first\"}"),
+    )
+    let select = native_button(
+        .Some("single_select"),
+        .Some("{\"title\":\"Choose\",\"sections\":[{\"title\":\"A\",\"rows\":[{\"title\":\"Same label\",\"id\":\"a\"}]},{\"title\":\"B\",\"rows\":[{\"title\":\"Same label\",\"id\":\"b\"},{\"title\":\"Skip\",\"id\":\"\"},{\"title\":\"Last\",\"id\":\"c\"}]}]}"),
+    )
+    let website = native_button(
+        .Some("cta_url"),
+        .Some("{\"display_text\":\"Website\",\"url\":\"https://example.com/\"}"),
+    )
+    let copy = native_button(
+        .Some("cta_copy"),
+        .Some("{\"display_text\":\"Copy\",\"copy_code\":\"CODE\"}"),
+    )
+    let card = zapfast_ui.model.InteractiveCard {
+        buttons: [
+            zapfast_ui.model.InteractiveButton { label: quick.label.clone(), action: quick.action },
+            zapfast_ui.model.InteractiveButton { label: select.label.clone(), action: select.action },
+            zapfast_ui.model.InteractiveButton { label: website.label.clone(), url: website.url, action: website.action },
+            zapfast_ui.model.InteractiveButton { label: copy.label.clone(), action: copy.action },
+        ],
+    }
+    assert resolve_reply(card, 0, .None) == .Some(ReplyChoice { button: 0, choice: 0 })
+    assert resolve_reply(card, 0, .Some(0)) is .None
+    assert resolve_reply(card, 1, .None) is .None
+    assert resolve_reply(card, 1, .Some(0)) == .Some(ReplyChoice { button: 1, choice: 0 })
+    assert resolve_reply(card, 1, .Some(2)) == .Some(ReplyChoice { button: 1, choice: 2 })
+    assert resolve_reply(card, 1, .Some(3)) is .None
+    assert resolve_reply(card, 2, .None) is .None
+    assert resolve_reply(card, 3, .None) is .None
+    assert resolve_reply(card, 99, .None) is .None
+    assert choice_index(.Reply, .None) == .Some(0)
+    assert choice_index(.Unavailable, .None) is .None
+}

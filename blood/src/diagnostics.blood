@@ -1,0 +1,943 @@
+//! Keep protocol diagnostics useful without persisting untrusted payloads.
+//!
+//! Ported from `src/diagnostics.rs`: protocol errors can embed JIDs, nodes,
+//! credentials and message contents, so their summaries keep only recognized
+//! failure categories, counts and allowlisted app-state collections.
+//!
+//! The Rust module contains no file, process or system calls, so nothing from
+//! it is skipped. Callers supply the diagnostic text and target module name.
+
+namespace zapfast_ui.diagnostics
+
+/// Summarizes a protocol error without copying private details into it.
+/// Only a rebuilt HTTP status, allowlisted names and plain counts survive.
+pub fn protocol_summary(message: str) -> str {
+    if message.contains("signature-mismatch") {
+        return "pairing signature verification failed"
+    }
+    if message.contains("rate-overlimit") {
+        return "WhatsApp rate limit reached"
+    }
+    let connect = connect_summary(std.text.ascii_lower_str(message))
+    if connect is .Some(summary) {
+        return summary
+    }
+    let app_state = app_state_summary(message)
+    if app_state is .Some(summary) {
+        return summary
+    }
+    let receive = receive_summary(message)
+    if receive is .Some(summary) {
+        return summary
+    }
+    let decrypt = decrypt_summary(message)
+    if decrypt is .Some(summary) {
+        return summary
+    }
+    let mlow = mlow_summary(message)
+    if mlow is .Some(summary) {
+        return summary
+    }
+    "protocol diagnostic (private details omitted)"
+}
+
+/// Names an allowlisted app-state collection and a fixed recovery stage.
+fn app_state_summary(message: str) -> Option<str> {
+    for (wire, kind) in [
+        ("regular_low", "RegularLow"),
+        ("regular_high", "RegularHigh"),
+        ("regular", "Regular"),
+        ("critical_block", "CriticalBlock"),
+        ("critical_unblock_low", "CriticalUnblockLow"),
+    ] {
+        let snapshot = message.starts_with("Snapshot ${wire} v")
+        if snapshot && message.contains(" MAC mismatch over ") {
+            return .Some("app-state ${wire} snapshot MAC mismatch")
+        }
+        if snapshot
+            && message.contains(
+                " carries no MAC; refusing it rather than accepting unverified records",
+            )
+        {
+            return .Some("app-state ${wire} snapshot MAC missing")
+        }
+        if snapshot
+            && message.contains(
+                " carries no key id; refusing it rather than accepting unverified records",
+            )
+        {
+            return .Some("app-state ${wire} snapshot key id missing")
+        }
+        if message.starts_with("Asking the primary device to send back ${kind}:") {
+            return .Some("app-state ${wire} recovery request attempted")
+        }
+        if message.starts_with("Could not ask the primary to rebuild ${kind}:") {
+            return .Some("app-state ${wire} recovery request failed")
+        }
+        if message.starts_with("Recovered the ${wire} collection from the primary device:") {
+            return .Some("app-state ${wire} recovery reply applied by library")
+        }
+        if message.starts_with("Failed to apply the snapshot recovery for ${wire}:") {
+            return .Some("app-state ${wire} recovery apply failed")
+        }
+        if message.starts_with("Discarding the primary's ${kind} at v")
+            && message.contains(": this side already holds v")
+        {
+            return .Some("app-state ${wire} recovery reply stale")
+        }
+        if wire == "critical_block"
+            && message.starts_with(
+                "Not asking the primary to rebuild CriticalBlock: the block list is not recovered this way",
+            )
+        {
+            return .Some("app-state ${wire} peer recovery unsupported")
+        }
+        if message.starts_with(
+            "Not asking the primary to rebuild ${kind}: the account has peer snapshot recovery turned off",
+        ) {
+            return .Some("app-state ${wire} peer recovery disabled")
+        }
+    }
+    .None
+}
+
+/// Names a stage of the receive pipeline, keeping only counts.
+fn receive_summary(message: str) -> Option<str> {
+    let resume = resume_armed_summary(message)
+    if resume is .Some(summary) {
+        return .Some(summary)
+    }
+    let interrupted = offline_interrupted_summary(message)
+    if interrupted is .Some(summary) {
+        return .Some(summary)
+    }
+    let timeout = offline_timeout_summary(message)
+    if timeout is .Some(summary) {
+        return .Some(summary)
+    }
+    let enqueue = enqueue_failure_summary(message)
+    if enqueue is .Some(summary) {
+        return .Some(summary)
+    }
+    let permit = permit_summary(message)
+    if permit is .Some(summary) {
+        return .Some(summary)
+    }
+    let disconnected = transport_disconnected_summary(message)
+    if disconnected is .Some(summary) {
+        return .Some(summary)
+    }
+    let timing = message_timing_summary(message)
+    if timing is .Some(summary) {
+        return .Some(summary)
+    }
+    if message.starts_with("Inbound queue overloaded; draining before reconnect") {
+        return .Some("inbound queue overloaded; draining before reconnect")
+    }
+    if message.starts_with("Transport event channel closed; reconnecting") {
+        return .Some("transport event channel closed; reconnecting")
+    }
+    if message.starts_with("Transport ACK queue exhausted; recycling connection") {
+        return .Some("transport ACK queue exhausted; recycling connection")
+    }
+    if message.starts_with("Transport ACK byte budget exhausted; recycling connection") {
+        return .Some("transport ACK byte budget exhausted; recycling connection")
+    }
+    if message.starts_with("Offline sync wait ended with its connection") {
+        return .Some("offline sync wait ended with its connection")
+    }
+    if message.starts_with("Drain finisher still running ") {
+        return .Some("drain finisher still running after the offline sync timeout")
+    }
+    .None
+}
+
+fn resume_armed_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Resume armed: total=")
+    let .Some(rest) = rest else { return .None }
+    let first = leading_number(rest)
+    let .Some(first) = first else { return .None }
+    let (total, after_total) = first
+    let batch_text = strip_prefix(after_total, ", requesting first batch of ")
+    let .Some(batch_text) = batch_text else { return .None }
+    let batch = leading_number(batch_text)
+    let .Some(batch) = batch else { return .None }
+    let (batch, tail) = batch
+    if !tail.is_empty() {
+        return .None
+    }
+    .Some("offline resume armed: ${total} item(s), first batch of ${batch}")
+}
+
+fn offline_interrupted_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Offline resume interrupted at ")
+    let .Some(rest) = rest else { return .None }
+    let delivered = leading_number(rest)
+    let .Some(delivered) = delivered else { return .None }
+    let (delivered, after_delivered) = delivered
+    let total_text = strip_prefix(after_delivered, " of ")
+    let .Some(total_text) = total_text else { return .None }
+    let total = leading_number(total_text)
+    let .Some(total) = total else { return .None }
+    let (total, tail) = total
+    if !tail.starts_with(" item(s);") {
+        return .None
+    }
+    .Some("offline resume interrupted at ${delivered} of ${total} item(s)")
+}
+
+fn offline_timeout_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Offline sync timed out after ")
+    let .Some(rest) = rest else { return .None }
+    let marker = " (processed "
+    let at = find_substring(rest, marker)
+    let .Some(at) = at else { return .None }
+    let processed_text = rest[at + marker.len()..].clone()
+    let processed = leading_number(processed_text)
+    let .Some(processed) = processed else { return .None }
+    let (processed, after_processed) = processed
+    let total_text = strip_prefix(after_processed, " of ")
+    let .Some(total_text) = total_text else { return .None }
+    let total = leading_number(total_text)
+    let .Some(total) = total else { return .None }
+    let (total, tail) = total
+    if !tail.starts_with(" items)") {
+        return .None
+    }
+    .Some("offline sync timed out (processed ${processed} of ${total} items)")
+}
+
+fn enqueue_failure_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Failed to enqueue message for processing: ")
+    let .Some(rest) = rest else { return .None }
+    if rest == "sending into a full channel" {
+        return .Some("could not queue a message (lane full)")
+    }
+    if rest == "sending into a closed channel" {
+        return .Some("could not queue a message (lane closed)")
+    }
+    .Some("could not queue a message")
+}
+
+fn permit_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Message-processing permit not acquired after ")
+    let .Some(rest) = rest else { return .None }
+    let seconds = leading_number(rest)
+    let .Some(seconds) = seconds else { return .None }
+    let (seconds, after_seconds) = seconds
+    let drain_text = strip_prefix(after_seconds, "s (drain_active=")
+    let .Some(drain_text) = drain_text else { return .None }
+    let active: Option<str> = if drain_text.starts_with("true)") {
+        .Some("true")
+    } else if drain_text.starts_with("false)") {
+        .Some("false")
+    } else {
+        .None
+    }
+    let .Some(active) = active else { return .None }
+    .Some(
+        "message-processing permit still waiting after ${seconds} s (drain active: ${active})",
+    )
+}
+
+fn transport_disconnected_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Transport disconnected: ")
+    let .Some(rest) = rest else { return .None }
+    let kind = if rest.starts_with("server close frame") {
+        "server close frame"
+    } else if rest.starts_with("stream ended") {
+        "stream ended"
+    } else if rest.starts_with("read error") {
+        "read error"
+    } else {
+        "unknown"
+    }
+    .Some("transport disconnected (${kind}); reconnecting")
+}
+
+fn message_timing_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(message, "Message processing took ")
+    let .Some(rest) = rest else { return .None }
+    let whole = leading_number(rest)
+    let .Some(whole) = whole else { return .None }
+    let (whole, after_whole) = whole
+    let after_dot = strip_prefix(after_whole, ".")
+    let .Some(after_dot) = after_dot else { return .None }
+    if after_dot.len() == 0 {
+        return .None
+    }
+    let tenth_byte = after_dot.byte(0)
+    if !is_ascii_digit_byte(tenth_byte) {
+        return .None
+    }
+    let tenth = (tenth_byte - 48).to_u64()
+    let after_tenth = after_dot[1..].clone()
+    let max_text = strip_prefix(after_tenth, "s (MAX_MESSAGE_DELAY is ")
+    let .Some(max_text) = max_text else { return .None }
+    let maximum = leading_number(max_text)
+    let .Some(maximum) = maximum else { return .None }
+    let (_, tail) = maximum
+    if tail != "s)" {
+        return .None
+    }
+    .Some("message processing took ${whole}.${tenth} s")
+}
+
+/// Names why a message could not be opened without retaining its ids.
+fn decrypt_summary(message: str) -> Option<str> {
+    for (phrase, summary) in [
+        (
+            "MAC verification failed",
+            "could not decrypt a message (MAC mismatch)",
+        ),
+        (
+            "Received message from untrusted identity: ",
+            "a sender's security key changed",
+        ),
+        (
+            "No session found for ",
+            "could not decrypt a message (no session)",
+        ),
+        (
+            " due to InvalidPreKeyId",
+            "could not decrypt a message (unknown prekey)",
+        ),
+        (
+            "Companion prekey message with an unverifiable ADV identity",
+            "could not verify a sender's linked device",
+        ),
+        (
+            "High retry count (",
+            "a message still cannot be decrypted after several retries",
+        ),
+        (
+            "Failed to send retry receipt for message ",
+            "could not ask the sender for a message again",
+        ),
+        (
+            "Sending PDO placeholder resend request for message ",
+            "asked the phone for a message that could not be decrypted",
+        ),
+        (
+            "Failed to send PDO request for message ",
+            "could not ask the phone for a message",
+        ),
+        (
+            "PDO response WebMessageInfo missing message content",
+            "the phone answered without the message",
+        ),
+        (
+            "Dispatching PDO-recovered message ",
+            "the phone sent a message that could not be decrypted",
+        ),
+        (
+            "Key bundle present but rejected for ",
+            "a device's new keys were rejected; message not sent again",
+        ),
+    ] {
+        if message.contains(phrase) {
+            return .Some(summary.clone())
+        }
+    }
+    .None
+}
+
+/// Names the MLow frame count, limit, value and TOC byte but nothing else.
+fn mlow_summary(message: str) -> Option<str> {
+    let rest = strip_prefix(
+        message,
+        "mlow: dropping out-of-operating-point frame #",
+    )
+    let .Some(rest) = rest else { return .None }
+    let count = leading_number(rest)
+    let .Some(count) = count else { return .None }
+    let (count, after_count) = count
+    let rest = strip_prefix(after_count, " (")
+    let .Some(rest) = rest else { return .None }
+    let rest_after_rate = strip_prefix(rest, "rate=")
+    let rest_after_low = strip_prefix(rest, "low_rate=")
+    let rest_after_frame = strip_prefix(rest, "frame_ms=")
+    let dimension = if rest_after_rate is .Some(_) {
+        "rate"
+    } else if rest_after_low is .Some(_) {
+        "low_rate"
+    } else if rest_after_frame is .Some(_) {
+        "frame_ms"
+    } else {
+        ""
+    }
+    let value_text: Option<str> = if rest_after_rate is .Some(value) {
+        .Some(value)
+    } else if rest_after_low is .Some(value) {
+        .Some(value)
+    } else if rest_after_frame is .Some(value) {
+        .Some(value)
+    } else {
+        .None
+    }
+    let .Some(value_text) = value_text else { return .None }
+    if dimension.is_empty() {
+        return .None
+    }
+    let value = leading_number(value_text)
+    let .Some(value) = value else { return .None }
+    let (value, after_value) = value
+    let toc_text = strip_prefix(after_value, ", TOC 0x")
+    let .Some(toc_text) = toc_text else { return .None }
+    if toc_text.len() < 3 {
+        return .None
+    }
+    let high_byte = toc_text.byte(0)
+    let low_byte = toc_text.byte(1)
+    let high = hex_value(high_byte)
+    let low = hex_value(low_byte)
+    let .Some(high) = high else { return .None }
+    let .Some(low) = low else { return .None }
+    if toc_text.byte(2) != ')' {
+        return .None
+    }
+    let toc = high * 16 + low
+    let toc_hex = lower_hex_byte(toc)
+    .Some(
+        "MLow frame #${count} dropped outside the decoder's operating point (${dimension}=${value}, TOC 0x${toc_hex}); the peer's audio is silent while this lasts",
+    )
+}
+
+/// The decimal number `text` starts with, rebuilt from its digits.
+fn leading_number(text: str) -> Option<(u64, str)> {
+    let end: u64 = 0
+    let value: u64 = 0
+    while end < text.len() {
+        let byte = text.byte(end)
+        if !is_ascii_digit_byte(byte) {
+            break
+        }
+        let digit = (byte - 48).to_u64()
+        if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
+            return .None
+        }
+        value = value * 10 + digit
+        end += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    .Some((value, text[end..].clone()))
+}
+
+/// Names why a connection attempt failed from the library's error chain.
+fn connect_summary(lower: str) -> Option<str> {
+    if lower.contains("version fetch timed out") {
+        return .Some("timed out fetching the WhatsApp Web version")
+    }
+    if lower.contains("failed to resolve app version")
+        || lower.contains("failed to fetch latest whatsapp version")
+    {
+        let cause: str = if status_after(lower, "returned status ") is .Some(status) {
+            "HTTP status ${status}"
+        } else if lower.contains("could not find '")
+            || lower.contains("could not decode the response body")
+        {
+            "unparsable response"
+        } else {
+            let network = network_cause(lower)
+            if network is .Some(reason) {
+                reason
+            } else {
+                "request failed"
+            }
+        }
+        return .Some("could not fetch the WhatsApp Web version (${cause})")
+    }
+    for (stage, summary) in [
+        ("transport connect", "timed out connecting to WhatsApp"),
+        ("socket wait", "timed out waiting for the WhatsApp socket"),
+        (
+            "connection wait",
+            "timed out waiting for WhatsApp to finish connecting",
+        ),
+    ] {
+        if lower.contains("${stage} timed out after") {
+            return .Some(summary.clone())
+        }
+    }
+    if lower.contains("timed out waiting for handshake response") {
+        return .Some("timed out waiting for the WhatsApp handshake")
+    }
+    if !(lower.contains("failed to open transport") || lower.contains("transport error:")) {
+        return .None
+    }
+    if lower.contains("tls to ") || lower.contains("tls through ") {
+        if lower.contains("certificate") {
+            return .Some("TLS connection to WhatsApp failed (certificate rejected)")
+        }
+        return .Some("TLS connection to WhatsApp failed")
+    }
+    if lower.contains("websocket connect ") {
+        if status_after(lower, "got status code ") is .Some(status) {
+            return .Some("WebSocket connect to WhatsApp failed (HTTP status ${status})")
+        }
+        return .Some("WebSocket connect to WhatsApp failed")
+    }
+    if lower.contains("could not resolve ") || lower.contains("resolved to no address") {
+        return .Some("could not resolve WhatsApp's address")
+    }
+    if lower.contains("could not reach ") {
+        return .Some("could not reach WhatsApp's servers")
+    }
+    if lower.contains("proxy") {
+        return .Some("could not connect through the proxy")
+    }
+    .Some("could not open a connection to WhatsApp")
+}
+
+/// Why an HTTP request never got an answer, from the network error text.
+fn network_cause(lower: str) -> Option<str> {
+    if lower.contains("rustls:")
+        || lower.contains("native-tls:")
+        || lower.contains("certificate")
+    {
+        .Some("TLS failure")
+    } else if lower.contains("timeout:") || lower.contains("timed out") {
+        .Some("timed out")
+    } else if lower.contains("host not found") {
+        .Some("host not found")
+    } else if lower.contains("connect proxy failed") {
+        .Some("proxy failed")
+    } else if lower.contains("connection failed") || lower.contains("io:") {
+        .Some("connection failed")
+    } else {
+        .None
+    }
+}
+
+/// The HTTP status right after `marker`: exactly three digits and no more.
+fn status_after(lower: str, marker: str) -> Option<u16> {
+    let at = find_substring(lower, marker)
+    let .Some(at) = at else { return .None }
+    let rest = lower[at + marker.len()..].clone()
+    if rest.len() < 3 {
+        return .None
+    }
+    let first = rest.byte(0)
+    let second = rest.byte(1)
+    let third = rest.byte(2)
+    if !is_ascii_digit_byte(first)
+        || !is_ascii_digit_byte(second)
+        || !is_ascii_digit_byte(third)
+    {
+        return .None
+    }
+    if rest.len() > 3 && is_ascii_alnum_byte(rest.byte(3)) {
+        return .None
+    }
+    let status = (first - 48).to_u64() * 100
+        + (second - 48).to_u64() * 10
+        + (third - 48).to_u64()
+    if status < 100 || status >= 600 {
+        return .None
+    }
+    .Some(status.to_u16())
+}
+
+/// Whether a log target belongs to the WhatsApp protocol implementation.
+pub fn is_protocol_target(target: str) -> bool {
+    let split = find_substring(target, "::")
+    let module = if split is .Some(at) {
+        target[0..at].clone()
+    } else {
+        target.clone()
+    }
+    module == "whatsapp_rust"
+        || module.starts_with("whatsapp_rust_")
+        || module == "wacore"
+        || module.starts_with("wacore_")
+        || module == "waproto"
+}
+
+priv fn strip_prefix(text: str, prefix: str) -> Option<str> {
+    if !text.starts_with(prefix) {
+        return .None
+    }
+    .Some(text[prefix.len()..].clone())
+}
+
+priv fn find_substring(text: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0)
+    }
+    if needle.len() > text.len() {
+        return .None
+    }
+    let last = text.len() - needle.len()
+    let start: u64 = 0
+    while start <= last {
+        let offset: u64 = 0
+        let same = true
+        while offset < needle.len() {
+            if text.byte(start + offset) != needle.byte(offset) {
+                same = false
+                break
+            }
+            offset += 1
+        }
+        if same {
+            return .Some(start)
+        }
+        start += 1
+    }
+    .None
+}
+
+priv fn is_ascii_digit_byte(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+priv fn is_ascii_alnum_byte(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9')
+        || (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+}
+
+priv fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        .Some(byte - '0')
+    } else if byte >= 'a' && byte <= 'f' {
+        .Some(byte - 'a' + 10)
+    } else if byte >= 'A' && byte <= 'F' {
+        .Some(byte - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn lower_hex_byte(value: u8) -> str {
+    let high = value / 16
+    let low = value % 16
+    let out = std.text.with_capacity(2)
+    if high < 10 {
+        out.push_scalar((48 + high).to_u32())
+    } else {
+        out.push_scalar((87 + high).to_u32())
+    }
+    if low < 10 {
+        out.push_scalar((48 + low).to_u32())
+    } else {
+        out.push_scalar((87 + low).to_u32())
+    }
+    out
+}
+
+fn version_failure(cause: str) -> str {
+    "Failed to connect: failed to resolve app version: Failed to fetch latest WhatsApp version: ${cause}. Will retry..."
+}
+
+fn transport_failure(cause: str) -> str {
+    "Failed to connect: failed to open transport: ${cause}. Will retry..."
+}
+
+test "a decrypt failure names its kind and nothing else" {
+    for (message, summary) in [
+        (
+            "MAC verification failed",
+            "could not decrypt a message (MAC mismatch)",
+        ),
+        (
+            "[msg:3EB0PRIVATE] No session found for msg message from 15550002222@s.whatsapp.net. Sending retry receipt to request session establishment.",
+            "could not decrypt a message (no session)",
+        ),
+        (
+            "[msg:3EB0PRIVATE] Decryption failed for pkmsg message from 100000000001@lid due to InvalidPreKeyId. ",
+            "could not decrypt a message (unknown prekey)",
+        ),
+        (
+            "Sending PDO placeholder resend request for message 3EB0PRIVATE from 100000000001@lid in 100000000001@lid to 15550001111@s.whatsapp.net",
+            "asked the phone for a message that could not be decrypted",
+        ),
+        (
+            "Dispatching PDO-recovered message 3EB0PRIVATE from 100000000001@lid via phone (request_id=PRIVATE)",
+            "the phone sent a message that could not be decrypted",
+        ),
+    ] {
+        assert protocol_summary(message) == summary
+    }
+}
+
+test "an mlow frame outside the operating point keeps only what names it" {
+    let message = "mlow: dropping out-of-operating-point frame #100 (low_rate=1, TOC 0x5c); the decoder runs 16kHz / low_rate=0 / 20-120ms"
+    assert protocol_summary(message)
+        == "MLow frame #100 dropped outside the decoder's operating point (low_rate=1, TOC 0x5c); the peer's audio is silent while this lasts"
+    for unknown in [
+        "mlow: dropping out-of-operating-point frame #1 (jid=12345, TOC 0x5c)",
+        "mlow: dropping out-of-operating-point frame #1 (rate=abc, TOC 0x5c)",
+        "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0xzz)",
+        "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x5c0)",
+        "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x5c",
+        "mlow: dropping out-of-operating-point frame #1 (rate=32, TOC 0x+5)",
+    ] {
+        assert protocol_summary(unknown)
+            == "protocol diagnostic (private details omitted)"
+    }
+}
+
+test "protocol errors never repeat their private details" {
+    for detail in [
+        "fixture message",
+        "123456789@s.whatsapp.net",
+        "123456789012345@lid",
+        "qr: fixture-secret",
+    ] {
+        for prefix in [
+            "",
+            "signature-mismatch ",
+            "rate-overlimit ",
+            "Failed to connect: failed to resolve app version: ",
+            "Failed to connect: failed to resolve app version: returned status ",
+            "Failed to connect: failed to open transport: TLS to ",
+            "Failed to connect: failed to open transport: WebSocket connect ",
+            "Failed to connect: failed to open transport: got status code ",
+            "Failed to connect: transport connect timed out after 20s ",
+        ] {
+            let summary = protocol_summary("${prefix}${detail}")
+            assert !summary.contains(detail)
+            assert !summary.contains("123")
+        }
+    }
+    assert is_protocol_target("whatsapp_rust::pair")
+    assert is_protocol_target("wacore::appstate")
+    assert is_protocol_target("wacore_noise::handshake")
+    assert is_protocol_target("whatsapp_rust_sqlite_storage::store")
+    assert !is_protocol_target("zapfast::backend::worker")
+}
+
+test "a failed version fetch names its cause" {
+    let sw = "https://web.whatsapp.com/sw.js"
+    for (cause, expected) in [
+        (
+            "HTTP request to ${sw} returned status 403: HTTP status 403",
+            "could not fetch the WhatsApp Web version (HTTP status 403)",
+        ),
+        (
+            "could not find 'client_revision' in the response from ${sw}",
+            "could not fetch the WhatsApp Web version (unparsable response)",
+        ),
+        (
+            "could not decode the response body from ${sw}: invalid utf-8",
+            "could not fetch the WhatsApp Web version (unparsable response)",
+        ),
+        (
+            "HTTP request to ${sw} failed: rustls: invalid peer certificate: UnknownIssuer",
+            "could not fetch the WhatsApp Web version (TLS failure)",
+        ),
+        (
+            "HTTP request to ${sw} failed: timeout: global",
+            "could not fetch the WhatsApp Web version (timed out)",
+        ),
+        (
+            "HTTP request to ${sw} failed: host not found",
+            "could not fetch the WhatsApp Web version (host not found)",
+        ),
+        (
+            "HTTP request to ${sw} failed: io: Connection refused (os error 111)",
+            "could not fetch the WhatsApp Web version (connection failed)",
+        ),
+        (
+            "HTTP request to ${sw} failed: something new",
+            "could not fetch the WhatsApp Web version (request failed)",
+        ),
+    ] {
+        assert protocol_summary(version_failure(cause)) == expected
+    }
+    assert protocol_summary(
+        "Failed to connect: version fetch timed out after 20s. Will retry...",
+    ) == "timed out fetching the WhatsApp Web version"
+}
+
+test "a status is exactly three digits" {
+    for cause in [
+        "returned status 4031234567@s.whatsapp.net",
+        "returned status 12@lid",
+        "returned status 999",
+    ] {
+        assert protocol_summary(version_failure(cause))
+            == "could not fetch the WhatsApp Web version (request failed)"
+    }
+}
+
+test "a failed transport names its stage" {
+    for (cause, expected) in [
+        (
+            "TLS to 157.240.0.1:443 failed: invalid peer certificate: UnknownIssuer",
+            "TLS connection to WhatsApp failed (certificate rejected)",
+        ),
+        (
+            "TLS through the proxy failed: connection reset by peer",
+            "TLS connection to WhatsApp failed",
+        ),
+        (
+            "WebSocket connect to 157.240.0.1:443 failed: expected HTTP 101 Switching Protocols, got status code 403",
+            "WebSocket connect to WhatsApp failed (HTTP status 403)",
+        ),
+        (
+            "WebSocket connect to [2a03:2880::1]:443 failed: connection reset by peer",
+            "WebSocket connect to WhatsApp failed",
+        ),
+        (
+            "Could not resolve web.whatsapp.com: failed to lookup address information",
+            "could not resolve WhatsApp's address",
+        ),
+        (
+            "Could not reach web.whatsapp.com: Connection refused (os error 111)",
+            "could not reach WhatsApp's servers",
+        ),
+    ] {
+        assert protocol_summary(transport_failure(cause)) == expected
+    }
+    assert protocol_summary(
+        "Failed to connect: transport connect timed out after 20s. Will retry...",
+    ) == "timed out connecting to WhatsApp"
+    assert protocol_summary(
+        "Transient connect failure, will retry: Timed out waiting for handshake response",
+    ) == "timed out waiting for the WhatsApp handshake"
+}
+
+test "snapshot recovery logs name collection and stage without private values" {
+    for (message, expected) in [
+        (
+            "Snapshot regular_low v253 MAC mismatch over 31 records",
+            "app-state regular_low snapshot MAC mismatch",
+        ),
+        (
+            "Asking the primary device to send back RegularLow: its snapshot did not validate here",
+            "app-state regular_low recovery request attempted",
+        ),
+        (
+            "Could not ask the primary to rebuild RegularLow: request failed for 12345@s.whatsapp.net",
+            "app-state regular_low recovery request failed",
+        ),
+        (
+            "Recovered the regular_low collection from the primary device: 31 record(s)",
+            "app-state regular_low recovery reply applied by library",
+        ),
+        (
+            "Failed to apply the snapshot recovery for regular_low: secret 12345@s.whatsapp.net",
+            "app-state regular_low recovery apply failed",
+        ),
+        (
+            "Not asking the primary to rebuild RegularLow: the account has peer snapshot recovery turned off",
+            "app-state regular_low peer recovery disabled",
+        ),
+        (
+            "Snapshot regular_high v254 carries no MAC; refusing it rather than accepting unverified records",
+            "app-state regular_high snapshot MAC missing",
+        ),
+        (
+            "Snapshot regular v255 carries no key id; refusing it rather than accepting unverified records",
+            "app-state regular snapshot key id missing",
+        ),
+        (
+            "Discarding the primary's RegularLow at v255: this side already holds v257",
+            "app-state regular_low recovery reply stale",
+        ),
+        (
+            "Not asking the primary to rebuild CriticalBlock: the block list is not recovered this way",
+            "app-state critical_block peer recovery unsupported",
+        ),
+    ] {
+        assert protocol_summary(message) == expected
+    }
+    assert protocol_summary(
+        "Snapshot 12345@s.whatsapp.net v253 MAC mismatch over 31 records",
+    ) == "protocol diagnostic (private details omitted)"
+}
+
+test "receive pipeline lines keep only their counts" {
+    for (message, expected) in [
+        (
+            "Resume armed: total=412, requesting first batch of 100",
+            "offline resume armed: 412 item(s), first batch of 100",
+        ),
+        (
+            "Offline resume interrupted at 64 of 412 item(s); the undelivered backlog was never acked and the server redelivers it",
+            "offline resume interrupted at 64 of 412 item(s)",
+        ),
+        (
+            "Offline sync timed out after 60s (processed 10 of 412 items); marking sync complete",
+            "offline sync timed out (processed 10 of 412 items)",
+        ),
+        (
+            "Inbound queue overloaded; draining before reconnect (chat bytes available: 1024, ACK bytes available: 2048)",
+            "inbound queue overloaded; draining before reconnect",
+        ),
+        (
+            "Failed to enqueue message for processing: sending into a full channel",
+            "could not queue a message (lane full)",
+        ),
+        (
+            "Failed to enqueue message for processing: sending into a closed channel",
+            "could not queue a message (lane closed)",
+        ),
+        (
+            "Message-processing permit not acquired after 10s (drain_active=true); a stanza worker or drain flush may be stalled",
+            "message-processing permit still waiting after 10 s (drain active: true)",
+        ),
+        (
+            "Transport disconnected: server close frame (code 1000: secret 12345@s.whatsapp.net); reconnecting.",
+            "transport disconnected (server close frame); reconnecting",
+        ),
+        (
+            "Transport disconnected: read error: 12345@s.whatsapp.net; reconnecting.",
+            "transport disconnected (read error); reconnecting",
+        ),
+        (
+            "Transport disconnected: stream ended (EOF); reconnecting.",
+            "transport disconnected (stream ended); reconnecting",
+        ),
+        (
+            "Transport event channel closed; reconnecting.",
+            "transport event channel closed; reconnecting",
+        ),
+        (
+            "Transport ACK queue exhausted; recycling connection",
+            "transport ACK queue exhausted; recycling connection",
+        ),
+        (
+            "Transport ACK byte budget exhausted; recycling connection",
+            "transport ACK byte budget exhausted; recycling connection",
+        ),
+        (
+            "Message processing took 31.5s (MAX_MESSAGE_DELAY is 30s)",
+            "message processing took 31.5 s",
+        ),
+    ] {
+        assert protocol_summary(message) == expected
+    }
+    assert protocol_summary(
+        "Resume armed: total=12345@s.whatsapp.net, requesting first batch of 1",
+    ) == "protocol diagnostic (private details omitted)"
+    assert protocol_summary(
+        "Failed to enqueue message for processing: 12345@s.whatsapp.net",
+    ) == "could not queue a message"
+    for message in [
+        "Message processing took 5491134567890@s.whatsapp.net",
+        "Message processing took 31.5s junk",
+        "Message processing took 31.5s (MAX_MESSAGE_DELAY is 30s) 12345@s.whatsapp.net",
+        "Message processing took 31s (MAX_MESSAGE_DELAY is 30s)",
+        "Message processing took 31.55s (MAX_MESSAGE_DELAY is 30s)",
+        "Message processing took 31.5s (MAX_MESSAGE_DELAY is 12345@s.whatsapp.net)",
+    ] {
+        assert protocol_summary(message)
+            == "protocol diagnostic (private details omitted)"
+    }
+}
+
+test "unrelated protocol lines stay opaque" {
+    for message in [
+        "Failed to decrypt message from 123456789@s.whatsapp.net: timed out",
+        "Received <message from=\"123456789@s.whatsapp.net\"> with a certificate",
+        "HTTP request to https://mmg.whatsapp.net/v/t62 failed: timeout: global",
+    ] {
+        assert protocol_summary(message)
+            == "protocol diagnostic (private details omitted)"
+    }
+}

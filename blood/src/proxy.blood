@@ -1,0 +1,417 @@
+//! Proxy URL parsing, validation and encoding helpers.
+//!
+//! Ported from the pure logic of the Rust `src/proxy.rs`: parsing and
+//! validating an `http://`, `socks5://` or `socks5h://` proxy address (with
+//! an optional `user:password@`), the normalized URL, its redacted form,
+//! percent-decoding of credentials, `NO_PROXY` matching, and the SOCKS5
+//! reply messages.
+//!
+//! Skipped because they need sockets, the process environment or the HTTP
+//! clients:
+//! - `Proxy::connect`, `http_connect` and `socks5_connect`: TCP, the HTTP
+//!   `CONNECT` tunnel and the SOCKS5 handshake;
+//! - `from_env` and `for_whatsapp`: reading `ALL_PROXY` / `HTTPS_PROXY` /
+//!   `NO_PROXY` from the environment;
+//! - `configure`, `from_settings`, `ureq_proxy`, `agent`, `reqwest_proxy`
+//!   and `https_ready`: the ureq/reqwest agents, rustls provider and the
+//!   process-wide configured setting;
+//! - `ProxyTransportFactory`: whatsapp-rust's `TransportFactory`.
+
+namespace zapfast_ui.proxy
+
+@derive(Copy, Eq)
+pub enum Scheme {
+    Http,
+    /// SOCKS5 with names resolved on this computer.
+    Socks5,
+    /// SOCKS5 with names resolved by the proxy.
+    Socks5h,
+}
+
+pub struct Proxy {
+    pub scheme: Scheme = .Http
+    pub host: str = ""
+    pub port: u64 = 0
+    pub auth: Option<(str, str)> = .None
+    /// Normalized URL with credentials, for HTTP clients; never log it.
+    pub url: str = ""
+}
+
+/// Parses a proxy URL. A bare `host:port` is an HTTP proxy.
+pub fn Proxy.parse(value: str) -> Result<Proxy, str> {
+    let trimmed = value.trim()
+    let with_scheme = if find_opt(trimmed, "://") is .Some(_) {
+        trimmed.clone()
+    } else {
+        "http://${trimmed}"
+    }
+    let .Some(scheme_end) = find_opt(with_scheme, "://") else {
+        return .Err(parse_error())
+    }
+    let raw_scheme = std.text.ascii_lower_str(with_scheme[0..scheme_end].clone())
+    let scheme = if raw_scheme == "http" {
+        Scheme.Http
+    } else if raw_scheme == "socks5" || raw_scheme == "socks" {
+        Scheme.Socks5
+    } else if raw_scheme == "socks5h" {
+        Scheme.Socks5h
+    } else {
+        return .Err("Use an http://, socks5://, or socks5h:// proxy")
+    }
+
+    let tail = with_scheme[scheme_end + 3..with_scheme.len()].clone()
+    let (authority, remainder) = split_authority(tail)
+    if find_opt(remainder, "?") is .Some(_) {
+        return .Err("A proxy address has no path")
+    }
+    let path_end = find_opt(remainder, "#") ?? remainder.len()
+    let path = remainder[0..path_end]
+    if !path.is_empty() && path != "/" {
+        return .Err("A proxy address has no path")
+    }
+
+    let userinfo: Option<str> = .None
+    let hostport: str = ""
+    if find_opt(authority, "@") is .Some(sign) {
+        userinfo = .Some(authority[0..sign].clone())
+        hostport = authority[sign + 1..authority.len()].clone()
+    } else {
+        hostport = authority.clone()
+    }
+
+    let host: str = ""
+    let explicit_port: Option<u64> = .None
+    if hostport.starts_with("[") {
+        let .Some(close) = find_opt(hostport, "]") else {
+            return .Err(parse_error())
+        }
+        host = hostport[1..close].clone()
+        let after = hostport[close + 1..hostport.len()]
+        if !after.is_empty() {
+            if !after.starts_with(":") {
+                return .Err(parse_error())
+            }
+            if after.len() > 1 {
+                if parse_port_digits(after[1..after.len()]) is .Some(port) {
+                    explicit_port = .Some(port)
+                } else {
+                    return .Err(parse_error())
+                }
+            }
+        }
+    } else if find_last_byte(hostport, ':') is .Some(colon) {
+        host = hostport[0..colon].clone()
+        if find_opt(host, ":") is .Some(_) {
+            return .Err(parse_error())
+        }
+        let port_part = hostport[colon + 1..hostport.len()]
+        if !port_part.is_empty() {
+            if parse_port_digits(port_part) is .Some(port) {
+                explicit_port = .Some(port)
+            } else {
+                return .Err(parse_error())
+            }
+        }
+    } else {
+        host = hostport.clone()
+    }
+    if host.is_empty() {
+        return .Err("The proxy address needs a host")
+    }
+
+    let port = match explicit_port {
+        .Some(port) => port,
+        .None => match scheme {
+            Scheme.Http => 80,
+            Scheme.Socks5 => 1080,
+            Scheme.Socks5h => 1080,
+        },
+    }
+
+    let raw_user = ""
+    let raw_password = ""
+    let has_password = false
+    let auth: Option<(str, str)> = .None
+    if userinfo is .Some(info) {
+        if find_opt(info, ":") is .Some(colon) {
+            raw_user = info[0..colon].clone()
+            raw_password = info[colon + 1..info.len()].clone()
+            has_password = true
+        } else {
+            raw_user = info.clone()
+        }
+        if !raw_user.is_empty() {
+            auth = .Some((percent_decode(raw_user), percent_decode(raw_password)))
+        }
+    }
+
+    let scheme_name = match scheme {
+        Scheme.Http => "http",
+        Scheme.Socks5 => "socks5",
+        Scheme.Socks5h => "socks5h",
+    }
+    let credentials = if raw_user.is_empty() {
+        ""
+    } else if has_password {
+        "${raw_user}:${raw_password}@"
+    } else {
+        "${raw_user}@"
+    }
+    let host_part = if host.contains(":") {
+        "[${host}]"
+    } else {
+        host.clone()
+    }
+    .Ok(Proxy {
+        scheme: scheme,
+        host: host,
+        port: port,
+        auth: auth,
+        url: "${scheme_name}://${credentials}${host_part}:${port}",
+    })
+}
+
+/// The normalized URL with credentials, for HTTP clients; never log it.
+pub fn Proxy.url(p: Proxy) -> str {
+    p.url.clone()
+}
+
+/// The URL without its password, for logs and Settings.
+pub fn Proxy.redacted(p: Proxy) -> str {
+    if p.auth is .Some(auth) {
+        if find_opt(p.url, "@") is .Some(at) {
+            let scheme_end = find_opt(p.url, "://") ?? 0
+            let scheme = p.url[0..scheme_end].clone()
+            let rest = p.url[at + 1..p.url.len()].clone()
+            return "${scheme}://${auth.0}:***@${rest}"
+        }
+    }
+    p.url.clone()
+}
+
+/// Whether `NO_PROXY` exempts `host`.
+pub fn bypassed(host: str, no_proxy: str) -> bool {
+    for raw in std.text.split(no_proxy, ",") {
+        let entry = raw.trim()
+        entry = trim_start(entry, "*.")
+        entry = trim_start(entry, ".")
+        if entry == "*" {
+            return true
+        }
+        if !entry.is_empty() && (host == entry || host.ends_with(".${entry}")) {
+            return true
+        }
+    }
+    false
+}
+
+/// The message for a SOCKS5 reply code.
+pub fn socks_reply(code: u8) -> str {
+    match code {
+        1 => "The proxy failed",
+        2 => "The proxy does not allow this connection",
+        3 => "The proxy cannot reach the network",
+        4 => "The proxy cannot reach the host",
+        5 => "The host refused the proxy's connection",
+        6 => "The proxy connection timed out",
+        _ => "The proxy refused the connection",
+    }
+}
+
+/// Decodes `%XX` escapes in a proxy credential, replacing invalid UTF-8.
+pub fn percent_decode(value: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    let out = Vec.new<u8>()
+    let index: u64 = 0
+    while index < bytes.len() {
+        if bytes[index] == '%' && index + 2 < bytes.len() {
+            if hex_value(bytes[index + 1]) is .Some(high) {
+                if hex_value(bytes[index + 2]) is .Some(low) {
+                    out.push(high * 16 + low)
+                    index += 3
+                    continue
+                }
+            }
+        }
+        out.push(bytes[index])
+        index += 1
+    }
+    utf8_lossy(out)
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(text.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn parse_error() -> str {
+    "Enter a proxy address like socks5://127.0.0.1:1080"
+}
+
+priv fn split_authority(tail: str) -> (str, str) {
+    let index: u64 = 0
+    while index < tail.len() {
+        let byte = tail.byte(index)
+        if byte == '/' || byte == '?' || byte == '#' {
+            let authority = tail[0..index].clone()
+            let remainder = tail[index..tail.len()].clone()
+            return (authority, remainder)
+        }
+        index += 1
+    }
+    (tail.clone(), "")
+}
+
+priv fn parse_port_digits(part: str) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for c in part.chars() {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 65535 {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+priv fn find_last_byte(text: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == needle {
+            found = .Some(index)
+        }
+        index += 1
+    }
+    found
+}
+
+priv fn trim_start(text: str, prefix: str) -> str {
+    if text.starts_with(prefix) && text.len() >= prefix.len() {
+        text[prefix.len()..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        .Some(byte - '0')
+    } else if byte >= 'a' && byte <= 'f' {
+        .Some(byte - 'a' + 10)
+    } else if byte >= 'A' && byte <= 'F' {
+        .Some(byte - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Decodes a byte buffer as UTF-8, replacing malformed sequences with U+FFFD.
+priv fn utf8_lossy(bytes: Vec<u8>) -> str {
+    let out = std.text.with_capacity(bytes.len())
+    let index: u64 = 0
+    while index < bytes.len() {
+        let first = bytes[index]
+        let width: u64 = if first < 0x80 {
+            1
+        } else if first >= 0xC2 && first <= 0xDF {
+            2
+        } else if first >= 0xE0 && first <= 0xEF {
+            3
+        } else if first >= 0xF0 && first <= 0xF4 {
+            4
+        } else {
+            0
+        }
+        if width > 0 && index + width <= bytes.len() {
+            let chunk = bytes.slice(index, index + width)
+            let decoded: Option<str> = try {
+                Option.Some(std.text.from_utf8(chunk)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            if decoded is .Some(text) {
+                out.push(text)
+                index += width
+                continue
+            }
+        }
+        out.push("�")
+        index += 1
+    }
+    out
+}
+
+priv fn must_parse(value: str) -> Proxy {
+    match Proxy.parse(value) {
+        .Ok(proxy) => proxy,
+        .Err(_) => {
+            assert false
+            Proxy {}
+        }
+    }
+}
+
+test "parses supported schemes" {
+    let proxy = must_parse("socks5h://me:p%40ss@127.0.0.1:9050")
+    assert proxy.scheme == Scheme.Socks5h
+    assert proxy.port == 9050
+    assert proxy.host == "127.0.0.1"
+    assert proxy.auth == .Some(("me", "p@ss"))
+    assert proxy.redacted() == "socks5h://me:***@127.0.0.1:9050"
+    assert proxy.url() == "socks5h://me:p%40ss@127.0.0.1:9050"
+    assert !proxy.redacted().contains("p%40ss")
+}
+
+test "bare and defaulted addresses" {
+    let proxy = must_parse("proxy.lan:3128")
+    assert proxy.scheme == Scheme.Http
+    assert proxy.port == 3128
+    assert proxy.url == "http://proxy.lan:3128"
+    assert must_parse("socks5://[::1]").url == "socks5://[::1]:1080"
+    assert must_parse("socks://proxy.lan").url == "socks5://proxy.lan:1080"
+    assert must_parse("http://proxy.lan").port == 80
+    assert must_parse("http://user@proxy.lan:8080").url == "http://user@proxy.lan:8080"
+    assert must_parse("http://proxy.lan:").url == "http://proxy.lan:80"
+}
+
+test "rejects unsupported or malformed addresses" {
+    assert Proxy.parse("ftp://proxy.lan") is .Err
+    assert Proxy.parse("http://proxy.lan/path") is .Err
+    assert Proxy.parse("http://proxy.lan/?q=1") is .Err
+    assert Proxy.parse("http://") is .Err
+    assert Proxy.parse("http://proxy.lan:99999") is .Err
+    assert Proxy.parse("http://proxy.lan:abc") is .Err
+    assert Proxy.parse("") is .Err
+}
+
+test "no_proxy matches domains" {
+    assert bypassed("web.whatsapp.com", "localhost, .whatsapp.com")
+    assert bypassed("web.whatsapp.com", "*")
+    assert bypassed("web.whatsapp.com", "web.whatsapp.com")
+    assert bypassed("web.whatsapp.com", "*.whatsapp.com")
+    assert !bypassed("web.whatsapp.com", "app.com,,")
+    assert !bypassed("web.whatsapp.com", "")
+}
+
+test "percent decoding handles escapes and malformed input" {
+    assert percent_decode("p%40ss") == "p@ss"
+    assert percent_decode("%C3%A9") == "é"
+    assert percent_decode("100%") == "100%"
+    assert percent_decode("%ZZ") == "%ZZ"
+    assert percent_decode("plain") == "plain"
+}
+
+test "socks reply codes have messages" {
+    assert socks_reply(1) == "The proxy failed"
+    assert socks_reply(4) == "The proxy cannot reach the host"
+    assert socks_reply(9) == "The proxy refused the connection"
+}

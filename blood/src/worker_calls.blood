@@ -1,0 +1,1236 @@
+//! The worker's pure call routing and call-event rules, ported from
+//! `src/backend/worker/calls.rs`.
+//!
+//! This module keeps the decisions the worker makes around a call without
+//! touching the network, the media plane or the archive:
+//!
+//! - which inbound call stanza belongs to the live call, a group call ringing
+//!   on the phone only, or a new offer;
+//! - whether an offer rings here, rings on the phone only, or is refused;
+//! - whether a chat can take a one-to-one call, and where an offer rings;
+//! - the gates that decide whether a call, group call or call link may start;
+//! - how a call's outcome and its participants are counted, and how the
+//!   phone's call-log records and missed-call stubs read as call content.
+//!
+//! The protocol (`whatsapp-rust` call stanzas, JIDs, call-log protobufs and
+//! call-result enums), the VOIP engine, relay, media events and keyframe
+//! requests, the audio devices (discovery, fallbacks and echo cancellation),
+//! the camera and video pipeline, `CallRuntime`'s channels and tasks, the
+//! archive SQLite reads and writes (`file_call_entry`,
+//! `settle_group_call_entry`, `drop_own_chat_calls`,
+//! `retire_local_call_twins`, `emit_call_log`), the privacy-id to phone-number
+//! mapping (`Worker::canonical`, `is_me`), localization and event emission
+//! stay in Rust. The call state machine itself lives in `call_state`.
+//!
+//! Addresses are strings here. Functions that compare identities assume the
+//! worker has already resolved them to its canonical chat ids; device suffixes
+//! are stripped here as `Jid::to_non_ad` does.
+
+namespace zapfast_ui.worker_calls
+
+/// How many group calls ringing on the phone only are kept at once. A call
+/// the phone never says the end of is let go once this many newer ones have
+/// come.
+pub const MAX_PHONE_ONLY_CALLS: u64 = 4
+
+/// The status an incoming call or call-log entry has when nothing says better.
+pub const GENERIC_START_FAILURE: str = "The call could not be started: {detail}"
+
+// ---------------------------------------------------------------------------
+// Chat rules
+// ---------------------------------------------------------------------------
+
+/// An address without its device suffix (`user:4@server` becomes
+/// `user@server`), or the address unchanged when it is not an address.
+fn non_ad(address: str) -> str {
+    let id = tried_address(address)
+    if id is .Some(clean) {
+        return clean
+    }
+    address.clone()
+}
+
+/// The person's canonical address, with any device suffix removed. `.None`
+/// for a string that is not an address (`user@server` with an empty part).
+fn tried_address(address: str) -> Option<str> {
+    let at = try {
+        address.find("@")?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    if at == 0 || at + 1 >= address.len() {
+        return .None
+    }
+    let user = address[0..at]
+    let colon = user.find(":") ?? user.len()
+    if colon == 0 {
+        return .None
+    }
+    .Some("${user[0..colon]}${address[at..address.len()]}")
+}
+
+/// Whether a chat can take a one-to-one call: only a person's chat. The
+/// interface draws no call button on a channel or broadcast list, but the
+/// worker is the boundary all the same.
+pub fn callable_chat(chat: str) -> bool {
+    zapfast_ui.model.ChatKind.from_id(chat) == .Direct
+}
+
+/// Whether an offer may ring in `chat`: a one-to-one offer in a direct chat,
+/// a group call's in its group, or, for a call among several people with no
+/// group behind it, in its creator's chat.
+pub fn rings_in(chat: str, group: bool) -> bool {
+    match zapfast_ui.model.ChatKind.from_id(chat) {
+        .Direct => true,
+        .Group => group,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound stanza routing
+// ---------------------------------------------------------------------------
+
+/// One inbound call stanza, as far as the worker's routing decides with it.
+pub struct Offer {
+    pub call_id: str = ""
+    /// The stanza's sender address.
+    pub from: str = ""
+    /// The call's creator address.
+    pub creator: str = ""
+    /// Whether the stanza is an offer, the only kind that may start ringing.
+    pub is_offer: bool = false
+    pub video: bool = false
+    /// The group named on the offer's action.
+    pub group_jid: Option<str> = .None
+    /// The group on the offer's roster.
+    pub roster_group: Option<str> = .None
+    /// Whether the offer is a group call's (a roster or a named group).
+    pub group: bool = false,
+}
+
+/// The chat an offer rings in. A group call rings under its group, as
+/// WhatsApp files it; a call among several people with no group behind it
+/// rings under the person who started it; a one-to-one call rings under its
+/// sender.
+pub fn offer_chat(offer: Offer) -> str {
+    let group = zapfast_ui.call_state.offer_group(
+        offer.group_jid.clone(),
+        offer.roster_group.clone(),
+    )
+    if group is .Some(jid) {
+        return non_ad(jid)
+    }
+    if offer.group {
+        return non_ad(offer.creator)
+    }
+    non_ad(offer.from)
+}
+
+/// What the worker does with one inbound call stanza.
+@derive(Copy, Eq)
+pub enum InboundRoute {
+    /// The stanza belongs to the live call in the worker.
+    LiveCall,
+    /// The stanza belongs to a group call ringing on the phone only.
+    PhoneOnly,
+    /// Drop it: not an offer, an offer this account started elsewhere, or a
+    /// phone-only offer whose chat cannot be called.
+    Ignore,
+    /// Ring this device as a group call the phone answers, because group
+    /// calls are off here. Nothing is sent back to WhatsApp.
+    RingOnPhoneOnly,
+    /// Refuse the offer to the caller because another call is already up.
+    RejectBusy,
+    /// Refuse the offer to the caller because its chat cannot be called.
+    RejectUncallable,
+    /// Ring here as the worker's live call.
+    Ring,
+}
+
+/// Routes one inbound stanza. `live_call_id` and `phone_only_ids` are the
+/// calls this worker already owns; `me` is this account's canonical id; a
+/// stanza whose creator is us is an offer for a call started on another of
+/// this account's devices and never rings here (#1163).
+pub fn route_inbound(
+    offer: Offer,
+    live_call_id: Option<str>,
+    phone_only_ids: Vec<str>,
+    me: str,
+    busy: bool,
+    group_calls: bool,
+) -> InboundRoute {
+    if live_call_id is .Some(id) {
+        if id == offer.call_id {
+            return .LiveCall
+        }
+    }
+    if phone_only_index(phone_only_ids, offer.call_id) is .Some(_) {
+        return .PhoneOnly
+    }
+    if !offer.is_offer {
+        return .Ignore
+    }
+    if !me.is_empty() && offer.creator == me {
+        return .Ignore
+    }
+    if offer.group && !group_calls {
+        let chat = offer_chat(offer.clone())
+        if !rings_in(chat, true) {
+            return .Ignore
+        }
+        return .RingOnPhoneOnly
+    }
+    if busy {
+        return .RejectBusy
+    }
+    let chat = offer_chat(offer.clone())
+    if !rings_in(chat, offer.group) {
+        return .RejectUncallable
+    }
+    .Ring
+}
+
+/// The position of `call_id` among the group calls ringing on the phone only.
+pub fn phone_only_index(ids: Vec<str>, call_id: str) -> Option<u64> {
+    let i = 0
+    while i < ids.len() {
+        if ids[i] == call_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Keeps a phone-only call in the bounded list: a call the phone never says
+/// the end of is let go once enough newer ones have come.
+pub fn phone_only_push(mut ids: Vec<str>, call_id: str) -> Vec<str> {
+    if ids.len() >= MAX_PHONE_ONLY_CALLS {
+        let _ = ids.remove(0) ?? ""
+    }
+    ids.push(call_id.clone())
+    ids.clone()
+}
+
+/// Where a resolved call is among the calls the worker owns.
+@derive(Copy, Eq)
+pub enum ResolvedTarget {
+    /// Not this worker's call.
+    None,
+    /// The live call.
+    Live,
+    /// The phone-only call at this index.
+    PhoneOnly(u64),
+}
+
+/// Finds the call a `call_resolved` event names: the live call first, then
+/// a group call ringing on the phone only.
+pub fn resolved_target(
+    call_id: str,
+    live_call_id: Option<str>,
+    phone_only_ids: Vec<str>,
+) -> ResolvedTarget {
+    if live_call_id is .Some(id) {
+        if id == call_id {
+            return .Live
+        }
+    }
+    let index = phone_only_index(phone_only_ids, call_id)
+    if index is .Some(at) {
+        return .PhoneOnly(at)
+    }
+    .None
+}
+
+/// Whether a phone-only call's update takes it off the list and files it:
+/// only once it is no longer live.
+pub fn phone_only_finished(phase: zapfast_ui.call_state.CallPhase) -> bool {
+    !phase.is_live()
+}
+
+// ---------------------------------------------------------------------------
+// Start-call gates
+// ---------------------------------------------------------------------------
+
+/// Which kind of call the window asked to start.
+@derive(Copy, Eq)
+pub enum StartKind {
+    DirectCall,
+    GroupCall,
+    CallLink,
+}
+
+/// Why a call did not start, or `.Allowed`.
+@derive(Copy, Eq)
+pub enum StartRefusal {
+    Allowed,
+    /// Group calls are off; the interface offers no button, but the worker
+    /// is the boundary all the same.
+    GroupCallsOff,
+    /// A call link while group calls are off; the window says why.
+    CallLinksOff,
+    /// The contact is blocked.
+    Blocked,
+    /// Another call is already up.
+    Busy,
+    /// A one-to-one call to a chat that is neither a person nor a group.
+    Uncallable,
+    /// WhatsApp is not connected.
+    Disconnected,
+}
+
+/// Whether a call may be placed, and the error the window's placing screen
+/// should report when it may not. The order of checks matches the worker:
+/// group gate, then blocked (one-to-one only), busy, chat kind, connection.
+pub fn start_refusal(
+    kind: StartKind,
+    chat: str,
+    blocked: bool,
+    busy: bool,
+    connected: bool,
+    group_calls: bool,
+) -> StartRefusal {
+    match kind {
+        .DirectCall => {
+            if blocked {
+                return .Blocked
+            }
+            if busy {
+                return .Busy
+            }
+            if !callable_chat(chat) {
+                return .Uncallable
+            }
+            if !connected {
+                return .Disconnected
+            }
+            .Allowed
+        }
+        .GroupCall => {
+            if !group_calls {
+                return .GroupCallsOff
+            }
+            if busy {
+                return .Busy
+            }
+            if !connected {
+                return .Disconnected
+            }
+            .Allowed
+        }
+        .CallLink => {
+            if !group_calls {
+                return .CallLinksOff
+            }
+            if busy {
+                return .Busy
+            }
+            if !connected {
+                return .Disconnected
+            }
+            .Allowed
+        }
+    }
+}
+
+/// What the window says when the call service refused a group call we
+/// started: the gate-off message when WhatsApp names 427, otherwise the
+/// generic key with the detail filled in.
+pub struct GroupRefusal {
+    pub not_enabled: bool = false,
+    pub detail: str = "",
+}
+
+pub fn group_refusal_text(refusal: GroupRefusal) -> str {
+    if refusal.not_enabled {
+        return zapfast_ui.call_state.GROUP_CALLS_NOT_ENABLED
+    }
+    GENERIC_START_FAILURE.replace("{detail}", refusal.detail)
+}
+
+// ---------------------------------------------------------------------------
+// Call-event decisions
+// ---------------------------------------------------------------------------
+
+/// A call link's join error, reported to the window whether or not the call
+/// is still held.
+pub fn link_joined_error(joined: Option<str>) -> Option<str> {
+    joined.clone()
+}
+
+/// A group-call start refusal, reported only while the call is still live:
+/// a call refused before it was placed must not report for the one that made
+/// it busy.
+pub fn group_started_error(started: Option<str>, live: bool) -> Option<str> {
+    if live {
+        return started.clone()
+    }
+    .None
+}
+
+/// Whether a published call update ends the call it names: only a finished
+/// update for the call still held. A refused call's update may name a
+/// generation that is no longer the live one.
+pub fn finishes_live_call(
+    finished: bool,
+    generation: u64,
+    live_generation: Option<u64>,
+) -> bool {
+    if !finished {
+        return false
+    }
+    if live_generation is .Some(live) {
+        return live == generation
+    }
+    false
+}
+
+/// Drops our own entry from a group call's snapshot: the call screen draws
+/// the others. Ids are matched after the worker's canonicalization.
+pub fn without_me(group: zapfast_ui.call_state.GroupCall, me: str) -> zapfast_ui.call_state.GroupCall {
+    let kept: Vec<zapfast_ui.call_state.Participant> = []
+    for person in group.participants {
+        if person.id != me {
+            kept.push(person.clone())
+        }
+    }
+    zp_group(group, kept)
+}
+
+priv fn zp_group(
+    group: zapfast_ui.call_state.GroupCall,
+    participants: Vec<zapfast_ui.call_state.Participant>,
+) -> zapfast_ui.call_state.GroupCall {
+    zapfast_ui.call_state.GroupCall {
+        caller: group.caller.clone(),
+        participants: participants.clone(),
+        link: group.link,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Call outcomes and content
+// ---------------------------------------------------------------------------
+
+/// Whether this account was on the call: answered here or on another of its
+/// devices, or cut off after the call was up. One that only rang, one
+/// refused, and one that never connected did not put this account on it.
+pub fn account_was_on_call(status: zapfast_ui.call_state.CallOutcome) -> bool {
+    status == .Answered || status == .AnsweredElsewhere || status == .ConnectionLost
+}
+
+/// How many people a call's own record says were on it: the people it lists
+/// as having connected, each counted once, plus this account when the record
+/// says it was on the call. A record that names nobody leaves the entry
+/// without a count rather than with zero people.
+pub fn counted_people(ids: Vec<str>, ours: bool) -> Option<u32> {
+    let people: Vec<str> = []
+    for raw in ids {
+        let id = tried_address(raw)
+        if id is .Some(person) {
+            if !people.contains(person) {
+                people.push(person.clone())
+            }
+        }
+    }
+    let count = people.len().to_u32()
+    if ours {
+        count += 1
+    }
+    if count > 0 {
+        return .Some(count)
+    }
+    .None
+}
+
+/// A call's content, as the archive's `Content::Call` carries it.
+@derive(Eq)
+pub struct CallContent {
+    pub video: bool = false
+    pub status: zapfast_ui.call_state.CallOutcome = .Missed
+    pub duration: u64 = 0
+    pub group: bool = false,
+    /// How many people were on a group call, this account included; `.None`
+    /// for a one-to-one call or a record that names nobody.
+    pub participants: Option<u32> = .None,
+}
+
+/// The outcome a call-log message in a chat names.
+@derive(Copy, Eq)
+pub enum CallLogOutcome {
+    Connected,
+    Rejected,
+    AcceptedElsewhere,
+    Failed,
+    Ongoing,
+    /// Missed, silenced by Do Not Disturb, or an unknown caller: either way
+    /// nobody answered.
+    Missed,
+    Other,
+}
+
+/// One person a call-log message names.
+@derive(Eq)
+pub struct LogParticipant {
+    pub jid: str = ""
+    pub connected: bool = false,
+}
+
+/// A call-log message as a chat's history carries it, without protobufs.
+pub struct CallLogMessage {
+    pub outcome: Option<CallLogOutcome> = .None,
+    pub video: bool = false,
+    pub duration: u64 = 0,
+    pub participants: Vec<LogParticipant> = [],
+}
+
+/// The status a call-log message's outcome reads as.
+pub fn log_status(outcome: Option<CallLogOutcome>) -> zapfast_ui.call_state.CallOutcome {
+    if outcome is .Some(value) {
+        return match value {
+            .Connected => .Answered,
+            .Rejected => .Declined,
+            .AcceptedElsewhere => .AnsweredElsewhere,
+            .Failed => .Failed,
+            .Ongoing => .Answered,
+            .Missed => .Missed,
+            .Other => .Missed,
+        }
+    }
+    .Answered
+}
+
+/// What a call-log message in a chat reads as.
+pub fn call_log_content(log: CallLogMessage) -> CallContent {
+    let status = log_status(log.outcome)
+    let video = log.video
+    let duration = log.duration
+    let group = log.participants.len() > 1
+    let participants: Option<u32> = .None
+    if group {
+        let connected: Vec<str> = []
+        for person in log.participants.clone() {
+            if person.connected {
+                connected.push(person.jid.clone())
+            }
+        }
+        participants = counted_people(connected, account_was_on_call(status))
+    }
+    CallContent {
+        video: video,
+        status: status,
+        duration: duration,
+        group: group,
+        participants: participants,
+    }
+}
+
+/// What a phone's call-log record says became of a call.
+@derive(Copy, Eq)
+pub enum CallResult {
+    Connected,
+    Rejected,
+    AcceptedElsewhere,
+    Missed,
+    Cancelled,
+    Abandoned,
+    Unavailable,
+    Invalid,
+    Failed,
+    Upcoming,
+    Ongoing,
+    Other,
+}
+
+/// The outcome a phone call-log record names; `.None` for a call that has not
+/// happened yet or is still going on.
+pub fn record_status(
+    result: Option<CallResult>,
+    from_me: bool,
+) -> Option<zapfast_ui.call_state.CallOutcome> {
+    if result is .Some(value) {
+        return match value {
+            .Connected => .Some(.Answered),
+            .Rejected => .Some(.Declined),
+            .AcceptedElsewhere => .Some(.AnsweredElsewhere),
+            .Missed => .Some(.Missed),
+            .Cancelled => {
+                if from_me {
+                    .Some(.NoAnswer)
+                } else {
+                    .Some(.Missed)
+                }
+            }
+            .Abandoned => {
+                if from_me {
+                    .Some(.NoAnswer)
+                } else {
+                    .Some(.Missed)
+                }
+            }
+            .Unavailable => {
+                if from_me {
+                    .Some(.NoAnswer)
+                } else {
+                    .Some(.Missed)
+                }
+            }
+            .Invalid => .Some(.Failed),
+            .Failed => .Some(.Failed),
+            .Upcoming => .None,
+            .Ongoing => .None,
+            .Other => .None,
+        }
+    }
+    .None
+}
+
+/// A missed call the phone filed as a bare notice in a chat's history.
+@derive(Copy, Eq)
+pub enum StubType {
+    CallMissedVoice,
+    CallMissedVideo,
+    CallMissedGroupVoice,
+    CallMissedGroupVideo,
+    Other,
+}
+
+pub fn missed_call_stub(stub: StubType) -> Option<CallContent> {
+    match stub {
+        .CallMissedVoice => .Some(CallContent {
+            video: false,
+            status: .Missed,
+            group: false,
+        }),
+        .CallMissedVideo => .Some(CallContent {
+            video: true,
+            status: .Missed,
+            group: false,
+        }),
+        .CallMissedGroupVoice => .Some(CallContent {
+            video: false,
+            status: .Missed,
+            group: true,
+        }),
+        .CallMissedGroupVideo => .Some(CallContent {
+            video: true,
+            status: .Missed,
+            group: true,
+        }),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finished call entries
+// ---------------------------------------------------------------------------
+
+/// The fields of the call entry a finished call files, before the archive's
+/// own filing rules (see `call_history`).
+pub struct FinishedEntry {
+    pub chat: str = ""
+    pub caller: Option<str> = .None
+    pub call_id: str = ""
+    pub from_me: bool = false
+    pub timestamp: i64 = 0
+    pub video: bool = false
+    pub status: zapfast_ui.call_state.CallOutcome = .Missed
+    pub duration: u64 = 0
+    pub group: bool = false,
+    pub participants: Option<u32> = .None,
+}
+
+/// A call this worker took part in once it is over.
+pub struct FinishedCall {
+    pub call_id: str = ""
+    pub chat: str = ""
+    pub direction: zapfast_ui.call_state.CallDirection = .Outgoing,
+    pub began: i64 = 0,
+    pub video: bool = false,
+    pub group: bool = false,
+    pub link: bool = false,
+    pub started: bool = false,
+    pub duration: u64 = 0,
+    pub outcome: Option<zapfast_ui.call_state.CallOutcome> = .None,
+    pub caller: Option<str> = .None,
+    /// Everyone the call service's roster reported as on the call, resolved
+    /// to the worker's canonical chat ids; `.None` for a one-to-one call.
+    pub people: Option<Vec<str>> = .None,
+    /// This account's canonical id.
+    pub me: str = "",
+}
+
+/// How many people a finished group call's entry says were on it: everyone
+/// the roster named, minus us, plus this account when its own outcome says
+/// it was there. A call that only rang, and one cut off before it came up,
+/// count the members and not us. `.None` when nobody is left to count.
+pub fn finished_participants(
+    people: Option<Vec<str>>,
+    me: str,
+    started: bool,
+    status: zapfast_ui.call_state.CallOutcome,
+) -> Option<u32> {
+    if people is .Some(ids) {
+        let others: Vec<str> = []
+        for raw in ids {
+            let id = non_ad(raw)
+            if id != me && !others.contains(id) {
+                others.push(id.clone())
+            }
+        }
+        let was_up = started
+        let on_call = account_was_on_call(status)
+            && (status != .ConnectionLost || was_up)
+        let count = others.len().to_u32()
+        if on_call {
+            count += 1
+        }
+        if count > 0 {
+            return .Some(count)
+        }
+    }
+    .None
+}
+
+/// The entry a finished call files, or `.None` when the call has no outcome
+/// yet. A call joined through a link is filed under the chat id kept for such
+/// calls, which no chat has.
+pub fn finished_call_entry(call: FinishedCall) -> Option<FinishedEntry> {
+    if call.outcome is .Some(status) {
+        let chat = if call.link {
+            zapfast_ui.model.CALL_LINK_CHAT
+        } else {
+            call.chat.clone()
+        }
+        let participants = finished_participants(
+            call.people.clone(),
+            call.me.clone(),
+            call.started,
+            status,
+        )
+        return .Some(FinishedEntry {
+            chat: chat,
+            caller: call.caller.clone(),
+            call_id: call.call_id.clone(),
+            from_me: call.direction == .Outgoing,
+            timestamp: call.began,
+            video: call.video,
+            status: status,
+            duration: call.duration,
+            group: call.group,
+            participants: participants,
+        })
+    }
+    .None
+}
+
+/// The chat a phone call-log record belongs to: the group when it names one,
+/// the creator when the call came in, and the peer we called — never
+/// ourselves — when it went out. Ids are already canonical.
+pub fn record_chat(
+    group: Option<str>,
+    from_me: bool,
+    creator: Option<str>,
+    participants: Vec<str>,
+    me: str,
+) -> Option<str> {
+    if group is .Some(id) {
+        return .Some(id.clone())
+    }
+    if !from_me {
+        if creator is .Some(who) {
+            return .Some(who.clone())
+        }
+        return .None
+    }
+    for raw in participants {
+        let person = non_ad(raw)
+        if person != me {
+            return .Some(person)
+        }
+    }
+    .None
+}
+
+/// Who placed a group call we did not, for the entry's caller: the creator
+/// when the phone's record names one, and nobody for our own call or a
+/// one-to-one call.
+pub fn record_caller(group: bool, from_me: bool, creator: Option<str>) -> Option<str> {
+    if group && !from_me {
+        return creator.clone()
+    }
+    .None
+}
+
+/// How many people a phone record's group entry says were on the call.
+pub fn record_participants(
+    group: bool,
+    connected: Vec<str>,
+    status: zapfast_ui.call_state.CallOutcome,
+) -> Option<u32> {
+    if group {
+        return counted_people(connected, account_was_on_call(status))
+    }
+    .None
+}
+
+/// One phone call-log record, without protobufs.
+pub struct PhoneRecord {
+    pub call_id: str = ""
+    pub from_me: bool = false,
+    pub creator: Option<str> = .None,
+    pub group: Option<str> = .None,
+    /// The record's call result.
+    pub result: Option<CallResult> = .None,
+    pub start_time: i64 = 0,
+    pub video: bool = false,
+    pub duration: i64 = 0,
+    /// The `user_jid`s of participants whose call result was connected.
+    pub connected: Vec<str> = [],
+    /// Every `user_jid` the record lists.
+    pub participants: Vec<str> = [],
+    /// This account's canonical id.
+    pub me: str = "",
+}
+
+/// The entry a phone call-log record files, or `.None` when the record is not
+/// fileable yet or names no chat to file it in.
+pub fn phone_record_entry(record: PhoneRecord) -> Option<FinishedEntry> {
+    let status = record_status(record.result, record.from_me)
+    if status is .Some(outcome) {
+        let group = record.group.clone()
+        let chat = record_chat(
+            group.clone(),
+            record.from_me,
+            record.creator.clone(),
+            record.participants.clone(),
+            record.me.clone(),
+        )
+        if chat is .Some(chat_id) {
+            let is_group = group is .Some(_)
+            let caller = record_caller(is_group, record.from_me, record.creator.clone())
+            let participants = record_participants(
+                is_group,
+                record.connected.clone(),
+                outcome,
+            )
+            return .Some(FinishedEntry {
+                chat: chat_id,
+                caller: caller,
+                call_id: record.call_id.clone(),
+                from_me: record.from_me,
+                timestamp: record.start_time,
+                video: record.video,
+                status: outcome,
+                duration: std.num.max(record.duration, 0).to_u64(),
+                group: is_group,
+                participants: participants,
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "only a one-to-one chat can be called" {
+    assert callable_chat("15551234567@s.whatsapp.net")
+    assert callable_chat("123456789012345@lid")
+    assert !callable_chat("12345-67890@g.us")
+    assert !callable_chat("1234567890@broadcast")
+    assert !callable_chat("1234567890@newsletter")
+}
+
+test "a group call rings in its group and nowhere else" {
+    assert rings_in("15551234567@s.whatsapp.net", false)
+    assert rings_in("15551234567@s.whatsapp.net", true)
+    assert rings_in("12345-67890@g.us", true)
+    assert !rings_in("12345-67890@g.us", false)
+    assert !rings_in("1234567890@broadcast", true)
+    assert !rings_in("1234567890@newsletter", true)
+}
+
+test "an offer rings under its group, its creator or its sender" {
+    let group = Offer {
+        is_offer: true,
+        group_jid: .Some("1-2@g.us"),
+        roster_group: .Some("3-4@g.us"),
+        from: "7:4@s.whatsapp.net",
+        creator: "8@s.whatsapp.net",
+        group: true,
+    }
+    assert offer_chat(group) == "1-2@g.us"
+    let roster_group = Offer {
+        group_jid: .None,
+        roster_group: .Some("3-4@g.us"),
+        ..group.clone()
+    }
+    assert offer_chat(roster_group) == "3-4@g.us"
+    let creator_only = Offer {
+        group_jid: .None,
+        roster_group: .None,
+        ..group.clone()
+    }
+    assert offer_chat(creator_only) == "8@s.whatsapp.net"
+    let direct = Offer {
+        is_offer: true,
+        from: "7:4@s.whatsapp.net",
+        creator: "8@s.whatsapp.net",
+    }
+    assert offer_chat(direct) == "7@s.whatsapp.net"
+}
+
+fn direct_offer() -> Offer {
+    Offer {
+        call_id: "CALL1",
+        from: "15550001111@s.whatsapp.net",
+        creator: "15550001111@s.whatsapp.net",
+        is_offer: true,
+    }
+}
+
+fn group_offer(call_id: str) -> Offer {
+    Offer {
+        call_id: call_id.clone(),
+        from: "15550002222@s.whatsapp.net",
+        creator: "15550002222@s.whatsapp.net",
+        is_offer: true,
+        group: true,
+        roster_group: .Some("120363000000000001@g.us"),
+    }
+}
+
+test "stanzas route to the live call, the phone-only call or a new offer" {
+    let live = Offer { call_id: "LIVE", ..direct_offer() }
+    assert route_inbound(live.clone(), .Some("LIVE"), [], "", false, true) == .LiveCall
+    assert route_inbound(direct_offer(), .Some("LIVE"), [], "", false, true) == .Ring
+
+    let phone = group_offer("PHONE")
+    assert route_inbound(phone, .None, ["PHONE"], "", false, true) == .PhoneOnly
+
+    let not_offer = Offer { is_offer: false, ..direct_offer() }
+    assert route_inbound(not_offer, .None, [], "", false, true) == .Ignore
+
+    // An offer for a call this account started on another device.
+    assert route_inbound(direct_offer(), .None, [], "15550001111@s.whatsapp.net", false, true) == .Ignore
+
+    // A group call with group calls off rings on the phone only.
+    assert route_inbound(group_offer("G"), .None, [], "", false, false) == .RingOnPhoneOnly
+    // A group offer whose chat is not a group is ignored, not rung.
+    let bad_group = Offer {
+        group: true,
+        roster_group: .None,
+        creator: "123@broadcast",
+        ..group_offer("BAD")
+    }
+    assert route_inbound(bad_group, .None, [], "", false, false) == .Ignore
+
+    assert route_inbound(direct_offer(), .None, [], "", true, true) == .RejectBusy
+    let broadcast = Offer {
+        from: "123@broadcast",
+        creator: "123@broadcast",
+        ..direct_offer()
+    }
+    assert route_inbound(broadcast, .None, [], "", false, true) == .RejectUncallable
+    assert route_inbound(group_offer("G"), .None, [], "", false, true) == .Ring
+}
+
+test "phone-only calls are bounded and resolved by id" {
+    let ids: Vec<str> = []
+    for i in 0..5 {
+        ids = phone_only_push(mut ids, "CALL-${i}")
+    }
+    assert ids.len() == MAX_PHONE_ONLY_CALLS
+    assert ids[0] == "CALL-1"
+    assert ids[3] == "CALL-4"
+    assert phone_only_index(ids.clone(), "CALL-3") == .Some(2)
+    assert phone_only_index(ids.clone(), "MISSING") is .None
+
+    assert resolved_target("LIVE", .Some("LIVE"), ids.clone()) == .Live
+    assert resolved_target("CALL-3", .Some("LIVE"), ids.clone()) == .PhoneOnly(2)
+    assert resolved_target("MISSING", .Some("LIVE"), ids) == .None
+}
+
+test "start gates follow the worker's order" {
+    assert start_refusal(.DirectCall, "1@s.whatsapp.net", false, false, true, true) == .Allowed
+    assert start_refusal(.DirectCall, "1@s.whatsapp.net", true, true, false, false) == .Blocked
+    assert start_refusal(.DirectCall, "1@s.whatsapp.net", false, true, false, false) == .Busy
+    assert start_refusal(.DirectCall, "1@g.us", false, false, true, true) == .Uncallable
+    assert start_refusal(.DirectCall, "1@s.whatsapp.net", false, false, false, true) == .Disconnected
+
+    assert start_refusal(.GroupCall, "1@g.us", false, false, true, false) == .GroupCallsOff
+    assert start_refusal(.GroupCall, "1@g.us", true, false, true, true) == .Allowed
+    assert start_refusal(.GroupCall, "1@g.us", false, true, true, true) == .Busy
+    assert start_refusal(.GroupCall, "1@g.us", false, false, false, true) == .Disconnected
+
+    assert start_refusal(.CallLink, "", false, false, true, false) == .CallLinksOff
+    assert start_refusal(.CallLink, "", false, true, true, true) == .Busy
+    assert start_refusal(.CallLink, "", false, false, true, true) == .Allowed
+}
+
+test "a group refusal names the gate or keeps the detail" {
+    let off = group_refusal_text(GroupRefusal { not_enabled: true, detail: "427" })
+    assert off == zapfast_ui.call_state.GROUP_CALLS_NOT_ENABLED
+    let other = group_refusal_text(GroupRefusal { detail: "relay gone" })
+    assert other == "The call could not be started: relay gone"
+}
+
+test "an error is reported for a join, and for a group start only while live" {
+    assert link_joined_error(.Some("waiting room closed")) is .Some
+    assert link_joined_error(.None) is .None
+    assert group_started_error(.Some("427"), true) is .Some
+    assert group_started_error(.Some("427"), false) is .None
+    assert group_started_error(.None, true) is .None
+}
+
+test "a finished update only closes the call it names" {
+    assert finishes_live_call(true, 7, .Some(7))
+    assert !finishes_live_call(true, 7, .Some(8))
+    assert !finishes_live_call(false, 7, .Some(7))
+    assert !finishes_live_call(true, 7, .None)
+}
+
+test "our own roster entry is left off the call screen" {
+    let group = zapfast_ui.call_state.GroupCall {
+        caller: .Some("1@s.whatsapp.net"),
+        participants: [
+            zapfast_ui.call_state.Participant { id: "1@s.whatsapp.net", joined: true },
+            zapfast_ui.call_state.Participant { id: "2@s.whatsapp.net", joined: true },
+        ],
+    }
+    let shown = without_me(group, "2@s.whatsapp.net")
+    assert shown.participants.len() == 1
+    assert shown.participants[0].id == "1@s.whatsapp.net"
+    assert shown.caller is .Some
+}
+
+test "only an answered call puts this account on it" {
+    let on = [
+        zapfast_ui.call_state.CallOutcome.Answered,
+        zapfast_ui.call_state.CallOutcome.AnsweredElsewhere,
+        zapfast_ui.call_state.CallOutcome.ConnectionLost,
+    ]
+    for status in on {
+        assert account_was_on_call(status)
+    }
+    let off = [
+        zapfast_ui.call_state.CallOutcome.Missed,
+        zapfast_ui.call_state.CallOutcome.NoAnswer,
+        zapfast_ui.call_state.CallOutcome.Declined,
+        zapfast_ui.call_state.CallOutcome.DeclinedElsewhere,
+        zapfast_ui.call_state.CallOutcome.Busy,
+        zapfast_ui.call_state.CallOutcome.Failed,
+    ]
+    for status in off {
+        assert !account_was_on_call(status)
+    }
+}
+
+test "a record's people are counted once each" {
+    let ids: Vec<str> = [
+        "4917000000001@lid",
+        "4917000000001:4@lid",
+        "not a jid",
+        "4917000000002@s.whatsapp.net",
+    ]
+    assert counted_people(ids.clone(), false) == Option.Some(2)
+    assert counted_people(ids, true) == Option.Some(3)
+    assert counted_people(["not a jid"], false) is .None
+    assert counted_people([], false) is .None
+    assert counted_people([], true) == Option.Some(1)
+}
+
+test "the phone's call log says how each call ended" {
+    assert record_status(.Some(.Connected), true) == .Some(.Answered)
+    assert record_status(.Some(.Rejected), false) == .Some(.Declined)
+    assert record_status(.Some(.AcceptedElsewhere), false) == .Some(.AnsweredElsewhere)
+    assert record_status(.Some(.Cancelled), true) == .Some(.NoAnswer)
+    assert record_status(.Some(.Cancelled), false) == .Some(.Missed)
+    assert record_status(.Some(.Abandoned), true) == .Some(.NoAnswer)
+    assert record_status(.Some(.Unavailable), false) == .Some(.Missed)
+    assert record_status(.Some(.Failed), true) == .Some(.Failed)
+    assert record_status(.Some(.Invalid), true) == .Some(.Failed)
+    assert record_status(.Some(.Ongoing), true) is .None
+    assert record_status(.Some(.Upcoming), true) is .None
+    assert record_status(.None, true) is .None
+}
+
+test "a call-log message reads as a call" {
+    let connected = CallLogMessage {
+        outcome: .Some(.Connected),
+        video: true,
+        duration: 754,
+        participants: [],
+    }
+    let content = call_log_content(connected)
+    assert content.video
+    assert content.status == .Answered
+    assert content.duration == 754
+    assert !content.group
+    assert content.participants is .None
+
+    let missed = CallLogMessage {
+        outcome: .Some(.Missed),
+        participants: [],
+    }
+    let missed_content = call_log_content(missed)
+    assert missed_content.status == .Missed
+    assert missed_content.duration == 0
+}
+
+test "a group call-log message counts who connected" {
+    let log = CallLogMessage {
+        outcome: .Some(.Connected),
+        video: true,
+        duration: 754,
+        participants: [
+            LogParticipant { jid: "4917000000001@s.whatsapp.net", connected: true },
+            LogParticipant { jid: "4917000000001:4@s.whatsapp.net", connected: true },
+            LogParticipant { jid: "4917000000002@s.whatsapp.net", connected: false },
+        ],
+    }
+    let content = call_log_content(log)
+    assert content.group
+    assert content.status == .Answered
+    assert content.participants == .Some(2)
+
+    let missed = CallLogMessage {
+        outcome: .Some(.Missed),
+        participants: [
+            LogParticipant { jid: "4917000000001@s.whatsapp.net", connected: false },
+            LogParticipant { jid: "4917000000002@s.whatsapp.net", connected: false },
+        ],
+    }
+    let missed_content = call_log_content(missed)
+    assert missed_content.group
+    assert missed_content.status == .Missed
+    assert missed_content.participants is .None
+}
+
+test "only missed call notices become calls" {
+    let group_video = missed_call_stub(.CallMissedGroupVideo)
+    assert group_video is .Some
+    let content = group_video ?? CallContent {}
+    assert content.video
+    assert content.group
+    assert content.status == .Missed
+    let voice = missed_call_stub(.CallMissedVoice) ?? CallContent {}
+    assert !voice.video
+    assert !voice.group
+    assert missed_call_stub(.Other) is .None
+}
+
+test "a group call entry counts the members and this account only when it was on it" {
+    let people: Option<Vec<str>> = Option.Some(["1@s.whatsapp.net", "2@s.whatsapp.net", "9@s.whatsapp.net"])
+    // Us on the roster, two members connected: the roster names us too.
+    assert finished_participants(people.clone(), "9@s.whatsapp.net", true, .Answered) == .Some(3)
+    assert finished_participants(people.clone(), "9@s.whatsapp.net", false, .Missed) == .Some(2)
+    assert finished_participants(people.clone(), "9@s.whatsapp.net", false, .ConnectionLost) == .Some(2)
+    assert finished_participants(people.clone(), "9@s.whatsapp.net", true, .ConnectionLost) == .Some(3)
+    // Duplicate device suffixes count once.
+    let dupes: Option<Vec<str>> = Option.Some(["1@s.whatsapp.net", "1:4@s.whatsapp.net"])
+    assert finished_participants(dupes, "", false, .Missed) == .Some(1)
+    assert finished_participants(.None, "", false, .Missed) is .None
+}
+
+test "a finished call files under its chat or the call-link chat" {
+    let base = FinishedCall {
+        call_id: "CALL1",
+        chat: "1@s.whatsapp.net",
+        direction: .Outgoing,
+        began: 1_700_000_000,
+        video: true,
+        started: true,
+        duration: 75,
+        outcome: .Some(.Answered),
+        me: "9@s.whatsapp.net",
+    }
+    let entry = finished_call_entry(base.clone()) ?? FinishedEntry {}
+    assert entry.chat == "1@s.whatsapp.net"
+    assert entry.from_me
+    assert entry.status == .Answered
+    assert entry.duration == 75
+    assert entry.timestamp == 1_700_000_000
+    assert entry.participants is .None
+
+    let link = finished_call_entry(FinishedCall {
+        link: true,
+        group: true,
+        outcome: .Some(.Answered),
+        ..base.clone()
+    })
+    assert link is .Some
+    let link_entry = link ?? FinishedEntry {}
+    assert link_entry.chat == zapfast_ui.model.CALL_LINK_CHAT
+
+    let unfinished = finished_call_entry(FinishedCall { outcome: .None, ..base })
+    assert unfinished is .None
+}
+
+test "a phone record files under its group, creator or peer" {
+    let group = phone_record_entry(PhoneRecord {
+        call_id: "CALLGROUP",
+        from_me: false,
+        creator: .Some("1@s.whatsapp.net"),
+        group: .Some("120363000000000009@g.us"),
+        result: .Some(.Connected),
+        start_time: 1_700_000_000,
+        video: true,
+        duration: 754,
+        connected: ["1@s.whatsapp.net", "1:9@s.whatsapp.net"],
+        participants: ["1@s.whatsapp.net", "2@s.whatsapp.net"],
+        me: "9@s.whatsapp.net",
+    })
+    assert group is .Some
+    let group_entry = group ?? FinishedEntry {}
+    assert group_entry.chat == "120363000000000009@g.us"
+    assert !group_entry.from_me
+    assert group_entry.caller is .Some
+    assert group_entry.group
+    assert group_entry.participants == .Some(2)
+
+    // Our own call is filed under the peer, never ourselves.
+    let mine = phone_record_entry(PhoneRecord {
+        call_id: "CALLOWN",
+        from_me: true,
+        result: .Some(.Connected),
+        start_time: 1_700_000_000,
+        duration: 7,
+        participants: ["9:9@s.whatsapp.net", "2@s.whatsapp.net"],
+        me: "9@s.whatsapp.net",
+    })
+    assert mine is .Some
+    let mine_entry = mine ?? FinishedEntry {}
+    assert mine_entry.chat == "2@s.whatsapp.net"
+    assert mine_entry.from_me
+
+    // A record naming nobody else is not filed.
+    let nobody = phone_record_entry(PhoneRecord {
+        call_id: "CALLSELF",
+        from_me: true,
+        result: .Some(.Connected),
+        participants: ["9@s.whatsapp.net"],
+        me: "9@s.whatsapp.net",
+    })
+    assert nobody is .None
+
+    // An incoming record with no creator has no chat to file in.
+    let no_creator = phone_record_entry(PhoneRecord {
+        call_id: "CALLX",
+        from_me: false,
+        result: .Some(.Missed),
+        participants: ["1@s.whatsapp.net"],
+    })
+    assert no_creator is .None
+    // Ongoing calls are not filed yet.
+    let ongoing = phone_record_entry(PhoneRecord {
+        call_id: "CALLNOW",
+        from_me: false,
+        creator: .Some("1@s.whatsapp.net"),
+        result: .Some(.Ongoing),
+    })
+    assert ongoing is .None
+}

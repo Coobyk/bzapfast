@@ -1,0 +1,565 @@
+//! Archive and unarchive changes sent to the phone.
+//!
+//! Ported from `src/backend/worker/archive_chats.rs`: one pending change per
+//! chat, the request sequence, privacy-id canonicalization so a pending
+//! privacy-id chat matches its phone number (including a mapping learned
+//! while the change was in flight), the offline gate, and the timestamp
+//! ordering that keeps an older confirmation from undoing a newer phone
+//! change. The phone range helpers come from `src/backend/worker.rs`
+//! (`archive_range` and `newest_on_phone`): the newest message WhatsApp knows,
+//! never an id ZapFast invented.
+//!
+//! Skipped, because they need SQLite, protobuf, network or worker events:
+//! - `Archive::set_archived_at`'s SQL update: `apply_archived` keeps its
+//!   `archive_updated_at IS NULL OR archive_updated_at <= at` rule in memory;
+//!   a failed write stays `ArchiveFailure.Write` for the caller;
+//! - `newest_on_phone`'s SQL query and `archive_range`'s protobuf
+//!   `SyncActionMessageRange`/`MessageRef`; the caller supplies the chat's
+//!   newest rows and builds the wire message from `ArchiveRange`;
+//! - `chat_actions().archive_chat`/`unarchive_chat` and its tokio task,
+//!   `Command::Archived`, `Event::ArchiveFailed`/`Event::ChatUpdated`,
+//!   logging and `Worker::emit_chat`;
+//! - `Worker::canonical`'s general JID parsing and account checks; here
+//!   `canonical_chat` handles the learned privacy-id mappings and our own ids.
+
+namespace zapfast_ui.archive_chats
+
+/// How many of a chat's newest messages are searched for one the phone has.
+pub const PHONE_RANGE_LOOKBACK: u64 = 20
+
+/// Why an archive change could not go through.
+@derive(Eq)
+pub enum ArchiveFailure {
+    /// No connected client, or the chat is not a usable address.
+    Offline,
+    /// The chat's newest message could not be read.
+    Read,
+    /// WhatsApp refused the change.
+    Sync,
+    /// The confirmed change could not be stored.
+    Write,
+}
+
+/// A known privacy-id number to phone-number mapping, as the worker learns it.
+@derive(Eq)
+pub struct Alias {
+    pub lid: str = ""
+    pub phone: str = ""
+}
+
+/// The account's own ids and the learned privacy-id mappings.
+@derive(Eq)
+pub struct Identity {
+    /// Our own phone JID, or empty while unknown.
+    pub me: str = ""
+    /// Our own privacy-id number, or empty while unknown.
+    pub me_lid: str = ""
+    pub aliases: Vec<Alias> = []
+}
+
+/// The pending phone requests, keyed by the chat as it was requested, and
+/// the request counter.
+pub struct ArchiveChats {
+    pub pending: Map<str, u64> = Map.new()
+    pub sequence: u64 = 0
+}
+
+/// A change the phone accepted, to apply to its chat's archive state.
+@derive(Eq)
+pub struct ArchiveChange {
+    pub chat: str = ""
+    pub archived: bool = false
+    /// The answer's Unix milliseconds, ordering the change.
+    pub at: i64 = 0
+}
+
+/// The chat's local archive state and when it last changed.
+@derive(Eq)
+pub struct ArchiveState {
+    pub archived: bool = false
+    pub updated_at: Option<i64> = .None
+}
+
+/// A change that should be sent to the phone.
+@derive(Eq)
+pub struct ArchiveRequest {
+    pub chat: str = ""
+    pub archived: bool = false,
+    /// Unix milliseconds the range and the stored change are stamped with.
+    pub at: i64 = 0,
+    pub request: u64 = 0,
+}
+
+/// One message key inside the range sent to the phone.
+@derive(Eq)
+pub struct RangeEntry {
+    pub id: str = ""
+    pub timestamp: i64 = 0,
+    pub from_me: bool = false,
+    pub participant: Option<str> = .None,
+}
+
+/// The range WhatsApp checks before it archives or unarchives a chat: the
+/// chat's newest message, when one is known.
+@derive(Eq)
+pub struct ArchiveRange {
+    pub last_message_timestamp: Option<i64> = .None,
+    pub messages: Vec<RangeEntry> = [],
+}
+
+/// What starting a change produced.
+pub enum Start {
+    /// The chat already has a change waiting for the phone.
+    AlreadyPending,
+    /// The change could not be sent.
+    Failed(ArchiveFailure),
+    /// Send the request with the range it names.
+    Send(Planned),
+}
+
+/// An archive request and the range built from the chat's newest message.
+pub struct Planned {
+    pub request: ArchiveRequest = ArchiveRequest {}
+    pub range: ArchiveRange = ArchiveRange {}
+}
+
+/// What answering a pending change means.
+pub enum Completion {
+    /// The answer does not match any pending request, so nothing changed.
+    Stale,
+    /// The change did not reach the phone; the chat keeps its state.
+    Failed(ArchiveFailure),
+    /// The phone confirmed the change; apply it to the chat.
+    Confirmed(ArchiveChange),
+}
+
+/// An address without its device suffix (`user:4@server` becomes
+/// `user@server`), or the address unchanged when it is not an address.
+fn non_ad(address: str) -> str {
+    let parts = address.split("@")
+    if parts.len() == 2 {
+        let server = parts[1].clone()
+        let head = parts[0].clone()
+        let head_parts = head.split(":")
+        if head_parts.len() == 2 {
+            return "${head_parts[0]}@${server}"
+        }
+    }
+    address.clone()
+}
+
+/// A usable chat address, with any device suffix removed. `.None` for a
+/// string that is not an address (`user@server` with an empty part).
+fn jid_of(address: str) -> Option<str> {
+    let clean = non_ad(address)
+    let parts = clean.split("@")
+    if parts.len() != 2 {
+        return .None
+    }
+    if parts[0].is_empty() || parts[1].is_empty() {
+        return .None
+    }
+    .Some(clean)
+}
+
+/// The archive id of a chat after learned privacy-id mappings, or the address
+/// itself when nothing is known. Device suffixes are removed as `Jid` does.
+pub fn canonical_chat(identity: Identity, chat: str) -> str {
+    let clean = non_ad(chat)
+    let parts = clean.split("@")
+    if parts.len() != 2 {
+        return clean
+    }
+    let user = parts[0].clone()
+    let server = parts[1].clone()
+    if !identity.me.is_empty() && clean == identity.me {
+        return identity.me.clone()
+    }
+    if server == "lid" {
+        if !identity.me_lid.is_empty() && user == identity.me_lid {
+            return identity.me.clone()
+        }
+        for alias in identity.aliases {
+            if alias.lid == user {
+                let phone = "${alias.phone}@s.whatsapp.net"
+                if !identity.me.is_empty() && phone == identity.me {
+                    return identity.me.clone()
+                }
+                return phone
+            }
+        }
+    }
+    clean
+}
+
+/// Whether any pending change belongs to `chat`, in either its privacy-id or
+/// phone form.
+fn pending_matches(s: ArchiveChats, identity: Identity, chat: str) -> bool {
+    let target = canonical_chat(identity, chat)
+    for key in s.pending.keys_view() {
+        if canonical_chat(identity, key.clone()) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Drops every pending change for a deleted chat. Returns how many were
+/// retired.
+pub fn cancel_archive(mut s: ArchiveChats, identity: Identity, chat: str) -> u64 {
+    let target = canonical_chat(identity, chat)
+    let doomed: Vec<str> = []
+    for key in s.pending.keys_view() {
+        if canonical_chat(identity, key.clone()) == target {
+            doomed.push(key.clone())
+        }
+    }
+    let removed: u64 = 0
+    for key in doomed {
+        if s.pending.remove(key.clone()) is .Some(_) {
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Starts an archive or unarchive change for the phone. A chat already
+/// waiting for the phone is left alone; while offline the change fails
+/// without recording a request. On success the request is recorded before
+/// the answer can arrive, the sequence wrapping after the largest number.
+pub fn start(
+    mut s: ArchiveChats,
+    identity: Identity,
+    chat: str,
+    archived: bool,
+    online: bool,
+    last: Option<zapfast_ui.model.Message>,
+    now_secs: i64,
+    at: i64,
+) -> Start {
+    if pending_matches(s, identity, chat.clone()) {
+        return .AlreadyPending
+    }
+    if !online {
+        return .Failed(ArchiveFailure.Offline)
+    }
+    let chat = canonical_chat(identity, chat)
+    let request = if s.sequence == std.u64.MAX {
+        0
+    } else {
+        s.sequence + 1
+    }
+    s.sequence = request
+    let range = archive_range(chat.clone(), last, now_secs)
+    s.pending.insert(chat.clone(), request)
+    .Send(Planned {
+        request: ArchiveRequest {
+            chat: chat,
+            archived: archived,
+            at: at,
+            request: request,
+        },
+        range: range,
+    })
+}
+
+/// Reports the phone's answer to a pending change. An answer for a request
+/// that is no longer ours is ignored. A confirmed change is returned under
+/// the chat's current canonical id, so a mapping learned while the change
+/// was in flight moves it to the phone chat.
+pub fn complete(
+    mut s: ArchiveChats,
+    identity: Identity,
+    chat: str,
+    archived: bool,
+    at: i64,
+    request: u64,
+    success: bool,
+) -> Completion {
+    let ours = if s.pending.lookup(chat.clone()) is .Some(pending) {
+        pending == request
+    } else {
+        false
+    }
+    if !ours {
+        return .Stale
+    }
+    s.pending.remove(chat.clone())
+    if !success {
+        return .Failed(ArchiveFailure.Sync)
+    }
+    .Confirmed(ArchiveChange {
+        chat: canonical_chat(identity, chat),
+        archived: archived,
+        at: at,
+    })
+}
+
+/// Applies an archive change unless a newer one is already stored: the
+/// archive writes only when `archive_updated_at` is unset or not after `at`.
+/// Returns the resulting state and whether the change was accepted.
+pub fn apply_archived(state: ArchiveState, archived: bool, at: i64) -> (ArchiveState, bool) {
+    if state.updated_at is .Some(stored) {
+        if stored > at {
+            return (state.clone(), false)
+        }
+    }
+    (ArchiveState {
+        archived: archived,
+        updated_at: .Some(at),
+    }, true)
+}
+
+/// The newest message WhatsApp knows from a chat's newest rows, as
+/// `Archive::messages` returns them (newest first, at most
+/// `PHONE_RANGE_LOOKBACK`). A local call entry or timer notice, and our own
+/// send that is still pending or failed, are never named. The window is
+/// walked oldest first, as the Rust helper's `.rev().find(..)` does.
+pub fn newest_on_phone(rows: Vec<zapfast_ui.model.Message>) -> Option<zapfast_ui.model.Message> {
+    let window = if rows.len() > PHONE_RANGE_LOOKBACK {
+        rows.slice(0, PHONE_RANGE_LOOKBACK)
+    } else {
+        rows
+    }
+    let index = window.len()
+    while index > 0 {
+        index -= 1
+        let message = window[index].clone()
+        if message.known_to_phone() {
+            return .Some(message)
+        }
+    }
+    .None
+}
+
+/// The range WhatsApp checks before it archives or unarchives a chat. A
+/// message with no time, and a chat with no message, name only the current
+/// time and no message. A local id (a call entry or timer notice) gives its
+/// time but names no message, since the phone never had that id. In a group,
+/// an incoming message names its sender.
+pub fn archive_range(
+    chat: str,
+    last: Option<zapfast_ui.model.Message>,
+    now_secs: i64,
+) -> ArchiveRange {
+    let .Some(message) = last else {
+        return ArchiveRange { last_message_timestamp: .Some(now_secs) }
+    }
+    if message.timestamp <= 0 {
+        return ArchiveRange { last_message_timestamp: .Some(now_secs) }
+    }
+    let group = chat.ends_with("@g.us")
+    let participant: Option<str> = if group && !message.from_me {
+        jid_of(message.sender.clone())
+    } else {
+        .None
+    }
+    let nameable = !zapfast_ui.model.local_message_id(message.id.clone())
+        && !message.id.is_empty()
+        && jid_of(chat.clone()) is .Some(_)
+        && (!group || message.from_me || participant is .Some(_))
+    let messages: Vec<RangeEntry> = []
+    if nameable {
+        messages.push(RangeEntry {
+            id: message.id.clone(),
+            timestamp: message.timestamp,
+            from_me: message.from_me,
+            participant: participant,
+        })
+    }
+    ArchiveRange {
+        last_message_timestamp: .Some(message.timestamp),
+        messages: messages,
+    }
+}
+
+const CHAT: str = "15550002222@s.whatsapp.net"
+const LID_CHAT: str = "100000001@lid"
+
+fn identity() -> Identity {
+    Identity {
+        me: "15550000000@s.whatsapp.net",
+        me_lid: "999999999",
+        aliases: [Alias { lid: "100000001", phone: "15550002222" }],
+    }
+}
+
+fn unknown_mapping() -> Identity {
+    Identity {
+        me: "15550000000@s.whatsapp.net",
+        me_lid: "999999999",
+    }
+}
+
+fn incoming(id: str, at: i64) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: CHAT.clone(),
+        timestamp: at,
+        from_me: false,
+    }
+}
+
+fn own(id: str, at: i64, status: zapfast_ui.model.Delivery) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: CHAT.clone(),
+        timestamp: at,
+        from_me: true,
+        status: status,
+    }
+}
+
+test "a pending archive change blocks a second one under either id" {
+    let sync = ArchiveChats {}
+    let id = identity()
+    let first = start(mut sync, id, CHAT, true, true, .None, 1_000, 2_000)
+    assert first is .Send
+    // The phone id and its privacy id name the same chat.
+    let second = start(mut sync, id, LID_CHAT, false, true, .None, 1_000, 2_100)
+    assert second is .AlreadyPending
+    assert sync.pending.len() == 1
+    assert sync.sequence == 1
+}
+
+test "an archive change while offline fails and leaves no request" {
+    let sync = ArchiveChats {}
+    let outcome = start(mut sync, identity(), CHAT, true, false, .None, 1_000, 2_000)
+    assert outcome is .Failed(.Offline)
+    assert sync.pending.is_empty()
+    assert sync.sequence == 0
+}
+
+test "only the pending request's answer is applied and follows a learned mapping" {
+    let sync = ArchiveChats {}
+    // The mapping is not known yet, so the request is keyed by the privacy id.
+    let started = start(mut sync, unknown_mapping(), LID_CHAT, true, true, .None, 1_000, 2_000)
+    assert started is .Send
+    assert sync.pending.lookup(LID_CHAT.clone()) is .Some
+    // A wrong request number, or a chat with no pending change, is ignored.
+    assert complete(mut sync, identity(), LID_CHAT, true, 300, 2, true) is .Stale
+    assert complete(mut sync, identity(), CHAT, true, 300, 1, true) is .Stale
+    assert sync.pending.len() == 1
+    // The mapping arrived while the change was in flight: the confirmation
+    // moves the chat to its phone id.
+    let done = complete(mut sync, identity(), LID_CHAT, true, 300, 1, true)
+    assert done is .Confirmed
+    let .Confirmed(change) = done else {
+        assert false
+        return
+    }
+    assert change.chat == CHAT
+    assert change.archived
+    assert change.at == 300
+    assert sync.pending.is_empty()
+}
+
+test "a failed answer releases the chat without writing a timestamp" {
+    let sync = ArchiveChats {}
+    let id = identity()
+    let _ = start(mut sync, id, CHAT, true, true, .None, 1_000, 2_000)
+    let outcome = complete(mut sync, id, CHAT, true, 300, 1, false)
+    assert outcome is .Failed(.Sync)
+    assert sync.pending.is_empty()
+}
+
+test "a newer phone archive update outlives an older confirmation" {
+    let stored = ArchiveState { archived: false, updated_at: .Some(400) }
+    let (kept, accepted) = apply_archived(stored, true, 300)
+    assert !accepted
+    assert !kept.archived
+    assert kept.updated_at == .Some(400)
+    // Equal timestamps apply, as `archive_updated_at <= at` allows.
+    let (updated, accepted) = apply_archived(kept, true, 400)
+    assert accepted
+    assert updated.archived
+    assert updated.updated_at == .Some(400)
+    // A chat with no stored timestamp takes the change.
+    let (fresh, accepted) = apply_archived(ArchiveState {}, true, 100)
+    assert accepted
+    assert fresh.archived
+    assert fresh.updated_at == .Some(100)
+}
+
+test "removing a chat retires every pending request for it" {
+    let sync = ArchiveChats {}
+    // Before the mapping is known, the privacy id and phone id are separate
+    // pending keys.
+    let _ = start(mut sync, unknown_mapping(), LID_CHAT, true, true, .None, 1_000, 2_000)
+    let _ = start(mut sync, unknown_mapping(), CHAT, true, true, .None, 1_000, 2_100)
+    assert sync.pending.len() == 2
+    // Once the mapping is learned, both name the same chat.
+    let removed = cancel_archive(mut sync, identity(), CHAT)
+    assert removed == 2
+    assert sync.pending.is_empty()
+}
+
+test "the request sequence wraps after the largest number" {
+    let sync = ArchiveChats { sequence: std.u64.MAX }
+    let outcome = start(mut sync, identity(), CHAT, true, true, .None, 1_000, 2_000)
+    let .Send(planned) = outcome else {
+        assert false
+        return
+    }
+    assert planned.request.request == 0
+    assert sync.sequence == 0
+}
+
+test "the archive range names the chat's newest message" {
+    let range = archive_range(CHAT, .Some(incoming("newest", 300)), 1_000)
+    assert range.last_message_timestamp == .Some(300)
+    assert range.messages.len() == 1
+    assert range.messages[0].id == "newest"
+    assert range.messages[0].timestamp == 300
+    assert range.messages[0].participant is .None
+}
+
+test "the archive range leaves invented ids out but keeps their time" {
+    let call = archive_range(CHAT, .Some(incoming("zapfast-call-1", 400)), 1_000)
+    assert call.last_message_timestamp == .Some(400)
+    assert call.messages.is_empty()
+    let notice = archive_range(CHAT, .Some(incoming("zapfast-timer-1", 500)), 1_000)
+    assert notice.last_message_timestamp == .Some(500)
+    assert notice.messages.is_empty()
+    let empty = archive_range(CHAT, .None, 1_500)
+    assert empty.last_message_timestamp == .Some(1_500)
+    assert empty.messages.is_empty()
+    let untimed = archive_range(CHAT, .Some(incoming("x", 0)), 1_500)
+    assert untimed.last_message_timestamp == .Some(1_500)
+    assert untimed.messages.is_empty()
+}
+
+test "a group range names the sender" {
+    let group = "123-456@g.us"
+    let message = zapfast_ui.model.Message {
+        id: "theirs",
+        chat: group.clone(),
+        sender: CHAT.clone(),
+        timestamp: 100,
+        from_me: false,
+    }
+    let range = archive_range(group, .Some(message), 1_000)
+    assert range.messages.len() == 1
+    assert range.messages[0].participant == .Some(CHAT.clone())
+}
+
+test "the range skips sends the phone never got" {
+    // Archive order: newest first.
+    let rows: Vec<zapfast_ui.model.Message> = [
+        own("pending", 300, .Pending),
+        own("failed", 200, .Failed),
+        incoming("theirs", 100),
+    ]
+    let newest = newest_on_phone(rows) ?? zapfast_ui.model.Message {}
+    assert newest.id == "theirs"
+    assert newest_on_phone([]) is .None
+}
+
+test "the range skips a timer notice at the end" {
+    let rows: Vec<zapfast_ui.model.Message> = [
+        incoming("zapfast-timer-setting", 400),
+        incoming("theirs", 100),
+    ]
+    let newest = newest_on_phone(rows) ?? zapfast_ui.model.Message {}
+    assert newest.id == "theirs"
+}

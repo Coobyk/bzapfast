@@ -1,0 +1,283 @@
+//! Names of AI bots' chats.
+//!
+//! Ported from the pure parts of the Rust `src/backend/worker/bot_names.rs`
+//! and the bot/contact precedence in `src/app.rs`: whether a bot chat still
+//! needs its profile name, the fallback name, cleaning of a name read from a
+//! bot profile, and how bot and contact names are shown.
+//!
+//! Skipped because they need the worker, the archive, the protocol or the
+//! translation catalog:
+//! - `ask_bot_names` / `ask_bot_names_for`: reading chats from the archive,
+//!   the connection check, the USync `BotProfileV1` query and the
+//!   `bot_names_asked` session set;
+//! - `bot_names`' privacy-generation check, archive lookup and rename, and
+//!   `emit_chat`;
+//! - the translated "AI assistant" / "Unknown" placeholders (`i18n`) and
+//!   `util::phone`'s libphonenumber grouping.
+
+namespace zapfast_ui.bot_names
+
+/// The English placeholder shown for a bot chat that has no name yet.
+pub const AI_ASSISTANT: str = "AI assistant"
+/// The English placeholder for a chat with no name at all.
+pub const UNKNOWN: str = "Unknown"
+
+/// Whether a chat is a bot's still showing no name from its profile: none,
+/// its bare id, a push name (`~Name`), or the generic placeholder.
+pub fn needs_bot_name(id: str, name: str) -> bool {
+    zapfast_ui.model.is_bot(id)
+        && (name.trim().is_empty()
+            || name == fallback_name(id)
+            || name.starts_with("~")
+            || is_placeholder(name))
+}
+
+/// Whether `name` is the generic bot placeholder, ignoring ASCII case.
+pub fn is_placeholder(name: str) -> bool {
+    std.text.ascii_lower_str(name) == "ai assistant"
+}
+
+/// The name a chat has before any contact or profile names it: a person's
+/// formatted number, a group's blank, or the id's user part.
+pub fn fallback_name(id: str) -> str {
+    if zapfast_ui.model.phone_of(id) is .Some(digits) {
+        // `util::phone` grouping stays in Rust; a bot id never takes this
+        // branch.
+        return digits.clone()
+    }
+    if zapfast_ui.model.ChatKind.from_id(id) == .Group {
+        return ""
+    }
+    let at = id.find("@") ?? id.len()
+    id[0..at].clone()
+}
+
+/// Cleans a name read from a bot profile: only a bot's non-empty trimmed
+/// name is kept; a person's id or a blank answer is not.
+pub fn profile_name(id: str, raw: str) -> Option<str> {
+    if !zapfast_ui.model.is_bot(id) {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed.clone())
+    }
+}
+
+/// The profile name to file for a bot chat: `None` when the id is not a bot,
+/// the name is blank, or the chat already has it.
+pub fn rename_from_profile(id: str, current: str, raw: str) -> Option<str> {
+    if profile_name(id, raw) is .Some(name) {
+        if name != current {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+/// The names a bot-profile response yields, dropping non-bots and blanks.
+pub fn profile_names(entries: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (id, raw) in entries {
+        if profile_name(id, raw) is .Some(name) {
+            out.push((id.clone(), name))
+        }
+    }
+    out
+}
+
+/// Whether `name` could be a bot's own profile name: not empty, not a `~`
+/// push name, not bare digits and not the placeholder.
+pub fn is_profile_bot_name(name: str) -> bool {
+    !name.is_empty() && !name.starts_with("~") && !all_digits(name) && !is_placeholder(name)
+}
+
+/// The title shown for a bot chat: its profile name when it has one, else
+/// the "AI assistant" placeholder.
+pub fn bot_title(id: str, name: str) -> str {
+    if zapfast_ui.model.is_bot(id) && is_profile_bot_name(name) {
+        return name.clone()
+    }
+    AI_ASSISTANT
+}
+
+/// The display name for a person or bot chat, with the precedence of
+/// `App::person_name`: a saved contact's full name first (even for a bot),
+/// then a bot's own profile name, then a contact push name or hint as
+/// `~Name`, then a stored chat name that is not only a number, and finally
+/// the number, "AI assistant" for a bot, or "Unknown".
+pub fn person_name(
+    id: str,
+    chat_name: Option<str>,
+    contact: Option<zapfast_ui.model.Contact>,
+    hint: Option<str>,
+) -> str {
+    if person_name_without_phone(id, chat_name, contact, hint) is .Some(name) {
+        return name
+    }
+    if zapfast_ui.model.phone_of(id) is .Some(digits) {
+        // `util::phone` grouping stays in Rust.
+        return digits.clone()
+    }
+    if zapfast_ui.model.is_bot(id) {
+        return AI_ASSISTANT
+    }
+    UNKNOWN
+}
+
+/// The saved, profile or stored chat name, or `None` when the title falls
+/// back to the number or placeholder.
+pub fn person_name_without_phone(
+    id: str,
+    chat_name: Option<str>,
+    contact: Option<zapfast_ui.model.Contact>,
+    hint: Option<str>,
+) -> Option<str> {
+    let saved: Option<str> = .None
+    let called: Option<str> = .None
+    if contact is .Some(c) {
+        if c.full_name is .Some(name) {
+            if !name.is_empty() {
+                saved = .Some(name.clone())
+            }
+        }
+        if c.push_name is .Some(name) {
+            if !name.is_empty() {
+                called = .Some(name.clone())
+            }
+        }
+    }
+    if saved is .Some(name) {
+        return .Some(name)
+    }
+    if hint is .Some(name) {
+        if called is .None && !name.is_empty() {
+            called = .Some(name.clone())
+        }
+    }
+    if zapfast_ui.model.is_bot(id) {
+        if chat_name is .Some(name) {
+            if is_profile_bot_name(name) {
+                return .Some(name.clone())
+            }
+        }
+    }
+    if called is .Some(name) {
+        return .Some("~${name}")
+    }
+    if chat_name is .Some(name) {
+        if !name.is_empty() && !number_only(id, name) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// Whether a stored name cannot serve as a title: a formatted or masked
+/// number when the id carries a phone, bare digits otherwise.
+fn number_only(id: str, name: str) -> bool {
+    if zapfast_ui.model.phone_of(id) is .Some(_) {
+        zapfast_ui.model.is_number_only(name)
+    } else {
+        all_digits(name)
+    }
+}
+
+/// Whether every character of `name` is an ASCII digit (true when empty).
+fn all_digits(name: str) -> bool {
+    for c in name.chars() {
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+test "a bot chat with no profile name still needs one" {
+    let bot = "1807000000000001@bot"
+    let person = "4917000000002@s.whatsapp.net"
+    assert needs_bot_name(bot, "")
+    assert needs_bot_name(bot, "   ")
+    assert needs_bot_name(bot, "1807000000000001")
+    assert needs_bot_name(bot, "~Pushed")
+    assert needs_bot_name(bot, "AI assistant")
+    assert needs_bot_name(bot, "ai assistant")
+    // A profile name sticks, and a person's chat is never asked for as a bot.
+    assert !needs_bot_name(bot, "Fixture AI")
+    assert !needs_bot_name(person, "")
+    assert !needs_bot_name(person, "4917000000002")
+}
+
+test "fallback names read as user parts or groups" {
+    assert fallback_name("1807000000000001@bot") == "1807000000000001"
+    assert fallback_name("1-2@g.us") == ""
+    assert fallback_name("42@lid") == "42"
+    // The phone grouping itself is `util::phone` in Rust.
+    assert fallback_name("393331234567@s.whatsapp.net") == "393331234567"
+}
+
+test "bot profile names are trimmed and kept for bots only" {
+    assert profile_name("1807000000000001@bot", " Fixture AI ") == .Some("Fixture AI")
+    assert profile_name("1807000000000001@bot", "   ") is .None
+    assert profile_name("4917000000002@s.whatsapp.net", "Bot") is .None
+    let entries: Vec<(str, str)> = [
+        ("1807000000000001@bot", " Fixture AI "),
+        ("1807000000000002@bot", "  "),
+        ("4917000000002@s.whatsapp.net", "Bot"),
+    ]
+    let names = profile_names(entries)
+    assert names.len() == 1
+    assert names[0].0 == "1807000000000001@bot"
+    assert names[0].1 == "Fixture AI"
+}
+
+test "a profile name renames a bot only when it changes" {
+    let bot = "1807000000000001@bot"
+    let person = "4917000000002@s.whatsapp.net"
+    assert rename_from_profile(bot, "1807000000000001", " Fixture AI ") == .Some("Fixture AI")
+    assert rename_from_profile(bot, "Fixture AI", "Fixture AI") is .None
+    assert rename_from_profile(bot, "Fixture AI", "") is .None
+    assert rename_from_profile(person, "4917000000002", "Fixture AI") is .None
+}
+
+test "bot display uses the profile name or the placeholder" {
+    let bot = "1807000000000001@bot"
+    assert bot_title(bot, "Fixture AI") == "Fixture AI"
+    assert bot_title(bot, "") == "AI assistant"
+    assert bot_title(bot, "AI assistant") == "AI assistant"
+    assert bot_title(bot, "~Pushed") == "AI assistant"
+    assert bot_title(bot, "1807000000000001") == "AI assistant"
+    // A person's chat is not a bot title.
+    assert bot_title("4917000000002@s.whatsapp.net", "Ada") == "AI assistant"
+}
+
+test "saved contact names outrank a bot's profile name" {
+    let bot = "1807000000000001@bot"
+    let contact = zapfast_ui.model.Contact { full_name: .Some("Ada"), push_name: .Some("ada") }
+    assert person_name_without_phone(bot, .Some("Fixture AI"), .Some(contact.clone()), .None) == .Some("Ada")
+    assert person_name(bot, .Some("Fixture AI"), .Some(contact), .None) == "Ada"
+}
+
+test "bot names fall back through push names and placeholder" {
+    let bot = "1807000000000001@bot"
+    let contact = zapfast_ui.model.Contact { push_name: .Some("ada") }
+    assert person_name_without_phone(bot, .Some("Fixture AI"), .None, .None) == .Some("Fixture AI")
+    assert person_name_without_phone(bot, .Some("Fixture AI"), .Some(contact.clone()), .None) == .Some("Fixture AI")
+    assert person_name_without_phone(bot, .Some("AI assistant"), .None, .Some("hint".clone())) == .Some("~hint")
+    assert person_name_without_phone(bot, .None, .None, .None) is .None
+    assert person_name(bot, .None, .None, .None) == "AI assistant"
+    assert person_name(bot, .Some("AI assistant"), .None, .None) == "AI assistant"
+}
+
+test "stored chat names skip bare numbers" {
+    let person = "4917000000002@s.whatsapp.net"
+    assert person_name_without_phone(person, .Some("Ada"), .None, .None) == .Some("Ada")
+    assert person_name_without_phone(person, .Some("+49 170 0000002"), .None, .None) is .None
+    assert person_name(person, .Some("+49 170 0000002"), .None, .None) == "4917000000002"
+    assert person_name(person, .None, .None, .None) == "4917000000002"
+    let lid = "42@lid"
+    assert person_name_without_phone(lid, .Some("42"), .None, .None) is .None
+    assert person_name(lid, .None, .None, .None) == "Unknown"
+}

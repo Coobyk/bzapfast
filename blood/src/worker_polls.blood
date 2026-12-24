@@ -1,0 +1,784 @@
+//! Pure poll rules from the Rust worker.
+//!
+//! Ported from `src/backend/worker/polls.rs`: option-hash matching, history
+//! snapshot filtering, incoming vote identity and timestamp rules, the filter
+//! applied to decrypted choices, and the vote state `polish_poll` derives for
+//! the interface (latest vote per voter, counts, own selection, voter names,
+//! hidden-name polls and refresh flags).
+//!
+//! Skipped, because they need protobuf, network or SQLite:
+//! - `definition` and `secret`: reading the five poll creation slots and the
+//!   message secret from `wa::Message`, and `creation_archive` rebuilding one;
+//! - `backfill_extended_polls`, `remember_poll` and `polish_poll`'s archive
+//!   reads: the raw-message scan, `set_derived`, `save_poll`/`poll_key`,
+//!   `has_poll_history` and `poll_votes` queries;
+//! - `refresh_poll`, `pump_poll_history`, `create_poll`, `poll_created`,
+//!   `vote_poll`, `poll_voted`, `ingest_poll_vote`, `pump_poll_votes` and
+//!   `poll_decoded`: `fetch_message_history`, `Polls::create`/`vote_raw`/
+//!   `decrypt_vote_raw`, the `poll_sending`/`poll_decrypting` counters, the
+//!   `Command`/`Event` round trips and encrypted vote bytes. The caller
+//!   supplies the already-decoded hashes and drives `prepare_choices` before
+//!   sending and `accept_decrypted` after decrypting;
+//! - `poll_history`'s queue and timers (ported separately in `poll_history`);
+//!   `HistoryStatus` here receives the `(pending, tried, waiting)` triple.
+//!
+//! `zapfast_ui.model.phone_of` and a `+digits` fallback stand in for
+//! `util::phone` in voter names.
+
+namespace zapfast_ui.worker_polls
+
+/// A known privacy-id to phone-number mapping, as the worker learns it.
+@derive(Eq)
+pub struct Alias {
+    pub lid: str = ""
+    pub phone: str = ""
+}
+
+/// The account's own ids and the learned privacy-id mappings.
+@derive(Eq)
+pub struct Identity {
+    /// Our own phone JID, or empty while unknown.
+    pub me: str = ""
+    /// Our own privacy-id number, or empty while unknown.
+    pub me_lid: str = ""
+    pub aliases: Vec<Alias> = []
+}
+
+/// A poll option with the hash the protocol computes for it.
+@derive(Eq)
+pub struct OptionInfo {
+    pub name: str = ""
+    pub hash: Vec<u8> = []
+}
+
+/// A vote row, as the archive stores it.
+@derive(Eq)
+pub struct StoredVote {
+    pub voter: str = ""
+    pub sender: str = ""
+    pub update_id: str = ""
+    pub at: i64 = 0
+    pub from_me: bool = false
+    pub choices: Option<Vec<u64>> = .None
+}
+
+/// One `PollUpdate` from a phone history snapshot, without protobufs.
+@derive(Eq)
+pub struct HistoryUpdate {
+    /// The message key's id; empty when the key or id is missing.
+    pub key_id: str = ""
+    pub participant: str = ""
+    pub from_me: bool = false
+    /// The vote's selected option hashes; `.None` when there is no vote.
+    pub hashes: Option<Vec<Vec<u8>>> = .None
+    pub sender_timestamp_ms: Option<i64> = .None
+    pub server_timestamp_ms: Option<i64> = .None
+}
+
+/// The poll a history snapshot belongs to.
+pub struct PollRef {
+    pub chat: str = ""
+    pub direct: bool = false
+    pub options: Vec<OptionInfo> = []
+    pub selectable: u64 = 0
+    pub identity: Identity = Identity {}
+}
+
+/// What `poll_history.state` reports for a poll.
+pub struct HistoryStatus {
+    pub pending: bool = false,
+    pub tried: bool = false,
+    pub waiting: bool = false,
+}
+
+/// A known display name for a voter.
+@derive(Eq)
+pub struct VoterName {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// Everything `polish_poll` needs from the archive, the poll creation
+/// definition and the history queue.
+pub struct PollInput {
+    pub options: Vec<OptionInfo> = []
+    pub selectable: u64 = 0
+    pub hide_voter_names: bool = false
+    pub can_vote: bool = false
+    pub history_complete: bool = false
+    pub status: HistoryStatus = HistoryStatus {}
+    /// Stored votes, oldest first as `archive.poll_votes` returns them.
+    pub votes: Vec<StoredVote> = []
+    pub names: Vec<VoterName> = []
+    pub identity: Identity = Identity {}
+}
+
+priv struct Latest {
+    voter: str = ""
+    vote: StoredVote = StoredVote {}
+}
+
+/// The archive id of an identity: a known privacy-id JID moves to its phone
+/// JID, everything else stays as it is.
+pub fn canonical_id(identity: Identity, raw: str) -> str {
+    let parts = raw.split("@")
+    if parts.len() != 2 {
+        return raw.clone()
+    }
+    if parts[1] != "lid" {
+        return raw.clone()
+    }
+    let lid = parts[0].clone()
+    for alias in identity.aliases {
+        if alias.lid == lid {
+            let phone = alias.phone.clone()
+            return "$phone@s.whatsapp.net"
+        }
+    }
+    raw.clone()
+}
+
+/// Whether `id` is one of the account's own JIDs.
+pub fn is_me(identity: Identity, id: str) -> bool {
+    if !identity.me.is_empty() && id == identity.me {
+        return true
+    }
+    let me_lid = identity.me_lid.clone()
+    !me_lid.is_empty() && id == "$me_lid@lid"
+}
+
+/// The secret to archive for a poll: a 32-byte history secret wins, else the
+/// creation message's own key. A key of any other length is refused.
+pub fn resolve_secret(
+    history_secret: Option<Vec<u8>>,
+    definition_secret: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if history_secret is .Some(secret) {
+        if secret.len() == 32 {
+            return .Some(secret.clone())
+        }
+    }
+    if definition_secret is .Some(secret) {
+        if secret.len() == 32 {
+            return .Some(secret.clone())
+        }
+    }
+    .None
+}
+
+/// Maps decrypted option hashes to option indices in the defined options.
+/// An unmatched hash rejects the whole vote; duplicates collapse and the
+/// result is sorted.
+pub fn choices_for(options: Vec<OptionInfo>, hashes: Vec<Vec<u8>>) -> Option<Vec<u64>> {
+    let choices: Vec<u64> = []
+    for hash in hashes {
+        let found = options.find_index { option => option.hash == hash }
+        let .Some(index) = found else {
+            return .None
+        }
+        if !choices.contains(index) {
+            choices.push(index)
+        }
+    }
+    choices.sort_by { a, b => a.cmp(b) }
+    .Some(choices)
+}
+
+/// Clamps a poll's selectable count to its options: zero means every option.
+pub fn normalized_selectable(selectable: u64, option_count: u64) -> u64 {
+    if selectable == 0 {
+        option_count
+    } else if selectable > option_count {
+        option_count
+    } else {
+        selectable
+    }
+}
+
+/// Validates choices about to be sent: sorted and deduplicated, no more than
+/// the poll allows, and every index in range.
+pub fn prepare_choices(
+    choices: Vec<u64>,
+    selectable: u64,
+    option_count: u64,
+) -> Option<Vec<u64>> {
+    let sorted: Vec<u64> = []
+    for choice in choices {
+        if !sorted.contains(choice) {
+            sorted.push(choice)
+        }
+    }
+    sorted.sort_by { a, b => a.cmp(b) }
+    let limit = normalized_selectable(selectable, option_count)
+    if sorted.len() > limit {
+        return .None
+    }
+    for index in sorted {
+        if index >= option_count {
+            return .None
+        }
+    }
+    .Some(sorted)
+}
+
+/// Keeps a decrypted vote only when it fits the poll. The decryption path
+/// checks the count alone, since the hashes already matched defined options;
+/// zero selectable means every option, as in the worker.
+pub fn accept_decrypted(
+    choices: Option<Vec<u64>>,
+    selectable: u64,
+    option_count: u64,
+) -> Option<Vec<u64>> {
+    let .Some(choices) = choices else {
+        return .None
+    }
+    let limit = if selectable == 0 {
+        option_count
+    } else {
+        selectable
+    }
+    if choices.len() <= limit {
+        .Some(choices.clone())
+    } else {
+        .None
+    }
+}
+
+/// The timestamp of a vote: the update's sender timestamp, else the server's,
+/// else zero.
+fn history_timestamp(update: HistoryUpdate) -> i64 {
+    if update.sender_timestamp_ms is .Some(at) {
+        return at
+    }
+    if update.server_timestamp_ms is .Some(at) {
+        return at
+    }
+    0
+}
+
+/// Converts one phone-history vote into a stored vote, applying the sender
+/// and timestamp rules. Missing keys, missing votes, unknown hashes, counts
+/// over the limit and unresolvable senders are skipped.
+pub fn history_vote(poll: PollRef, update: HistoryUpdate) -> Option<StoredVote> {
+    if update.key_id.is_empty() {
+        return .None
+    }
+    let .Some(hashes) = update.hashes else {
+        return .None
+    }
+    let choices = choices_for(poll.options, hashes)?
+    if poll.selectable > 0 && choices.len() > poll.selectable {
+        return .None
+    }
+    let sender = if update.from_me {
+        poll.identity.me.clone()
+    } else if !update.participant.is_empty() {
+        update.participant.clone()
+    } else if poll.direct {
+        poll.chat.clone()
+    } else {
+        return .None
+    }
+    if sender.is_empty() {
+        return .None
+    }
+    let voter = canonical_id(poll.identity, sender.clone())
+    .Some(StoredVote {
+        voter: voter,
+        sender: sender.clone(),
+        update_id: update.key_id.clone(),
+        at: history_timestamp(update),
+        from_me: update.from_me,
+        choices: .Some(choices),
+    })
+}
+
+/// Applies every vote in a phone-history snapshot. Returns the accepted votes
+/// and whether the snapshot proves the phone sent its votes: only a non-empty
+/// snapshot where every update was usable ends automatic recovery.
+pub fn history_snapshot(
+    poll: PollRef,
+    updates: Vec<HistoryUpdate>,
+) -> (Vec<StoredVote>, bool) {
+    let accepted: Vec<StoredVote> = []
+    for update in updates.clone() {
+        if history_vote(poll, update) is .Some(vote) {
+            accepted.push(vote)
+        }
+    }
+    let complete = !updates.is_empty() && accepted.len() == updates.len()
+    (accepted, complete)
+}
+
+/// Builds the vote row for a live incoming vote: our own id for our votes,
+/// else the canonical sender; the sender timestamp wins over the receive
+/// time, which is in Unix seconds and converted to milliseconds.
+pub fn incoming_vote(
+    identity: Identity,
+    chat: str,
+    poll: str,
+    update_id: str,
+    sender: str,
+    from_me: bool,
+    timestamp_secs: i64,
+    sender_timestamp_ms: Option<i64>,
+) -> StoredVote {
+    let voter = if from_me {
+        identity.me.clone()
+    } else {
+        canonical_id(identity, sender.clone())
+    }
+    let at = if sender_timestamp_ms is .Some(ms) {
+        ms
+    } else {
+        timestamp_secs.saturating_mul(1000)
+    }
+    StoredVote {
+        voter: voter,
+        sender: sender.clone(),
+        update_id: update_id.clone(),
+        at: at,
+        from_me: from_me,
+        choices: .None,
+    }
+}
+
+/// Whether the creator of a poll created elsewhere is still this account.
+pub fn creator_matches(identity: Identity, creator: str) -> bool {
+    is_me(identity, creator)
+}
+
+/// A voter's stored display name, when one is known.
+priv fn voter_name(names: Vec<VoterName>, voter: str) -> Option<str> {
+    for entry in names {
+        if entry.id == voter {
+            return .Some(entry.name.clone())
+        }
+    }
+    .None
+}
+
+/// Fallback label for a voter without a name: `+digits` for a phone JID,
+/// else the user part. Khmer's `util::phone` formatting is not ported.
+priv fn fallback_name(voter: str) -> str {
+    if zapfast_ui.model.phone_of(voter) is .Some(digits) {
+        return "+$digits"
+    }
+    let parts = voter.split("@")
+    if parts.len() > 0 {
+        return parts[0].clone()
+    }
+    voter.clone()
+}
+
+/// The poll state the window draws, matching `polish_poll`: one vote per
+/// canonical voter (the newest), counts per option, our own selection, the
+/// visible voter list unless names are hidden, and the refresh flags.
+pub fn build_state(input: PollInput) -> zapfast_ui.model.PollState {
+    let option_count = input.options.len()
+    let selectable = normalized_selectable(input.selectable, option_count)
+    let counts: Vec<u64> = []
+    for _ in 0..option_count {
+        counts.push(0)
+    }
+
+    let latest: Vec<Latest> = []
+    for vote in input.votes {
+        let key = if vote.from_me {
+            input.identity.me.clone()
+        } else {
+            canonical_id(input.identity, vote.voter.clone())
+        }
+        let found = latest.find_index { entry => entry.voter == key }
+        if found is .Some(index) {
+            latest[index].vote = vote.clone()
+        } else {
+            latest.push(Latest {
+                voter: key,
+                vote: vote.clone(),
+            })
+        }
+    }
+
+    let selected: Vec<u64> = []
+    let voter_count: u64 = 0
+    let votes: Vec<zapfast_ui.model.PollVoter> = []
+    for entry in latest {
+        let .Some(choices) = entry.vote.choices else {
+            continue
+        }
+        let mine = entry.vote.from_me || is_me(input.identity, entry.vote.voter)
+        if mine {
+            selected = choices.clone()
+        }
+        if !choices.is_empty() {
+            voter_count += 1
+            if !input.hide_voter_names {
+                let known = voter_name(input.names, entry.voter.clone())
+                let name = if mine {
+                    "You".clone()
+                } else if known is .Some(value) {
+                    value
+                } else {
+                    fallback_name(entry.voter.clone())
+                }
+                votes.push(zapfast_ui.model.PollVoter {
+                    id: entry.voter.clone(),
+                    name: name,
+                    from_me: mine,
+                    timestamp: entry.vote.at / 1000,
+                    choices: choices.clone(),
+                })
+            }
+        }
+        for index in choices {
+            if index < counts.len() {
+                counts[index] += 1
+            }
+        }
+    }
+
+    votes.sort_by { a, b =>
+        if a.timestamp > b.timestamp {
+            .Less
+        } else if a.timestamp < b.timestamp {
+            .Greater
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+
+    let history_complete = input.history_complete
+    zapfast_ui.model.PollState {
+        selectable: selectable,
+        counts: counts,
+        selected: selected,
+        voters: voter_count,
+        can_vote: input.can_vote,
+        history_complete: history_complete,
+        refresh_needed: !input.status.tried && !history_complete,
+        refreshing: input.status.pending && !history_complete,
+        refresh_failed: input.status.waiting && !history_complete,
+        votes: votes,
+        hide_voter_names: input.hide_voter_names,
+    }
+}
+
+fn repeated(value: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        out.push(value)
+    }
+    out
+}
+
+fn options() -> Vec<OptionInfo> {
+    [
+        OptionInfo { name: "Pizza", hash: [1, 0] },
+        OptionInfo { name: "Pasta", hash: [2, 0] },
+    ]
+}
+
+fn identity() -> Identity {
+    Identity {
+        me: "100@s.whatsapp.net",
+        me_lid: "1000",
+        aliases: [Alias { lid: "200", phone: "300" }],
+    }
+}
+
+fn vote(voter: str, at: i64, choices: Option<Vec<u64>>) -> StoredVote {
+    StoredVote {
+        voter: voter.clone(),
+        sender: voter.clone(),
+        update_id: "u$at",
+        at: at,
+        from_me: false,
+        choices: choices.clone(),
+    }
+}
+
+fn history_update(id: str, hashes: Vec<Vec<u8>>) -> HistoryUpdate {
+    HistoryUpdate {
+        key_id: id.clone(),
+        participant: "500@s.whatsapp.net",
+        hashes: .Some(hashes.clone()),
+        sender_timestamp_ms: .Some(1500),
+    }
+}
+
+test "option hashes match exactly and deduplicate" {
+    assert choices_for(options(), [[1, 0]]) == .Some([0])
+    assert choices_for(options(), [[2, 0], [1, 0], [2, 0]]) == .Some([0, 1])
+    assert choices_for(options(), []) == .Some([])
+    assert choices_for(options(), [[9, 9]]) is .None
+}
+
+test "a poll secret is kept only at 32 bytes and history wins" {
+    let created = repeated(7, 32)
+    let history = repeated(8, 32)
+    let short = repeated(1, 5)
+    let bad = repeated(2, 4)
+    assert resolve_secret(.None, .Some(created.clone())) == .Some(created.clone())
+    assert resolve_secret(.Some(history.clone()), .Some(created.clone())) == .Some(history)
+    assert resolve_secret(.Some(short.clone()), .Some(created.clone())) == .Some(created)
+    assert resolve_secret(.Some(short), .Some(bad)) is .None
+    assert resolve_secret(.None, .None) is .None
+}
+
+test "privacy ids move to their phone id and count once" {
+    let id = identity()
+    assert canonical_id(id, "200@lid") == "300@s.whatsapp.net"
+    assert canonical_id(id, "999@lid") == "999@lid"
+    assert canonical_id(id, "300@s.whatsapp.net") == "300@s.whatsapp.net"
+    assert is_me(id, "100@s.whatsapp.net")
+    assert is_me(id, "1000@lid")
+    assert !is_me(id, "300@s.whatsapp.net")
+    assert creator_matches(id, "100@s.whatsapp.net")
+    assert !creator_matches(id, "101@s.whatsapp.net")
+}
+
+test "choices to send are deduplicated, sorted and bounded" {
+    assert prepare_choices([1, 0, 1], 2, 2) == .Some([0, 1])
+    assert prepare_choices([0, 1, 2], 2, 2) is .None
+    assert prepare_choices([2], 1, 2) is .None
+    assert prepare_choices([0], 2, 2) == .Some([0])
+    assert prepare_choices([], 0, 2) == .Some([])
+}
+
+test "decrypted choices fit the poll or are dropped" {
+    assert accept_decrypted(.Some([0, 1]), 2, 2) == .Some([0, 1])
+    assert accept_decrypted(.Some([0, 1]), 1, 2) is .None
+    assert accept_decrypted(.Some([0]), 0, 2) == .Some([0])
+    assert accept_decrypted(.Some([0, 1]), 0, 1) is .None
+    assert accept_decrypted(.None, 2, 2) is .None
+}
+
+test "history votes resolve sender, choices and timestamps" {
+    let poll = PollRef {
+        chat: "123@g.us",
+        options: options(),
+        selectable: 1,
+        identity: identity(),
+    }
+    let update = history_update("poll", [[1, 0]])
+    let stored = history_vote(poll, update) ?? StoredVote {}
+    assert stored.update_id == "poll"
+    assert stored.voter == "500@s.whatsapp.net"
+    assert stored.at == 1500
+    assert stored.choices == .Some([0])
+
+    let own = history_vote(poll, HistoryUpdate {
+        key_id: "mine",
+        from_me: true,
+        participant: "",
+        hashes: .Some([[2, 0]]),
+        server_timestamp_ms: .Some(2000),
+    }) ?? StoredVote {}
+    assert own.voter == "100@s.whatsapp.net"
+    assert own.at == 2000
+
+    let direct = PollRef {
+        chat: "600@s.whatsapp.net",
+        direct: true,
+        options: options(),
+        selectable: 1,
+        identity: identity(),
+    }
+    let fallback = history_vote(direct, HistoryUpdate {
+        key_id: "d",
+        participant: "",
+        hashes: .Some([[1, 0]]),
+    }) ?? StoredVote {}
+    assert fallback.voter == "600@s.whatsapp.net"
+    assert fallback.at == 0
+
+    assert history_vote(poll, HistoryUpdate { key_id: "", hashes: .Some([[1, 0]]) }) is .None
+    assert history_vote(poll, HistoryUpdate { key_id: "x", hashes: .None }) is .None
+    assert history_vote(poll, history_update("x", [[9, 9]])) is .None
+    assert history_vote(poll, history_update("x", [[1, 0], [2, 0]])) is .None
+    assert history_vote(PollRef {
+        chat: "123@g.us",
+        direct: false,
+        options: options(),
+        selectable: 1,
+        identity: identity(),
+    }, HistoryUpdate {
+        key_id: "x",
+        hashes: .Some([[1, 0]]),
+        .. HistoryUpdate {}
+    }) is .None
+}
+
+test "older phone votes cannot undo a newer own vote" {
+    let poll = PollRef {
+        chat: "123@g.us",
+        options: options(),
+        selectable: 1,
+        identity: identity(),
+    }
+    let updates: Vec<HistoryUpdate> = []
+    for index in 0..11 {
+        let hash: Vec<u8> = if index < 8 { [1, 0] } else { [2, 0] }
+        updates.push(HistoryUpdate {
+            key_id: "history-$index",
+            participant: "${200 + index}@s.whatsapp.net",
+            from_me: index == 10,
+            hashes: .Some([hash]),
+            sender_timestamp_ms: .Some(1500),
+        })
+    }
+    let (votes, complete) = history_snapshot(poll, updates)
+    assert complete
+    assert votes.len() == 11
+    assert votes[10].voter == "100@s.whatsapp.net"
+
+    let input = PollInput {
+        options: options(),
+        selectable: 1,
+        can_vote: true,
+        history_complete: true,
+        votes: votes,
+        identity: identity(),
+    }
+    let state = build_state(input)
+    assert state.counts == [8, 3]
+    assert state.voters == 11
+    assert state.selected == [1]
+    assert state.refresh_needed == false
+}
+
+test "empty or unusable snapshots do not finish recovery" {
+    let poll = PollRef {
+        chat: "123@g.us",
+        options: options(),
+        selectable: 1,
+        identity: identity(),
+    }
+    assert history_snapshot(poll, []).1 == false
+    let (votes, complete) = history_snapshot(poll, [history_update("x", [[9, 9]])])
+    assert votes.len() == 0
+    assert complete == false
+    let (_, complete) = history_snapshot(poll, [
+        history_update("x", [[1, 0]]),
+        history_update("y", [[9, 9]]),
+    ])
+    assert complete == false
+}
+
+test "state keeps the latest vote and surfaces the newest first" {
+    let input = PollInput {
+        options: options(),
+        selectable: 1,
+        can_vote: true,
+        history_complete: true,
+        votes: [
+            vote("300@s.whatsapp.net", 2_000, .Some([0])),
+            vote("300@s.whatsapp.net", 3_000, .Some([1])),
+            vote("400@s.whatsapp.net", 4_000, .Some([])),
+            vote("500@s.whatsapp.net", 5_000, .None),
+            StoredVote {
+                voter: "100@s.whatsapp.net",
+                sender: "100@s.whatsapp.net",
+                update_id: "self",
+                at: 6_000,
+                from_me: true,
+                choices: .Some([0]),
+            },
+        ],
+        names: [VoterName { id: "300@s.whatsapp.net", name: "Ada" }],
+        identity: identity(),
+    }
+    let state = build_state(input)
+    assert state.counts == [1, 1]
+    assert state.voters == 2
+    assert state.selected == [0]
+    assert state.votes.len() == 2
+    assert state.votes[0].name == "You"
+    assert state.votes[0].from_me
+    assert state.votes[0].timestamp == 6
+    assert state.votes[1].name == "Ada"
+    assert state.votes[1].choices == [1]
+    assert state.votes[1].timestamp == 3
+}
+
+test "privacy id re-votes count once for the same person" {
+    let input = PollInput {
+        options: options(),
+        selectable: 1,
+        history_complete: true,
+        votes: [
+            vote("200@lid", 10, .Some([0])),
+            vote("300@s.whatsapp.net", 20, .Some([1])),
+        ],
+        identity: identity(),
+    }
+    let state = build_state(input)
+    assert state.counts == [0, 1]
+    assert state.voters == 1
+    assert state.votes.len() == 1
+    assert state.votes[0].id == "300@s.whatsapp.net"
+}
+
+test "hidden names keep counts and voters but hide identities" {
+    let input = PollInput {
+        options: options(),
+        selectable: 1,
+        hide_voter_names: true,
+        history_complete: true,
+        votes: [vote("200@lid", 10, .Some([0]))],
+        identity: identity(),
+    }
+    let state = build_state(input)
+    assert state.hide_voter_names
+    assert state.counts == [1, 0]
+    assert state.voters == 1
+    assert state.votes.is_empty()
+}
+
+test "selectable normalizes and refresh flags follow history state" {
+    let fresh = build_state(PollInput {
+        options: options(),
+        selectable: 0,
+        status: HistoryStatus {},
+        identity: identity(),
+    })
+    assert fresh.selectable == 2
+    assert fresh.refresh_needed
+    assert !fresh.refreshing
+    assert !fresh.refresh_failed
+
+    let waiting = build_state(PollInput {
+        options: options(),
+        selectable: 9,
+        history_complete: false,
+        status: HistoryStatus { pending: true, tried: true, waiting: true },
+        identity: identity(),
+    })
+    assert waiting.selectable == 2
+    assert !waiting.refresh_needed
+    assert waiting.refreshing
+    assert waiting.refresh_failed
+
+    let complete = build_state(PollInput {
+        options: options(),
+        selectable: 1,
+        history_complete: true,
+        status: HistoryStatus { pending: true, tried: true, waiting: true },
+        identity: identity(),
+    })
+    assert !complete.refresh_needed
+    assert !complete.refreshing
+    assert !complete.refresh_failed
+}
+
+test "incoming votes use our id, canonical senders and millisecond fallback" {
+    let id = identity()
+    let own = incoming_vote(id, "chat", "poll", "u1", "600@s.whatsapp.net", true, 20, .Some(25_000))
+    assert own.voter == "100@s.whatsapp.net"
+    assert own.at == 25_000
+    let other = incoming_vote(id, "chat", "poll", "u2", "200@lid", false, 20, .None)
+    assert other.voter == "300@s.whatsapp.net"
+    assert other.at == 20_000
+    assert other.choices is .None
+}

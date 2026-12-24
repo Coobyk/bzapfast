@@ -1,0 +1,797 @@
+//! The sticker picker's record rules: content hashes, CDN reference checks,
+//! the Recent and Received shelves, favorite sync precedence and sticker pack
+//! bookkeeping.
+//!
+//! Ported from the pure logic of the Rust `src/backend/worker/stickers.rs`.
+//! WhatsApp names a sticker in app-state sync by its `filehash`: the base64
+//! SHA-256 of the decrypted file. ZapFast names it by the same digest in hex,
+//! which is also the name of every saved or packed copy, so both sides agree
+//! on which sticker a change is about.
+//!
+//! Skipped, because they are the worker's storage, network or file layer:
+//! - SQLite reads and writes (the archive's phone stickers, recent stickers,
+//!   favorite state, removals and metadata), including row decoding;
+//! - protobuf decoding and encoding (`wa::Message`, `StickerAction`,
+//!   `StickerMetadata`, `FavoriteStickerUpdate`, `RemoveRecentStickerUpdate`),
+//!   which stays with whatsapp-rust;
+//! - CDN downloads, uploads and app-state sync, and the tasks spawned for
+//!   them;
+//! - file and folder work (sticker store, import, pack folders and manifests,
+//!   reading a sticker's emojis, the emoji cache, saving or deleting files)
+//!   and the local-copy search's disk reads;
+//! - the zip, cover art, random pack id and uploads in `prepare_sticker_pack`;
+//! - logging, translation strings and the worker's connection state.
+
+namespace zapfast_ui.worker_stickers
+
+/// WhatsApp accepts at most this many stickers in one pack.
+pub const PACK_LIMIT: u64 = 60
+
+/// How many recent sticker rows to search for a sticker's CDN references.
+pub const REFERENCE_SEARCH: u64 = 2000
+
+/// How many stickers others sent the Received shelf holds.
+pub const RECEIVED_SHELF: u64 = 200
+
+/// How many recent rows the archive is asked for the Received shelf: four
+/// times the shelf, with headroom for duplicates and exclusions.
+pub const RECEIVED_QUERY: u64 = RECEIVED_SHELF * 4
+
+/// Archive marker: favorites the phone synced before ZapFast followed them
+/// have been replayed.
+pub const FAVORITES_RECOVERED: str = "favorite_stickers_recovered_v1"
+
+/// The phone's "Keep chats archived" lives in RegularLow too, and syncs
+/// from before ZapFast followed it consumed it, so it needs the same replay.
+pub const UNARCHIVE_SETTING_RECOVERED: str = "unarchive_setting_recovered_v1"
+
+/// The hex content hash for a WhatsApp `filehash`. WhatsApp writes standard
+/// padded base64, but an unpadded or URL-safe digest names the same file.
+pub fn hash_of_filehash(filehash: str) -> Option<str> {
+    let text = filehash.trim()
+    let raw = std.bytes.of_str(text)
+    let alphabets: [std.enc.Base64; 4] = [
+        std.enc.Base64.Standard,
+        std.enc.Base64.StandardNoPad,
+        std.enc.Base64.Url,
+        std.enc.Base64.UrlNoPad,
+    ]
+    for alphabet in alphabets {
+        let decoded: Option<Vec<u8>> = try {
+            Option.Some(std.enc.base64_decode_vec(raw, alphabet)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if decoded is .Some(bytes) {
+            // The first alphabet that decodes is the one the filehash uses;
+            // a digest of another length is not a sticker content hash.
+            if bytes.len() != 32 {
+                return .None
+            }
+            return .Some(std.text.to_hex(bytes))
+        }
+    }
+    .None
+}
+
+/// The raw SHA-256 behind a hex content hash.
+priv fn digest_of_hash(hash: str) -> Option<Vec<u8>> {
+    if hash.len() != 64 {
+        return .None
+    }
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.text.from_hex(hash)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if decoded is .Some(bytes) {
+        if bytes.len() != 32 {
+            return .None
+        }
+        return .Some(bytes)
+    }
+    .None
+}
+
+/// The WhatsApp `filehash` for a hex content hash.
+pub fn filehash_of_hash(hash: str) -> Option<str> {
+    let digest = digest_of_hash(hash)?
+    .Some(std.enc.base64_str(digest, .Standard))
+}
+
+/// A sticker's CDN references (`wa::sync_action_value::StickerAction`), the
+/// fields the worker's rules read or copy.
+pub struct StickerAction {
+    pub url: Option<str> = .None
+    pub direct_path: Option<str> = .None
+    pub media_key: Option<Vec<u8>> = .None
+    pub file_enc_sha256: Option<Vec<u8>> = .None
+    pub mimetype: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub file_length: Option<u64> = .None
+    pub is_lottie: bool = false
+    pub is_avatar_sticker: bool = false
+    pub is_favorite: Option<bool> = .None,
+}
+
+/// Whether a sticker's references carry enough to fetch it from the CDN: a
+/// direct path, or a plain URL when the file has no media key.
+pub fn fetchable(action: StickerAction) -> bool {
+    if action.direct_path is .Some(path) {
+        if !path.is_empty() {
+            return true
+        }
+    }
+    if action.media_key is .None {
+        if action.url is .Some(url) {
+            if !url.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The plain static URL a sticker without a direct path or media key is
+/// fetched by, when it has one.
+pub fn static_url(action: StickerAction) -> Option<str> {
+    if action.media_key is .Some {
+        return .None
+    }
+    if action.direct_path is .Some(path) {
+        if !path.is_empty() {
+            return .None
+        }
+    }
+    if action.url is .Some(url) {
+        if !url.is_empty() {
+            return .Some(url.clone())
+        }
+    }
+    .None
+}
+
+/// A download error without the CDN paths and tokens it may quote.
+pub fn redacted(error: str) -> str {
+    let out = std.text.with_capacity(error.len())
+    let word = std.text.with_capacity(64)
+    for character in error.chars() {
+        if std.text.is_whitespace(character) {
+            if !word.is_empty() {
+                push_redacted(mut out, word)
+                word = std.text.with_capacity(64)
+            }
+            out.push_char(character)
+        } else {
+            word.push_char(character)
+        }
+    }
+    if !word.is_empty() {
+        push_redacted(mut out, word)
+    }
+    out
+}
+
+priv fn push_redacted(mut out: str, word: str) {
+    if is_link(word) || word.contains("/v/") || word.contains("oh=") {
+        out.push("<link>")
+    } else {
+        out.push(word)
+    }
+}
+
+/// Whether a word is a link: an http(s) URL or a `www.` host.
+priv fn is_link(word: str) -> bool {
+    let lower = std.text.lower(word)
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+}
+
+/// A sticker pack message's fields, as the chat reads them.
+pub struct PackMessage {
+    pub name: Option<str> = .None
+    pub publisher: Option<str> = .None
+    pub caption: Option<str> = .None
+    pub sticker_count: u32 = 0,
+}
+
+/// How a WhatsApp sticker pack message reads in a chat: its name and
+/// publisher default to empty, a blank caption is dropped, and the count is
+/// the stickers the message carries.
+pub fn sticker_pack_content(pack: PackMessage) -> zapfast_ui.model.Content {
+    let name = if pack.name is .Some(text) { text.clone() } else { "" }
+    let publisher = if pack.publisher is .Some(text) { text.clone() } else { "" }
+    let caption: Option<str> = .None
+    if pack.caption is .Some(text) {
+        if !std.text.trim(text).is_empty() {
+            caption = .Some(text.clone())
+        }
+    }
+    zapfast_ui.model.Content.StickerPack {
+        name: name,
+        publisher: publisher,
+        count: pack.sticker_count,
+        caption: caption,
+    }
+}
+
+/// The ids a shared pack is cached under: its own pack id, or the message id
+/// when the message carries none.
+pub fn pack_id(sticker_pack_id: Option<str>, message_id: str) -> str {
+    if sticker_pack_id is .Some(id) {
+        if !id.is_empty() {
+            return id.clone()
+        }
+    }
+    message_id.clone()
+}
+
+/// The files of one pack, limited to what WhatsApp accepts in a pack.
+pub fn pack_files(files: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    let index: u64 = 0
+    while index < files.len() && kept.len() < PACK_LIMIT {
+        kept.push(files[index].clone())
+        index += 1
+    }
+    kept
+}
+
+/// The favorite sync state stored here, as the precedence rule reads it.
+pub struct FavoriteState {
+    /// When it last changed, in Unix milliseconds.
+    pub updated_at: i64 = 0
+    /// Whether the phone has this state.
+    pub pushed: bool = false,
+}
+
+/// What happens to a favorite change the phone synced.
+@derive(Eq)
+pub enum FavoriteChange {
+    /// The filehash or the favorite flag was unreadable, so nothing is
+    /// recorded.
+    Ignored,
+    /// A newer change made here is still on its way to the phone, so the
+    /// phone's change is kept out.
+    KeptLocal,
+    /// The phone's change wins: record `favorite` at `at` (Unix milliseconds),
+    /// keeping the phone's CDN references only when they are fetchable.
+    Applied {
+        hash: str,
+        favorite: bool,
+        at: i64,
+        keep_references: bool,
+    },
+}
+
+/// Decides a favorite change the phone synced. The phone's change comes later
+/// in the sync order than anything it already had from us, so it wins unless
+/// a change made here is still on its way to the phone and is newer. A
+/// missing timestamp (`0`) reads as `now`.
+pub fn resolve_favorite_change(
+    filehash: str,
+    favorite: Option<bool>,
+    timestamp_ms: i64,
+    known: Option<FavoriteState>,
+    action: StickerAction,
+    now_ms: i64,
+) -> FavoriteChange {
+    let hash: Option<str> = hash_of_filehash(filehash)
+    if hash is .None {
+        return .Ignored
+    }
+    if favorite is .None {
+        return .Ignored
+    }
+    let wanted = favorite ?? false
+    if known is .Some(state) {
+        if !state.pushed && state.updated_at > timestamp_ms {
+            return .KeptLocal
+        }
+    }
+    let at = if timestamp_ms > 0 { timestamp_ms } else { now_ms }
+    .Applied {
+        hash: hash ?? "",
+        favorite: wanted,
+        at: at,
+        keep_references: fetchable(action),
+    }
+}
+
+/// Seconds from a WhatsApp timestamp that may be in milliseconds or seconds.
+/// A timestamp above 100 billion is milliseconds; a negative one reads as 0.
+pub fn seconds(timestamp: i64) -> i64 {
+    if timestamp > 100_000_000_000 {
+        timestamp / 1000
+    } else if timestamp > 0 {
+        timestamp
+    } else {
+        0
+    }
+}
+
+/// When a removal from Recent is filed: the action's last-sent time when the
+/// phone sent one, otherwise the update's own timestamp. Without a time the
+/// phone drops the sticker unconditionally, so every earlier use goes.
+pub fn recent_removed_at(last_sticker_sent_ts: Option<i64>, timestamp_secs: i64) -> i64 {
+    if last_sticker_sent_ts is .Some(at) {
+        seconds(at)
+    } else {
+        timestamp_secs
+    }
+}
+
+/// Whether a favorite whose file was gone from the servers less than
+/// `gone_for_secs` ago rests instead of being asked for again on this
+/// connection.
+pub fn favorite_recently_gone(gone_at: Option<i64>, now: i64, gone_for_secs: i64) -> bool {
+    if gone_at is .Some(at) {
+        let clock = if now > 0 { now } else { 0 }
+        let filed = if at > 0 { at } else { 0 }
+        let since = if clock > filed { clock - filed } else { 0 }
+        return since < gone_for_secs
+    }
+    false
+}
+
+/// One sticker use in the Recent sources, keyed by content hash. The archive
+/// also files audio and Lottie stickers by their file path, so `path` is
+/// checked against removals too.
+pub struct RecentUse {
+    pub hash: str = ""
+    pub path: str = ""
+    pub last_used: i64 = 0,
+}
+
+/// One entry in the phone's recent-sticker list. It counts only when its file
+/// is on disk.
+pub struct PhoneSticker {
+    pub hash: str = ""
+    pub path: Option<str> = .None
+    pub last_used: i64 = 0
+    /// Whether the file at `path` exists on disk.
+    pub file_exists: bool = false,
+}
+
+/// One recorded removal from Recent: by content hash, or by file path for
+/// the archive's older per-path entries.
+pub struct Removal {
+    pub key: str = ""
+    /// Unix seconds of the latest removal.
+    pub removed_at: i64 = 0,
+}
+
+/// One sticker on the Recent shelf: its content hash, path and newest use.
+@derive(Eq)
+pub struct ShelfSticker {
+    pub hash: str = ""
+    pub path: str = ""
+    pub when: i64 = 0,
+}
+
+/// The Recent shelf: the phone's recent stickers with files on disk first,
+/// then the archive's recent chat stickers, each content hash once, newest
+/// use first. A sticker removed from Recent stays hidden until it is sent
+/// again at a later time; a use of one already listed moves it up.
+pub fn recent_shelf(phone: Vec<PhoneSticker>, rows: Vec<RecentUse>, removed: Vec<Removal>) -> Vec<ShelfSticker> {
+    let seen = Set.new<str>()
+    let list: Vec<ShelfSticker> = []
+    let phone_index: u64 = 0
+    while phone_index < phone.len() {
+        let sticker = phone[phone_index].clone()
+        phone_index += 1
+        if sticker.path is .Some(path) {
+            if sticker.file_exists
+                && !hidden(removed, sticker.hash, sticker.last_used)
+                && seen.insert(sticker.hash.clone())
+            {
+                list.push(ShelfSticker {
+                    hash: sticker.hash.clone(),
+                    path: path.clone(),
+                    when: sticker.last_used,
+                })
+            }
+        }
+    }
+    let row_index: u64 = 0
+    while row_index < rows.len() {
+        let row = rows[row_index].clone()
+        row_index += 1
+        // A path removal catches the audio and Lottie stickers filed under
+        // their file.
+        if hidden(removed, row.path, row.last_used) {
+            continue
+        }
+        let found: Option<u64> = .None
+        let scan: u64 = 0
+        while scan < list.len() {
+            if list[scan].hash == row.hash {
+                found = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        if found is .Some(at) {
+            if row.last_used > list[at].when {
+                list[at].when = row.last_used
+            }
+        } else if !hidden(removed, row.hash, row.last_used) && seen.insert(row.hash.clone()) {
+            list.push(ShelfSticker {
+                hash: row.hash.clone(),
+                path: row.path.clone(),
+                when: row.last_used,
+            })
+        }
+    }
+    list.sort_by { a, b => b.when.cmp(a.when) }
+    list
+}
+
+/// Whether a use at `used_at` (Unix seconds) is hidden by a recorded removal.
+/// A later send brings the sticker back.
+priv fn hidden(removed: Vec<Removal>, key: str, used_at: i64) -> bool {
+    let index: u64 = 0
+    while index < removed.len() {
+        if removed[index].key == key {
+            return removed[index].removed_at >= used_at
+        }
+        index += 1
+    }
+    false
+}
+
+/// The Received shelf: the stickers others sent that are neither in Recent
+/// nor in Favorites, each once, at most `RECEIVED_SHELF`, in the rows' order.
+/// It is empty until the authenticated replay finishes, since lock state is
+/// unreliable before then.
+pub fn received_shelf(rows: Vec<RecentUse>, excluded: Vec<str>, privacy_ready: bool) -> Vec<str> {
+    if !privacy_ready {
+        return []
+    }
+    let seen = Set.new<str>()
+    let index: u64 = 0
+    while index < excluded.len() {
+        seen.insert(excluded[index].clone())
+        index += 1
+    }
+    let found: Vec<str> = []
+    let row_index: u64 = 0
+    while row_index < rows.len() && found.len() < RECEIVED_SHELF {
+        let row = rows[row_index].clone()
+        row_index += 1
+        if seen.insert(row.hash.clone()) {
+            found.push(row.path.clone())
+        }
+    }
+    found
+}
+
+/// What the picker lists are built from.
+pub struct PickerInput {
+    /// Saved favorite sticker files, in display order.
+    pub favorites: Vec<str> = []
+    /// The content hashes of the favorites (each file's stem).
+    pub favorite_hashes: Vec<str> = []
+    /// Every sticker file in each pack, for reading emojis.
+    pub pack_stickers: Vec<str> = []
+    /// The phone's recent-sticker list.
+    pub phone: Vec<PhoneSticker> = []
+    /// The archive's recent chat stickers, newest first.
+    pub recent: Vec<RecentUse> = []
+    /// Recorded removals from Recent.
+    pub removed: Vec<Removal> = []
+    /// Chat stickers others sent, newest first (up to `RECEIVED_QUERY`).
+    pub received: Vec<RecentUse> = []
+    /// Whether private content may be shown yet.
+    pub privacy_ready: bool = false,
+}
+
+/// The picker's shelves and the files whose emojis it shows.
+pub struct PickerLists {
+    pub recent: Vec<ShelfSticker> = []
+    pub received: Vec<str> = []
+    /// Every path the picker reads emojis for: favorites, Recent, Received,
+    /// then each pack's stickers.
+    pub listed: Vec<str> = [],
+}
+
+/// Builds the picker's Recently used and Received shelves and the list of
+/// sticker files whose emojis it shows.
+pub fn picker_lists(input: PickerInput) -> PickerLists {
+    let recent = recent_shelf(input.phone, input.recent, input.removed)
+    let excluded: Vec<str> = []
+    for entry in recent {
+        excluded.push(entry.hash.clone())
+    }
+    for hash in input.favorite_hashes {
+        excluded.push(hash.clone())
+    }
+    let received = received_shelf(input.received, excluded, input.privacy_ready)
+    let listed: Vec<str> = []
+    for path in input.favorites {
+        listed.push(path.clone())
+    }
+    for entry in recent {
+        listed.push(entry.path.clone())
+    }
+    for path in received {
+        listed.push(path.clone())
+    }
+    for path in input.pack_stickers {
+        listed.push(path.clone())
+    }
+    PickerLists { recent: recent, received: received, listed: listed }
+}
+
+test "filehashes and content hashes name the same sticker" {
+    let hash = "57c4b13a4c7335e72f1669e0506e99208df1da050c125da678b23ebb55bf4c61"
+    let filehash = filehash_of_hash(hash) ?? ""
+    assert filehash == "V8SxOkxzNecvFmngUG6ZII3x2gUMEl2meLI+u1W/TGE="
+    assert filehash.len() == 44
+    assert hash_of_filehash(filehash) == .Some(hash)
+    assert hash_of_filehash("not base64!") is .None
+    assert hash_of_filehash("c2hvcnQ=") is .None
+    assert filehash_of_hash("abc") is .None
+    assert hash_of_filehash("") is .None
+}
+
+test "unpadded and URL-safe filehashes name the same sticker" {
+    let hash = "57c4b13a4c7335e72f1669e0506e99208df1da050c125da678b23ebb55bf4c61"
+    let digest = digest_of_hash(hash) ?? []
+    assert digest.len() == 32
+    for alphabet in [
+        std.enc.Base64.StandardNoPad,
+        std.enc.Base64.Url,
+        std.enc.Base64.UrlNoPad,
+    ] {
+        let filehash = std.enc.base64_str(digest, alphabet)
+        assert hash_of_filehash(filehash) == .Some(hash.clone())
+    }
+    // Whitespace around a filehash does not change which sticker it names.
+    assert hash_of_filehash("  V8SxOkxzNecvFmngUG6ZII3x2gUMEl2meLI+u1W/TGE=  ") == .Some(hash)
+}
+
+test "references are fetchable by direct path or a plain URL" {
+    let direct = StickerAction { direct_path: .Some("/v/t62.15575-24/x.enc") }
+    assert fetchable(direct.clone())
+    assert static_url(direct) is .None
+
+    let plain = StickerAction { url: .Some("https://static.whatsapp.net/sticker?id=1") }
+    assert fetchable(plain.clone())
+    assert static_url(plain) == .Some("https://static.whatsapp.net/sticker?id=1")
+
+    let encrypted = StickerAction {
+        url: .Some("https://mmg.whatsapp.net/v/t62/x.enc?oh=x"),
+        media_key: .Some([1, 2, 3]),
+    }
+    assert !fetchable(encrypted.clone())
+    assert static_url(encrypted) is .None
+
+    let empty = StickerAction {}
+    assert !fetchable(empty.clone())
+    assert static_url(empty) is .None
+
+    let blank = StickerAction { direct_path: .Some(""), url: .Some("") }
+    assert !fetchable(blank)
+}
+
+test "download errors hide CDN links" {
+    assert redacted("HTTP 410 for https://mmg.whatsapp.net/v/t62/x?oh=1")
+        == "HTTP 410 for <link>"
+    assert redacted("HTTP 410 for https//mmg.whatsapp.net/v/t62/x") == "HTTP 410 for <link>"
+    assert redacted("HTTP 410 for mmg.whatsapp.net?oh=1") == "HTTP 410 for <link>"
+    assert redacted("Download failed with status: 403") == "Download failed with status: 403"
+}
+
+test "a pack message reads as a pack in the chat" {
+    let pack = PackMessage {
+        name: .Some("Ducks"),
+        publisher: .Some("Ada"),
+        caption: .Some("  "),
+        sticker_count: 3,
+    }
+    let content = sticker_pack_content(pack)
+    if content is .StickerPack { name, publisher, count, caption } {
+        assert name == "Ducks"
+        assert publisher == "Ada"
+        assert count == 3
+        assert caption is .None
+    } else {
+        assert false
+    }
+    let bare = sticker_pack_content(PackMessage { caption: .Some("Look"), sticker_count: 2 })
+    if bare is .StickerPack { name, publisher, count, caption } {
+        assert name.is_empty()
+        assert publisher.is_empty()
+        assert count == 2
+        assert caption == .Some("Look")
+    } else {
+        assert false
+    }
+}
+
+test "a pack keeps at most sixty stickers and falls back to the message id" {
+    let files: Vec<str> = []
+    let index: u64 = 0
+    while index < 70 {
+        files.push("s${index}.webp")
+        index += 1
+    }
+    let kept = pack_files(files)
+    assert kept.len() == PACK_LIMIT
+    assert kept[0] == "s0.webp"
+    assert kept[PACK_LIMIT - 1] == "s59.webp"
+    assert pack_id(.Some("pack-id"), "message") == "pack-id"
+    assert pack_id(.Some(""), "message") == "message"
+    assert pack_id(.None, "message") == "message"
+}
+
+test "the recent shelf keeps one copy of each sticker newest first" {
+    let phone: Vec<PhoneSticker> = [
+        PhoneSticker { hash: "aa", path: .Some("/phone/aa.webp"), last_used: 10, file_exists: true },
+        // A phone entry whose file is gone is not listed.
+        PhoneSticker { hash: "gone", path: .Some("/phone/gone.webp"), last_used: 50, file_exists: false },
+        // A phone entry with no path is not listed.
+        PhoneSticker { hash: "nopath", path: .None, last_used: 60 },
+    ]
+    let rows: Vec<RecentUse> = [
+        RecentUse { hash: "aa", path: "/chat/aa.webp", last_used: 40 },
+        RecentUse { hash: "bb", path: "/chat/bb.webp", last_used: 20 },
+        // Another copy of bb does not list it twice.
+        RecentUse { hash: "bb", path: "/chat/bb-2.webp", last_used: 5 },
+    ]
+    let none: Vec<Removal> = []
+    let shelf = recent_shelf(phone, rows, none)
+    assert shelf.len() == 2
+    // The later use of aa moves it up and takes its newest time.
+    assert shelf[0].hash == "aa"
+    assert shelf[0].when == 40
+    assert shelf[0].path == "/phone/aa.webp"
+    assert shelf[1].hash == "bb"
+    assert shelf[1].when == 20
+}
+
+test "a removed sticker stays hidden until it is sent again" {
+    let rows: Vec<RecentUse> = [
+        RecentUse { hash: "aa", path: "/chat/aa.webp", last_used: 100 },
+        RecentUse { hash: "bb", path: "/chat/bb.webp", last_used: 200 },
+    ]
+    let removed: Vec<Removal> = [Removal { key: "aa", removed_at: 100 }]
+    let no_phone: Vec<PhoneSticker> = []
+    let shelf = recent_shelf(no_phone, rows, removed)
+    assert shelf.len() == 1
+    assert shelf[0].hash == "bb"
+
+    // Sent again later: the sticker comes back.
+    let rows: Vec<RecentUse> = [
+        RecentUse { hash: "aa", path: "/chat/aa.webp", last_used: 101 },
+        RecentUse { hash: "bb", path: "/chat/bb.webp", last_used: 200 },
+    ]
+    let again: Vec<Removal> = [Removal { key: "aa", removed_at: 100 }]
+    let no_phone: Vec<PhoneSticker> = []
+    let shelf = recent_shelf(no_phone, rows, again)
+    assert shelf.len() == 2
+    assert shelf[0].hash == "bb"
+    assert shelf[1].hash == "aa"
+
+    // A removal filed under the file path hides the audio or Lottie sticker.
+    let rows: Vec<RecentUse> = [RecentUse { hash: "cc", path: "/chat/cc.webp", last_used: 5 }]
+    let removed: Vec<Removal> = [Removal { key: "/chat/cc.webp", removed_at: 10 }]
+    let no_phone: Vec<PhoneSticker> = []
+    let shelf = recent_shelf(no_phone, rows, removed)
+    assert shelf.len() == 0
+}
+
+test "the received shelf waits for private content and skips favorites and recent" {
+    let rows: Vec<RecentUse> = [
+        RecentUse { hash: "duck", path: "/received/duck-2.webp", last_used: 20 },
+        RecentUse { hash: "duck", path: "/received/duck-1.webp", last_used: 10 },
+        RecentUse { hash: "star", path: "/received/star.webp", last_used: 30 },
+        RecentUse { hash: "cat", path: "/received/cat.webp", last_used: 40 },
+    ]
+    let no_excluded: Vec<str> = []
+    assert received_shelf(rows.clone(), no_excluded, false).len() == 0
+    let excluded: Vec<str> = ["star".clone()]
+    let listed = received_shelf(rows.clone(), excluded, true)
+    assert listed == ["/received/duck-2.webp", "/received/cat.webp"]
+}
+
+test "the received shelf holds at most two hundred stickers" {
+    let rows: Vec<RecentUse> = []
+    let index: u64 = 0
+    while index < RECEIVED_QUERY {
+        rows.push(RecentUse { hash: "h${index}", path: "/received/${index}.webp", last_used: index.to_i64() })
+        index += 1
+    }
+    let listed = received_shelf(rows, [], true)
+    assert listed.len() == RECEIVED_SHELF
+    assert RECEIVED_QUERY == 800
+}
+
+test "picker lists order favorites, recent, received and packs" {
+    let input = PickerInput {
+        favorites: ["/fav/aa.webp"],
+        favorite_hashes: ["aa"],
+        pack_stickers: ["/packs/Ducks/1.webp"],
+        phone: [],
+        recent: [
+            RecentUse { hash: "bb", path: "/chat/bb.webp", last_used: 20 },
+            RecentUse { hash: "aa", path: "/chat/aa.webp", last_used: 30 },
+        ],
+        removed: [],
+        received: [
+            RecentUse { hash: "aa", path: "/received/aa.webp", last_used: 5 },
+            RecentUse { hash: "cc", path: "/received/cc.webp", last_used: 6 },
+        ],
+        privacy_ready: true,
+    }
+    let lists = picker_lists(input)
+    assert lists.recent.len() == 2
+    assert lists.received == ["/received/cc.webp"]
+    assert lists.listed == [
+        "/fav/aa.webp",
+        "/chat/aa.webp",
+        "/chat/bb.webp",
+        "/received/cc.webp",
+        "/packs/Ducks/1.webp",
+    ]
+}
+
+test "a newer change here keeps the phone's favorite change out" {
+    let filehash = "V8SxOkxzNecvFmngUG6ZII3x2gUMEl2meLI+u1W/TGE="
+    let hash = "57c4b13a4c7335e72f1669e0506e99208df1da050c125da678b23ebb55bf4c61"
+    let action = StickerAction { direct_path: .Some("/v/t62/x.enc") }
+
+    // A change made here that the phone has not received yet is newer.
+    let local = FavoriteState { updated_at: 5000, pushed: false }
+    let kept = resolve_favorite_change(
+        filehash, .Some(false), 4000, .Some(local.clone()), action.clone(), 9000,
+    )
+    assert kept is .KeptLocal
+
+    // The same timestamp loses to the phone's change.
+    let tie = resolve_favorite_change(
+        filehash, .Some(false), 5000, .Some(local.clone()), action.clone(), 9000,
+    )
+    assert tie == .Applied { hash: hash.clone(), favorite: false, at: 5000, keep_references: true }
+
+    // A pushed change has nothing more to send, so the phone wins even when
+    // its clock reads earlier.
+    let pushed = FavoriteState { updated_at: 9000, pushed: true }
+    let won = resolve_favorite_change(
+        filehash, .Some(true), 4000, .Some(pushed), action.clone(), 9000,
+    )
+    assert won == .Applied { hash: hash.clone(), favorite: true, at: 4000, keep_references: true }
+
+    // A missing timestamp is recorded as now.
+    let missing = resolve_favorite_change(filehash, .Some(true), 0, .None, action.clone(), 7000)
+    assert missing == .Applied { hash: hash.clone(), favorite: true, at: 7000, keep_references: true }
+
+    // Removing a favorite keeps no references unless they are fetchable.
+    let plain = resolve_favorite_change(
+        filehash, .Some(false), 1000, .None, StickerAction {}, 7000,
+    )
+    assert plain == .Applied { hash: hash.clone(), favorite: false, at: 1000, keep_references: false }
+
+    // An unreadable hash or no favorite flag is ignored.
+    assert resolve_favorite_change("nope", .Some(true), 1, .None, action.clone(), 7000) == .Ignored
+    assert resolve_favorite_change(filehash, .None, 1, .None, action, 7000) == .Ignored
+}
+
+test "removal times read milliseconds or seconds and the action's time wins" {
+    assert seconds(1000) == 1000
+    assert seconds(100_000_000_001) == 100_000_000
+    assert seconds(-5) == 0
+    assert recent_removed_at(.Some(100_000_000_001), 42) == 100_000_000
+    assert recent_removed_at(.Some(12), 42) == 12
+    assert recent_removed_at(.None, 42) == 42
+}
+
+test "a favorite gone from the servers rests for a week" {
+    // No record of a file gone from the servers: it is not resting.
+    assert !favorite_recently_gone(.None, 1_000_000, 604_800)
+    assert favorite_recently_gone(.Some(999_000), 1_000_000, 604_800)
+    assert !favorite_recently_gone(.Some(100_000), 1_000_000, 604_800)
+    // A timestamp ahead of the clock reads as no time has passed.
+    assert favorite_recently_gone(.Some(2_000_000), 1_000_000, 604_800)
+}

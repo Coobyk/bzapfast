@@ -1,0 +1,609 @@
+//! A chat's disappearing-message timer: changing it, the ack and expiry rules,
+//! and the notice a change leaves in the conversation.
+//!
+//! Ported from `src/backend/worker/disappearing.rs`. This module owns the pure
+//! rules: the timer seats and their deadlines, the ack matcher and its hold
+//! table, timestamp ordering for `set_ephemeral`, and the identifier and
+//! descriptor helpers used for timer notices.
+//!
+//! SQL, the archive's `set_ephemeral` write, timers, network calls, logging,
+//! localization and the worker's privacy-id mapping stay in Rust. The caller
+//! drives the transitions with the current time in seconds.
+
+namespace zapfast_ui.disappearing
+
+/// How long a sent timer change waits for its server ack before the control
+/// is re-enabled and the change is reported as failed.
+pub const TIMER_ACK_PATIENCE_SECS: i64 = 30
+
+/// How long after that a late ack is still applied, without a second report.
+pub const TIMER_LATE_ACK_PATIENCE_SECS: i64 = 300
+
+/// How long an ack that outran its `TimerSet` is held, and how many.
+pub const EARLY_ACK_TTL_SECS: i64 = 60
+pub const EARLY_ACK_LIMIT: u64 = 256
+
+/// A direct timer change whose sent message is waiting for the server's ack.
+@derive(Eq)
+pub struct TimerAck {
+    pub chat: str = ""
+    pub seconds: u32 = 0
+    /// When the send built the setting, the clock the archive compares against
+    /// the phone's settings. The ack's own time is a different clock.
+    pub sent_at: i64 = 0
+    /// When to report the change as unanswered.
+    pub deadline: i64 = 0
+    /// The deadline was already reported: an ack that arrives later still
+    /// applies the timer without a second report.
+    pub reported: bool = false
+}
+
+/// A server ack that arrived before its `TimerSet`, held until the send names
+/// the id it belongs to.
+@derive(Eq)
+pub struct EarlyAck {
+    pub error: Option<str> = .None
+    pub at: i64 = 0
+}
+
+/// What a pending ack in the shared map is for. Ordinary message acks are
+/// tracked only so they are never taken for a timer change.
+pub enum Awaiting {
+    Timer(TimerAck),
+    Message(str),
+}
+
+/// The timer changes waiting for their acks and the held early acks.
+pub struct Acks {
+    pub awaiting: Map<str, Awaiting> = Map.new()
+    pub early: Map<str, EarlyAck> = Map.new()
+}
+
+/// What the caller should do after a timer ack is settled.
+@derive(Eq)
+pub struct Resolution {
+    pub chat: str = ""
+    pub seconds: u32 = 0,
+    pub sent_at: i64 = 0,
+    /// Whether the interface's timer control becomes editable again.
+    pub release_saving: bool = false,
+    /// Whether the archive should apply the timer and file its notice.
+    pub applied: bool = false,
+    /// Whether the refusal should be reported as a failed change.
+    pub failed: bool = false,
+}
+
+/// The archive's chat timer value and the timestamp that orders it.
+@derive(Eq)
+pub struct Ephemeral {
+    pub expiration: u32 = 0
+    pub setting_timestamp: i64 = 0,
+}
+
+/// A parsed ephemeral-setting descriptor: the timer duration, the timestamp
+/// that versions it, and whether that timestamp had to fall back to the
+/// enclosing message's own time.
+pub struct EphemeralDescriptor {
+    pub expiration: u32 = 0
+    pub timestamp: i64 = 0
+    pub fallback_timestamp: bool = false,
+}
+
+/// The fields of a timer notice row.
+pub struct Notice {
+    pub id: str = ""
+    pub chat: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None
+    pub from_me: bool = false
+    pub timestamp: i64 = 0
+    pub seconds: u32 = 0,
+}
+
+/// The chat timer's value, or `None` when it is off or unknown.
+pub fn timer_seconds(expiration: Option<u32>) -> Option<u32> {
+    let .Some(seconds) = expiration else {
+        return .None
+    }
+    if seconds > 0 {
+        .Some(seconds)
+    } else {
+        .None
+    }
+}
+
+/// The phone can report the setting time in milliseconds. Compare in seconds,
+/// including a millisecond time an older build stored.
+pub fn normalize_setting_timestamp(timestamp: i64) -> i64 {
+    if timestamp > 100_000_000_000 {
+        timestamp / 1000
+    } else {
+        timestamp
+    }
+}
+
+/// Applies disappearing-message metadata unless a newer setting is stored.
+/// Returns the resulting value and whether it was accepted.
+pub fn apply_ephemeral(stored: Option<Ephemeral>, expiration: u32, setting_timestamp: i64) -> (Ephemeral, bool) {
+    let timestamp = normalize_setting_timestamp(setting_timestamp)
+    if stored is .Some(old) {
+        if normalize_setting_timestamp(old.setting_timestamp) > timestamp {
+            return (old, false)
+        }
+    }
+    (Ephemeral {
+        expiration: expiration,
+        setting_timestamp: timestamp,
+    }, true)
+}
+
+/// Parses an ephemeral setting from a message: its expiration, its own
+/// timestamp when present, and the enclosing message's time when missing.
+pub fn parse_ephemeral_descriptor(
+    expiration: Option<u32>,
+    setting_timestamp: Option<i64>,
+    envelope_timestamp: i64,
+) -> Option<EphemeralDescriptor> {
+    let .Some(seconds) = expiration else {
+        return .None
+    }
+    if setting_timestamp is .Some(timestamp) {
+        return .Some(EphemeralDescriptor {
+            expiration: seconds,
+            timestamp: timestamp,
+            fallback_timestamp: false,
+        })
+    }
+    .Some(EphemeralDescriptor {
+        expiration: seconds,
+        timestamp: envelope_timestamp,
+        fallback_timestamp: true,
+    })
+}
+
+/// The notice id for a direct timer change, sharing the change's own id so a
+/// redelivery replaces it rather than making a second notice.
+pub fn protocol_notice_id(message_id: str) -> str {
+    let prefix = zapfast_ui.model.TIMER_NOTICE_PREFIX
+    "${prefix}${message_id}"
+}
+
+/// The stable actor id a group notification's fallback notice id uses: the
+/// server's own actor id, never the resolved name.
+pub fn group_key_actor(actor: Option<str>) -> str {
+    if actor is .Some(jid) {
+        jid.clone()
+    } else {
+        "unknown"
+    }
+}
+
+/// The notice id for a group timer change. A notification's own id wins; two
+/// id-less notifications fall back to the timestamp, action index, actor and
+/// duration that tell them apart.
+pub fn group_notice_id(
+    notification_id: Option<str>,
+    timestamp: i64,
+    action_index: u64,
+    key_actor: str,
+    expiration: u32,
+) -> str {
+    let prefix = zapfast_ui.model.TIMER_NOTICE_PREFIX
+    if notification_id is .Some(notification) {
+        return "${prefix}${notification}-${action_index}"
+    }
+    "${prefix}${timestamp}-${action_index}-${key_actor}-${expiration}"
+}
+
+/// Builds the notice row for a timer change the archive accepted.
+pub fn build_notice(
+    chat: str,
+    id: str,
+    sender: str,
+    from_me: bool,
+    timestamp: i64,
+    seconds: u32,
+    push_name: Option<str>,
+) -> Notice {
+    let sender_name: Option<str> = .None
+    if !from_me && push_name is .Some(name) {
+        sender_name = .Some(name.clone())
+    }
+    Notice {
+        id: id.clone(),
+        chat: chat.clone(),
+        sender: sender.clone(),
+        sender_name: sender_name,
+        from_me: from_me,
+        timestamp: timestamp,
+        seconds: seconds,
+    }
+}
+
+/// Registers a direct timer change whose send left the socket. A late session
+/// is ignored. If the server's ack already arrived, it is applied at once.
+pub fn timer_set(
+    mut acks: Acks,
+    id: str,
+    chat: str,
+    seconds: u32,
+    sent_at: i64,
+    now: i64,
+    session: u64,
+    active_session: u64,
+) -> Option<Resolution> {
+    if session != active_session {
+        return .None
+    }
+    acks.awaiting.insert(id.clone(), Awaiting.Timer(TimerAck {
+        chat: chat.clone(),
+        seconds: seconds,
+        sent_at: sent_at,
+        deadline: now + TIMER_ACK_PATIENCE_SECS,
+        reported: false,
+    }))
+    if take_early_ack(mut acks, id.clone(), now) is .Some(early) {
+        return resolve_ack(mut acks, id, early.error)
+    }
+    .None
+}
+
+/// The send never left the socket: the control is enabled again and the
+/// change is reported as failed.
+pub fn timer_failed(chat: str) -> Resolution {
+    Resolution {
+        chat: chat.clone(),
+        release_saving: true,
+        failed: true,
+    }
+}
+
+/// Settles one id's timer change, reporting whether its control is released,
+/// the timer applies, or the refusal is reported. Ordinary message acks are
+/// never mistaken for a timer change.
+pub fn resolve_ack(mut acks: Acks, id: str, error: Option<str>) -> Option<Resolution> {
+    let removed = acks.awaiting.remove(id.clone())
+    let .Some(Awaiting.Timer(timer)) = removed else {
+        return .None
+    }
+    let newer_waiting = has_newer_waiting(acks, timer.chat, id)
+    let release = !timer.reported && !newer_waiting
+    if error is .Some(_) {
+        if timer.reported {
+            return .None
+        }
+        return .Some(Resolution {
+            chat: timer.chat.clone(),
+            seconds: timer.seconds,
+            sent_at: timer.sent_at,
+            release_saving: release,
+            applied: false,
+            failed: true,
+        })
+    }
+    .Some(Resolution {
+        chat: timer.chat.clone(),
+        seconds: timer.seconds,
+        sent_at: timer.sent_at,
+        release_saving: release,
+        applied: true,
+        failed: false,
+    })
+}
+
+/// Whether another unreported retry for the same chat is already waiting. A
+/// retry may be sending but not yet registered, so its existence keeps the
+/// older attempt from clearing the control.
+fn has_newer_waiting(acks: Acks, chat: str, skip_id: str) -> bool {
+    let keys: Vec<str> = []
+    for key in acks.awaiting.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in keys {
+        if key == skip_id {
+            continue
+        }
+        if acks.awaiting.lookup(key) is .Some(other) {
+            if other is .Timer(timer) {
+                if !timer.reported && timer.chat == chat {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A connection stop drops its pending acks, so every timer's control is
+/// released before they are discarded.
+pub fn clear_saving(acks: Acks) -> Vec<Resolution> {
+    let results: Vec<Resolution> = []
+    let keys: Vec<str> = []
+    for key in acks.awaiting.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in keys {
+        if acks.awaiting.lookup(key) is .Some(other) {
+            if other is .Timer(timer) {
+                results.push(Resolution {
+                    chat: timer.chat.clone(),
+                    release_saving: true,
+                })
+            }
+        }
+    }
+    results
+}
+
+/// Reports timer changes the server never acked, re-enabling the control. The
+/// entry is kept a while longer, so a late ack still applies the timer it
+/// accepted without a second report; only then is it dropped. Held acks age
+/// out here too, so their bound holds without traffic.
+pub fn expire_timer_acks(mut acks: Acks, now: i64) -> Vec<Resolution> {
+    prune_early_acks(mut acks, now)
+    let results: Vec<Resolution> = []
+    let due: Vec<(str, str, bool)> = []
+    let keys: Vec<str> = []
+    for key in acks.awaiting.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in keys {
+        if acks.awaiting.lookup(key) is .Some(other) {
+            if other is .Timer(timer) && timer.deadline <= now {
+                due.push((key.clone(), timer.chat.clone(), timer.reported))
+            }
+        }
+    }
+    for entry in due {
+        let id = entry.0.clone()
+        let chat = entry.1.clone()
+        let reported = entry.2
+        if reported {
+            acks.awaiting.remove(id)
+            continue
+        }
+        if acks.awaiting.remove(id.clone()) is .Some(other) {
+            if other is .Timer(timer) {
+                acks.awaiting.insert(id, Awaiting.Timer(TimerAck {
+                    chat: timer.chat.clone(),
+                    seconds: timer.seconds,
+                    sent_at: timer.sent_at,
+                    deadline: now + TIMER_LATE_ACK_PATIENCE_SECS,
+                    reported: true,
+                }))
+            }
+        }
+        results.push(Resolution {
+            chat: chat,
+            release_saving: true,
+            failed: true,
+        })
+    }
+    results
+}
+
+/// Holds a message ack that matches nothing yet, bounded in age and count, so
+/// an ack that outran its `TimerSet` still lands.
+pub fn hold_early_ack(mut acks: Acks, id: str, error: Option<str>, now: i64) {
+    prune_early_acks(mut acks, now)
+    if acks.early.len() >= EARLY_ACK_LIMIT {
+        let oldest = ""
+        let oldest_at = 0
+        let found = false
+        let keys: Vec<str> = []
+        for key in acks.early.keys_view() {
+            keys.push(key.clone())
+        }
+        for key in keys {
+            if acks.early.lookup(key.clone()) is .Some(held) {
+                if !found || held.at < oldest_at {
+                    oldest = key.clone()
+                    oldest_at = held.at
+                    found = true
+                }
+            }
+        }
+        if found {
+            acks.early.remove(oldest)
+        }
+    }
+    acks.early.insert(id.clone(), EarlyAck {
+        error: error.clone(),
+        at: now,
+    })
+}
+
+/// Drops held acks past their age bound.
+fn prune_early_acks(mut acks: Acks, now: i64) {
+    let fresh: Map<str, EarlyAck> = Map.new()
+    for key in acks.early.keys_view() {
+        if acks.early.lookup(key.clone()) is .Some(held) {
+            if now - held.at < EARLY_ACK_TTL_SECS {
+                fresh.insert(key.clone(), held)
+            }
+        }
+    }
+    acks.early = fresh
+}
+
+/// Takes a held ack for `id`, unless it sat past its age bound.
+fn take_early_ack(mut acks: Acks, id: str, now: i64) -> Option<EarlyAck> {
+    let held = acks.early.remove(id)
+    if held is .Some(ack) {
+        if now - ack.at < EARLY_ACK_TTL_SECS {
+            return .Some(ack)
+        }
+    }
+    .None
+}
+
+test "a direct timer change lands only when the server acks it" {
+    let acks = Acks {}
+    // A send that reached the socket is not yet an accepted change.
+    let early = timer_set(mut acks, "sent-1", "chat", 604_800, 100, 1_000, 7, 7)
+    assert early is .None
+    assert acks.awaiting.len() == 1
+    // A wrong session is ignored.
+    assert timer_set(mut acks, "sent-x", "chat", 1, 100, 1_000, 6, 7) is .None
+    assert acks.awaiting.len() == 1
+    // An ordinary message's ack is never taken for a timer change.
+    assert resolve_ack(mut acks, "ordinary", .None) is .None
+    // The server's ack applies it.
+    let applied = resolve_ack(mut acks, "sent-1", .None) ?? Resolution {}
+    assert applied.applied
+    assert applied.release_saving
+    assert !applied.failed
+    assert applied.chat == "chat"
+    assert applied.seconds == 604_800
+    assert applied.sent_at == 100
+    assert acks.awaiting.is_empty()
+}
+
+test "a nack reports only when it was not already reported" {
+    let acks = Acks {}
+    let _ = timer_set(mut acks, "sent-1", "chat", 604_800, 100, 1_000, 7, 7)
+    let refused = resolve_ack(mut acks, "sent-1", .Some("479")) ?? Resolution {}
+    assert refused.failed
+    assert refused.release_saving
+    assert !refused.applied
+    // A timeout-rejected attempt already reported; a late nack is silent.
+    let acks2 = Acks {}
+    let _ = timer_set(mut acks2, "sent-2", "chat", 604_800, 100, 1_000, 7, 7)
+    let _ = expire_timer_acks(mut acks2, 1_030)
+    assert resolve_ack(mut acks2, "sent-2", .Some("479")) is .None
+}
+
+test "an ack that outruns the send completion still applies" {
+    let acks = Acks {}
+    hold_early_ack(mut acks, "sent-early", .None, 1_000)
+    assert acks.awaiting.is_empty()
+    let resolved = timer_set(mut acks, "sent-early", "chat", 604_800, 100, 1_010, 7, 7) ?? Resolution {}
+    assert resolved.applied
+    assert resolved.seconds == 604_800
+    assert acks.awaiting.is_empty()
+    assert acks.early.is_empty()
+    // An early ack past its TTL is not applied.
+    hold_early_ack(mut acks, "sent-late", .None, 1_000)
+    let stale = timer_set(mut acks, "sent-late", "chat", 0, 100, 1_061, 7, 7)
+    assert stale is .None
+    assert acks.awaiting.len() == 1
+}
+
+test "a timer change expires after thirty seconds and keeps a late ack" {
+    let acks = Acks {}
+    let _ = timer_set(mut acks, "sent-1", "chat", 86_400, 100, 1_000, 7, 7)
+    assert expire_timer_acks(mut acks, 1_029).len() == 0
+    let expired = expire_timer_acks(mut acks, 1_030)
+    assert expired.len() == 1
+    assert expired[0].failed
+    assert expired[0].release_saving
+    // The entry stays for a late ack, but the deadline was already reported.
+    assert expire_timer_acks(mut acks, 1_200).len() == 0
+    let late = resolve_ack(mut acks, "sent-1", .None) ?? Resolution {}
+    assert late.applied
+    assert !late.release_saving
+    // Only after the late window does the entry drop.
+    let acks2 = Acks {}
+    let _ = timer_set(mut acks2, "sent-2", "chat", 86_400, 100, 1_000, 7, 7)
+    let _ = expire_timer_acks(mut acks2, 1_030)
+    assert expire_timer_acks(mut acks2, 1_329).len() == 0
+    assert acks2.awaiting.len() == 1
+    assert expire_timer_acks(mut acks2, 1_330).len() == 0
+    assert acks2.awaiting.is_empty()
+}
+
+test "a retry keeps an older late ack from clearing the control" {
+    let acks = Acks {}
+    let _ = timer_set(mut acks, "sent-1", "chat", 86_400, 100, 1_000, 7, 7)
+    let _ = expire_timer_acks(mut acks, 1_030)
+    let _ = timer_set(mut acks, "sent-2", "chat", 604_800, 100, 1_031, 7, 7)
+    let late = resolve_ack(mut acks, "sent-1", .None) ?? Resolution {}
+    assert late.applied
+    assert !late.release_saving
+    // The retry settles its own control.
+    let retried = resolve_ack(mut acks, "sent-2", .None) ?? Resolution {}
+    assert retried.release_saving
+    assert acks.awaiting.is_empty()
+}
+
+test "held early acks are bounded by age and count" {
+    let acks = Acks {}
+    hold_early_ack(mut acks, "old", .None, 100)
+    hold_early_ack(mut acks, "new", .None, 170)
+    assert acks.early.lookup("old") is .None
+    assert acks.early.lookup("new") is .Some
+    let acks2 = Acks {}
+    let limit = EARLY_ACK_LIMIT.to_i64()
+    for i in 0..limit + 5 {
+        let id = "id-${i}"
+        hold_early_ack(mut acks2, id, .None, 1_000)
+    }
+    assert acks2.early.len() == EARLY_ACK_LIMIT
+    assert acks2.early.lookup("id-0") is .None
+    assert acks2.early.lookup("id-${limit + 4}") is .Some
+}
+
+test "a connection stop releases every pending timer control" {
+    let acks = Acks {}
+    let _ = timer_set(mut acks, "sent-1", "one", 86_400, 100, 1_000, 7, 7)
+    let _ = timer_set(mut acks, "sent-2", "two", 0, 100, 1_000, 7, 7)
+    acks.awaiting.insert("ordinary", Awaiting.Message("chat"))
+    let released = clear_saving(acks)
+    assert released.len() == 2
+    assert released[0].release_saving
+    assert released[1].release_saving
+}
+
+test "timer value and descriptor parsing" {
+    assert timer_seconds(.None) is .None
+    assert timer_seconds(.Some(0)) is .None
+    assert timer_seconds(.Some(86_400)) is .Some(86_400)
+
+    let with_time = parse_ephemeral_descriptor(.Some(604_800), .Some(200), 100) ?? EphemeralDescriptor {}
+    assert with_time.expiration == 604_800
+    assert with_time.timestamp == 200
+    assert !with_time.fallback_timestamp
+
+    let fallback = parse_ephemeral_descriptor(.Some(0), .None, 300) ?? EphemeralDescriptor {}
+    assert fallback.expiration == 0
+    assert fallback.timestamp == 300
+    assert fallback.fallback_timestamp
+    assert parse_ephemeral_descriptor(.None, .Some(200), 100) is .None
+}
+
+test "a newer setting survives and millisecond timestamps compare in seconds" {
+    let stored = Ephemeral { expiration: 86_400, setting_timestamp: 100 }
+    let (kept, accepted) = apply_ephemeral(.Some(stored.clone()), 604_800, 10)
+    assert !accepted
+    assert kept.expiration == 86_400
+    let (applied, accepted) = apply_ephemeral(.Some(stored.clone()), 604_800, 200)
+    assert accepted
+    assert applied.expiration == 604_800
+    assert applied.setting_timestamp == 200
+    // A millisecond value from an older build is normalized before comparing.
+    let old_ms = Ephemeral { expiration: 86_400, setting_timestamp: 1_795_455_896_000 }
+    let (applied, accepted) = apply_ephemeral(.Some(old_ms.clone()), 0, 1_795_466_124)
+    assert accepted
+    assert applied.expiration == 0
+    assert applied.setting_timestamp == 1_795_466_124
+    let newer_phone = Ephemeral { expiration: 0, setting_timestamp: 300_000_000 }
+    let (applied, accepted) = apply_ephemeral(.Some(newer_phone), 604_800, 150_000_000_000)
+    assert !accepted
+    assert applied.expiration == 0
+}
+
+test "timer notices share stable ids and name only the right actor" {
+    assert protocol_notice_id("change-1") == "zapfast-timer-change-1"
+    assert group_notice_id(.Some("notice-1"), 200, 0, "unknown", 86_400) == "zapfast-timer-notice-1-0"
+    assert group_notice_id(.None, 200, 0, group_key_actor(.None), 86_400) == "zapfast-timer-200-0-unknown-86400"
+    assert group_key_actor(.Some("111@lid")) == "111@lid"
+
+    let mine = build_notice("chat", "id", "me", true, 200, 86_400, .Some("Me"))
+    assert mine.sender_name is .None
+    let theirs = build_notice("chat", "id", "111@s.whatsapp.net", false, 200, 86_400, .Some("Ada"))
+    assert theirs.sender_name is .Some("Ada")
+    assert theirs.seconds == 86_400
+    assert theirs.timestamp == 200
+    let unknown = build_notice("chat", "id", "", false, 200, 0, .None)
+    assert unknown.sender_name is .None
+}

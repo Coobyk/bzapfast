@@ -1,0 +1,216 @@
+//! One write at a time and paused retries for private read-state writes.
+//!
+//! Ported from `src/backend/read_sync.rs`: both a read and an unread mark go
+//! out as `markChatAsRead` actions, so they share one queue and one backoff.
+//! A failed collection blocks every pending chat, not just the failed chat;
+//! the archive owns the durable queue and the worker owns the connection and
+//! the actual send.
+//!
+//! Nothing here talks to the network or keeps a clock. The caller passes the
+//! current time in seconds (`now`), starts a write with `start` or
+//! `start_unread` when `ready` says so, and reports the answer through
+//! `finish` or `finish_unread`.
+
+namespace zapfast_ui.read_sync
+
+/// First retry delay after a failure; doubles per failure.
+pub const FIRST_BACKOFF_SECS: i64 = 30
+
+/// Longest retry delay, fifteen minutes.
+pub const MAX_BACKOFF_SECS: i64 = 900
+
+/// The single write in flight: chat, position and whether it marks the chat
+/// read (false for an unread mark keyed by when the mark was made).
+pub struct InFlight {
+    pub chat: str = ""
+    pub position: i64 = 0
+    pub read: bool = false
+}
+
+/// The in-flight write, when retries may run again, and the run of failures.
+pub struct ReadSync {
+    pub in_flight: Option<InFlight> = .None
+    pub retry_at: Option<i64> = .None
+    pub failures: u32 = 0
+}
+
+/// Whether a new write may start: nothing is in flight and any retry deadline
+/// has passed.
+pub fn ReadSync.ready(s: ReadSync, now: i64) -> bool {
+    if s.in_flight is .Some(_) {
+        return false
+    }
+    if s.retry_at is .Some(retry_at) {
+        return now >= retry_at
+    }
+    true
+}
+
+fn begin(mut s: ReadSync, chat: str, position: i64, read: bool, now: i64) -> bool {
+    if !s.ready(now) {
+        return false
+    }
+    s.in_flight = .Some(InFlight {
+        chat: chat.clone(),
+        position: position,
+        read: read,
+    })
+    true
+}
+
+/// Starts a read mark through `position`.
+pub fn ReadSync.start(mut s: ReadSync, chat: str, through: i64, now: i64) -> bool {
+    begin(mut s, chat, through, true, now)
+}
+
+/// Starts an unread mark, keyed by when the mark was made.
+pub fn ReadSync.start_unread(mut s: ReadSync, chat: str, marked_at: i64, now: i64) -> bool {
+    begin(mut s, chat, marked_at, false, now)
+}
+
+fn end(
+    mut s: ReadSync,
+    chat: str,
+    position: i64,
+    read: bool,
+    success: bool,
+    now: i64,
+) -> bool {
+    let ours = if s.in_flight is .Some(active) {
+        active.chat == chat && active.position == position && active.read == read
+    } else {
+        false
+    }
+    if !ours {
+        return false
+    }
+    s.in_flight = .None
+    if success {
+        s.failures = 0
+        s.retry_at = .None
+    } else {
+        s.failures = s.failures.saturating_add(1)
+        s.retry_at = .Some(now + backoff_secs(s.failures))
+    }
+    true
+}
+
+/// Seconds to wait after `failures` consecutive failures: 30, 60, 120, 240,
+/// 480, then 900 at every further failure.
+pub fn backoff_secs(failures: u32) -> i64 {
+    if failures == 0 {
+        return 0
+    }
+    let exponent = if failures - 1 > 5 {
+        5
+    } else {
+        failures - 1
+    }
+    let delay = FIRST_BACKOFF_SECS * (1 << exponent).to_i64()
+    if delay > MAX_BACKOFF_SECS {
+        MAX_BACKOFF_SECS
+    } else {
+        delay
+    }
+}
+
+/// Reports a read mark's completion. A completion for a request that is no
+/// longer ours is ignored and returns false.
+pub fn ReadSync.finish(
+    mut s: ReadSync,
+    chat: str,
+    through: i64,
+    success: bool,
+    now: i64,
+) -> bool {
+    end(mut s, chat, through, true, success, now)
+}
+
+/// Reports an unread mark's completion; see `finish`.
+pub fn ReadSync.finish_unread(
+    mut s: ReadSync,
+    chat: str,
+    marked_at: i64,
+    success: bool,
+    now: i64,
+) -> bool {
+    end(mut s, chat, marked_at, false, success, now)
+}
+
+/// A small clock for the tests: monotonic seconds.
+struct Clock {
+    now: i64 = 1_000,
+}
+
+test "backoff doubles from thirty seconds and caps at fifteen minutes" {
+    assert backoff_secs(0) == 0
+    assert backoff_secs(1) == 30
+    assert backoff_secs(2) == 60
+    assert backoff_secs(3) == 120
+    assert backoff_secs(4) == 240
+    assert backoff_secs(5) == 480
+    assert backoff_secs(6) == 900
+    assert backoff_secs(7) == 900
+    assert backoff_secs(1_000) == 900
+}
+
+test "one failed collection holds back every chat with capped backoff" {
+    let sync = ReadSync {}
+    let clock = Clock {}
+    let delays: [i64; 7] = [30, 60, 120, 240, 480, 900, 900]
+    let index: i64 = 0
+    for delay in delays {
+        assert sync.start("first", 100, clock.now)
+        assert !sync.start("second", 200, clock.now + 3_600)
+        assert sync.finish("first", 100, false, clock.now)
+        let deadline = clock.now + delay
+        assert !sync.start("second", 200, deadline - 1)
+        assert sync.ready(deadline)
+        clock.now = deadline
+        index += 1
+    }
+    assert index == 7
+    assert sync.start("second", 200, clock.now)
+    assert sync.finish("second", 200, true, clock.now)
+    assert sync.start("third", 300, clock.now)
+    assert sync.finish("third", 300, false, clock.now)
+    assert sync.ready(clock.now + 30)
+    assert !sync.ready(clock.now + 29)
+}
+
+test "an unrelated completion cannot release the active request" {
+    let sync = ReadSync {}
+    let now = 1_000
+    assert sync.start("current", 200, now)
+    assert !sync.finish("old", 200, true, now)
+    assert !sync.finish("current", 100, true, now)
+    assert !sync.ready(now)
+    assert sync.finish("current", 200, true, now)
+    assert sync.ready(now)
+    assert sync.in_flight is .None
+}
+
+test "a read completion cannot release an unread mark" {
+    let sync = ReadSync {}
+    let now = 1_000
+    assert sync.start_unread("chat", 200, now)
+    assert !sync.start("chat", 200, now)
+    assert !sync.finish("chat", 200, true, now)
+    assert sync.finish_unread("chat", 200, true, now)
+    assert sync.ready(now)
+}
+
+test "a failure clears only after a success" {
+    let sync = ReadSync {}
+    let now = 1_000
+    assert sync.start("chat", 100, now)
+    assert sync.finish("chat", 100, false, now)
+    assert sync.failures == 1
+    assert sync.retry_at == .Some(1_030)
+    let retry = now + 30
+    assert sync.start_unread("chat", 90, retry)
+    assert !sync.ready(retry)
+    assert sync.finish_unread("chat", 90, false, retry)
+    assert sync.failures == 2
+    assert sync.retry_at == .Some(retry + 60)
+}

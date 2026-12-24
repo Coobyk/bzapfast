@@ -1,0 +1,231 @@
+//! Transport decisions ported from `src/transport.rs`.
+//!
+//! Happy Eyeballs (RFC 8305) needs two pure choices before any socket is
+//! opened: the host and port to dial from the configured URL, and the order
+//! addresses are tried in. The socket work — DNS lookup, the raced connects,
+//! TLS and the WebSocket handshake (whatsapp-rust's `TransportFactory`) — stays
+//! in Rust, as does the dial that consumes these decisions.
+
+namespace zapfast_ui.transport
+
+/// How long one address gets before the next one is tried.
+pub const HEAD_START_MS: i64 = 250
+
+/// The host the transport dials when the URL names none.
+pub const DEFAULT_HOST: str = "web.whatsapp.com"
+
+/// The port the transport dials when the URL names none.
+pub const DEFAULT_PORT: u64 = 443
+
+/// The host and port to dial, with the URL's defaults applied.
+pub struct Endpoint {
+    pub host: str = ""
+    pub port: u64 = 0
+}
+
+/// One resolved address, as the dial race sees it.
+pub struct Addr {
+    pub host: str = ""
+    pub port: u64 = 0
+}
+
+/// Whether `addr` is an IPv6 address. The host is the bare address, so a
+/// colon is what makes it IPv6.
+pub fn is_ipv6(addr: Addr) -> bool {
+    addr.host.contains(":")
+}
+
+/// Host and port from a transport URL, filling in the defaults the factory
+/// uses when either is missing. A port that is not a number in range falls
+/// back to [`DEFAULT_PORT`].
+pub fn endpoint(url: str) -> Endpoint {
+    let rest = url.clone()
+    let target = rest.clone()
+    if find_byte(rest, 0, ':') is .Some(at) {
+        if at + 2 < rest.len() && rest.byte(at + 1) == '/' && rest.byte(at + 2) == '/' {
+            target = rest[at + 3..rest.len()].clone()
+        }
+    }
+    let authority_end = first_of(target, 0, '/', '?', '#') ?? target.len()
+    let authority = target[0..authority_end].clone()
+    let host_port = if find_byte(authority, 0, '@') is .Some(userinfo) {
+        authority[userinfo + 1..authority.len()].clone()
+    } else {
+        authority
+    }
+    if host_port.starts_with("[") {
+        if find_byte(host_port, 0, ']') is .Some(close) {
+            let host = host_port[1..close].clone()
+            return Endpoint {
+                host: host,
+                port: port_after(host_port, close + 1),
+            }
+        }
+    }
+    if find_byte(host_port, 0, ':') is .Some(colon) {
+        let host = host_port[0..colon].clone()
+        return Endpoint {
+            host: if host.is_empty() { DEFAULT_HOST.clone() } else { host },
+            port: parse_port(host_port[colon + 1..host_port.len()].clone()),
+        }
+    }
+    Endpoint {
+        host: if host_port.is_empty() { DEFAULT_HOST.clone() } else { host_port },
+        port: DEFAULT_PORT,
+    }
+}
+
+/// Alternates the families in `addrs`, keeping the order within each one and
+/// the family the resolver preferred first.
+///
+/// The resolver sorts addresses by RFC 6724, which puts IPv6 first whenever
+/// the host has a global one, even when nothing gets past the gateway. Trying
+/// them in that order spends a full connect timeout on the first address of
+/// the broken family, so the two are interleaved: at most one head start is
+/// lost to a family that does not answer.
+pub fn interleave(addrs: Vec<Addr>) -> Vec<Addr> {
+    let prefer_v6 = false
+    if addrs.len() > 0 {
+        prefer_v6 = is_ipv6(addrs[0])
+    }
+    let v6: Vec<Addr> = []
+    let v4: Vec<Addr> = []
+    for addr in addrs {
+        if is_ipv6(addr) {
+            v6.push(addr.clone())
+        } else {
+            v4.push(addr.clone())
+        }
+    }
+    let ordered: Vec<Addr> = []
+    let v6_at: u64 = 0
+    let v4_at: u64 = 0
+    loop {
+        let v6_left = v6_at < v6.len()
+        let v4_left = v4_at < v4.len()
+        if !v6_left && !v4_left {
+            return ordered
+        }
+        let take_v6 = if prefer_v6 {
+            v6_left
+        } else {
+            !v4_left && v6_left
+        }
+        if take_v6 {
+            ordered.push(v6[v6_at].clone())
+            v6_at += 1
+        } else {
+            ordered.push(v4[v4_at].clone())
+            v4_at += 1
+        }
+        prefer_v6 = !prefer_v6
+    }
+    ordered
+}
+
+/// The message a dial that tried every address reports.
+pub fn no_address_answered(failures: Vec<str>) -> str {
+    if failures.len() == 0 {
+        return "the host resolved to no address"
+    }
+    "no address answered: ${std.text.join(failures, "; ")}"
+}
+
+priv fn find_byte(s: str, from: u64, target: u8) -> Option<u64> {
+    std.text.find_byte_from(s, from, { b => b == target })
+}
+
+priv fn first_of(s: str, from: u64, a: u8, b: u8, c: u8) -> Option<u64> {
+    std.text.find_byte_from(s, from, { x => x == a || x == b || x == c })
+}
+
+priv fn port_after(text: str, at: u64) -> u64 {
+    if at < text.len() && text.byte(at) == ':' {
+        return parse_port(text[at + 1..text.len()].clone())
+    }
+    DEFAULT_PORT
+}
+
+priv fn parse_port(text: str) -> u64 {
+    if text.is_empty() {
+        return DEFAULT_PORT
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return DEFAULT_PORT
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 {
+            return DEFAULT_PORT
+        }
+        i += 1
+    }
+    if value == 0 {
+        return DEFAULT_PORT
+    }
+    value
+}
+
+test "host and port follow the URL with factory defaults" {
+    let defaults = endpoint("wss://web.whatsapp.com/ws")
+    assert defaults.host == "web.whatsapp.com"
+    assert defaults.port == 443
+    let explicit = endpoint("wss://example.com:8443/ws?x=1")
+    assert explicit.host == "example.com"
+    assert explicit.port == 8443
+    let default_port = endpoint("wss://example.com/ws")
+    assert default_port.host == "example.com"
+    assert default_port.port == 443
+    let userinfo = endpoint("wss://user:pass@example.com:9443/ws")
+    assert userinfo.host == "example.com"
+    assert userinfo.port == 9443
+    let bare = endpoint("wss://")
+    assert bare.host == "web.whatsapp.com"
+    assert bare.port == 443
+    let v6 = endpoint("wss://[::1]:8443/ws")
+    assert v6.host == "::1"
+    assert v6.port == 8443
+    let v6_default = endpoint("wss://[::1]/ws")
+    assert v6_default.host == "::1"
+    assert v6_default.port == 443
+    let bad_port = endpoint("wss://example.com:99999/ws")
+    assert bad_port.port == 443
+}
+
+test "interleaves the families" {
+    let v6a = Addr { host: "::1", port: 1 }
+    let v6b = Addr { host: "::2", port: 2 }
+    let v4a = Addr { host: "127.0.0.1", port: 3 }
+
+    let mixed = interleave([v6a.clone(), v6b.clone(), v4a.clone()])
+    assert mixed.len() == 3
+    assert mixed[0].host == "::1"
+    assert mixed[1].host == "127.0.0.1"
+    assert mixed[2].host == "::2"
+
+    let v4_first = interleave([v4a.clone(), v6a.clone(), v6b.clone()])
+    assert v4_first[0].host == "127.0.0.1"
+    assert v4_first[1].host == "::1"
+    assert v4_first[2].host == "::2"
+
+    let only_v6 = interleave([v6a.clone(), v6b.clone()])
+    assert only_v6[0].host == "::1"
+    assert only_v6[1].host == "::2"
+
+    let only_v4 = interleave([v4a.clone()])
+    assert only_v4.len() == 1
+    assert only_v4[0].host == "127.0.0.1"
+
+    assert interleave([]).len() == 0
+}
+
+test "failed dial names every address or says none resolved" {
+    assert no_address_answered([]) == "the host resolved to no address"
+    let message = no_address_answered(["::1:1: refused", "127.0.0.1:3: timed out"])
+    assert message.contains("::1:1: refused")
+    assert message.contains("127.0.0.1:3: timed out")
+    assert message.starts_with("no address answered: ")
+}

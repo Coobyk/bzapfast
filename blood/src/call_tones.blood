@@ -1,0 +1,218 @@
+//! The tones a call makes on this side: the ringback heard while the peer's
+//! phone rings, and the ringtone of an incoming call.
+//!
+//! Both are synthesised rather than bundled. Pidgin, whose message sounds
+//! ZapFast plays, ships no call or ring sound, and a tone made in code needs
+//! no licence note of its own.
+//!
+//! - The ringback is the ETSI one (ETSI ES 201 970, ITU-T E.180): 425 Hz, one
+//!   second on and four off. It is what most of Europe hears from a ringing
+//!   line, and WhatsApp's own clients play a ringback of that shape while the
+//!   other phone rings.
+//! - The ringtone is two soft bell notes, E5 then B4, played twice and
+//!   followed by a rest, every [`RINGTONE_CYCLE`]: the cadence the ring of an
+//!   unanswered call already had.
+//!
+//! One cycle of each is rendered once into a buffer and repeated while it
+//! plays. Each tone fades in and out within its cycle, so neither end clicks.
+//! This module is the sample synthesis and the ring state only; opening the
+//! output device and retrying it live on the Rust side for now.
+
+namespace zapfast_ui.call_tones
+
+/// The rate the tones are rendered at.
+pub const RATE: u64 = 48_000
+/// The ETSI ringback: frequency, then how long it sounds and how long it
+/// rests.
+pub const RINGBACK_HZ: f32 = 425.0
+pub const RINGBACK_ON: f32 = 1.0
+pub const RINGBACK_OFF: f32 = 4.0
+/// How loud the ringback is: a line tone, quieter than the ringtone.
+const RINGBACK_LEVEL: f32 = 0.18
+/// How long one ring of the ringtone takes, rest included.
+pub const RINGTONE_CYCLE: f32 = 3.0
+/// The ringtone's notes: E5 and B4, a fourth apart, and when each starts
+/// within the cycle.
+const RINGTONE_NOTES: [[f32; 2]; 4] = [
+    [0.0, 659.25],
+    [0.4, 493.88],
+    [0.9, 659.25],
+    [1.3, 493.88],
+]
+/// How long each note may ring before it is faded out, in seconds.
+const NOTE_LENGTH: f32 = 0.6
+const RINGTONE_LEVEL: f32 = 0.28
+/// The fade at either end of a tone, which keeps it from clicking.
+const EDGE: f32 = 0.02
+
+/// A tone a call plays.
+@derive(Copy, Eq)
+pub enum Tone {
+    /// Our call is ringing at the other end.
+    ringback,
+    /// Someone is calling us.
+    ringtone,
+}
+
+/// The call tone playing now, if any. At most one plays at a time.
+pub struct Tones {
+    /// Whether a tone really reaches the speakers. Carried here for the
+    /// shell; output wiring is still on the Rust side, so nothing is opened
+    /// from this state.
+    pub audible: bool = false,
+    current: Option<Tone> = .None,
+}
+
+/// The ring state: by default silent, as tests and demos get.
+pub fn Tones.new(audible: bool) -> Tones {
+    Tones { audible: audible, current: .None }
+}
+
+/// The tone that is playing, or would be in a silent run.
+pub fn Tones.current(t: Tones) -> Option<Tone> {
+    t.current
+}
+
+/// Plays `tone`, or stops when `None`. Asking for the tone that is already
+/// playing leaves it alone, so this can be called every frame.
+pub fn Tones.set(mut t: Tones, tone: Option<Tone>) {
+    if t.current == tone {
+        return
+    }
+    t.current = tone
+}
+
+/// One cycle of `tone`, mono at 48 kHz, ready to repeat.
+pub fn cycle(tone: Tone) -> Vec<f32> {
+    match tone {
+        .ringback => ringback(),
+        .ringtone => ringtone(),
+    }
+}
+
+/// The ETSI ringback: 425 Hz for one second, then four seconds of silence.
+pub fn ringback() -> Vec<f32> {
+    let rate = RATE.to_f32()
+    let on = (RINGBACK_ON * rate).to_u64()
+    let total = ((RINGBACK_ON + RINGBACK_OFF) * rate).to_u64()
+    let samples: Vec<f32> = []
+    for index in 0..total {
+        if index >= on {
+            samples.push(0.0)
+        } else {
+            let t = index.to_f32() / rate
+            let envelope = edge(t, RINGBACK_ON)
+            samples.push(RINGBACK_LEVEL * envelope * (std.f32.TAU * RINGBACK_HZ * t).sin())
+        }
+    }
+    samples
+}
+
+/// The ringtone: E5 and B4 twice, each a struck bell with quiet overtones.
+pub fn ringtone() -> Vec<f32> {
+    let rate = RATE.to_f32()
+    let total = (RINGTONE_CYCLE * rate).to_u64()
+    let samples: Vec<f32> = []
+    for _ in 0..total {
+        samples.push(0.0)
+    }
+    for note in RINGTONE_NOTES {
+        let start = note[0]
+        let frequency = note[1]
+        let first = (start * rate).to_u64()
+        let length = (NOTE_LENGTH * rate).to_u64()
+        let stop = first + length
+        let end = if stop < total { stop } else { total }
+        for offset in 0..(end - first) {
+            let t = offset.to_f32() / rate
+            // A struck bell: a quick rise, a decay, and a fade at the end of
+            // its slot so the next note starts from silence.
+            let attack = std.f32.min(t / 0.008, 1.0)
+            let decay = (-t / 0.18).exp()
+            let envelope = attack * decay * edge(t, NOTE_LENGTH)
+            let phase = std.f32.TAU * frequency * t
+            let bell = phase.sin() + 0.25 * (2.0 * phase).sin() + 0.08 * (3.0 * phase).sin()
+            samples[first + offset] += RINGTONE_LEVEL * envelope * bell / 1.33
+        }
+    }
+    samples
+}
+
+/// Half of the raised-cosine fade: zero before the span and one past it.
+priv fn ramp(x: f32) -> f32 {
+    let ratio = x / EDGE
+    let clamped = if ratio < 0.0 {
+        0.0
+    } else if ratio > 1.0 {
+        1.0
+    } else {
+        ratio
+    }
+    0.5 - 0.5 * (std.f32.PI * clamped).cos()
+}
+
+/// A raised-cosine fade over [`EDGE`] at both ends of a span of `length`
+/// seconds.
+priv fn edge(t: f32, length: f32) -> f32 {
+    ramp(t) * ramp(length - t)
+}
+
+/// Positive-going zero crossings in `samples`.
+priv fn crossings(samples: [f32]) -> u64 {
+    let count: u64 = 0
+    for i in 0..(samples.len() - 1) {
+        if samples[i] <= 0.0 && samples[i + 1] > 0.0 {
+            count += 1
+        }
+    }
+    count
+}
+
+test "the ringback is one second of 425 hz in five" {
+    let samples = cycle(.ringback)
+    assert samples.len() == 5 * RATE
+    let sounding: u64 = 0
+    for i in 0..samples.len() {
+        if samples[i].abs() > 0.0001 {
+            sounding = i + 1
+        }
+    }
+    assert sounding < RATE
+    let middle = samples.slice(RATE / 4, RATE * 3 / 4)
+    let count = crossings(middle)
+    assert count >= 211 && count <= 214
+}
+
+test "the tones start and end in silence and never clip" {
+    let tones: [Tone; 2] = [.ringback, .ringtone]
+    for tone in tones {
+        let samples = cycle(tone)
+        assert samples[0].abs() < 0.001
+        assert samples[samples.len() - 1].abs() < 0.001
+        let jump: f32 = 0.0
+        for i in 0..(samples.len() - 1) {
+            assert samples[i].abs() < 0.5
+            let step = (samples[i + 1] - samples[i]).abs()
+            if step > jump {
+                jump = step
+            }
+        }
+        assert jump < 0.05
+    }
+    let expected = (RINGTONE_CYCLE * RATE.to_f32()).to_u64()
+    assert cycle(.ringtone).len() == expected
+}
+
+test "a silent run tracks the tone without playing it" {
+    let tones = Tones.new(true)
+    assert Tones.current(tones) is .None
+    Tones.set(mut tones, .Some(.ringback))
+    assert Tones.current(tones) == .Some(.ringback)
+    // Asking again leaves the tone where it is.
+    Tones.set(mut tones, .Some(.ringback))
+    assert Tones.current(tones) == .Some(.ringback)
+    Tones.set(mut tones, .Some(.ringtone))
+    assert Tones.current(tones) == .Some(.ringtone)
+    Tones.set(mut tones, .None)
+    assert Tones.current(tones) is .None
+}

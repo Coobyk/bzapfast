@@ -1,0 +1,266 @@
+//! What a video call's pictures did, in numbers, and how to name a dump.
+//!
+//! Ported from `src/call_diag.rs`: splitting an Annex-B access unit into its
+//! NAL units, telling a keyframe from a delta frame, reading the H.264 stream
+//! profile from its sequence parameter set, the call's video counters, and the
+//! dump file's name.
+//!
+//! Skipped from the Rust module (kept in the worker): the environment
+//! variable lookup, creating and writing the dump files (`Dump`), the logging
+//! of dumps, and the atomics that make `VideoCounters` safe to share across
+//! threads. Here the counters are plain fields, updated by the call's own
+//! video path on one thread.
+
+namespace zapfast_ui.call_diag
+
+/// The environment variable that names the folder a call's video is dumped to.
+pub const DUMP_VARIABLE: str = "ZAPFAST_CALL_VIDEO_DUMP"
+
+/// The largest value a `u32` holds, the cap on an access unit's byte count.
+priv const MAX_U32: u64 = 4294967295
+
+/// One NAL unit inside an access unit: its range in the access unit, without
+/// its start code.
+@derive(Copy, Eq)
+pub struct NalUnit {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+/// The NAL units of an Annex-B access unit, each without its start code.
+pub fn nal_units(access_unit: [u8]) -> Vec<NalUnit> {
+    let out: Vec<NalUnit> = []
+    let rest: u64 = 0
+    loop {
+        let found = start_code(access_unit, rest)
+        if found is .None {
+            break
+        }
+        let .Some(at) = found else { break }
+        let begin = at + 3
+        let next = start_code(access_unit, begin)
+        let end = if next is .Some(stop) { stop } else { access_unit.len() }
+        // A four-byte start code leaves a zero at the end of the unit before it.
+        let trimmed = if end > begin && access_unit[end - 1] == 0 {
+            end - 1
+        } else {
+            end
+        }
+        out.push(NalUnit { start: begin, end: trimmed })
+        rest = end
+    }
+    out
+}
+
+/// Where the first start code in `data` begins at or after `from`.
+priv fn start_code(data: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + 3 <= data.len() {
+        if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1 {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Whether an access unit holds an IDR slice: a picture a decoder can start from.
+pub fn has_idr(access_unit: [u8]) -> bool {
+    for unit in nal_units(access_unit) {
+        if unit.end > unit.start && access_unit[unit.start] & 0x1f == 5 {
+            return true
+        }
+    }
+    false
+}
+
+/// What a sequence parameter set says of the stream: its profile, its
+/// constraint flags and its level (H.264 7.3.2.1.1), the three bytes after
+/// the NAL header.
+@derive(Copy, Eq)
+pub struct StreamProfile {
+    pub profile: u8 = 0,
+    pub constraints: u8 = 0,
+    pub level: u8 = 0,
+}
+
+/// The profile's common name, as far as these bytes tell it.
+pub fn StreamProfile.name(p: StreamProfile) -> str {
+    if p.profile == 66 && (p.constraints & 0x40) != 0 {
+        return "Constrained Baseline"
+    }
+    match p.profile {
+        66 => "Baseline",
+        77 => "Main",
+        88 => "Extended",
+        100 => "High",
+        110 => "High 10",
+        122 => "High 4:2:2",
+        244 => "High 4:4:4",
+        _ => "other",
+    }
+}
+
+/// The profile of the first sequence parameter set in an access unit, if it
+/// carries one.
+pub fn stream_profile(access_unit: [u8]) -> Option<StreamProfile> {
+    for unit in nal_units(access_unit) {
+        if unit.end > unit.start && access_unit[unit.start] & 0x1f == 7 {
+            if unit.end - unit.start < 4 {
+                return .None
+            }
+            return .Some(StreamProfile {
+                profile: access_unit[unit.start + 1],
+                constraints: access_unit[unit.start + 2],
+                level: access_unit[unit.start + 3],
+            })
+        }
+    }
+    .None
+}
+
+/// Counts of one call's pictures, both ways, read and reset by the call's
+/// heartbeat.
+pub struct VideoCounters {
+    sent_frames: u32 = 0,
+    sent_keyframes: u32 = 0,
+    largest_keyframe: u32 = 0,
+    decoded: u32 = 0,
+    undecodable: u32 = 0,
+}
+
+/// What [`VideoCounters.take`] read.
+@derive(Copy, Eq)
+pub struct VideoCounts {
+    pub sent_frames: u32 = 0,
+    pub sent_keyframes: u32 = 0,
+    /// The largest keyframe sent, in bytes.
+    pub largest_keyframe: u32 = 0,
+    /// The peer's frames that decoded, and the ones the decoder refused.
+    pub decoded: u32 = 0,
+    pub undecodable: u32 = 0,
+}
+
+/// One access unit went to the engine.
+pub fn VideoCounters.sent(mut c: VideoCounters, access_unit: [u8]) {
+    c.sent_frames += 1
+    if has_idr(access_unit) {
+        c.sent_keyframes += 1
+        let bytes = std.num.min(access_unit.len(), MAX_U32).to_u32()
+        if bytes > c.largest_keyframe {
+            c.largest_keyframe = bytes
+        }
+    }
+}
+
+pub fn VideoCounters.decoded(mut c: VideoCounters) {
+    c.decoded += 1
+}
+
+pub fn VideoCounters.undecodable(mut c: VideoCounters) {
+    c.undecodable += 1
+}
+
+/// The counts since the last time this was asked.
+pub fn VideoCounters.take(mut c: VideoCounters) -> VideoCounts {
+    let counts = VideoCounts {
+        sent_frames: c.sent_frames,
+        sent_keyframes: c.sent_keyframes,
+        largest_keyframe: c.largest_keyframe,
+        decoded: c.decoded,
+        undecodable: c.undecodable,
+    }
+    c.sent_frames = 0
+    c.sent_keyframes = 0
+    c.largest_keyframe = 0
+    c.decoded = 0
+    c.undecodable = 0
+    counts
+}
+
+/// The file one direction of a call's video is dumped to: named by when the
+/// video started and by the call (an outgoing call has no id yet when its
+/// camera starts), so two calls never write to one file, and by the direction.
+pub fn dump_path(folder: str, started: u64, call_id: str, direction: str) -> str {
+    let call: str = ""
+    for c in call_id.chars() {
+        if call.len() >= 32 {
+            break
+        }
+        if is_ascii_alphanumeric(c) {
+            call.push_scalar(c)
+        }
+    }
+    let name = if call.is_empty() {
+        "${started}-${direction}.h264"
+    } else {
+        "${started}-${call}-${direction}.h264"
+    }
+    std.path.join(folder, name)
+}
+
+priv fn is_ascii_alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// An access unit as the encoder writes one: an AUD, an SPS, a PPS and an IDR
+/// slice, with both lengths of start code.
+fn keyframe() -> Vec<u8> {
+    [
+        0, 0, 0, 1, 0x09, 0xf0,
+        0, 0, 0, 1, 0x67, 66, 0xc0, 31, 0xaa,
+        0, 0, 1, 0x68, 0xce,
+        0, 0, 1, 0x65, 0x88, 0x84,
+    ]
+}
+
+fn delta_frame() -> Vec<u8> {
+    [0, 0, 1, 0x41, 0x9a]
+}
+
+test "an access unit splits into its nal units" {
+    let unit = keyframe()
+    let headers: Vec<u8> = []
+    for nal in nal_units(unit) {
+        headers.push(unit[nal.start] & 0x1f)
+    }
+    assert headers == [9, 7, 8, 5]
+    let units = nal_units(unit)
+    assert units.len() == 4
+    assert units[1].start == 10
+    assert units[1].end - units[1].start == 5
+}
+
+test "a keyframe is told from a delta frame" {
+    assert has_idr(keyframe())
+    assert !has_idr(delta_frame())
+}
+
+test "the stream profile is read from its parameter set" {
+    let profile = stream_profile(keyframe())
+    assert profile is .Some
+    let p = profile ?? StreamProfile {}
+    assert p == StreamProfile { profile: 66, constraints: 0xc0, level: 31 }
+    assert p.name() == "Constrained Baseline"
+    assert stream_profile(delta_frame()) is .None
+}
+
+test "counters count keyframes and reset when read" {
+    let counters = VideoCounters {}
+    counters.sent(keyframe())
+    counters.sent(delta_frame())
+    counters.decoded()
+    counters.undecodable()
+    let counts = counters.take()
+    assert counts.sent_frames == 2
+    assert counts.sent_keyframes == 1
+    assert counts.largest_keyframe == keyframe().len().to_u32()
+    assert counts.decoded == 1
+    assert counts.undecodable == 1
+    assert counters.take() == VideoCounts {}
+}
+
+test "a dump file is named by the call and the direction" {
+    assert dump_path("/dumps", 1760000000, "00CA6C61/../x", "received") == "/dumps/1760000000-00CA6C61x-received.h264"
+    assert dump_path("/dumps", 1760000000, "", "sent") == "/dumps/1760000000-sent.h264"
+}

@@ -1,0 +1,93 @@
+//! Device store compatibility rules.
+//!
+//! Ported from `src/backend/worker/device_store.rs`: whatsapp-rust owns the
+//! device schema, and its newer migration drops the `created_at` column that
+//! ZapFast 0.14 still writes into `msg_secrets`. The store is reopened through
+//! this module so the legacy column is restored before 0.14 reads or writes
+//! it.
+//!
+//! Skipped from the Rust module (kept in the worker): opening the
+//! `SqliteStore`, the blocking task and its localised error context,
+//! `rusqlite` connection flags and busy timeout, the `PRAGMA table_info`
+//! query, executing `ADD_LEGACY_COLUMN` and committing the transaction, and
+//! the `tokio` test that builds a temporary database. The caller probes
+//! whether the file exists, reads the table's columns, and runs the repair
+//! this module names.
+
+namespace zapfast_ui.device_store
+
+/// The table whose schema migration must be repaired.
+pub const TABLE: str = "msg_secrets"
+
+/// The column 0.14 still writes and the new migration drops.
+pub const LEGACY_COLUMN: str = "created_at"
+
+/// The statement that restores the legacy column with a zero default.
+pub const ADD_LEGACY_COLUMN: str =
+    "ALTER TABLE msg_secrets ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"
+
+/// What the caller should do to preserve the legacy column.
+@derive(Eq)
+pub enum Repair {
+    /// The store file does not exist yet; nothing to repair.
+    NoFile,
+    /// `msg_secrets` is not there yet, so there is no column to keep.
+    NoTable,
+    /// The column is already present.
+    AlreadyPresent,
+    /// Run `ADD_LEGACY_COLUMN` inside the migration transaction.
+    AddColumn,
+}
+
+/// Decides whether a store needs the legacy `created_at` column restored.
+/// Candidates are the column names `PRAGMA table_info(msg_secrets)` returns
+/// in its second field, in table order; values are never read.
+pub fn legacy_column_repair(path_exists: bool, columns: Vec<str>) -> Repair {
+    if !path_exists {
+        return .NoFile
+    }
+    if columns.is_empty() {
+        return .NoTable
+    }
+    if columns.contains(LEGACY_COLUMN) {
+        return .AlreadyPresent
+    }
+    .AddColumn
+}
+
+/// Whether the repair adds a column, so the caller must run
+/// `ADD_LEGACY_COLUMN` and commit.
+pub fn needs_legacy_column(repair: Repair) -> bool {
+    repair == .AddColumn
+}
+
+test "a store without the legacy column is repaired" {
+    let repair = legacy_column_repair(
+        true,
+        ["device_id", "chat", "sender", "msg_id", "secret", "message_ts", "expires_at"],
+    )
+    assert repair == .AddColumn
+    assert needs_legacy_column(repair)
+}
+
+test "a store that already has the legacy column is left alone" {
+    let repair = legacy_column_repair(true, ["device_id", "chat", "sender", "msg_id", "secret", "created_at"])
+    assert repair == .AlreadyPresent
+    assert !needs_legacy_column(repair)
+}
+
+test "a missing file or table is not repaired" {
+    let missing_file = legacy_column_repair(false, ["chat", "secret"])
+    assert missing_file == .NoFile
+    assert !needs_legacy_column(missing_file)
+
+    let missing_table = legacy_column_repair(true, [])
+    assert missing_table == .NoTable
+    assert !needs_legacy_column(missing_table)
+}
+
+test "the repair statement restores the column 0.14 writes" {
+    assert TABLE == "msg_secrets"
+    assert LEGACY_COLUMN == "created_at"
+    assert ADD_LEGACY_COLUMN == "ALTER TABLE msg_secrets ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"
+}
