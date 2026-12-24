@@ -1,0 +1,338 @@
+//! Perf-sample statistics and aggregation rules, ported from the pure logic of
+//! `src/demo/perf.rs`: the per-frame samples, the median/p95/max summary
+//! printed for a run, the idle simulation's step rule and the per-cause
+//! repaint aggregation it reports.
+//!
+//! Skipped from the Rust module (kept in the native timing harness):
+//! - the clock and memory hooks (`thread_cpu`, `rss_kib`, `heap_kib`,
+//!   `memory_line`, `Instant`/`Duration`);
+//! - the headless egui harness (`Harness`, `frame`, `settle`, `idle`,
+//!   `rest`, `scroll`, `wheel`, and the `App`/`egui` setup);
+//! - the synthetic data builders (`grow`), the sample scenarios and the
+//!   `#[ignore]` measurement tests (`perf_idle`, `perf_startup`,
+//!   `perf_memory`, `perf_heavy_screens`, `perf_hidden`,
+//!   `perf_worker_tick_queries`, `perf_phone_photos`, `perf_avatars`), which
+//!   read files, build images and open the encrypted archive;
+//! - printing (`println!`): [`perf_line`], [`idle_line`] and
+//!   [`cause_lines`] return the lines the caller prints. `Frame` carries the
+//!   repaint delay in milliseconds rather than a `Duration`.
+
+namespace zapfast_ui.demo_perf
+
+/// One refresh at 60 Hz, the shortest wait between two frames.
+pub const VSYNC_SECONDS: f64 = 1.0 / 60.0
+/// The longest wait the idle simulation lets one frame ask for.
+pub const CAP_SECONDS: f64 = 30.0
+/// Simulated idle time after which `after_five` starts counting frames.
+pub const AFTER_FIVE_SECONDS: f64 = 5.5
+
+/// One frame's timings, in milliseconds, and its passes.
+pub struct Frame {
+    pub cpu_ms: f64 = 0.0
+    pub wall_ms: f64 = 0.0
+    pub background_ms: f64 = 0.0
+    pub ui_ms: f64 = 0.0
+    pub tessellate_ms: f64 = 0.0
+    pub passes: u64 = 0
+    /// The wait the frame asked for before the next one.
+    pub delay_ms: f64 = 0.0
+}
+
+/// A sorted metric's median, 95th percentile and maximum.
+pub struct Percentiles {
+    pub median: f64 = 0.0
+    pub p95: f64 = 0.0
+    pub max: f64 = 0.0
+}
+
+/// The summary [`frame_stats`] computes for a run of frames.
+pub struct Stats {
+    pub samples: u64 = 0
+    pub cpu: Percentiles = Percentiles {}
+    pub background_median_ms: f64 = 0.0
+    pub ui: Percentiles = Percentiles {}
+    pub tessellate_median_ms: f64 = 0.0
+    pub wall_median_ms: f64 = 0.0
+    pub passes_per_frame: f64 = 0.0
+}
+
+/// One repaint cause's totals across an idle run.
+pub struct CauseTotal {
+    pub file: str = ""
+    pub line: u64 = 0
+    pub reason: str = ""
+    pub frames: u64 = 0
+    pub min_delay_ms: f64 = 0.0
+}
+
+/// What an idle run measured: its frames, passes, CPU and repaint causes.
+pub struct IdleReport {
+    pub frames: u64 = 0
+    pub after_five: u64 = 0
+    pub passes: u64 = 0
+    pub cpu_ms: f64 = 0.0
+    pub seconds: f64 = 0.0
+    pub causes: Vec<CauseTotal> = []
+}
+
+/// Sorts the samples and picks the median, the 95th percentile and the
+/// maximum, at the same indices the Rust code uses. An empty run reports
+/// zeroes instead of panicking.
+pub fn percentiles(values: Vec<f64>) -> Percentiles {
+    let n = values.len()
+    if n == 0 {
+        return Percentiles {}
+    }
+    let ordered = values.clone()
+    ordered.sort_by { a, b => a.cmp(b) }
+    let last = n - 1
+    let p95_index = std.num.min(n * 95 / 100, last)
+    Percentiles {
+        median: ordered[n / 2],
+        p95: ordered[p95_index],
+        max: ordered[last],
+    }
+}
+
+/// The run's summary: each metric's percentiles and the average passes per
+/// frame. An empty run reports zeroes.
+pub fn frame_stats(frames: Vec<Frame>) -> Stats {
+    let n = frames.len()
+    if n == 0 {
+        return Stats {}
+    }
+    let cpu_values: Vec<f64> = []
+    let background_values: Vec<f64> = []
+    let ui_values: Vec<f64> = []
+    let tessellate_values: Vec<f64> = []
+    let wall_values: Vec<f64> = []
+    let passes: u64 = 0
+    for frame in frames {
+        cpu_values.push(frame.cpu_ms)
+        background_values.push(frame.background_ms)
+        ui_values.push(frame.ui_ms)
+        tessellate_values.push(frame.tessellate_ms)
+        wall_values.push(frame.wall_ms)
+        passes += frame.passes
+    }
+    let cpu = percentiles(cpu_values)
+    let background = percentiles(background_values)
+    let ui = percentiles(ui_values)
+    let tessellate = percentiles(tessellate_values)
+    let wall = percentiles(wall_values)
+    Stats {
+        samples: n,
+        cpu: cpu,
+        background_median_ms: background.median,
+        ui: ui,
+        tessellate_median_ms: tessellate.median,
+        wall_median_ms: wall.median,
+        passes_per_frame: passes.to_f64() / n.to_f64(),
+    }
+}
+
+/// The `PERF` line [`frame_stats`]'s summary prints.
+pub fn perf_line(label: str, s: Stats) -> str {
+    "PERF\t${label}\tn=${s.samples}\tcpu_median_ms=${fixed3(s.cpu.median)}\tcpu_p95_ms=${fixed3(s.cpu.p95)}\tcpu_max_ms=${fixed3(s.cpu.max)}\tbackground_median_ms=${fixed3(s.background_median_ms)}\tui_median_ms=${fixed3(s.ui.median)}\tui_p95_ms=${fixed3(s.ui.p95)}\ttessellate_median_ms=${fixed3(s.tessellate_median_ms)}\twall_median_ms=${fixed3(s.wall_median_ms)}\tpasses_per_frame=${fixed2(s.passes_per_frame)}"
+}
+
+/// How long one idle frame asks the simulation to wait: one refresh while
+/// pictures are still loading, otherwise the frame's own delay clamped to
+/// [`VSYNC_SECONDS`] and [`CAP_SECONDS`].
+pub fn idle_step(pending_images: bool, delay_seconds: f64) -> f64 {
+    if pending_images {
+        VSYNC_SECONDS
+    } else {
+        std.f64.clamp(delay_seconds, VSYNC_SECONDS, CAP_SECONDS)
+    }
+}
+
+/// Adds one idle frame's measurements. `elapsed_seconds` is how far into the
+/// simulated run the frame was drawn.
+pub fn add_idle_frame(mut report: IdleReport, elapsed_seconds: f64, frame: Frame) {
+    report.frames += 1
+    if elapsed_seconds >= AFTER_FIVE_SECONDS {
+        report.after_five += 1
+    }
+    report.cpu_ms += frame.cpu_ms
+    report.passes += frame.passes
+}
+
+/// Adds a repaint cause read during an idle frame, keeping the minimum delay
+/// seen for it. The caller passes the previous frame's requested delay.
+pub fn record_cause(mut report: IdleReport, file: str, line: u64, reason: str, delay_ms: f64) {
+    let index: u64 = 0
+    for cause in report.causes.clone() {
+        if cause.file == file && cause.line == line && cause.reason == reason {
+            report.causes[index] = CauseTotal {
+                file: cause.file.clone(),
+                line: cause.line,
+                reason: cause.reason.clone(),
+                frames: cause.frames + 1,
+                min_delay_ms: std.f64.min(cause.min_delay_ms, delay_ms),
+            }
+            return
+        }
+        index += 1
+    }
+    report.causes.push(CauseTotal {
+        file: file.clone(),
+        line: line,
+        reason: reason.clone(),
+        frames: 1,
+        min_delay_ms: delay_ms,
+    })
+}
+
+/// Frames a simulated run of `seconds` draws per minute.
+pub fn frames_per_minute(report: IdleReport) -> f64 {
+    if report.seconds <= 0.0 {
+        return 0.0
+    }
+    report.frames.to_f64() * 60.0 / report.seconds
+}
+
+/// Frames per minute after the first 5.5 seconds, the span the simulation
+/// divides `after_five` by (at least one second).
+pub fn frames_per_minute_after_five(report: IdleReport) -> f64 {
+    if report.seconds <= 0.0 {
+        return 0.0
+    }
+    let span = std.f64.max(report.seconds - AFTER_FIVE_SECONDS, 1.0)
+    report.after_five.to_f64() * 60.0 / span
+}
+
+/// CPU time per simulated minute.
+pub fn cpu_ms_per_minute(report: IdleReport) -> f64 {
+    if report.seconds <= 0.0 {
+        return 0.0
+    }
+    report.cpu_ms * 60.0 / report.seconds
+}
+
+/// The `IDLE` line the run prints.
+pub fn idle_line(label: str, report: IdleReport) -> str {
+    let per_minute = frames_per_minute(report.clone())
+    let after = frames_per_minute_after_five(report.clone())
+    let cpu_per_minute = cpu_ms_per_minute(report.clone())
+    "IDLE\t${label}\tsim_s=${fixed0(report.seconds)}\tframes=${report.frames}\tframes_per_min=${fixed1(per_minute)}\tframes_per_min_after_5s=${fixed1(after)}\tpasses=${report.passes}\tcpu_ms_total=${fixed2(report.cpu_ms)}\tcpu_ms_per_min=${fixed2(cpu_per_minute)}"
+}
+
+/// The `CAUSE` lines for the run's repaint causes, one per cause in the order
+/// a `BTreeMap` keyed by file, line and reason iterates them.
+pub fn cause_lines(label: str, report: IdleReport) -> Vec<str> {
+    let ordered = report.causes.clone()
+    ordered.sort_by { a, b => compare_cause(a, b) }
+    let lines: Vec<str> = []
+    for cause in ordered {
+        lines.push(
+            "CAUSE\t${label}\t${cause.file}:${cause.line}\tframes=${cause.frames}\tmin_delay_ms=${fixed1(cause.min_delay_ms)}\treason=\"${cause.reason}\""
+        )
+    }
+    lines
+}
+
+priv fn compare_cause(a: CauseTotal, b: CauseTotal) -> std.Ordering {
+    match a.file.cmp(b.file) {
+        .Equal => match a.line.cmp(b.line) {
+            .Equal => a.reason.cmp(b.reason),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+priv fn fixed0(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 0)
+}
+
+priv fn fixed1(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 1)
+}
+
+priv fn fixed2(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 2)
+}
+
+priv fn fixed3(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 3)
+}
+
+test "percentiles pick median, p95 and max" {
+    let samples: Vec<f64> = []
+    for n in 0..20 {
+        samples.push((20 - n).to_f64())
+    }
+    let p = percentiles(samples)
+    assert p.median == 11.0
+    assert p.p95 == 20.0
+    assert p.max == 20.0
+}
+
+test "empty samples report zeroes" {
+    let p = percentiles([])
+    assert p.median == 0.0
+    assert p.p95 == 0.0
+    assert p.max == 0.0
+    let s = frame_stats([])
+    assert s.samples == 0
+    assert s.passes_per_frame == 0.0
+}
+
+test "frame stats aggregate cpu, ui and passes" {
+    let frames: Vec<Frame> = [
+        Frame { cpu_ms: 1.0, wall_ms: 2.0, background_ms: 0.5, ui_ms: 0.5, tessellate_ms: 0.1, passes: 1 },
+        Frame { cpu_ms: 5.0, wall_ms: 4.0, background_ms: 1.5, ui_ms: 3.5, tessellate_ms: 0.3, passes: 3 },
+        Frame { cpu_ms: 3.0, wall_ms: 3.0, background_ms: 1.0, ui_ms: 2.0, tessellate_ms: 0.2, passes: 2 },
+    ]
+    let s = frame_stats(frames)
+    assert s.samples == 3
+    assert s.cpu.median == 3.0
+    assert s.cpu.p95 == 5.0
+    assert s.cpu.max == 5.0
+    assert s.background_median_ms == 1.0
+    assert s.ui.median == 2.0
+    assert s.ui.p95 == 3.5
+    assert s.tessellate_median_ms == 0.2
+    assert s.wall_median_ms == 3.0
+    assert s.passes_per_frame == 2.0
+    let line = perf_line("demo", s)
+    assert line.starts_with("PERF\tdemo\tn=3\tcpu_median_ms=3.000")
+    assert line.contains("passes_per_frame=2.00")
+}
+
+test "idle step clamps to vsync and the cap" {
+    assert idle_step(true, 5.0) == VSYNC_SECONDS
+    assert idle_step(false, 0.0) == VSYNC_SECONDS
+    assert idle_step(false, 0.5) == 0.5
+    assert idle_step(false, 120.0) == CAP_SECONDS
+}
+
+test "idle report counts frames, after-five and cpu" {
+    let report = IdleReport { seconds: 60.0 }
+    add_idle_frame(mut report, 1.0, Frame { cpu_ms: 2.0, passes: 1 })
+    add_idle_frame(mut report, 6.0, Frame { cpu_ms: 3.0, passes: 2 })
+    assert report.frames == 2
+    assert report.after_five == 1
+    assert report.passes == 3
+    assert report.cpu_ms == 5.0
+    assert frames_per_minute(report.clone()) == 2.0
+    assert (frames_per_minute_after_five(report.clone()) - 60.0 / 54.5).abs() < 0.0001
+    assert cpu_ms_per_minute(report.clone()) == 5.0
+    let line = idle_line("idle", report)
+    assert line.starts_with("IDLE\tidle\tsim_s=60\tframes=2\tframes_per_min=2.0")
+}
+
+test "causes aggregate min delay and sort by file, line and reason" {
+    let report = IdleReport {}
+    record_cause(mut report, "z.rs", 10, "cursor", 20.0)
+    record_cause(mut report, "a.rs", 30, "timer", 5.0)
+    record_cause(mut report, "a.rs", 10, "timer", 8.0)
+    record_cause(mut report, "z.rs", 10, "cursor", 4.0)
+    assert report.causes.len() == 3
+    let lines = cause_lines("idle", report)
+    assert lines.len() == 3
+    assert lines[0].starts_with("CAUSE\tidle\ta.rs:10\tframes=1\tmin_delay_ms=8.0")
+    assert lines[1].starts_with("CAUSE\tidle\ta.rs:30\tframes=1\tmin_delay_ms=5.0")
+    assert lines[2].starts_with("CAUSE\tidle\tz.rs:10\tframes=2\tmin_delay_ms=4.0")
+}

@@ -1,0 +1,862 @@
+//! Spoken labels for screen readers, ported from `src/a11y.rs`.
+//!
+//! This is the pure label-building half: joining the parts read for a
+//! message, filling placeholders in translated templates, naming a message
+//! list, an album, a message's content, an attachment state or a delivery
+//! state, and counting reactions. Localization goes through a catalog and
+//! locale passed by the caller, as in `zapfast_ui.i18n`.
+//!
+//! Skipped (left to the native interface layer because they touch egui's
+//! accessibility tree): the `egui::WidgetInfo` and accesskit roles and
+//! labels that call these helpers from the views (including the role mapping
+//! in `src/ui/look.rs` and the list/focus nodes), and anything that needs a
+//! live screen reader. Blood has no `pub(crate)`, so `without_push_marker`
+//! is public here to stay crate-visible.
+
+namespace zapfast_ui.a11y
+
+/// Everything read for one message, in reading order.
+pub struct MessageLabel {
+    /// "Today", "Yesterday", weekday or date; only on a day's first message.
+    pub day: Option<str> = .None
+    /// The notices drawn between the day and the message, such as who
+    /// pinned a message then.
+    pub notices: Vec<str> = []
+    /// First unread message.
+    pub unread: bool = false
+    /// Display name, or the translated "You".
+    pub sender: str = ""
+    /// `content_description(..)`.
+    pub body: str = ""
+    /// `crate::util::clock(timestamp)`.
+    pub time: str = ""
+    /// `status_word(..)` for own messages.
+    pub status: Option<str> = .None
+    /// Sender name and quoted plain text.
+    pub reply_to: Option<(str, str)> = .None
+    pub forwarded: bool = false
+    pub edited: bool = false
+    /// The star and pin marks beside the time.
+    pub starred: bool = false
+    pub pinned: bool = false
+    /// (emoji, count), in display order.
+    pub reactions: Vec<(str, u64)> = []
+    /// `attachment_state(..)`; read last, so a message that cannot be opened
+    /// yet ends with why.
+    pub attachment: Option<str> = .None
+}
+
+/// Fills each `{name}` of a translated template with the value given for
+/// `name`, in a single pass over the template. A translation can put the
+/// placeholders in whatever order its language needs, and a value that itself
+/// contains `{name}` is never filled again. Braces that name no value stay as
+/// written.
+pub fn fill(template: str, values: [(str, str)]) -> str {
+    let out = std.text.with_capacity(template.len())
+    let rest = template.clone()
+    loop {
+        let open: Option<u64> = try {
+            Option.Some(rest.find("{")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let .Some(at) = open else {
+            out.push(rest.clone())
+            break
+        }
+        out.push(rest[0..at].clone())
+        let after = rest[at + 1..].clone()
+        let close: Option<u64> = try {
+            Option.Some(after.find("}")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let matched = false
+        if close is .Some(end) {
+            let name = after[0..end].clone()
+            let index: u64 = 0
+            while index < values.len() {
+                if values[index].0 == name {
+                    out.push(values[index].1.clone())
+                    rest = after[end + 1..].clone()
+                    matched = true
+                    break
+                }
+                index += 1
+            }
+        }
+        if !matched {
+            out.push("{")
+            rest = after
+        }
+    }
+    out
+}
+
+/// One spoken line: whitespace runs (newlines included) become single spaces,
+/// and the glyphs `markup::plain` draws for quotes and list items are dropped,
+/// so a screen reader never reads them or a stray gap before a comma.
+priv fn spoken(text: str) -> str {
+    let words: Vec<str> = []
+    for raw in std.text.split_whitespace(text) {
+        let word = raw.clone()
+        while word.starts_with("▎") {
+            word = word[3..].clone()
+        }
+        if !word.is_empty() && word != "•" {
+            words.push(word)
+        }
+    }
+    std.text.join(words, " ")
+}
+
+/// A name as a screen reader says it: without the "~" that marks a name
+/// known only from the person's own profile, nor the space after it. The
+/// screen keeps the marker; read aloud it is only "tilde".
+pub fn without_push_marker(name: str) -> str {
+    let rest = name.clone()
+    if rest.starts_with("~") {
+        rest = rest[1..].clone()
+        if rest.starts_with(" ") {
+            rest = rest[1..].clone()
+        }
+    }
+    rest
+}
+
+/// The name of the message list: "Messages with Ahmed" in a one-to-one chat,
+/// "Messages in Family" in a group, so the reader knows whose messages follow.
+pub fn messages_list_label(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    title: str,
+    group: bool,
+) -> str {
+    let template = if group {
+        zapfast_ui.i18n.gettext(catalog, locale, "Messages in {name}")
+    } else {
+        zapfast_ui.i18n.gettext(catalog, locale, "Messages with {name}")
+    }
+    fill(template, [("name", spoken(without_push_marker(title)))])
+}
+
+/// Joins the parts a screen reader announces for a message with ", ".
+pub fn message_label(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    label: MessageLabel,
+) -> str {
+    let parts: Vec<str> = []
+    if label.day is .Some(day) {
+        parts.push(day.clone())
+    }
+    let notice_index: u64 = 0
+    while notice_index < label.notices.len() {
+        parts.push(label.notices[notice_index].clone())
+        notice_index += 1
+    }
+    if label.unread {
+        parts.push(zapfast_ui.i18n.gettext(catalog, locale, "Unread"))
+    }
+    parts.push(spoken(without_push_marker(label.sender.clone())))
+    parts.push(spoken(label.body.clone()))
+    parts.push(label.time.clone())
+    if label.status is .Some(status) {
+        parts.push(status.clone())
+    }
+    if label.reply_to is .Some(reply) {
+        parts.push(fill(
+            zapfast_ui.i18n.gettext(catalog, locale, "replying to {name}: {text}"),
+            [
+                ("name", spoken(without_push_marker(reply.0.clone()))),
+                ("text", spoken(reply.1.clone())),
+            ],
+        ))
+    }
+    if label.forwarded {
+        parts.push(zapfast_ui.i18n.gettext(catalog, locale, "forwarded"))
+    }
+    if label.edited {
+        parts.push(zapfast_ui.i18n.gettext(catalog, locale, "edited"))
+    }
+    if label.starred {
+        parts.push(zapfast_ui.i18n.gettext(catalog, locale, "starred"))
+    }
+    if label.pinned {
+        parts.push(zapfast_ui.i18n.gettext(catalog, locale, "pinned"))
+    }
+    if label.reactions.len() > 0 {
+        let list_parts: Vec<str> = []
+        for (emoji, count) in label.reactions {
+            list_parts.push("${emoji} ${count}")
+        }
+        let list = std.text.join(list_parts, ", ")
+        parts.push(fill(
+            zapfast_ui.i18n.gettext(catalog, locale, "reactions: {reactions}"),
+            [("reactions", list)],
+        ))
+    }
+    if label.attachment is .Some(attachment) {
+        parts.push(spoken(attachment))
+    }
+    let kept: Vec<str> = []
+    for part in parts {
+        if !part.is_empty() {
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, ", ")
+}
+
+/// An album, as its bubble draws it: how many photos and videos it holds,
+/// then each caption. `captions` are plain text, as for
+/// [`content_description`].
+pub fn album_description(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    photos: u32,
+    videos: u32,
+    captions: [str],
+) -> str {
+    let parts: Vec<str> = []
+    if photos > 0 {
+        let text = zapfast_ui.i18n.ngettext(
+            catalog,
+            locale,
+            "{count} photo",
+            "{count} photos",
+            photos.to_u64(),
+        )
+        parts.push(text.replace("{count}", "${photos}"))
+    }
+    if videos > 0 {
+        let text = zapfast_ui.i18n.ngettext(
+            catalog,
+            locale,
+            "{count} video",
+            "{count} videos",
+            videos.to_u64(),
+        )
+        parts.push(text.replace("{count}", "${videos}"))
+    }
+    for caption in captions {
+        if !caption.is_empty() {
+            parts.push(caption.clone())
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Joins non-empty parts with ", ".
+priv fn join_parts(parts: [str]) -> str {
+    let kept: Vec<str> = []
+    for part in parts {
+        if !part.is_empty() {
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, ", ")
+}
+
+/// A media length such as "0:42", or nothing when unknown.
+priv fn seconds_label(seconds: Option<u32>) -> str {
+    if seconds is .Some(value) {
+        zapfast_ui.util.duration(value.to_u64())
+    } else {
+        ""
+    }
+}
+
+/// What a message's content is, in words. `text` is the plain message text or
+/// caption, with mentions and markup already resolved by the caller.
+pub fn content_description(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    content: zapfast_ui.model.Content,
+    text: str,
+) -> str {
+    match content {
+        .Text { .. } | .Interactive { .. } => text.clone(),
+        .Image { .. } => join_parts([
+            zapfast_ui.i18n.gettext(catalog, locale, "Photo"),
+            text.clone(),
+        ]),
+        .Video { seconds: length, gif, note, .. } => {
+            let label = if gif {
+                zapfast_ui.i18n.gettext(catalog, locale, "GIF")
+            } else if note {
+                zapfast_ui.i18n.gettext(catalog, locale, "Video message")
+            } else {
+                zapfast_ui.i18n.gettext(catalog, locale, "Video")
+            }
+            join_parts([label, seconds_label(length), text.clone()])
+        }
+        .Audio { seconds: length, voice_note, .. } => {
+            let label = if voice_note {
+                zapfast_ui.i18n.gettext(catalog, locale, "Voice message")
+            } else {
+                zapfast_ui.i18n.gettext(catalog, locale, "Audio")
+            }
+            join_parts([label, seconds_label(length)])
+        }
+        .Document { file_name, .. } => join_parts([
+            zapfast_ui.i18n.gettext(catalog, locale, "Document"),
+            file_name.clone(),
+            text.clone(),
+        ]),
+        .Sticker { .. } => zapfast_ui.i18n.gettext(catalog, locale, "Sticker"),
+        .StickerPack { name, .. } => join_parts([
+            zapfast_ui.i18n.gettext(catalog, locale, "Sticker pack"),
+            name.clone(),
+            text.clone(),
+        ]),
+        .Location { name, address, .. } => join_parts([
+            zapfast_ui.i18n.gettext(catalog, locale, "Location"),
+            or_empty(name),
+            or_empty(address),
+        ]),
+        .LiveLocation { ended, .. } => {
+            if ended {
+                zapfast_ui.i18n.gettext(catalog, locale, "Live location ended")
+            } else {
+                zapfast_ui.i18n.gettext(catalog, locale, "Live location")
+            }
+        }
+        .Contact { display_name, .. } => join_parts([
+            zapfast_ui.i18n.gettext(catalog, locale, "Contact"),
+            display_name.clone(),
+        ]),
+        .Poll { question, options, .. } => {
+            let count = options.len()
+            fill(
+                zapfast_ui.i18n.ngettext(
+                    catalog,
+                    locale,
+                    "Poll: {question}, {count} option",
+                    "Poll: {question}, {count} options",
+                    count,
+                ),
+                [("question", question.clone()), ("count", "${count}")],
+            )
+        }
+        .DisappearingTimer { seconds } => disappearing_line(catalog, locale, seconds),
+        .Revoked => zapfast_ui.i18n.gettext(catalog, locale, "This message was deleted"),
+        .Unsupported { what } => fill(
+            zapfast_ui.i18n.gettext(catalog, locale, "Unsupported message ({what})"),
+            [("what", unsupported_kind(catalog, locale, what))],
+        ),
+        .PhoneOnly { view_once, live_location, once } => {
+            if live_location {
+                zapfast_ui.i18n.gettext(catalog, locale, "Live location")
+            } else if once is .Some(kind) {
+                match kind {
+                    .Photo => zapfast_ui.i18n.gettext(catalog, locale, "View once photo"),
+                    .Video => zapfast_ui.i18n.gettext(catalog, locale, "View once video"),
+                    .Voice => zapfast_ui.i18n.gettext(catalog, locale, "View once voice message"),
+                    .Audio => zapfast_ui.i18n.gettext(catalog, locale, "View once audio"),
+                }
+            } else if view_once {
+                zapfast_ui.i18n.gettext(catalog, locale, "View once message")
+            } else {
+                zapfast_ui.i18n.gettext(catalog, locale, "Message on your phone")
+            }
+        }
+        // Only the message knows which way the call went: a row reads its
+        // own through [`call_description`]. Without it, the call reads as
+        // one made to this account.
+        .Call { video, status, duration, group, participants } => call_description(
+            catalog,
+            locale,
+            zapfast_ui.ui_calls.Entry {
+                from_me: false,
+                video: video,
+                status: status,
+                duration: duration,
+                group: group,
+                participants: participants,
+            },
+        ),
+    }
+}
+
+priv fn or_empty(value: Option<str>) -> str {
+    if value is .Some(text) {
+        text.clone()
+    } else {
+        ""
+    }
+}
+
+/// The localized "Disappearing messages: ..." line for a timer value.
+priv fn disappearing_line(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    seconds: u32,
+) -> str {
+    let label = zapfast_ui.i18n.gettext(catalog, locale, "Disappearing messages")
+    "${label}: ${disappearing_value(catalog, locale, seconds)}"
+}
+
+/// The duration alone, as WhatsApp words it: "Off", "24 hours", "7 days",
+/// "90 days", or the raw seconds for a value WhatsApp never offers.
+priv fn disappearing_value(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    seconds: u32,
+) -> str {
+    if seconds == 0 {
+        zapfast_ui.i18n.gettext(catalog, locale, "Off")
+    } else if seconds == 86_400 {
+        zapfast_ui.i18n.gettext(catalog, locale, "24 hours")
+    } else if seconds == 604_800 {
+        zapfast_ui.i18n.gettext(catalog, locale, "7 days")
+    } else if seconds == 7_776_000 {
+        zapfast_ui.i18n.gettext(catalog, locale, "90 days")
+    } else {
+        "${seconds}s"
+    }
+}
+
+/// The kind of an unsupported message in the interface language, matching
+/// `model::unsupported_kind`.
+priv fn unsupported_kind(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    what: str,
+) -> str {
+    match what {
+        "group invite" => zapfast_ui.i18n.pgettext(catalog, locale, "unsupported message", "group invite"),
+        "event" => zapfast_ui.i18n.pgettext(catalog, locale, "unsupported message", "event"),
+        "product" => zapfast_ui.i18n.pgettext(catalog, locale, "unsupported message", "product"),
+        "payment" => zapfast_ui.i18n.pgettext(catalog, locale, "unsupported message", "payment"),
+        "call" => zapfast_ui.i18n.pgettext(catalog, locale, "unsupported message", "call"),
+        "message" => zapfast_ui.i18n.pgettext(catalog, locale, "unsupported message", "message"),
+        "Waiting for this message. Open WhatsApp on your phone" => zapfast_ui.i18n.gettext(
+            catalog,
+            locale,
+            "Waiting for this message. Open WhatsApp on your phone",
+        ),
+        "edited message" => zapfast_ui.i18n.gettext(catalog, locale, "edited message"),
+        other => other.clone(),
+    }
+}
+
+/// A call in a chat, as its bubble draws it: the title, then the call's
+/// length or what became of it.
+pub fn call_description(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    entry: zapfast_ui.ui_calls.Entry,
+) -> str {
+    let parts: Vec<str> = [zapfast_ui.ui_calls.Entry.title(entry, catalog, locale)]
+    if zapfast_ui.ui_calls.Entry.detail(entry, catalog, locale) is .Some(detail) {
+        parts.push(detail.clone())
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Where an attachment stands when its file is not simply there to open, or
+/// `None` once it is downloaded. `auto` says a download will start by itself,
+/// so there is nothing to report yet. Failures read the text the bubble shows
+/// for them, without the "click to retry" hint a pointer user needs.
+pub fn attachment_state(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    content: zapfast_ui.model.Content,
+    auto: bool,
+) -> Option<str> {
+    let media = match content {
+        .Image { media, .. }
+        | .Video { media, .. }
+        | .Audio { media, .. }
+        | .Document { media, .. }
+        | .Sticker { media, .. } => media,
+        _ => return .None,
+    }
+    if media.path is .Some(_) {
+        return .None
+    }
+    match media.state {
+        .Downloading => .Some(zapfast_ui.i18n.gettext(catalog, locale, "downloading")),
+        .Failed(error) => {
+            let trimmed = error.trim()
+            if trimmed.is_empty() {
+                .Some(zapfast_ui.i18n.gettext(catalog, locale, "download failed"))
+            } else {
+                .Some(trimmed.clone())
+            }
+        }
+        .Idle if !auto => .Some(zapfast_ui.i18n.gettext(catalog, locale, "not downloaded")),
+        .Idle => .None,
+    }
+}
+
+/// The delivery state of an own message as a word; incoming messages have none.
+pub fn status_word(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    status: zapfast_ui.model.Delivery,
+) -> Option<str> {
+    match status {
+        .None => .None,
+        .Pending => .Some(zapfast_ui.i18n.gettext(catalog, locale, "sending")),
+        .Sent => .Some(zapfast_ui.i18n.gettext(catalog, locale, "sent")),
+        .Delivered => .Some(zapfast_ui.i18n.gettext(catalog, locale, "delivered")),
+        .Read => .Some(zapfast_ui.i18n.gettext(catalog, locale, "read")),
+        .Played => .Some(zapfast_ui.i18n.gettext(catalog, locale, "played")),
+        .Failed => .Some(zapfast_ui.i18n.gettext(catalog, locale, "not sent")),
+    }
+}
+
+/// Reactions grouped by emoji, in order of first appearance.
+pub fn reaction_counts(reactions: [zapfast_ui.model.Reaction]) -> Vec<(str, u64)> {
+    let counts: Vec<(str, u64)> = []
+    for reaction in reactions {
+        let found = counts.find_index { pair => pair.0 == reaction.emoji }
+        if found is .Some(index) {
+            counts[index].1 += 1
+        } else {
+            counts.push((reaction.emoji.clone(), 1))
+        }
+    }
+    counts
+}
+
+priv fn test_catalog() -> zapfast_ui.i18n.Catalog {
+    zapfast_ui.i18n.Catalog {}
+}
+
+priv fn base_label() -> MessageLabel {
+    MessageLabel {
+        sender: "Ahmed",
+        body: "see you at 5",
+        time: "10:32 PM",
+    }
+}
+
+priv fn media() -> zapfast_ui.model.Media {
+    zapfast_ui.model.Media {}
+}
+
+priv fn document_content(
+    state: zapfast_ui.model.MediaState,
+    path: Option<str>,
+) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media { state: state.clone(), path: path.clone() },
+        file_name: "report.pdf",
+        caption: .None,
+        pages: .None,
+    }
+}
+
+test "the push name marker is not spoken" {
+    assert without_push_marker("~Ana") == "Ana"
+    assert without_push_marker("~ Ana") == "Ana"
+    assert without_push_marker("~~Ana") == "~Ana"
+    assert without_push_marker("Ana~") == "Ana~"
+    assert without_push_marker("~") == ""
+    let catalog = test_catalog()
+    let label = MessageLabel {
+        sender: "~Ana",
+        reply_to: .Some(("~ Sara", "dinner?")),
+        ..base_label()
+    }
+    assert message_label(catalog, zapfast_ui.i18n.Locale.English, label)
+        == "Ana, see you at 5, 10:32 PM, replying to Sara: dinner?"
+    assert messages_list_label(catalog, zapfast_ui.i18n.Locale.English, "~Ana", false)
+        == "Messages with Ana"
+}
+
+test "the attachment state ends the message label" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let reactions: Vec<(str, u64)> = [("👍", 2)]
+    let label = MessageLabel {
+        body: "Document, report.pdf",
+        edited: true,
+        reactions: reactions,
+        attachment: .Some("not downloaded"),
+        ..base_label()
+    }
+    assert message_label(catalog, en, label)
+        == "Ahmed, Document, report.pdf, 10:32 PM, edited, reactions: 👍 2, not downloaded"
+    let failed = MessageLabel {
+        attachment: .Some("This attachment is larger than the 64 MiB download limit"),
+        ..base_label()
+    }
+    assert message_label(catalog, en, failed)
+        == "Ahmed, see you at 5, 10:32 PM, This attachment is larger than the 64 MiB download limit"
+    assert message_label(catalog, en, base_label()) == "Ahmed, see you at 5, 10:32 PM"
+}
+
+test "body quote and sender read as one clean line" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let label = MessageLabel {
+        sender: " Ahmed\n",
+        body: "first line\n\n•  second   line \n",
+        reply_to: .Some(("Sara ", "▎ quoted\nline  ")),
+        ..base_label()
+    }
+    let text = message_label(catalog, en, label)
+    assert text == "Ahmed, first line second line, 10:32 PM, replying to Sara: quoted line"
+    assert !text.contains(" ,")
+    assert !text.contains("\n")
+}
+
+test "reads sender text time status then extras" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let reactions: Vec<(str, u64)> = [("👍", 2), ("❤️", 1)]
+    let notices: Vec<str> = ["Ada pinned a message"]
+    let full = MessageLabel {
+        day: .Some("Yesterday"),
+        notices: notices,
+        unread: true,
+        sender: "You",
+        status: .Some("read"),
+        reply_to: .Some(("Sara", "dinner?")),
+        forwarded: true,
+        edited: true,
+        starred: true,
+        pinned: true,
+        reactions: reactions,
+        ..base_label()
+    }
+    assert message_label(catalog, en, full)
+        == "Yesterday, Ada pinned a message, Unread, You, see you at 5, 10:32 PM, read, replying to Sara: dinner?, forwarded, edited, starred, pinned, reactions: 👍 2, ❤️ 1"
+}
+
+test "describes media and placeholders" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let voice = zapfast_ui.model.Content.Audio {
+        media: media(),
+        seconds: .Some(42),
+        voice_note: true,
+        waveform: [],
+    }
+    assert content_description(catalog, en, voice, "") == "Voice message, 0:42"
+    let photo = zapfast_ui.model.Content.Image {
+        caption: .Some("beach"),
+        media: media(),
+        motion: .None,
+    }
+    assert content_description(catalog, en, photo, "beach") == "Photo, beach"
+    assert content_description(catalog, en, zapfast_ui.model.Content.Revoked, "")
+        == "This message was deleted"
+    let captions: [str] = ["beach", ""]
+    assert album_description(catalog, en, 3, 1, captions) == "3 photos, 1 video, beach"
+    assert album_description(catalog, en, 2, 0, []) == "2 photos"
+}
+
+test "describes other content" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let video = zapfast_ui.model.Content.Video {
+        caption: .Some("hi"),
+        media: media(),
+        seconds: .Some(42),
+        gif: false,
+        note: false,
+    }
+    assert content_description(catalog, en, video, "hi") == "Video, 0:42, hi"
+    let document = zapfast_ui.model.Content.Document {
+        media: media(),
+        file_name: "plan.pdf",
+        caption: .None,
+        pages: .None,
+    }
+    assert content_description(catalog, en, document, "") == "Document, plan.pdf"
+    let poll = zapfast_ui.model.Content.Poll {
+        question: "Lunch?",
+        options: ["Yes", "No"],
+        state: zapfast_ui.model.PollState {},
+    }
+    assert content_description(catalog, en, poll, "") == "Poll: Lunch?, 2 options"
+    assert content_description(catalog, en, zapfast_ui.model.Content.text("hello"), "hello")
+        == "hello"
+}
+
+test "placeholder text goes through gettext" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let de = zapfast_ui.i18n.Locale.German
+    assert content_description(catalog, de, zapfast_ui.model.Content.Revoked, "")
+        == zapfast_ui.i18n.gettext(catalog, de, "This message was deleted")
+    assert zapfast_ui.i18n.gettext(catalog, de, "Unread") == "Unread"
+    // A translated catalog changes the words, including placeholders.
+    let entries: Map<str, Vec<str>> = Map.new()
+    let unread: Vec<str> = ["Ungelesen"]
+    entries.insert(zapfast_ui.i18n.message_key("Unread"), unread)
+    let poll_translated: Vec<str> = ["Umfrage: {question}, {count} Option", "Umfrage: {question}, {count} Optionen"]
+    entries.insert(
+        zapfast_ui.i18n.message_key("Poll: {question}, {count} option"),
+        poll_translated,
+    )
+    let german = zapfast_ui.i18n.Catalog { entries: entries }
+    let poll = zapfast_ui.model.Content.Poll {
+        question: "Lunch?",
+        options: ["Yes", "No"],
+        state: zapfast_ui.model.PollState {},
+    }
+    assert content_description(german, de, poll, "") == "Umfrage: Lunch?, 2 Optionen"
+    let unread_label = MessageLabel { unread: true, ..base_label() }
+    assert message_label(german, de, unread_label).starts_with("Ungelesen, ")
+}
+
+test "braces in user text are not filled again" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let poll = zapfast_ui.model.Content.Poll {
+        question: "Use {count} or {question} or {} here?",
+        options: ["a", "b"],
+        state: zapfast_ui.model.PollState {},
+    }
+    assert content_description(catalog, en, poll, "")
+        == "Poll: Use {count} or {question} or {} here?, 2 options"
+    let reply = MessageLabel {
+        reply_to: .Some(("A{text}B", "hi {name} {}")),
+        ..base_label()
+    }
+    assert message_label(catalog, en, reply)
+        == "Ahmed, see you at 5, 10:32 PM, replying to A{text}B: hi {name} {}"
+    let unsupported = zapfast_ui.model.Content.Unsupported { what: "{what}" }
+    assert content_description(catalog, en, unsupported, "")
+        == "Unsupported message ({what})"
+}
+
+test "templates fill by name in any order" {
+    let values: [(str, str)] = [("name", "Sara"), ("text", "dinner?")]
+    assert fill("replying to {name}: {text}", values.clone()) == "replying to Sara: dinner?"
+    assert fill("«{text}», in reply to {name}", values.clone())
+        == "«dinner?», in reply to Sara"
+    assert fill("{name}, {name}", values.clone()) == "Sara, Sara"
+    let tricky: [(str, str)] = [("name", "{text}"), ("text", "{name}")]
+    assert fill("{text} / {name}", tricky) == "{name} / {text}"
+    assert fill("{} {other} {{name}} {name", values.clone()) == "{} {other} {Sara} {name"
+    assert fill("", values.clone()) == ""
+    assert fill("no placeholders", []) == "no placeholders"
+}
+
+test "status words" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    assert status_word(catalog, en, zapfast_ui.model.Delivery.None) is .None
+    assert status_word(catalog, en, zapfast_ui.model.Delivery.Pending) is .Some("sending")
+    assert status_word(catalog, en, zapfast_ui.model.Delivery.Failed) is .Some("not sent")
+    assert status_word(catalog, en, zapfast_ui.model.Delivery.Played) is .Some("played")
+}
+
+test "the message list is named after its chat" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    assert messages_list_label(catalog, en, "Ahmed", false) == "Messages with Ahmed"
+    assert messages_list_label(catalog, en, "Family", true) == "Messages in Family"
+    assert messages_list_label(catalog, en, "A{}B", true) == "Messages in A{}B"
+    assert messages_list_label(catalog, en, "A{name}B", false) == "Messages with A{name}B"
+}
+
+test "attachment states read as the bubble shows them" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    let idle = attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Idle, .None),
+        false,
+    )
+    assert idle is .Some("not downloaded")
+    let downloading = attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Downloading, .None),
+        false,
+    )
+    assert downloading is .Some("downloading")
+    let limit = "This attachment is larger than the 64 MiB download limit"
+    let failed = attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Failed(limit), .None),
+        false,
+    )
+    assert failed is .Some("This attachment is larger than the 64 MiB download limit")
+    let blank = attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Failed("  "), .None),
+        false,
+    )
+    assert blank is .Some("download failed")
+    assert attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Idle, .Some("a.pdf")),
+        false,
+    ) is .None
+    assert attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Failed("x"), .Some("a.pdf")),
+        false,
+    ) is .None
+    assert attachment_state(
+        catalog,
+        en,
+        document_content(zapfast_ui.model.MediaState.Idle, .None),
+        true,
+    ) is .None
+    assert attachment_state(catalog, en, zapfast_ui.model.Content.text("hi"), false) is .None
+}
+
+test "groups reactions by first appearance" {
+    let all: [zapfast_ui.model.Reaction] = [
+        zapfast_ui.model.Reaction { emoji: "👍" },
+        zapfast_ui.model.Reaction { emoji: "❤️" },
+        zapfast_ui.model.Reaction { emoji: "👍" },
+    ]
+    let counts = reaction_counts(all)
+    assert counts.len() == 2
+    assert counts[0].0 == "👍"
+    assert counts[0].1 == 2
+    assert counts[1].0 == "❤️"
+    assert counts[1].1 == 1
+}
+
+priv fn call_entry(
+    from_me: bool,
+    status: zapfast_ui.model.CallStatus,
+    duration: u64,
+) -> zapfast_ui.ui_calls.Entry {
+    zapfast_ui.ui_calls.Entry {
+        from_me: from_me,
+        video: false,
+        status: status,
+        duration: duration,
+        group: false,
+        participants: .None,
+    }
+}
+
+test "a call reads as its bubble draws it" {
+    let catalog = test_catalog()
+    let en = zapfast_ui.i18n.Locale.English
+    assert call_description(catalog, en, call_entry(false, zapfast_ui.model.CallStatus.Missed, 0))
+        == "Missed voice call"
+    assert call_description(catalog, en, call_entry(true, zapfast_ui.model.CallStatus.Missed, 0))
+        == "Voice call"
+    assert call_description(catalog, en, call_entry(true, zapfast_ui.model.CallStatus.Answered, 754))
+        == "Voice call, 12 min 34 s"
+    assert call_description(catalog, en, call_entry(true, zapfast_ui.model.CallStatus.NoAnswer, 0))
+        == "Voice call, No answer"
+    let content = zapfast_ui.model.Content.Call {
+        video: true,
+        status: zapfast_ui.model.CallStatus.Declined,
+        duration: 0,
+        group: true,
+        participants: .None,
+    }
+    assert content_description(catalog, en, content, "") == "Group video call, Declined"
+}

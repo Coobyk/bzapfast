@@ -1,0 +1,447 @@
+//! The call's echo-cancellation settings, ported from the pure logic of
+//! `src/call_audio/chain.rs`: the chain's configuration (AEC3 plus noise
+//! suppression and level control), the tuned values a call runs, and the
+//! name/value setter used to try AEC3 settings offline.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! own sound processing, threads and real AEC3 state): the `sonora` and
+//! `sonora-aec3` block processor, framers, high-pass filter and pipeline,
+//! the 10 ms render/capture processing itself, `Chain`'s metrics, and the
+//! `validate()` clamping that only the library's `EchoCanceller3Config` can
+//! do. The audio backend maps [`Aec3Config`] onto its own stock
+//! `EchoCanceller3Config` defaults and applies whichever fields are set here.
+
+namespace zapfast_ui.call_chain
+
+/// The chain's audio clock: 16 kHz mono, as in `call_audio`.
+pub const RATE: u64 = 16_000
+/// One chunk: 10 ms at [`RATE`], 160 samples.
+pub const CHUNK: u64 = RATE / 100
+/// AEC3 works on 80-sample halves of a chunk.
+pub const HALF: u64 = CHUNK / 2
+/// AEC3's sample range: a chunk is scaled into the 16-bit range and back.
+pub const SCALE: f32 = 32_768.0
+/// The largest gain the level control may add: 20 dB, the ten times
+/// `voice::normalize` caps a voice message's at, so a quiet microphone is
+/// raised as far as a recorded one and no further.
+pub const MAX_GAIN_DB: f32 = 20.0
+/// A capture sample at or above this scaled magnitude counts as saturated.
+const SATURATION_LEVEL: f32 = 32_700.0
+/// Where the canceller starts looking for the echo, in milliseconds: the
+/// devices' reported hint, kept between these limits.
+pub const MIN_HINT_MS: i32 = 0
+pub const MAX_HINT_MS: i32 = 500
+
+/// The tuned echo-path tail: negative means "start at its magnitude and
+/// follow the room's own decay".
+pub const TUNED_DEFAULT_LEN: f32 = -0.985
+/// The tuned main (refined) filter: 60 blocks, 240 ms, against the stock 13.
+pub const TUNED_REFINED_LENGTH_BLOCKS: u64 = 60
+
+@derive(Copy, Eq)
+pub struct FilterConfig {
+    pub refined_length_blocks: u64 = 0
+    pub refined_initial_length_blocks: u64 = 0
+    pub coarse_length_blocks: u64 = 0
+    pub coarse_initial_length_blocks: u64 = 0
+    pub conservative_initial_phase: bool = false
+    pub initial_state_seconds: f32 = 0.0
+    pub high_pass_filter_echo_reference: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct DelayConfig {
+    pub num_filters: u64 = 0
+    pub down_sampling_factor: u64 = 0
+    pub delay_headroom_samples: u64 = 0
+    pub fixed_capture_delay_samples: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct ErleConfig {
+    pub min: f32 = 0.0
+    pub max_l: f32 = 0.0
+    pub max_h: f32 = 0.0
+    pub onset_detection: bool = false
+    pub num_sections: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct EchoPathStrength {
+    pub default_gain: f32 = 0.0
+    pub default_len: f32 = 0.0
+    pub nearend_len: f32 = 0.0
+    pub bounded_erl: bool = false
+    pub echo_can_saturate: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum TransparentMode {
+    Legacy,
+    Hmm,
+}
+
+@derive(Copy, Eq)
+pub struct EchoRemovalControl {
+    pub has_clock_drift: bool = false
+    pub linear_and_stable_echo_path: bool = false
+    pub transparent_mode: TransparentMode = .Legacy
+}
+
+@derive(Copy, Eq)
+pub struct EchoModel {
+    pub model_reverb_in_nonlinear_mode: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct SuppressorMask {
+    pub enr_transparent: f32 = 0.0
+    pub enr_suppress: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct SuppressorTuning {
+    pub mask_lf: SuppressorMask = SuppressorMask {}
+    pub mask_hf: SuppressorMask = SuppressorMask {}
+    pub max_dec_factor_lf: f32 = 0.0
+    pub max_inc_factor: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct DominantNearend {
+    pub enr_threshold: f32 = 0.0
+    pub enr_exit_threshold: f32 = 0.0
+    pub snr_threshold: f32 = 0.0
+    pub hold_duration: u64 = 0
+    pub trigger_threshold: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct SuppressorConfig {
+    pub normal_tuning: SuppressorTuning = SuppressorTuning {}
+    pub nearend_tuning: SuppressorTuning = SuppressorTuning {}
+    pub nearend_average_blocks: u64 = 0
+    pub dominant_nearend: DominantNearend = DominantNearend {}
+    pub use_subband_nearend_detection: bool = false
+    pub conservative_hf_suppression: bool = false
+    pub floor_first_increase: f32 = 0.0
+}
+
+/// The AEC3 fields the setter can name. A zero or false field is left to
+/// the audio backend's stock `EchoCanceller3Config` default.
+@derive(Copy, Eq)
+pub struct Aec3Config {
+    pub filter: FilterConfig = FilterConfig {}
+    pub delay: DelayConfig = DelayConfig {}
+    pub erle: ErleConfig = ErleConfig {}
+    pub ep_strength: EchoPathStrength = EchoPathStrength {}
+    pub echo_removal_control: EchoRemovalControl = EchoRemovalControl {}
+    pub echo_model: EchoModel = EchoModel {}
+    pub suppressor: SuppressorConfig = SuppressorConfig {}
+}
+
+/// What the chain runs.
+@derive(Copy, Eq)
+pub struct ChainSettings {
+    pub aec3: Aec3Config = Aec3Config {}
+    pub noise_suppression: bool = false
+    pub gain_control: bool = false
+}
+
+/// What a call runs: AEC3 tuned for speakers in a room, noise suppression
+/// and level control.
+pub fn ChainSettings.call() -> ChainSettings {
+    ChainSettings {
+        aec3: tuned(),
+        noise_suppression: true,
+        gain_control: true,
+    }
+}
+
+/// AEC3's stock configuration, as sonora's pipeline runs it.
+pub fn ChainSettings.stock() -> ChainSettings {
+    ChainSettings {
+        aec3: Aec3Config {},
+        noise_suppression: true,
+        gain_control: true,
+    }
+}
+
+/// The call's AEC3 configuration: the stock one with a longer main filter
+/// and a reverberation model that starts long and then follows the room.
+pub fn tuned() -> Aec3Config {
+    Aec3Config {
+        filter: FilterConfig { refined_length_blocks: TUNED_REFINED_LENGTH_BLOCKS },
+        ep_strength: EchoPathStrength { default_len: TUNED_DEFAULT_LEN },
+    }
+}
+
+/// Whether the post-processing stage (noise suppression and level control)
+/// is built at all.
+pub fn post_enabled(settings: ChainSettings) -> bool {
+    settings.noise_suppression || settings.gain_control
+}
+
+/// Where the canceller should start looking for the echo, kept within the
+/// range it accepts.
+pub fn clamp_hint(hint: i32) -> i32 {
+    if hint < MIN_HINT_MS {
+        return MIN_HINT_MS
+    }
+    if hint > MAX_HINT_MS {
+        return MAX_HINT_MS
+    }
+    hint
+}
+
+/// Whether any sample in a capture chunk is saturated by AEC3's scaling.
+pub fn saturates(chunk: [f32]) -> bool {
+    for sample in chunk {
+        if sample.abs() * SCALE >= SATURATION_LEVEL {
+            return true
+        }
+    }
+    false
+}
+
+/// Sets one AEC3 setting by name, for trying settings offline.
+pub fn apply_setting(mut config: Aec3Config, key: str, value: str) -> Result<(), str> {
+    if key == "filter.length_blocks" {
+        let blocks = count(value)?
+        config.filter.refined_length_blocks = blocks
+        config.filter.refined_initial_length_blocks = blocks
+        config.filter.coarse_length_blocks = blocks
+        config.filter.coarse_initial_length_blocks = blocks
+    } else if key == "filter.refined.length_blocks" {
+        config.filter.refined_length_blocks = count(value)?
+    } else if key == "filter.coarse.length_blocks" {
+        config.filter.coarse_length_blocks = count(value)?
+    } else if key == "filter.conservative_initial_phase" {
+        config.filter.conservative_initial_phase = flag(value)?
+    } else if key == "filter.initial_state_seconds" {
+        config.filter.initial_state_seconds = number(value)?
+    } else if key == "filter.high_pass_filter_echo_reference" {
+        config.filter.high_pass_filter_echo_reference = flag(value)?
+    } else if key == "delay.num_filters" {
+        config.delay.num_filters = count(value)?
+    } else if key == "delay.down_sampling_factor" {
+        config.delay.down_sampling_factor = count(value)?
+    } else if key == "delay.delay_headroom_samples" {
+        config.delay.delay_headroom_samples = count(value)?
+    } else if key == "delay.fixed_capture_delay_samples" {
+        config.delay.fixed_capture_delay_samples = count(value)?
+    } else if key == "erle.min" {
+        config.erle.min = number(value)?
+    } else if key == "erle.max_l" {
+        config.erle.max_l = number(value)?
+    } else if key == "erle.max_h" {
+        config.erle.max_h = number(value)?
+    } else if key == "erle.onset_detection" {
+        config.erle.onset_detection = flag(value)?
+    } else if key == "erle.num_sections" {
+        config.erle.num_sections = count(value)?
+    } else if key == "ep_strength.default_gain" {
+        config.ep_strength.default_gain = number(value)?
+    } else if key == "ep_strength.default_len" {
+        config.ep_strength.default_len = number(value)?
+    } else if key == "ep_strength.nearend_len" {
+        config.ep_strength.nearend_len = number(value)?
+    } else if key == "ep_strength.bounded_erl" {
+        config.ep_strength.bounded_erl = flag(value)?
+    } else if key == "ep_strength.echo_can_saturate" {
+        config.ep_strength.echo_can_saturate = flag(value)?
+    } else if key == "echo_removal_control.has_clock_drift" {
+        config.echo_removal_control.has_clock_drift = flag(value)?
+    } else if key == "echo_removal_control.linear_and_stable_echo_path" {
+        config.echo_removal_control.linear_and_stable_echo_path = flag(value)?
+    } else if key == "echo_removal_control.transparent_mode" {
+        if value == "legacy" {
+            config.echo_removal_control.transparent_mode = .Legacy
+        } else if value == "hmm" {
+            config.echo_removal_control.transparent_mode = .Hmm
+        } else {
+            return .Err(std.text.join(["expected legacy or hmm, got ", value.clone()], ""))
+        }
+    } else if key == "echo_model.model_reverb_in_nonlinear_mode" {
+        config.echo_model.model_reverb_in_nonlinear_mode = flag(value)?
+    } else if key == "suppressor.scale" {
+        let scale = number(value)?
+        config.suppressor.normal_tuning.mask_lf = scaled(config.suppressor.normal_tuning.mask_lf, scale)
+        config.suppressor.normal_tuning.mask_hf = scaled(config.suppressor.normal_tuning.mask_hf, scale)
+        config.suppressor.nearend_tuning.mask_lf = scaled(config.suppressor.nearend_tuning.mask_lf, scale)
+        config.suppressor.nearend_tuning.mask_hf = scaled(config.suppressor.nearend_tuning.mask_hf, scale)
+    } else if key == "suppressor.normal.enr_transparent" {
+        let value = number(value)?
+        config.suppressor.normal_tuning.mask_lf.enr_transparent = value
+        config.suppressor.normal_tuning.mask_hf.enr_transparent = value
+    } else if key == "suppressor.normal.enr_suppress" {
+        let value = number(value)?
+        config.suppressor.normal_tuning.mask_lf.enr_suppress = value
+        config.suppressor.normal_tuning.mask_hf.enr_suppress = value
+    } else if key == "suppressor.normal.max_dec_factor_lf" {
+        config.suppressor.normal_tuning.max_dec_factor_lf = number(value)?
+    } else if key == "suppressor.normal.max_inc_factor" {
+        config.suppressor.normal_tuning.max_inc_factor = number(value)?
+    } else if key == "suppressor.nearend_average_blocks" {
+        config.suppressor.nearend_average_blocks = count(value)?
+    } else if key == "suppressor.dominant_nearend.enr_threshold" {
+        config.suppressor.dominant_nearend.enr_threshold = number(value)?
+    } else if key == "suppressor.dominant_nearend.enr_exit_threshold" {
+        config.suppressor.dominant_nearend.enr_exit_threshold = number(value)?
+    } else if key == "suppressor.dominant_nearend.snr_threshold" {
+        config.suppressor.dominant_nearend.snr_threshold = number(value)?
+    } else if key == "suppressor.dominant_nearend.hold_duration" {
+        config.suppressor.dominant_nearend.hold_duration = count(value)?
+    } else if key == "suppressor.dominant_nearend.trigger_threshold" {
+        config.suppressor.dominant_nearend.trigger_threshold = number(value)?
+    } else if key == "suppressor.use_subband_nearend_detection" {
+        config.suppressor.use_subband_nearend_detection = flag(value)?
+    } else if key == "suppressor.conservative_hf_suppression" {
+        config.suppressor.conservative_hf_suppression = flag(value)?
+    } else if key == "suppressor.floor_first_increase" {
+        config.suppressor.floor_first_increase = number(value)?
+    } else {
+        return .Err(std.text.join(["unknown AEC3 setting ", key.clone()], ""))
+    }
+    .Ok(())
+}
+
+priv fn scaled(mask: SuppressorMask, scale: f32) -> SuppressorMask {
+    SuppressorMask {
+        enr_transparent: mask.enr_transparent * scale,
+        enr_suppress: mask.enr_suppress * scale,
+    }
+}
+
+priv fn number(text: str) -> Result<f32, str> {
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if parsed is .Some(value) {
+        return .Ok(value.to_f32())
+    }
+    .Err(std.text.join(["not a number: ", text.clone()], ""))
+}
+
+priv fn count(text: str) -> Result<u64, str> {
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if parsed is .Some(value) {
+        if value >= 0.0 && std.f64.floor(value) == value {
+            return .Ok(value.to_u64())
+        }
+    }
+    .Err(std.text.join(["not a number: ", text.clone()], ""))
+}
+
+priv fn flag(value: str) -> Result<bool, str> {
+    if value == "on" || value == "true" || value == "1" {
+        return .Ok(true)
+    }
+    if value == "off" || value == "false" || value == "0" {
+        return .Ok(false)
+    }
+    .Err(std.text.join(["expected on or off, got ", value.clone()], ""))
+}
+
+test "a call runs the tuned chain and stock keeps the defaults" {
+    let call = ChainSettings.call()
+    assert call.noise_suppression
+    assert call.gain_control
+    assert call.aec3.ep_strength.default_len == -0.985
+    assert call.aec3.filter.refined_length_blocks == 60
+    assert call.aec3.delay.num_filters == 0
+    let stock = ChainSettings.stock()
+    assert stock.noise_suppression
+    assert stock.gain_control
+    assert stock.aec3.ep_strength.default_len == 0.0
+    assert stock.aec3.filter.refined_length_blocks == 0
+    assert post_enabled(ChainSettings { noise_suppression: true })
+    assert post_enabled(ChainSettings { gain_control: true })
+    assert !post_enabled(ChainSettings {})
+}
+
+test "settings parse numbers, flags and the transparent mode" {
+    let config = Aec3Config {}
+    let set = apply_setting(mut config, "filter.length_blocks", "27")
+    assert set is .Ok
+    assert set is .Ok
+    let set = apply_setting(mut config, "filter.refined.length_blocks", "60")
+    assert set is .Ok
+    assert config.filter.refined_length_blocks == 60
+    let ok = apply_setting(mut config, "ep_strength.default_len", "-0.985")
+    assert ok is .Ok
+    assert config.ep_strength.default_len == -0.985
+    let ok = apply_setting(mut config, "ep_strength.bounded_erl", "on")
+    assert ok is .Ok
+    assert config.ep_strength.bounded_erl
+    let ok = apply_setting(mut config, "ep_strength.echo_can_saturate", "0")
+    assert ok is .Ok
+    assert !config.ep_strength.echo_can_saturate
+    let ok = apply_setting(mut config, "echo_removal_control.transparent_mode", "hmm")
+    assert ok is .Ok
+    assert config.echo_removal_control.transparent_mode == .Hmm
+    let ok = apply_setting(mut config, "echo_removal_control.transparent_mode", "legacy")
+    assert ok is .Ok
+    assert config.echo_removal_control.transparent_mode == .Legacy
+}
+
+test "the full filter length sets every section" {
+    let config = Aec3Config {}
+    let ok = apply_setting(mut config, "filter.length_blocks", "9")
+    assert ok is .Ok
+    assert config.filter.refined_length_blocks == 9
+    assert config.filter.refined_initial_length_blocks == 9
+    assert config.filter.coarse_length_blocks == 9
+    assert config.filter.coarse_initial_length_blocks == 9
+}
+
+test "suppressor scale multiplies both masks in both tunings" {
+    let config = Aec3Config {}
+    let ok = apply_setting(mut config, "suppressor.normal.enr_transparent", "2.0")
+    assert ok is .Ok
+    let ok = apply_setting(mut config, "suppressor.normal.enr_suppress", "3.0")
+    assert ok is .Ok
+    config.suppressor.nearend_tuning.mask_lf = SuppressorMask { enr_transparent: 1.0, enr_suppress: 1.5 }
+    let ok = apply_setting(mut config, "suppressor.scale", "0.5")
+    assert ok is .Ok
+    assert config.suppressor.normal_tuning.mask_lf.enr_transparent == 1.0
+    assert config.suppressor.normal_tuning.mask_hf.enr_suppress == 1.5
+    assert config.suppressor.nearend_tuning.mask_lf.enr_transparent == 0.5
+    assert config.suppressor.nearend_tuning.mask_hf.enr_suppress == 0.0
+}
+
+test "bad values and unknown keys are refused" {
+    let config = Aec3Config {}
+    let bad = apply_setting(mut config, "erle.min", "abc")
+    assert bad is .Err
+    let bad = apply_setting(mut config, "erle.onset_detection", "maybe")
+    assert bad is .Err
+    let bad = apply_setting(mut config, "echo_removal_control.transparent_mode", "other")
+    assert bad is .Err
+    let bad = apply_setting(mut config, "nonsense", "1")
+    assert bad is .Err
+    let bad = apply_setting(mut config, "delay.num_filters", "-1")
+    assert bad is .Err
+    let bad = apply_setting(mut config, "delay.num_filters", "2.5")
+    assert bad is .Err
+}
+
+test "the chain's fixed geometry and capture rules" {
+    assert RATE == 16_000
+    assert CHUNK == 160
+    assert HALF == 80
+    assert SCALE == 32_768.0
+    assert MAX_GAIN_DB == 20.0
+    assert clamp_hint(-5) == 0
+    assert clamp_hint(0) == 0
+    assert clamp_hint(120) == 120
+    assert clamp_hint(900) == 500
+    assert saturates([0.0, 0.999, -0.5])
+    assert !saturates([0.0, 0.99, -0.5])
+}

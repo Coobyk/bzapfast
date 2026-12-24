@@ -1,0 +1,839 @@
+//! Voice-message playback and recording rules, ported from the pure logic of
+//! `src/audio.rs`: the speed choices and labels, the player's state machine
+//! and position/seek arithmetic, the sample-rate and clip-length limits, and
+//! the microphone take's chunking, loudness and timeout rules.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! open devices, read files or own threads):
+//! - opening the output device and the rodio player/sink (`Output`,
+//!   `open_output`, `rodio::Player`, `SamplesBuffer`, `MixOutput`, `Monitor`)
+//!   and the output stream that reports a failure;
+//! - decoding files to samples (`decode_file`, `voice::decode`,
+//!   `rodio::Decoder`, `voice::mono_at_rate`) and waveform generation
+//!   (`voice::waveform`);
+//! - the time-stretching worker and its cancellation handle (`Stretching`,
+//!   `speed_up_unless`, `Waker`, `AtomicBool`): the caller starts the job
+//!   [`Player.ensure_stretch`] asks for and hands the result back to
+//!   [`Player.stretch_done`];
+//! - opening and reading the microphone, the channel capture loop
+//!   (`Microphone`, `open_microphone`, `record_from`, `read_microphone`) and
+//!   the real audio tests; the pure take rules are [`Take`], [`loudness`] and
+//!   [`take_done`];
+//! - `Instant`/`Duration` (positions and timeouts are monotonic milliseconds
+//!   here), the `recording_path` temporary file and logging.
+
+namespace zapfast_ui.audio
+
+/// The voice sample rate: 48 kHz mono.
+pub const RATE: u32 = 48_000
+/// Longest clip played from a file: one hour at [`RATE`].
+pub const LONGEST_CLIP_SECONDS: u64 = 60 * 60
+/// Maximum recording length; the phone uses a shorter limit.
+pub const LONGEST_RECORDING_MS: i64 = 15 * 60 * 1000
+/// How long the microphone may go without a sample before the recording ends.
+pub const STALLED_MICROPHONE_MS: i64 = 1_000
+/// How often a wait for the microphone looks at the stop and stall limits.
+pub const POLL_MICROPHONE_MS: i64 = 10
+/// How soon after a failed output another failure pauses playback rather
+/// than reopening the device.
+pub const OUTPUT_RETRY_MS: i64 = 10_000
+
+/// Playback speeds, in ascending order, matching the phone.
+pub const SPEEDS: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0]
+
+/// Speeds the speed chip cycles through, as on the phone.
+pub const CYCLED_SPEEDS: [f32; 3] = [1.0, 1.5, 2.0]
+
+/// What a voice clip is doing.
+@derive(Copy, Eq)
+pub enum State {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+}
+
+/// Playback state for one message; positions and total are milliseconds.
+@derive(Copy, Eq)
+pub struct Status {
+    pub state: State = .Idle
+    pub position_ms: i64 = 0
+    pub total_ms: i64 = 0
+}
+
+/// The speed after `speed` when the chip is clicked: the next faster cycled
+/// speed, wrapping from 2x back to 1x.
+pub fn next_cycled_speed(speed: f32) -> f32 {
+    for candidate in CYCLED_SPEEDS {
+        if candidate > speed {
+            return candidate
+        }
+    }
+    CYCLED_SPEEDS[0]
+}
+
+/// The supported speed nearest to `speed`; non-finite speeds give 1x.
+pub fn supported_speed(speed: f32) -> f32 {
+    if !std.f32.is_finite(speed) {
+        return SPEEDS[0]
+    }
+    let best: f32 = SPEEDS[0]
+    let best_distance: f32 = std.f32.abs(SPEEDS[0] - speed)
+    for candidate in SPEEDS {
+        let distance = std.f32.abs(candidate - speed)
+        if distance < best_distance {
+            best = candidate
+            best_distance = distance
+        }
+    }
+    best
+}
+
+/// Label for a playback speed, like `1x`, `1.25x`, or `1.5x`.
+pub fn speed_label(speed: f32) -> str {
+    if std.f32.fract(speed) == 0.0 {
+        let out: str = ""
+        out.push_i64(speed.to_i64())
+        out.push("x")
+        return out
+    }
+    let hundredths = std.f32.round(speed * 100.0).to_i64()
+    let whole = hundredths / 100
+    let cents = hundredths % 100
+    let out: str = ""
+    out.push_i64(whole)
+    out.push(".")
+    if cents < 10 {
+        out.push("0")
+    }
+    out.push_i64(cents)
+    if cents % 10 == 0 {
+        // Drop the trailing zero on 1.5, keeping both decimals on 1.25.
+        out = out[0..out.len() - 1].clone()
+    }
+    out.push("x")
+    out
+}
+
+/// Length of `samples` at [`RATE`], in whole milliseconds.
+pub fn clip_length_ms(samples: u64) -> i64 {
+    ((samples * 1000) / RATE.to_u64()).to_i64()
+}
+
+/// Where `position_ms` falls in a clip of `samples`, from 0 to 1.
+pub fn fraction_of(position_ms: i64, samples: u64) -> f32 {
+    if samples == 0 {
+        return 0.0
+    }
+    let position_secs = position_ms.to_f64() / 1000.0
+    let total_secs = samples.to_f64() / RATE.to_f64()
+    std.f32.clamp((position_secs / total_secs).to_f32(), 0.0, 1.0)
+}
+
+/// Whether `samples` interleaved over `channels` at `rate` last longer than
+/// [`LONGEST_CLIP_SECONDS`]. The sample budget alone lets a low-rate file
+/// through, and resampling it to 48 kHz would multiply it.
+pub fn too_long(samples: u64, channels: u16, rate: u32) -> bool {
+    let divisor = if channels < 1 { 1 } else { channels }
+    let frames = samples / divisor.to_u64()
+    frames > rate.to_u64() * LONGEST_CLIP_SECONDS
+}
+
+/// Samples in 50 ms of interleaved audio: one loudness for the live bars.
+pub fn chunk_len(channels: u16, rate: u32) -> u64 {
+    let total = rate.to_u64() * channels.to_u64()
+    std.num.max(total / 20, 1)
+}
+
+/// Root-mean-square loudness of one chunk of samples.
+pub fn loudness(samples: [f32]) -> f32 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    for sample in samples {
+        sum += sample * sample
+    }
+    std.f32.sqrt(sum / samples.len().to_f32())
+}
+
+/// Whether a take stops now: the stop flag is set, the longest recording is
+/// reached, or no sample has arrived for `stalled_ms` since the first.
+pub fn take_done(
+    stopped: bool,
+    elapsed_ms: i64,
+    since_last_sample_ms: Option<i64>,
+    stalled_ms: i64,
+) -> bool {
+    if stopped || elapsed_ms >= LONGEST_RECORDING_MS {
+        return true
+    }
+    if since_last_sample_ms is .Some(since) {
+        return since >= stalled_ms
+    }
+    false
+}
+
+/// A recording take's live state: the samples heard, the loudness per
+/// completed chunk, and whether the microphone has delivered anything yet.
+pub struct Take {
+    pub samples: Vec<f32> = []
+    /// Samples heard since the last loudness reading.
+    pub pending: u64 = 0
+    /// One loudness per completed 50 ms chunk.
+    pub levels: Vec<f32> = []
+    /// Unset while the device wakes: a suspended microphone takes time to
+    /// deliver its first samples, and the take's clock waits for them.
+    pub began: bool = false
+}
+
+/// Adds a block of samples, pushing a loudness for each completed `chunk`.
+/// Returns whether any level was measured, which wakes the window.
+pub fn Take.push(mut t: Take, block: [f32], chunk: u64) -> bool {
+    let size = if chunk < 1 { 1 } else { chunk }
+    t.began = true
+    t.pending += block.len()
+    for sample in block {
+        t.samples.push(sample)
+    }
+    let measured = false
+    while t.pending >= size {
+        let start = t.samples.len() - t.pending
+        let sum: f32 = 0.0
+        for offset in 0..size {
+            let sample = t.samples[start + offset]
+            sum += sample * sample
+        }
+        t.levels.push(std.f32.sqrt(sum / size.to_f32()))
+        t.pending -= size
+        measured = true
+    }
+    measured
+}
+
+/// Which samples the sink is queued to play at the chosen speed.
+@derive(Copy)
+pub struct Buffer {
+    /// Samples the buffer holds.
+    pub samples: u64 = 0
+    /// Speed the buffer represents: 1 is the clip itself, above 1 a
+    /// time-compressed copy.
+    pub factor: f32 = 1.0
+}
+
+/// The clip loaded in the player.
+pub struct Loaded {
+    pub message: str = ""
+    /// Samples in the clip itself at 1x.
+    pub samples: u64 = 0
+    /// Samples queued in the sink: the clip itself or its compression.
+    pub buffer: Buffer = Buffer {}
+    /// Restart position in the clip's own timeline.
+    pub base_ms: i64 = 0
+    pub paused: bool = false
+    pub done: bool = false
+}
+
+/// A time-compressed copy of the loaded clip for one speed.
+pub struct Stretch {
+    pub factor: f32 = 1.0
+    pub samples: u64 = 0
+}
+
+/// A decode currently being prepared for a message.
+pub struct Decode {
+    pub message: str = ""
+    /// Requested start position after decoding, from 0 to 1.
+    pub start: f32 = 0.0
+}
+
+/// What the native player must do to carry out a toggle or a seek.
+@derive(Eq)
+pub enum Step {
+    /// Decode this message, then start at `fraction` from 0 to 1.
+    Load {
+        message: str,
+        fraction: f32,
+    },
+    /// Play the loaded clip from `fraction` from 0 to 1.
+    Restart {
+        fraction: f32,
+    },
+    /// Pause the loaded clip and release the output device.
+    Pause,
+}
+
+/// A restart the native player must perform after the queued buffer changed.
+@derive(Eq)
+pub struct Restart {
+    pub fraction: f32 = 0.0
+    pub paused: bool = false
+}
+
+/// What to do after the sound output failed.
+@derive(Eq)
+pub enum Recovery {
+    /// Nothing to do.
+    None,
+    /// Restart on a newly opened device at this fraction.
+    Restart(f32),
+    /// Pause and tell the reader the output stopped working.
+    Pause,
+}
+
+/// The pure playback state of one voice clip, without a sound device.
+///
+/// The native player reports the sink's position (milliseconds at 1x) and
+/// whether the output is open; it performs the work that [`Step`], [`Restart`]
+/// and [`Recovery`] ask for and feeds the results back into this state.
+pub struct Player {
+    /// Playback speed applied to the current clip and to later ones.
+    pub speed: f32 = 1.0
+    pub loaded: Option<Loaded> = .None
+    pub decoding: Option<Decode> = .None
+    /// Time-compressed copies of the loaded clip, one per speed already built.
+    pub stretches: Vec<Stretch> = []
+    /// Speed whose compression is being built for the loaded message.
+    pub stretching: Option<f32> = .None
+    /// Message whose clip just played to its end, waiting to be taken.
+    pub finished: Option<str> = .None
+    /// When the output stream last failed, in monotonic milliseconds.
+    pub output_failed_ms: Option<i64> = .None
+}
+
+pub fn Player.new() -> Player {
+    Player {}
+}
+
+/// Current playback speed multiplier.
+pub fn Player.speed(p: Player) -> f32 {
+    p.speed
+}
+
+/// Snaps the chosen speed to a supported one and clears an outstanding
+/// compression when going back to 1x, which needs none. Call
+/// [`Player.apply_speed`] and [`Player.ensure_stretch`] afterwards.
+pub fn Player.set_speed(mut p: Player, speed: f32) -> f32 {
+    let snapped = supported_speed(speed)
+    p.speed = snapped
+    if snapped <= 1.0 {
+        p.stretching = .None
+    }
+    snapped
+}
+
+/// Whether `message` is still playing at an earlier speed while the
+/// compression for the chosen one builds.
+pub fn Player.preparing_speed(p: Player, message: str) -> bool {
+    if p.loaded is .Some(loaded) {
+        return loaded.message == message && !loaded.done && loaded.buffer.factor != p.speed
+    }
+    false
+}
+
+/// The samples that play at `speed` and the speed they represent: the clip
+/// itself at 1x, its compression once built, and otherwise whatever is queued,
+/// so a speed still building does not drop playback to 1x.
+pub fn buffer_for(loaded: Loaded, stretches: [Stretch], speed: f32) -> Buffer {
+    if speed <= 1.0 {
+        return Buffer { samples: loaded.samples, factor: 1.0 }
+    }
+    for stretch in stretches {
+        if stretch.factor == speed {
+            return Buffer { samples: stretch.samples, factor: stretch.factor }
+        }
+    }
+    loaded.buffer
+}
+
+/// Restarts playback on the buffer for the current speed, keeping the
+/// position, when it differs from what is queued. Without an output the new
+/// buffer is recorded on the clip and nothing restarts.
+pub fn Player.apply_speed(mut p: Player, sink_ms: Option<i64>) -> Option<Restart> {
+    if p.loaded is .Some(loaded) {
+        let wanted = buffer_for(loaded.clone(), p.stretches.clone(), p.speed)
+        if sink_ms is .None {
+            // A paused clip can change speed without reopening the device.
+            p.loaded = .Some(Loaded {
+                message: loaded.message.clone(),
+                samples: loaded.samples,
+                buffer: wanted,
+                base_ms: loaded.base_ms,
+                paused: loaded.paused,
+                done: loaded.done,
+            })
+            return .None
+        }
+        if loaded.buffer.samples == wanted.samples && loaded.buffer.factor == wanted.factor {
+            return .None
+        }
+        let status = p.status(loaded.message.clone(), sink_ms)
+        let total = clip_length_ms(loaded.samples)
+        let fraction = if total > 0 {
+            std.f32.clamp(status.position_ms.to_f32() / total.to_f32(), 0.0, 1.0)
+        } else {
+            0.0
+        }
+        return .Some(Restart { fraction: fraction, paused: loaded.paused })
+    }
+    .None
+}
+
+/// Builds the compression for the current speed in the background, if it is
+/// still missing. Going back to 1x cancels an outstanding job, which needs
+/// none.
+pub fn Player.ensure_stretch(mut p: Player) -> Option<f32> {
+    let factor = p.speed
+    if factor <= 1.0 {
+        p.stretching = .None
+        return .None
+    }
+    for stretch in p.stretches {
+        if stretch.factor == factor {
+            return .None
+        }
+    }
+    if p.stretching is .Some(pending) && pending == factor {
+        return .None
+    }
+    if p.loaded is .Some {
+        p.stretching = .Some(factor)
+        return .Some(factor)
+    }
+    .None
+}
+
+/// Plays or pauses a message. Finished clips restart; new clips decode first.
+/// `sink_ms` is the open output's position, or `.None` when no output is open.
+pub fn Player.toggle(mut p: Player, message: str, sink_ms: Option<i64>) -> Step {
+    if p.loaded is .Some(loaded) {
+        if loaded.message == message {
+            if loaded.done {
+                return .Restart { fraction: 0.0 }
+            }
+            if sink_ms is .None {
+                // A paused clip reopens at the remembered position.
+                return .Restart { fraction: fraction_of(loaded.base_ms, loaded.samples) }
+            }
+            if sink_ms is .Some(position) {
+                let played = (position.to_f64() * loaded.buffer.factor.to_f64()).to_i64()
+                let total = clip_length_ms(loaded.samples)
+                let advanced = loaded.base_ms + played
+                let base = if advanced < total { advanced } else { total }
+                p.loaded = .Some(Loaded {
+                    message: loaded.message.clone(),
+                    samples: loaded.samples,
+                    buffer: loaded.buffer,
+                    base_ms: base,
+                    paused: true,
+                    done: loaded.done,
+                })
+            }
+            return .Pause
+        }
+    }
+    .Load { message: message.clone(), fraction: 0.0 }
+}
+
+/// Seeks to a fraction from 0 to 1 and starts playback.
+pub fn seek(p: Player, message: str, fraction: f32) -> Step {
+    let clamped = std.f32.clamp(fraction, 0.0, 1.0)
+    if p.loaded is .Some(loaded) {
+        if loaded.message == message {
+            return .Restart { fraction: clamped }
+        }
+    }
+    .Load { message: message.clone(), fraction: clamped }
+}
+
+/// Clears the loaded clip and releases the output device.
+pub fn Player.stop(mut p: Player) {
+    p.loaded = .None
+    p.decoding = .None
+    p.stretches.clear()
+    p.stretching = .None
+    // A clip the reader stopped is not one that played to its end.
+    p.finished = .None
+}
+
+/// The message of the clip in the player, until it ends.
+pub fn Player.current(p: Player) -> Option<str> {
+    if p.loaded is .Some(loaded) {
+        if !loaded.done {
+            return .Some(loaded.message.clone())
+        }
+    }
+    .None
+}
+
+/// Plays or pauses the clip in the player, whichever chat is on screen.
+pub fn Player.toggle_current(mut p: Player, sink_ms: Option<i64>) -> Option<Step> {
+    if p.current() is .Some(message) {
+        return .Some(p.toggle(message, sink_ms))
+    }
+    .None
+}
+
+/// Takes the message whose clip just played to its end, once.
+pub fn Player.take_finished(mut p: Player) -> Option<str> {
+    let out = p.finished.clone()
+    p.finished = .None
+    out
+}
+
+/// Whether audio is currently playing.
+pub fn Player.is_playing(p: Player) -> bool {
+    if p.decoding is .Some {
+        return true
+    }
+    if p.loaded is .Some(loaded) {
+        return !loaded.paused && !loaded.done
+    }
+    false
+}
+
+/// Status of `message`, with the open output's position applied when known.
+pub fn Player.status(p: Player, message: str, sink_ms: Option<i64>) -> Status {
+    if p.decoding is .Some(decoding) {
+        if decoding.message == message {
+            return Status { state: .Loading, position_ms: 0, total_ms: 0 }
+        }
+    }
+    if p.loaded is .Some(loaded) {
+        if loaded.message == message {
+            let total = clip_length_ms(loaded.samples)
+            if loaded.done {
+                return Status { state: .Idle, position_ms: 0, total_ms: total }
+            }
+            let position = loaded.base_ms
+            if sink_ms is .Some(open_ms) {
+                position = loaded.base_ms
+                    + (open_ms.to_f64() * loaded.buffer.factor.to_f64()).to_i64()
+            }
+            if position > total {
+                position = total
+            }
+            let state = if loaded.paused { State.Paused } else { State.Playing }
+            return Status { state: state, position_ms: position, total_ms: total }
+        }
+    }
+    Status {}
+}
+
+/// Begins decoding `message`: the loaded clip and built speeds are dropped.
+pub fn Player.load(mut p: Player, message: str, start: f32) {
+    p.stop()
+    p.decoding = .Some(Decode { message: message.clone(), start: start })
+}
+
+/// Applies a completed decode: installs the clip and starts it at `start`.
+pub fn Player.decoded(mut p: Player, message: str, samples: u64, start: f32) {
+    p.decoding = .None
+    p.loaded = .Some(Loaded {
+        message: message.clone(),
+        samples: samples,
+        buffer: Buffer { samples: samples, factor: 1.0 },
+        base_ms: 0,
+        paused: false,
+        done: false,
+    })
+    p.restarted(start)
+}
+
+/// Records a completed compression so playback can move onto it, dropping the
+/// pending-job mark.
+pub fn Player.stretch_done(mut p: Player, samples: u64) {
+    if p.stretching is .Some(factor) {
+        p.stretching = .None
+        p.stretches.push(Stretch { factor: factor, samples: samples })
+    }
+}
+
+/// Records a restart in the state: the buffer for the current speed, the
+/// position, and playback resumed.
+pub fn Player.restarted(mut p: Player, fraction: f32) {
+    if p.loaded is .Some(loaded) {
+        let wanted = buffer_for(loaded.clone(), p.stretches.clone(), p.speed)
+        let total = clip_length_ms(loaded.samples)
+        let clamped = std.f32.clamp(fraction, 0.0, 1.0)
+        let base = (clamped.to_f64() * total.to_f64()).to_i64()
+        p.loaded = .Some(Loaded {
+            message: loaded.message.clone(),
+            samples: loaded.samples,
+            buffer: wanted,
+            base_ms: base,
+            paused: false,
+            done: false,
+        })
+    }
+}
+
+/// Marks a clip finished when the sink runs empty, releasing the device and
+/// recording the message for [`Player.take_finished`].
+pub fn Player.sink_empty(mut p: Player) -> Option<str> {
+    let current = p.loaded.clone()
+    if current is .Some(loaded) {
+        if !loaded.done && !loaded.paused {
+            p.loaded = .Some(Loaded {
+                message: loaded.message.clone(),
+                samples: loaded.samples,
+                buffer: loaded.buffer,
+                base_ms: loaded.base_ms,
+                paused: loaded.paused,
+                done: true,
+            })
+            p.finished = .Some(loaded.message.clone())
+            return .Some(loaded.message.clone())
+        }
+    }
+    .None
+}
+
+/// Drops an output whose stream keeps failing. A clip that was playing
+/// carries on from where it was on a newly opened device, once; if that fails
+/// again soon after, it pauses there until played again.
+pub fn Player.recover_output(
+    mut p: Player,
+    position_ms: Option<i64>,
+    now_ms: i64,
+) -> Recovery {
+    if p.loaded is .None {
+        return .None
+    }
+    if p.loaded is .Some(loaded) {
+        let total = clip_length_ms(loaded.samples)
+        let position = if position_ms is .Some(pos) {
+            if pos < total { pos } else { total }
+        } else {
+            loaded.base_ms
+        }
+        let paused = loaded.paused || loaded.done
+        let fraction = fraction_of(position, loaded.samples)
+        let recent = if p.output_failed_ms is .Some(at) {
+            now_ms - at < OUTPUT_RETRY_MS
+        } else {
+            false
+        }
+        p.output_failed_ms = .Some(now_ms)
+        p.loaded = .Some(Loaded {
+            message: loaded.message.clone(),
+            samples: loaded.samples,
+            buffer: loaded.buffer,
+            base_ms: position,
+            paused: if recent { true } else { loaded.paused },
+            done: loaded.done,
+        })
+        if paused {
+            return .None
+        }
+        if recent {
+            return .Pause
+        }
+        return .Restart(fraction)
+    }
+    .None
+}
+
+test "speed labels match the button" {
+    assert speed_label(SPEEDS[0]) == "1x"
+    assert speed_label(SPEEDS[1]) == "1.25x"
+    assert speed_label(SPEEDS[2]) == "1.5x"
+    assert speed_label(SPEEDS[3]) == "1.75x"
+    assert speed_label(SPEEDS[4]) == "2x"
+}
+
+test "the chip cycles like the phone" {
+    assert next_cycled_speed(1.0) == 1.5
+    assert next_cycled_speed(1.5) == 2.0
+    assert next_cycled_speed(2.0) == 1.0
+    // A speed chosen from the menu moves on to the next faster one.
+    assert next_cycled_speed(1.25) == 1.5
+    assert next_cycled_speed(1.75) == 2.0
+}
+
+test "unsupported speeds snap to the nearest supported one" {
+    assert supported_speed(1.3) == 1.25
+    assert supported_speed(1.4) == 1.5
+    assert supported_speed(1.8) == 1.75
+    assert supported_speed(0.5) == 1.0
+    assert supported_speed(4.0) == 2.0
+    assert supported_speed(std.f32.INFINITY) == 1.0
+    for speed in SPEEDS {
+        assert supported_speed(speed) == speed
+    }
+    let player = Player.new()
+    assert player.set_speed(1.3) == 1.25
+    assert player.speed() == 1.25
+}
+
+test "setting a speed clamps to the supported range" {
+    let player = Player.new()
+    assert player.speed() == SPEEDS[0]
+    player.set_speed(1.75)
+    assert player.speed() == 1.75
+    player.set_speed(4.0)
+    assert player.speed() == SPEEDS[SPEEDS.len() - 1]
+    player.set_speed(std.f32.NAN)
+    assert player.speed() == SPEEDS[0]
+}
+
+test "a speed still building keeps the queued one" {
+    let loaded = Loaded {
+        message: "clip",
+        samples: 12,
+        buffer: Buffer { samples: 8, factor: 1.5 },
+    }
+    let one_and_a_half = [Stretch { factor: 1.5, samples: 8 }]
+    let both = [Stretch { factor: 1.5, samples: 8 }, Stretch { factor: 2.0, samples: 6 }]
+
+    let waiting = buffer_for(loaded, one_and_a_half, 2.0)
+    assert waiting.samples == 8
+    assert waiting.factor == 1.5
+
+    let built = buffer_for(loaded, both, 2.0)
+    assert built.samples == 6
+    assert built.factor == 2.0
+    let back = buffer_for(loaded, both, 1.5)
+    assert back.samples == 8
+    assert back.factor == 1.5
+    let original = buffer_for(loaded, both, 1.0)
+    assert original.samples == 12
+    assert original.factor == 1.0
+}
+
+test "a speed is preparing until the clip plays at it" {
+    let player = Player.new()
+    player.decoded("clip", 48_000, 0.0)
+    assert !player.preparing_speed("clip")
+    player.speed = 2.0
+    assert player.preparing_speed("clip")
+    assert !player.preparing_speed("another clip")
+    player.loaded = .Some(Loaded {
+        message: "clip",
+        samples: 48_000,
+        buffer: Buffer { samples: 24_000, factor: 2.0 },
+        base_ms: 0,
+        paused: true,
+        done: false,
+    })
+    assert !player.preparing_speed("clip")
+}
+
+test "going back to one x cancels the outstanding compression" {
+    let player = Player.new()
+    player.decoded("clip", 48_000, 0.0)
+    player.set_speed(2.0)
+    let job = player.ensure_stretch()
+    assert job is .Some
+    assert player.stretching == .Some(2.0)
+    player.set_speed(1.0)
+    assert player.stretching is .None
+}
+
+test "clip length and fraction follow the sample rate" {
+    assert clip_length_ms(48_000) == 1_000
+    assert clip_length_ms(24_000) == 500
+    assert fraction_of(500, 48_000) == 0.5
+    assert fraction_of(500, 0) == 0.0
+    assert fraction_of(2_000, 48_000) == 1.0
+    assert fraction_of(-100, 48_000) == 0.0
+}
+
+test "a low rate file is bounded by its time not its samples" {
+    let hour = LONGEST_CLIP_SECONDS
+    assert !too_long(48_000 * 2 * hour, 2, 48_000)
+    assert too_long(48_000 * 2 * hour + 2, 2, 48_000)
+    // Within the sample budget, but four hours at 8 kHz once resampled.
+    assert too_long(48_000 * 2 * hour, 2, 8_000)
+    assert too_long(48_000, 1, 1)
+    assert !too_long(48_000, 1, 48_000)
+}
+
+test "a decoded clip plays, pauses and resumes at its position" {
+    let player = Player.new()
+    player.load("clip", 0.5)
+    assert player.is_playing()
+    assert player.status("clip", .None).state == .Loading
+    player.decoded("clip", 48_000, 0.5)
+    let playing = player.status("clip", .None)
+    assert playing.state == .Playing
+    assert playing.total_ms == 1_000
+    assert playing.position_ms == 500
+
+    // The open output's position advances the clock, scaled by its speed.
+    let with_output = player.status("clip", .Some(250))
+    assert with_output.position_ms == 750
+
+    let step = player.toggle("clip", .Some(250))
+    assert step is .Pause
+    let paused = player.status("clip", .None)
+    assert paused.state == .Paused
+    assert paused.position_ms == 750
+
+    let resume = player.toggle("clip", .None)
+    if resume is .Restart { fraction } {
+        assert fraction == 0.75
+    } else {
+        assert false
+    }
+}
+
+test "a finished clip is handed back once" {
+    let player = Player.new()
+    player.load("clip", 0.0)
+    player.decoded("clip", 48_000, 0.0)
+    let ended = player.sink_empty()
+    if ended is .Some(message) {
+        assert message == "clip"
+    } else {
+        assert false
+    }
+    assert player.status("clip", .None).state == .Idle
+    assert player.take_finished() is .Some
+    assert player.take_finished() is .None
+    player.finished = .Some("other")
+    player.stop()
+    assert player.take_finished() is .None
+}
+
+test "a failing output restarts once then pauses" {
+    let player = Player.new()
+    player.decoded("clip", 48_000, 0.0)
+    assert player.recover_output(.Some(250), 1_000) == .Restart(0.25)
+    if player.loaded is .Some(loaded) {
+        assert !loaded.paused
+        assert !loaded.done
+    } else {
+        assert false
+    }
+    assert player.recover_output(.Some(250), 5_000) == .Pause
+    if player.loaded is .Some(loaded) {
+        assert loaded.paused
+    } else {
+        assert false
+    }
+}
+
+test "the take keeps audio and measures one level per chunk" {
+    let take = Take {}
+    assert take.push([0.1, 0.2], 2)
+    assert take.levels.len() == 1
+    assert !take.push([0.3], 2)
+    assert take.levels.len() == 1
+    assert take.push([0.4, 0.5], 2)
+    assert take.levels.len() == 2
+    assert take.push([0.6], 2)
+    assert take.levels.len() == 3
+    assert take.samples.len() == 6
+    assert take.began
+    assert take.pending == 0
+    assert chunk_len(1, 48_000) == 2_400
+}
+
+test "a take stops at the stall limit or the recording limit" {
+    assert !take_done(false, 1_000, .None, STALLED_MICROPHONE_MS)
+    assert take_done(false, 1_000, .Some(1_000), STALLED_MICROPHONE_MS)
+    assert !take_done(false, 1_000, .Some(999), STALLED_MICROPHONE_MS)
+    assert take_done(true, 1_000, .None, STALLED_MICROPHONE_MS)
+    assert take_done(false, LONGEST_RECORDING_MS, .None, STALLED_MICROPHONE_MS)
+}

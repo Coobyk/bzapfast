@@ -1,0 +1,366 @@
+//! Cache key, size and eviction rules for egui's per-URI image caches.
+//!
+//! Ported from `src/image_cache.rs`: the resident-pixel budget, the estimate
+//! for an image whose decoded size is not known yet, the per-URI entries that
+//! record the frame each was last drawn on, and the sweep that forgets the
+//! longest-idle images until the rest fit. Forgetting a file URI also forgets
+//! the smaller-size copies decoded from the same file (`zapfast-scaled://`).
+//!
+//! Skipped from the Rust module (kept in the native UI): reading the egui
+//! context's temporary data to find the registry, registering bytes with
+//! egui's byte loader (`ctx.include_bytes`), dropping the loaded bytes and GPU
+//! textures (`ctx.forget_image`), and the egui-based tests that draw images and
+//! inspect allocated textures. Callers pass the frame number
+//! (`ctx.cumulative_frame_nr()`) and act on the URIs `include` and `sweep`
+//! return.
+
+namespace zapfast_ui.image_cache
+
+/// Decoded pixels kept resident, in bytes. Anything the current frame drew is
+/// always kept, so this only bounds what has scrolled away. A count would
+/// hold a hundred small thumbnails and a hundred full photos alike.
+pub const BUDGET: u64 = 48 * 1024 * 1024
+
+/// What an image counts against [`BUDGET`] until its decoder reports its size:
+/// one still loading, or one decoded by egui_extras' own loaders (GIF, WebP,
+/// SVG). 96 such images fill the budget.
+pub const UNSIZED: u64 = BUDGET / 96
+
+/// Prefix of a URI decoded at a smaller size by `bounded_image::scaled_uri`.
+pub const SCALED_PREFIX: str = "zapfast-scaled://"
+
+/// One cached image's bookkeeping.
+pub struct Entry {
+    /// Frame the image was last drawn on.
+    pub frame: u64 = 0
+    /// Whether its bytes are registered with egui's byte loader. egui drops
+    /// them once the texture is uploaded, so this is what says a later draw
+    /// has to register them again.
+    pub registered: bool = false
+    /// Bytes of decoded pixels, once known.
+    pub bytes: Option<u64> = .None
+}
+
+pub fn Entry.new(frame: u64, registered: bool) -> Entry {
+    Entry {
+        frame: frame,
+        registered: registered,
+        bytes: .None,
+    }
+}
+
+/// What one image counts against [`BUDGET`].
+pub fn Entry.cost(e: Entry) -> u64 {
+    if e.bytes is .Some(bytes) {
+        bytes
+    } else {
+        UNSIZED
+    }
+}
+
+/// The per-URI image cache.
+pub struct Registry {
+    pub entries: Map<str, Entry> = Map.new()
+}
+
+/// Registers the image under `uri` and marks it drawn this frame. Returns
+/// whether its bytes are fresh and must be given to egui's byte loader: true
+/// the first time, and again after [`Registry.forget`] or [`Registry.sweep`]
+/// dropped it, or after egui dropped them once the texture was uploaded.
+pub fn Registry.include(mut r: Registry, uri: str, frame: u64) -> bool {
+    if r.entries.lookup(uri.clone()) is .Some(entry) {
+        let fresh = !entry.registered
+        r.entries.insert(uri.clone(), Entry {
+            frame: frame,
+            registered: true,
+            bytes: entry.bytes.clone(),
+        })
+        fresh
+    } else {
+        r.entries.insert(uri.clone(), Entry.new(frame, true))
+        true
+    }
+}
+
+/// Marks an image URI as drawn this frame, without registering its bytes.
+pub fn Registry.touch(mut r: Registry, uri: str, frame: u64) {
+    if r.entries.lookup(uri.clone()) is .Some(entry) {
+        r.entries.insert(uri.clone(), Entry {
+            frame: frame,
+            registered: entry.registered,
+            bytes: entry.bytes.clone(),
+        })
+    } else {
+        r.entries.insert(uri.clone(), Entry.new(frame, false))
+    }
+}
+
+/// Records how many bytes of pixels the image under `uri` decoded to, so
+/// [`Registry.sweep`] can weigh it. The decoder calls this off the UI thread;
+/// an image forgotten while it decoded stays forgotten.
+pub fn Registry.sized(mut r: Registry, uri: str, bytes: u64) {
+    if r.entries.lookup(uri.clone()) is .Some(entry) {
+        r.entries.insert(uri.clone(), Entry {
+            frame: entry.frame,
+            registered: entry.registered,
+            bytes: .Some(bytes),
+        })
+    }
+}
+
+/// Forgets one image now rather than once it falls out of the resident
+/// window. Returns every URI the caller must also forget from egui's image
+/// cache: `uri` itself, then the smaller-size copies decoded from the same
+/// file. A later draw registers the bytes again.
+pub fn Registry.forget(mut r: Registry, uri: str) -> Vec<str> {
+    let removed: Vec<str> = []
+    let _ = r.entries.remove(uri.clone())
+    removed.push(uri.clone())
+    let keys: Vec<str> = []
+    for key in r.entries.keys_view() {
+        keys.push(key.clone())
+    }
+    for key in keys {
+        if key != uri && file_of(key.clone()) == uri {
+            let _ = r.entries.remove(key.clone())
+            removed.push(key.clone())
+        }
+    }
+    removed
+}
+
+/// Forgets the images that have not been drawn for the longest, until the
+/// rest fit in the budget. Images the current frame drew are never forgotten,
+/// so a frame that shows more than the budget holds does not reload them on
+/// the next one. Returns the URIs to forget from egui's image cache.
+pub fn Registry.sweep(mut r: Registry, frame: u64) -> Vec<str> {
+    let held = r.held()
+    if held <= BUDGET {
+        return []
+    }
+    let idle: Vec<Idle> = []
+    for key in r.entries.keys_view() {
+        if r.entries.lookup(key.clone()) is .Some(entry) {
+            if entry.frame < frame {
+                idle.push(Idle {
+                    frame: entry.frame,
+                    uri: key.clone(),
+                    cost: entry.cost(),
+                })
+            }
+        }
+    }
+    idle.sort_by { a, b =>
+        match a.frame.cmp(b.frame) {
+            .Equal => a.uri.cmp(b.uri.clone()),
+            other => other,
+        }
+    }
+    let remaining = held
+    let stale: Vec<str> = []
+    for entry in idle {
+        if remaining <= BUDGET {
+            break
+        }
+        remaining -= entry.cost
+        let _ = r.entries.remove(entry.uri.clone())
+        stale.push(entry.uri.clone())
+    }
+    stale
+}
+
+/// Total decoded pixels the registry currently holds.
+pub fn Registry.held(r: Registry) -> u64 {
+    let total: u64 = 0
+    for key in r.entries.keys_view() {
+        if r.entries.lookup(key.clone()) is .Some(entry) {
+            total += entry.cost()
+        }
+    }
+    total
+}
+
+/// Whether `uri` is in the registry, and with which entry.
+pub fn Registry.entry(r: Registry, uri: str) -> Option<Entry> {
+    r.entries.lookup(uri)
+}
+
+struct Idle {
+    frame: u64,
+    uri: str,
+    cost: u64,
+}
+
+/// The file URI an image URI reads: itself, or the file of a scaled copy
+/// (`zapfast-scaled://WxH/file:///…`).
+pub fn file_of(uri: str) -> str {
+    if scaled_file(uri.clone()) is .Some(file) {
+        file
+    } else {
+        uri
+    }
+}
+
+priv fn scaled_file(uri: str) -> Option<str> {
+    if !uri.starts_with(SCALED_PREFIX) {
+        return .None
+    }
+    let rest = uri[SCALED_PREFIX.len()..uri.len()].clone()
+    if split_once(rest, "/") is .None {
+        return .None
+    }
+    let .Some(parts) = split_once(rest, "/") else { return .None }
+    let size = parts.0
+    let file = parts.1
+    if split_once(size, "x") is .None {
+        return .None
+    }
+    let .Some(dims) = split_once(size, "x") else { return .None }
+    if parse_u32(dims.0) is .Some && parse_u32(dims.1) is .Some {
+        return .Some(file)
+    }
+    .None
+}
+
+priv fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(text.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(index) = at else {
+        return .None
+    }
+    .Some((
+        text[0..index].clone(),
+        text[index + sep.len()..text.len()].clone(),
+    ))
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u32()
+        if value > (std.u32.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn uri(index: u64) -> str {
+    "bytes://test-${index}"
+}
+
+/// How many images of unknown size the budget holds.
+const UNSIZED_RESIDENT: u64 = BUDGET / UNSIZED
+
+test "a forgotten image is released and registers again when drawn" {
+    let r = Registry {}
+    assert r.include("bytes://one", 0)
+    assert r.entry("bytes://one") is .Some
+    // Already registered on this frame: nothing fresh for egui.
+    assert !r.include("bytes://one", 0)
+    let gone = r.forget("bytes://one")
+    assert gone == ["bytes://one"]
+    assert r.entry("bytes://one") is .None
+    assert r.include("bytes://one", 1)
+    assert r.entry("bytes://one") is .Some
+}
+
+test "forgetting a file forgets its scaled copies" {
+    let r = Registry {}
+    let file = "file:///media/photo.jpg"
+    let scaled = "zapfast-scaled://64x64/file:///media/photo.jpg"
+    let other = "zapfast-scaled://64x64/file:///media/other.jpg"
+    r.include(scaled.clone(), 0)
+    r.include(other.clone(), 0)
+    let gone = r.forget(file)
+    assert gone.contains(scaled.clone())
+    assert r.entry(scaled) is .None
+    assert r.entry(other) is .Some
+}
+
+test "file_of unwraps scaled URIs and keeps plain ones" {
+    let file = "file:///media/photo.jpg"
+    assert file_of("zapfast-scaled://128x64/file:///media/photo.jpg") == file
+    assert file_of(file) == file
+    assert file_of("zapfast-scaled://64/file:///media/photo.jpg") == "zapfast-scaled://64/file:///media/photo.jpg"
+    assert file_of("zapfast-scaled://wxh/file:///media/photo.jpg") == "zapfast-scaled://wxh/file:///media/photo.jpg"
+}
+
+test "images the current frame drew are never released" {
+    let r = Registry {}
+    let total = UNSIZED_RESIDENT + 40
+    for index in 0..total {
+        r.include(uri(index), 0)
+    }
+    assert r.sweep(0).is_empty()
+    for index in 0..total {
+        assert r.entry(uri(index)) is .Some
+    }
+    assert r.held() > BUDGET
+}
+
+test "images that scroll away are released" {
+    let r = Registry {}
+    let total = UNSIZED_RESIDENT + 40
+    for index in 0..total {
+        r.include(uri(index), 0)
+    }
+    let stale = r.sweep(1)
+    assert stale.len() == 40
+    assert r.entry(uri(0)) is .None
+    assert r.entries.len() == UNSIZED_RESIDENT
+    assert r.held() <= BUDGET
+}
+
+test "a released image is registered again when it comes back" {
+    let r = Registry {}
+    let total = UNSIZED_RESIDENT + 40
+    for index in 0..total {
+        r.include(uri(index), 0)
+    }
+    let stale = r.sweep(1)
+    let gone = stale[0].clone()
+    assert !r.entries.contains(gone.clone())
+    assert r.include(gone.clone(), 2)
+    assert r.entry(gone) is .Some
+}
+
+test "the budget counts bytes, not images" {
+    let r = Registry {}
+    let photo = uri(9000)
+    r.include(photo.clone(), 0)
+    r.sized(photo.clone(), BUDGET)
+    let thumbnails = UNSIZED_RESIDENT * 3
+    for index in 0..thumbnails {
+        r.include(uri(index), 1)
+        r.sized(uri(index), 64 * 64 * 4)
+    }
+    let stale = r.sweep(2)
+    assert stale == [photo.clone()]
+    assert r.entry(photo) is .None
+    assert r.entries.len() == thumbnails
+}
+
+test "a size reported after forget does not resurrect the image" {
+    let r = Registry {}
+    r.touch("bytes://photo", 0)
+    r.sized("bytes://photo", 1000)
+    if r.entry("bytes://photo") is .Some(entry) {
+        assert entry.bytes == .Some(1000)
+        assert !entry.registered
+    }
+    r.forget("bytes://photo")
+    r.sized("bytes://photo", 2000)
+    assert r.entry("bytes://photo") is .None
+}

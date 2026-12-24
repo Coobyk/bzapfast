@@ -1,0 +1,693 @@
+//! Size limits and dimension math for the bounded image loader.
+//!
+//! Ported from the pure parts of `src/bounded_image.rs`: the per-side and
+//! allocation bounds a source is rejected against before any pixel buffer is
+//! reserved, the texture-side fit, the cover-box and orientation scaling
+//! arithmetic, the `zapfast-scaled://` URI encoding and parsing, the
+//! content-signature routing that defers only GIF and WebP (and formats the
+//! `image` crate does not recognise) to the other loaders, and the per-URI
+//! work cache that keeps a stale request from overwriting a newer one.
+//!
+//! Skipped from the Rust module (kept in the native UI): the `image` crate
+//! decoding itself (format detection by header, orientation application,
+//! premultiplied area averaging, and `ColorImage` construction), the
+//! background decoder threads and scratch buffers (including `malloc_trim`),
+//! egui's loader registration and byte storage (`install`, `try_load_bytes`,
+//! `forget`, `request_repaint`), reading `max_texture_side` from the egui
+//! context, `crate::util::image_uri` path formatting and extension
+//! extraction, and the report into `crate::image_cache::sized`.
+
+namespace zapfast_ui.bounded_image
+
+/// The bound applied before a source is decoded: a per-side pixel cap and a
+/// decoded-buffer allowance, both enforced before any buffer is reserved.
+@derive(Eq)
+pub struct Bound {
+    pub max_side: u32 = 0
+    pub max_alloc: u64 = 0
+}
+
+/// Inline thumbnails (`bytes://`) are tiny by nature, so they get a tight
+/// bound that matches the poster limits in `animation`: a 4096-pixel side and
+/// a 64 MiB decoded buffer.
+pub const THUMBNAIL: Bound = Bound {
+    max_side: 4096,
+    max_alloc: 64 * 1024 * 1024,
+}
+
+/// Downloaded full photos (`file://`) get a generous bound: the `image`
+/// crate's own default 512 MiB ceiling, plus a per-side cap far above any
+/// real photo that still blocks an absurdly thin, long image.
+pub const PHOTO: Bound = Bound {
+    max_side: 30_000,
+    max_alloc: 512 * 1024 * 1024,
+}
+
+/// The bound for the image behind `uri`: the tight thumbnail bound for inline
+/// `bytes://` images, the photo bound for everything else.
+pub fn bound_for(uri: str) -> Bound {
+    if uri.starts_with("bytes://") {
+        THUMBNAIL
+    } else {
+        PHOTO
+    }
+}
+
+/// Whether a source of `width` by `height` pixels and `total_bytes` of
+/// decoded pixels fits `bound`: the header's sides must fit `max_side` and
+/// the decode buffer must fit `max_alloc`.
+pub fn Bound.allows(b: Bound, width: u32, height: u32, total_bytes: u64) -> bool {
+    if width > b.max_side || height > b.max_side {
+        return false
+    }
+    total_bytes <= b.max_alloc
+}
+
+/// The largest texture side the GPU takes, saturating a backend report that
+/// does not fit in a `u32`.
+pub fn texture_side(reported: u64) -> u32 {
+    if reported > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        reported.to_u32()
+    }
+}
+
+/// The scheme of a picture decoded at the size it is shown at
+/// ([`scaled_uri`]): `zapfast-scaled://<width>x<height>/<file URI>`.
+pub const SCALED: str = "zapfast-scaled://"
+
+/// Scaled boxes round up to this many pixels a side, so a window resized by a
+/// few points reuses the texture it has.
+pub const SCALE_STEP: u32 = 64
+
+/// The rounded-up pixel side for `points` points at `pixels_per_point`:
+/// rounded up to whole pixels, clamped to 1..65_536, then rounded up to a
+/// multiple of [`SCALE_STEP`].
+pub fn scale_side(points: f32, pixels_per_point: f32) -> u32 {
+    let raw = std.f32.ceil(points * pixels_per_point)
+    let pixels = if raw <= 1.0 {
+        1
+    } else if raw >= 65_536.0 {
+        65_536
+    } else {
+        raw.to_u32()
+    }
+    ((pixels + SCALE_STEP - 1) / SCALE_STEP) * SCALE_STEP
+}
+
+/// The URI of the picture from `file` (with the given file `extension`, no
+/// dot) decoded no larger than it takes to cover `width` by `height` points
+/// at `pixels_per_point` on both sides. GIF, WebP and SVG keep their plain
+/// URI: egui animates the first two by extension and only egui_extras' loader
+/// draws the third.
+pub fn scaled_uri(
+    file: str,
+    extension: str,
+    width: f32,
+    height: f32,
+    pixels_per_point: f32,
+) -> str {
+    if std.text.eq_ignore_ascii_case(extension, "gif")
+        || std.text.eq_ignore_ascii_case(extension, "webp")
+        || std.text.eq_ignore_ascii_case(extension, "svg")
+    {
+        return file.clone()
+    }
+    let width_side = scale_side(width, pixels_per_point)
+    let height_side = scale_side(height, pixels_per_point)
+    "${SCALED}${width_side}x${height_side}/${file}"
+}
+
+/// The box and the file URI of a [`scaled_uri`].
+pub struct Scaled {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub file: str = ""
+}
+
+/// The box and file URI encoded in a `zapfast-scaled://` URI, or `None` when
+/// the URI is not one this module produced.
+pub fn parse_scaled(uri: str) -> Option<Scaled> {
+    if !uri.starts_with(SCALED) {
+        return .None
+    }
+    let rest = uri[SCALED.len()..uri.len()].clone()
+    let .Some(parts) = split_once(rest, "/") else {
+        return .None
+    }
+    let size = parts.0
+    let file = parts.1
+    let .Some(dims) = split_once(size, "x") else {
+        return .None
+    }
+    let .Some(width) = parse_u32(dims.0) else {
+        return .None
+    }
+    let .Some(height) = parse_u32(dims.1) else {
+        return .None
+    }
+    .Some(Scaled {
+        width: width,
+        height: height,
+        file: file,
+    })
+}
+
+/// The file URI an image URI reads: itself, or the file of a [`scaled_uri`].
+pub fn file_of(uri: str) -> str {
+    if parse_scaled(uri.clone()) is .Some(scaled) {
+        scaled.file
+    } else {
+        uri
+    }
+}
+
+/// Whether a picture with a side past `side` must be scaled to fit the
+/// largest texture the GPU takes.
+pub fn exceeds(width: u32, height: u32, side: u32) -> bool {
+    width > side || height > side
+}
+
+/// The dimensions of a picture scaled down to fit a `side`-by-`side` box,
+/// keeping its proportions, as `image::DynamicImage::resize` does. Never
+/// below one pixel.
+pub fn fit_dimensions(width: u32, height: u32, side: u32) -> [u32; 2] {
+    if width == 0 || height == 0 {
+        return [0, 0]
+    }
+    let ratio = std.f32.min(
+        side.to_f32() / width.to_f32(),
+        side.to_f32() / height.to_f32(),
+    )
+    [
+        at_least_one(width.to_f32() * ratio),
+        at_least_one(height.to_f32() * ratio),
+    ]
+}
+
+/// The dimensions to upload: the picture's own when it fits `side`, else
+/// [`fit_dimensions`]. The picture still reports its own size.
+pub fn fitted_dimensions(width: u32, height: u32, side: u32) -> [u32; 2] {
+    if exceeds(width, height, side) {
+        fit_dimensions(width, height, side)
+    } else {
+        [width, height]
+    }
+}
+
+/// EXIF orientation, as `image::metadata::Orientation` names it.
+pub enum Orientation {
+    NoTransforms,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    FlipHorizontal,
+    FlipVertical,
+    Rotate90FlipH,
+    Rotate270FlipH,
+}
+
+/// Whether the orientation swaps width and height.
+pub fn Orientation.turns(o: Orientation) -> bool {
+    match o {
+        .Rotate90 | .Rotate270 | .Rotate90FlipH | .Rotate270FlipH => true,
+        _ => false,
+    }
+}
+
+/// The picture's own size as it shows once oriented.
+pub fn shown_dimensions(width: u32, height: u32, orientation: Orientation) -> [u32; 2] {
+    if Orientation.turns(orientation) {
+        [height, width]
+    } else {
+        [width, height]
+    }
+}
+
+/// The resolution a decoded picture is scaled to for `cover`: the smallest
+/// size that still covers `cover_width` by `cover_height` once oriented, never
+/// enlarged. The result is the oriented resolution; the picture still reports
+/// [`shown_dimensions`] as its source size.
+pub fn scaled_dimensions(
+    width: u32,
+    height: u32,
+    cover_width: u32,
+    cover_height: u32,
+    orientation: Orientation,
+) -> [u32; 2] {
+    if width == 0 || height == 0 {
+        return [0, 0]
+    }
+    let shown = shown_dimensions(width, height, orientation)
+    let scale = std.f32.min(
+        1.0,
+        std.f32.max(
+            cover_width.to_f32() / shown[0].to_f32(),
+            cover_height.to_f32() / shown[1].to_f32(),
+        ),
+    )
+    let out_width = clamp_count(width.to_f32() * scale, width)
+    let out_height = clamp_count(height.to_f32() * scale, height)
+    if Orientation.turns(orientation) {
+        [out_height, out_width]
+    } else {
+        [out_width, out_height]
+    }
+}
+
+/// The resolution to upload for a picture covering a box: [`scaled_dimensions`]
+/// first, then fitted to `texture_side`.
+pub fn cover_dimensions(
+    width: u32,
+    height: u32,
+    cover_width: u32,
+    cover_height: u32,
+    texture_side: u32,
+    orientation: Orientation,
+) -> [u32; 2] {
+    let scaled = scaled_dimensions(width, height, cover_width, cover_height, orientation)
+    fitted_dimensions(scaled[0], scaled[1], texture_side)
+}
+
+/// Whether to leave these bytes to egui_extras' own loaders, decided by the
+/// content's signature alone so a mislabelled extension or MIME cannot route a
+/// bomb around the limit. Every raster the `image` crate recognises is bounded
+/// here, except genuine GIF and WebP, which go to the animated loaders.
+/// Anything it does not recognise (SVG, which only egui_extras' SVG loader
+/// reads) is deferred too: the unbounded loader guesses formats the same way,
+/// so it cannot decode those either.
+pub fn deferred(bytes: [u8]) -> bool {
+    if is_gif(bytes) || is_webp(bytes) {
+        return true
+    }
+    !is_still_raster(bytes)
+}
+
+priv fn is_gif(bytes: [u8]) -> bool {
+    std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a")
+}
+
+priv fn is_webp(bytes: [u8]) -> bool {
+    bytes.len() >= 12
+        && std.bytes.starts_with(bytes, b"RIFF")
+        && std.bytes.eq(bytes[8..12], b"WEBP")
+}
+
+/// Signatures the `image` crate recognises for still rasters other than GIF
+/// and WebP, which are always bounded here.
+priv fn is_still_raster(bytes: [u8]) -> bool {
+    if bytes.len() >= 8 && std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1a\n") {
+        return true
+    }
+    if bytes.len() >= 3 && std.bytes.eq(bytes[0..3], b"\xff\xd8\xff") {
+        return true
+    }
+    if is_tiff(bytes) || is_ico(bytes) {
+        return true
+    }
+    if std.bytes.starts_with(bytes, b"BM")
+        || std.bytes.starts_with(bytes, b"qoif")
+        || std.bytes.starts_with(bytes, b"DDS ")
+        || std.bytes.starts_with(bytes, b"farbfeld")
+        || std.bytes.starts_with(bytes, b"#?RADIANCE")
+        || std.bytes.starts_with(bytes, b"#?RGBE")
+    {
+        return true
+    }
+    if bytes.len() >= 4 && std.bytes.eq(bytes[0..4], b"\x76\x2f\x31\x01") {
+        return true
+    }
+    is_pnm(bytes)
+}
+
+priv fn is_tiff(bytes: [u8]) -> bool {
+    (bytes.len() >= 4 && std.bytes.eq(bytes[0..4], b"II*\x00"))
+        || (bytes.len() >= 4 && std.bytes.eq(bytes[0..4], b"MM\x00*"))
+}
+
+priv fn is_ico(bytes: [u8]) -> bool {
+    bytes.len() >= 4
+        && std.bytes.eq(bytes[0..4], b"\x00\x00\x01\x00")
+        || bytes.len() >= 4 && std.bytes.eq(bytes[0..4], b"\x00\x00\x02\x00")
+}
+
+priv fn is_pnm(bytes: [u8]) -> bool {
+    if bytes.len() < 3 {
+        return false
+    }
+    if bytes[0] != 'P' || bytes[1] < '1' || bytes[1] > '7' {
+        return false
+    }
+    let kind = bytes[2]
+    kind == ' ' || kind == '\t' || kind == '\n' || kind == '\r'
+}
+
+/// One cached image request's state. It answers `Pending` until the work is
+/// finished.
+pub enum Answer {
+    Pending,
+    Ready(u64),
+    Failed(str),
+}
+
+/// One request's place in the cache: what it answers, and which request it
+/// is, so that a worker whose request was forgotten and asked for again in
+/// the meantime stores nothing over the newer one. A file's URI stays the
+/// same when the file is replaced, so that would show the old picture.
+pub struct Slot {
+    pub request: u64 = 0
+    pub answer: Answer = .Pending,
+}
+
+/// Image work started elsewhere, kept by URI until it is forgotten.
+pub struct Work {
+    pub cache: Map<str, Slot> = Map.new()
+    /// Numbers the requests, so that a worker can tell its own place.
+    pub next_request: u64 = 0
+}
+
+/// A request [`Work.begin`] took a place for, to be finished on whichever
+/// thread does the work.
+pub struct Request {
+    pub uri: str = ""
+    pub request: u64 = 0
+}
+
+/// Takes a place for a new request for `uri`, which answers `Pending` until
+/// the request is finished.
+pub fn Work.begin(mut w: Work, uri: str) -> Request {
+    let request = w.next_request
+    w.next_request = request + 1
+    w.cache.insert(uri.clone(), Slot {
+        request: request,
+        answer: .Pending,
+    })
+    Request {
+        uri: uri.clone(),
+        request: request,
+    }
+}
+
+/// What `uri` answers now, if its work has been started.
+pub fn Work.answer(w: Work, uri: str) -> Option<Answer> {
+    if w.cache.lookup(uri) is .Some(slot) {
+        .Some(slot.answer)
+    } else {
+        .None
+    }
+}
+
+/// Finishes `request` with `answer`. Only the place this request still holds
+/// is waiting for the result, so a forgotten or replaced request stores
+/// nothing. Returns whether the result was stored, meaning the window should
+/// repaint.
+pub fn Work.finish(mut w: Work, request: Request, answer: Answer) -> bool {
+    if w.cache.lookup(request.uri.clone()) is .Some(slot) {
+        if slot.request == request.request {
+            w.cache.insert(request.uri.clone(), Slot {
+                request: slot.request,
+                answer: answer.clone(),
+            })
+            return true
+        }
+    }
+    false
+}
+
+/// Total bytes the cache holds: a ready image's decoded pixels, an error
+/// message's length, and nothing while pending.
+pub fn Work.byte_size(w: Work) -> u64 {
+    let total: u64 = 0
+    for key in w.cache.keys_view() {
+        if w.cache.lookup(key.clone()) is .Some(slot) {
+            if slot.answer is .Ready(bytes) {
+                total += bytes
+            } else if slot.answer is .Failed(message) {
+                total += message.len()
+            }
+        }
+    }
+    total
+}
+
+/// Whether any request has not finished yet.
+pub fn Work.has_pending(w: Work) -> bool {
+    for key in w.cache.keys_view() {
+        if w.cache.lookup(key.clone()) is .Some(slot) {
+            if slot.answer is .Pending {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Forgets one image URI and takes back its place.
+pub fn Work.forget(mut w: Work, uri: str) {
+    let _ = w.cache.remove(uri)
+}
+
+/// Forgets an image and every frame of it: a frame is asked for under the
+/// image's URI with its index appended (`<uri>#<index>`).
+pub fn Work.forget_frames(mut w: Work, uri: str) {
+    let frame = "${uri}#"
+    let gone: Vec<str> = []
+    for key in w.cache.keys_view() {
+        if key == uri || key.starts_with(frame.clone()) {
+            gone.push(key.clone())
+        }
+    }
+    for key in gone {
+        let _ = w.cache.remove(key)
+    }
+}
+
+/// Forgets every cached image.
+pub fn Work.forget_all(mut w: Work) {
+    w.cache.clear()
+}
+
+priv fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(text.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(index) = at else {
+        return .None
+    }
+    .Some((
+        text[0..index].clone(),
+        text[index + sep.len()..text.len()].clone(),
+    ))
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u32()
+        if value > (std.u32.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn at_least_one(value: f32) -> u32 {
+    let rounded = std.f32.round(value)
+    if rounded <= 1.0 {
+        1
+    } else {
+        rounded.to_u32()
+    }
+}
+
+priv fn clamp_count(value: f32, max: u32) -> u32 {
+    let rounded = std.f32.round(value)
+    if rounded <= 1.0 {
+        1
+    } else if rounded >= max.to_f32() {
+        max
+    } else {
+        rounded.to_u32()
+    }
+}
+
+test "thumbnails get the tight bound and photos the generous one" {
+    assert bound_for("bytes://thumb") == THUMBNAIL
+    assert bound_for("file:///media/photo.jpg") == PHOTO
+    assert THUMBNAIL.max_side == 4096
+    assert PHOTO.max_side == 30_000
+}
+
+test "a pixel bomb is refused before any buffer is reserved" {
+    assert !THUMBNAIL.allows(50_000, 50_000, 10_000_000_000)
+    assert !PHOTO.allows(50_000, 50_000, 10_000_000_000)
+    assert THUMBNAIL.allows(4096, 4096, THUMBNAIL.max_alloc)
+    assert !THUMBNAIL.allows(4097, 100, 1000)
+    assert !THUMBNAIL.allows(100, 100, THUMBNAIL.max_alloc + 1)
+    assert PHOTO.allows(30_000, 100, PHOTO.max_alloc)
+    assert !PHOTO.allows(30_001, 100, 1000)
+}
+
+test "a texture side wider than u32 saturates" {
+    assert texture_side(4096) == 4096
+    assert texture_side(std.u32.MAX.to_u64() + 1) == std.u32.MAX
+}
+
+test "a scaled URI rounds its box to the step and keeps its file" {
+    let file = "file:///media/photo.jpg"
+    let uri = scaled_uri(file, "jpg", 330.0, 440.0, 2.0)
+    assert uri == "zapfast-scaled://704x896/file:///media/photo.jpg"
+    if parse_scaled(uri.clone()) is .Some(scaled) {
+        assert scaled.width == 704
+        assert scaled.height == 896
+        assert scaled.file == file
+    }
+    assert scaled_uri(file, "jpg", 331.0, 440.0, 2.0) == uri
+    assert file_of(uri) == file
+    assert file_of(file) == file
+}
+
+test "GIF, WebP and SVG keep their plain loader" {
+    for kept in ["gif", "GIF", "webp", "WEBP", "svg", "SvG"] {
+        let file = "file:///media/a.${kept}"
+        assert scaled_uri(file, kept, 100.0, 100.0, 1.0) == file
+    }
+    assert scale_side(0.0, 1.0) == 64
+    assert scale_side(100.0, 1.0) == 128
+    assert scale_side(100.0, 1.0) == scale_side(101.0, 1.0)
+}
+
+test "a malformed scaled URI is not unwrapped" {
+    assert file_of("zapfast-scaled://64/file:///media/photo.jpg") == "zapfast-scaled://64/file:///media/photo.jpg"
+    assert file_of("zapfast-scaled://wxh/file:///media/photo.jpg") == "zapfast-scaled://wxh/file:///media/photo.jpg"
+}
+
+test "a picture past the texture side is scaled down to fit it" {
+    assert fit_dimensions(320, 108, 205) == [205, 69]
+    assert fit_dimensions(1280, 432, 1024) == [1024, 346]
+    assert fit_dimensions(640, 216, 409) == [409, 138]
+    assert fit_dimensions(216, 640, 409) == [138, 409]
+    assert fit_dimensions(640, 640, 409) == [409, 409]
+    assert fit_dimensions(409, 138, 409) == [409, 138]
+    assert !exceeds(409, 138, 409)
+    assert exceeds(640, 138, 409)
+    assert fitted_dimensions(409, 138, 409) == [409, 138]
+    assert fitted_dimensions(640, 216, 409) == [409, 138]
+}
+
+test "a scaled picture covers its box and never enlarges" {
+    assert scaled_dimensions(4000, 3000, 448, 448, .NoTransforms) == [597, 448]
+    assert scaled_dimensions(200, 100, 448, 448, .NoTransforms) == [200, 100]
+    assert shown_dimensions(4000, 3000, .NoTransforms) == [4000, 3000]
+}
+
+test "a scaled picture still fits the texture side" {
+    assert cover_dimensions(4000, 1000, 2048, 2048, 1024, .NoTransforms) == [1024, 256]
+}
+
+test "a turned picture covers its box as it shows" {
+    assert Orientation.turns(.Rotate90)
+    assert Orientation.turns(.Rotate270FlipH)
+    assert !Orientation.turns(.Rotate180)
+    assert shown_dimensions(400, 200, .Rotate90) == [200, 400]
+    assert scaled_dimensions(400, 200, 50, 50, .Rotate90) == [50, 100]
+}
+
+test "routing follows the content signature, not a label" {
+    assert !deferred(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    assert !deferred(b"\xff\xd8\xff\xe0")
+    assert !deferred(b"BM\x00\x00")
+    assert !deferred(b"II*\x00")
+    assert !deferred(b"MM\x00*")
+    assert !deferred(b"qoif\x00")
+    assert !deferred(b"P6 1 1 255")
+    assert deferred(b"GIF87a")
+    assert deferred(b"GIF89a")
+    assert deferred(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+    assert deferred(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+    assert deferred(b"")
+    // A PNG carrying SVG-looking text near its start is still a PNG.
+    let tagged: Vec<u8> = []
+    tagged.push_bytes(b"\x89PNG\r\n\x1a\n")
+    tagged.push_bytes(b"\x00\x00\x00\rIHDR")
+    tagged.push_bytes(b"<?xml <svg")
+    assert !deferred(tagged)
+}
+
+test "a finished request answers its image and counts its bytes" {
+    let w = Work {}
+    assert !w.has_pending()
+    let request = w.begin("bytes://one")
+    assert w.has_pending()
+    assert w.byte_size() == 0
+    if w.answer("bytes://one") is .Some(answer) {
+        assert answer is .Pending
+    } else {
+        assert false
+    }
+    assert w.finish(request, .Ready(1000))
+    assert !w.has_pending()
+    assert w.byte_size() == 1000
+    if w.answer("bytes://one") is .Some(answer) {
+        assert answer is .Ready(1000)
+    } else {
+        assert false
+    }
+}
+
+test "a failed request counts its message's bytes" {
+    let w = Work {}
+    let request = w.begin("bytes://broken")
+    assert w.finish(request, .Failed("nope"))
+    assert w.byte_size() == 4
+}
+
+test "a forgotten request stores nothing" {
+    let w = Work {}
+    let request = w.begin("bytes://gone")
+    w.forget("bytes://gone")
+    assert !w.finish(request, .Ready(64))
+    assert w.answer("bytes://gone") is .None
+    assert w.byte_size() == 0
+}
+
+test "a replaced request stores nothing over the newer one" {
+    let w = Work {}
+    let slow = w.begin("bytes://same")
+    w.forget("bytes://same")
+    let quick = w.begin("bytes://same")
+    assert w.finish(quick, .Ready(50))
+    assert !w.finish(slow, .Ready(99))
+    if w.answer("bytes://same") is .Some(answer) {
+        assert answer is .Ready(50)
+    } else {
+        assert false
+    }
+}
+
+test "forgetting an image also forgets its frames" {
+    let w = Work {}
+    let _ = w.begin("bytes://wide.gif")
+    let _ = w.begin("bytes://wide.gif#0")
+    let _ = w.begin("bytes://wide.gif#3")
+    let _ = w.begin("bytes://other.gif#0")
+    w.forget_frames("bytes://wide.gif")
+    assert w.answer("bytes://wide.gif") is .None
+    assert w.answer("bytes://wide.gif#0") is .None
+    assert w.answer("bytes://wide.gif#3") is .None
+    assert w.answer("bytes://other.gif#0") is .Some
+    w.forget_all()
+    assert w.answer("bytes://other.gif#0") is .None
+    assert w.byte_size() == 0
+}

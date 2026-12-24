@@ -1,0 +1,664 @@
+//! Frame-by-frame focus traces: what AccessKit is told has focus in every
+//! frame of a keyboard scenario. A screen reader speaks each change of that
+//! focus, so a frame that reports the window (the tree's root), or a key
+//! that moves focus twice (to a node and on, or away and straight back), is
+//! heard as "ZapFast window" or as an extra item, however briefly it lasts.
+//!
+//! Ported from the pure logic of `src/demo/focus_trace.rs`: the frame model,
+//! the effective node behind a tree's focus (a valid active descendant, else
+//! the focus itself), the nearest-first ancestor chain, the reader's spoken
+//! identity, the failure rules (focus on the window, the same item under a
+//! new node id, a second focus change for one action) and the failure dump.
+//!
+//! Skipped, because they drive egui and the native accessibility tree:
+//!
+//! - `Trace::new`, `Trace::frame`, `settle`, `press`, `hold`, `window`,
+//!   `last`, the egui `Context`/`App` setup and the AccessKit output read
+//!   (here the caller supplies each frame's [`Tree`] through
+//!   [`Trace.record`], incrementing the action with [`Trace.next_action`]);
+//! - the egui-only frame fields and dump columns (`egui` focused widget,
+//!   `layer` and `passes`);
+//! - the demo/test helpers that draw the app or inspect egui context storage
+//!   (`key_press`, `alt`, `long_chat`, `focus_stop`, `no_chat_open`, `tap`,
+//!   `photo_chat`, `escape_back_to_the_list`, `walk_to`, `pointer_click`,
+//!   `first_control`, `open_cropper`, `replying_to`, `clock_at`) and the
+//!   scenarios that call them.
+
+namespace zapfast_ui.demo_focus_trace
+
+/// AccessKit's root node id: the window itself.
+pub const ROOT: u64 = 0
+
+/// One accessibility node as the focus rules read it.
+pub struct Node {
+    pub id: u64 = 0
+    pub role: str = ""
+    pub label: Option<str> = .None
+    pub value: Option<str> = .None
+    pub description: Option<str> = .None
+    pub selected: Option<bool> = .None
+    /// `Off`, `On` or `Mixed`, when the node toggles.
+    pub toggled: Option<str> = .None
+    pub position_in_set: Option<u64> = .None
+    pub size_of_set: Option<u64> = .None
+    /// AccessKit's active descendant, when the focused node has one.
+    pub active_descendant: Option<u64> = .None
+    pub children: Vec<u64> = []
+}
+
+/// One frame's accessibility update: the tree's focus and the nodes it
+/// carries.
+pub struct Tree {
+    pub focus: u64 = 0
+    pub nodes: Vec<Node> = []
+}
+
+/// One frame as a screen reader sees it.
+pub struct Frame {
+    pub step: str = ""
+    /// The user action this frame belongs to: its key frame and the quiet
+    /// frames after it.
+    pub action: u64 = 0
+    /// The tree's focus.
+    pub focus: u64 = 0
+    /// Where the reader is: the focused node's active descendant, if it has
+    /// one in this update, else the focused node.
+    pub effective: u64 = 0
+    /// The effective node's ancestors, nearest first. A reader announces
+    /// the ancestors that changed, so a node moved under another parent is
+    /// heard again.
+    pub ancestors: Vec<u64> = []
+    /// The effective node's role and label, for the failure dump.
+    pub name: str = ""
+    /// What a reader says of the effective node: a change while it keeps
+    /// focus is read out again.
+    pub spoken: str = ""
+    /// How many nodes the frame's update carries.
+    pub nodes: u64 = 0
+}
+
+fn find_node(nodes: Vec<Node>, id: u64) -> Option<Node> {
+    let index: u64 = 0
+    while index < nodes.len() {
+        let node = nodes[index].clone()
+        if node.id == id {
+            return .Some(node)
+        }
+        index += 1
+    }
+    .None
+}
+
+fn same_ids(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let index: u64 = 0
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+/// The effective node's role and label, the root named `WINDOW`, or
+/// `missing node`. Labels longer than 24 characters are cut for the dump.
+pub fn describe(tree: Tree, id: u64) -> str {
+    if id == ROOT {
+        return "WINDOW"
+    }
+    if find_node(tree.nodes.clone(), id) is .Some(node) {
+        let label = if node.label is .Some(text) {
+            let short: str = ""
+            let taken: u64 = 0
+            for c in text.chars() {
+                if taken >= 24 {
+                    break
+                }
+                short.push_scalar(c)
+                taken += 1
+            }
+            short
+        } else {
+            ""
+        }
+        return "${node.role} \"${label}\""
+    }
+    "missing node"
+}
+
+fn opt_text(value: Option<str>) -> str {
+    if value is .Some(text) {
+        return "Some(\"${text}\")"
+    }
+    "None"
+}
+
+fn opt_bool(value: Option<bool>) -> str {
+    if value is .Some(flag) {
+        return "Some(${flag})"
+    }
+    "None"
+}
+
+fn opt_num(value: Option<u64>) -> str {
+    if value is .Some(number) {
+        return "Some(${number})"
+    }
+    "None"
+}
+
+/// What a reader says of the node, joining the fields that make up its
+/// announcement, or an empty string when the node is missing.
+pub fn spoken(tree: Tree, id: u64) -> str {
+    if find_node(tree.nodes.clone(), id) is .Some(node) {
+        return "${node.role}|${opt_text(node.label.clone())}|${opt_text(node.value.clone())}|${opt_text(node.description.clone())}|${opt_bool(node.selected)}|${opt_text(node.toggled.clone())}|${opt_num(node.position_in_set)}|${opt_num(node.size_of_set)}"
+    }
+    ""
+}
+
+/// Where the reader is: the focused node's active descendant when the
+/// focused node has one that is also in this update, else the focus itself.
+pub fn effective(tree: Tree) -> u64 {
+    if find_node(tree.nodes.clone(), tree.focus) is .Some(focused) {
+        if focused.active_descendant is .Some(active) {
+            if find_node(tree.nodes.clone(), active) is .Some(_) {
+                return active
+            }
+        }
+    }
+    tree.focus
+}
+
+/// The effective node's ancestors, nearest first, stopping after 65 to
+/// guard against a cycle.
+pub fn ancestors(tree: Tree, start: u64) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    let current = start
+    loop {
+        let parent: Option<u64> = .None
+        let index: u64 = 0
+        while index < tree.nodes.len() {
+            let node = tree.nodes[index]
+            if node.children.contains(current) {
+                parent = .Some(node.id)
+                break
+            }
+            index += 1
+        }
+        if parent is .Some(found) {
+            chain.push(found)
+            current = found
+            if chain.len() > 64 {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    chain
+}
+
+pub fn Frame.from_tree(step: str, action: u64, tree: Tree) -> Frame {
+    let reader = effective(tree.clone())
+    Frame {
+        step: step.clone(),
+        action: action,
+        focus: tree.focus,
+        effective: reader,
+        ancestors: ancestors(tree.clone(), reader),
+        name: describe(tree.clone(), reader),
+        spoken: spoken(tree.clone(), reader),
+        nodes: tree.nodes.len(),
+    }
+}
+
+/// Whether two frames are the same to the reader: same effective node, same
+/// ancestor chain and same spoken content.
+pub fn Frame.same_heard(frame: Frame, other: Frame) -> bool {
+    if frame.effective != other.effective {
+        return false
+    }
+    if !same_ids(frame.ancestors.clone(), other.ancestors.clone()) {
+        return false
+    }
+    frame.spoken == other.spoken
+}
+
+fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width {
+        out.push_scalar(' ')
+    }
+    out
+}
+
+fn ids_text(ids: Vec<u64>) -> str {
+    let out: str = "["
+    let index: u64 = 0
+    while index < ids.len() {
+        if index > 0 {
+            out.push(", ")
+        }
+        let shortened = ids[index] % 10_000
+        out.push("${shortened}")
+        index += 1
+    }
+    out.push_scalar(']')
+    out
+}
+
+/// Failures from frame `from` on: the window reported as focus, one action
+/// heard as more than one focus change, or the item focus is on given a new
+/// node id, which a reader hears as a move to it.
+pub fn failures(frames: Vec<Frame>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let index: u64 = 0
+    while index < frames.len() {
+        if index >= from {
+            let frame = frames[index]
+            if frame.focus == ROOT {
+                out.push("frame #${index} (${frame.step}): focus is the window")
+            }
+        }
+        index += 1
+    }
+    let start = if from > 1 { from } else { 1 }
+    let changes: u64 = 0
+    index = start
+    while index < frames.len() {
+        let before = frames[index - 1]
+        let frame = frames[index]
+        if frame.action != before.action {
+            changes = 0
+        }
+        if frame.effective != before.effective
+            && frame.spoken == before.spoken
+            && same_ids(frame.ancestors.clone(), before.ancestors.clone())
+        {
+            out.push("frame #${index} (${frame.step}): the same item under a new node id")
+        }
+        if !Frame.same_heard(frame.clone(), before.clone()) {
+            changes += 1
+            if changes == 2 {
+                out.push("frame #${index} (${frame.step}): a second focus change for one action")
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+/// A diagnostic dump of the frames from `from` on, marking a frame whose
+/// focus is the window.
+pub fn dump(frames: Vec<Frame>, from: u64) -> str {
+    let lines: Vec<str> = []
+    let index: u64 = 0
+    while index < frames.len() {
+        if index >= from {
+            let frame = frames[index]
+            let number = "${index}"
+            let reader = "${frame.effective % 100_000}"
+            let up = ids_text(frame.ancestors.clone())
+            let marker = if frame.focus == ROOT { "  <-- WINDOW" } else { "" }
+            lines.push("  #${pad_right(number, 3)} ${pad_right(frame.step.clone(), 14)} reader ${reader} ${pad_right(frame.name.clone(), 40)} up ${up}${marker}")
+        }
+        index += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Whether every frame from `from` on is flawless.
+pub fn clean(frames: Vec<Frame>, from: u64) -> bool {
+    failures(frames, from).len() == 0
+}
+
+/// No focus change at all from frame `from` on and never the window.
+pub fn unchanged(frames: Vec<Frame>, from: u64) -> bool {
+    if from == 0 || from > frames.len() {
+        return false
+    }
+    let before = frames[from - 1]
+    let index = from
+    while index < frames.len() {
+        let frame = frames[index]
+        if !Frame.same_heard(frame.clone(), before.clone()) || frame.focus == ROOT {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+/// A trace's pure state: the recorded frames and the action they belong to.
+/// The native caller runs each frame through egui, builds its [`Tree`], calls
+/// [`Trace.next_action`] at the start of a user action and [`Trace.record`]
+/// for every frame.
+pub struct Trace {
+    pub frames: Vec<Frame> = []
+    pub action: u64 = 0
+}
+
+pub fn Trace.next_action(mut trace: Trace) {
+    trace.action += 1
+}
+
+pub fn Trace.record(mut trace: Trace, step: str, tree: Tree) {
+    let frame = Frame.from_tree(step, trace.action, tree)
+    trace.frames.push(frame)
+}
+
+pub fn Trace.mark(trace: Trace) -> u64 {
+    trace.frames.len()
+}
+
+pub fn Trace.failures(trace: Trace, from: u64) -> Vec<str> {
+    zapfast_ui.demo_focus_trace.failures(trace.frames.clone(), from)
+}
+
+pub fn Trace.dump(trace: Trace, from: u64) -> str {
+    zapfast_ui.demo_focus_trace.dump(trace.frames.clone(), from)
+}
+
+pub fn Trace.clean(trace: Trace, from: u64) -> bool {
+    zapfast_ui.demo_focus_trace.clean(trace.frames.clone(), from)
+}
+
+pub fn Trace.unchanged(trace: Trace, from: u64) -> bool {
+    zapfast_ui.demo_focus_trace.unchanged(trace.frames.clone(), from)
+}
+
+test "effective follows a valid active descendant and falls back" {
+    let tree = Tree {
+        focus: 10,
+        nodes: [
+            Node { id: 0, role: "Window", children: [10] },
+            Node {
+                id: 10,
+                role: "List",
+                active_descendant: .Some(20),
+                children: [20],
+            },
+            Node { id: 20, role: "Button", label: .Some("Send") },
+        ],
+    }
+    assert effective(tree.clone()) == 20
+    let up = ancestors(tree.clone(), 20)
+    assert up.len() == 2
+    assert up[0] == 10
+    assert up[1] == 0
+    assert describe(tree.clone(), 20) == "Button \"Send\""
+
+    let gone = Tree {
+        focus: 10,
+        nodes: [
+            Node {
+                id: 10,
+                role: "List",
+                active_descendant: .Some(99),
+                children: [20],
+            },
+            Node { id: 20, role: "Button", label: .Some("Send") },
+        ],
+    }
+    assert effective(gone) == 10
+}
+
+test "describe names the window, truncates labels and finds missing nodes" {
+    let tree = Tree {
+        focus: 0,
+        nodes: [
+            Node {
+                id: 5,
+                role: "Button",
+                label: .Some("123456789012345678901234567890"),
+            },
+            Node { id: 6, role: "Label", label: .None },
+        ],
+    }
+    assert describe(tree.clone(), 0) == "WINDOW"
+    assert describe(tree.clone(), 77) == "missing node"
+    assert describe(tree.clone(), 5) == "Button \"123456789012345678901234\""
+    assert describe(tree, 6) == "Label \"\""
+}
+
+test "spoken joins the node's announcement fields" {
+    let tree = Tree {
+        focus: 5,
+        nodes: [Node {
+            id: 5,
+            role: "Button",
+            label: .Some("Send"),
+            value: .Some("now"),
+            description: .Some("sends it"),
+            selected: .Some(true),
+            toggled: .Some("Off"),
+            position_in_set: .Some(1),
+            size_of_set: .Some(3),
+        }],
+    }
+    let said = spoken(tree.clone(), 5)
+    assert said.contains("Button")
+    assert said.contains("Some(\"Send\")")
+    assert said.contains("Some(\"now\")")
+    assert said.contains("Some(\"sends it\")")
+    assert said.contains("Some(true)")
+    assert said.contains("Some(\"Off\")")
+    assert said.contains("Some(1)")
+    assert said.contains("Some(3)")
+    assert spoken(tree, 99) == ""
+}
+
+test "failures flag focus on the window" {
+    let frames: Vec<Frame> = [Frame {
+        step: "start",
+        action: 0,
+        focus: ROOT,
+        effective: 5,
+        ancestors: [ROOT],
+        name: "Button \"Send\"",
+        spoken: "a",
+        nodes: 3,
+    }]
+    let out = failures(frames.clone(), 0)
+    assert out.len() == 1
+    assert out[0].contains("frame #0 (start): focus is the window")
+    assert !clean(frames, 0)
+}
+
+test "failures flag a second focus change for one action" {
+    let frames: Vec<Frame> = [
+        Frame {
+            step: "press",
+            action: 1,
+            focus: 1,
+            effective: 1,
+            ancestors: [9],
+            spoken: "a",
+        },
+        Frame {
+            step: "press",
+            action: 1,
+            focus: 2,
+            effective: 2,
+            ancestors: [9],
+            spoken: "b",
+        },
+        Frame {
+            step: "press",
+            action: 1,
+            focus: 3,
+            effective: 3,
+            ancestors: [9],
+            spoken: "c",
+        },
+    ]
+    let out = failures(frames.clone(), 0)
+    assert out.len() == 1
+    assert out[0].contains("frame #2 (press): a second focus change for one action")
+    // A new action resets the count, so the same movement is heard once
+    // per action.
+    let reset: Vec<Frame> = [
+        frames[0].clone(),
+        Frame {
+            step: "release",
+            action: 2,
+            focus: 2,
+            effective: 2,
+            ancestors: [9],
+            spoken: "b",
+        },
+        Frame {
+            step: "release",
+            action: 3,
+            focus: 3,
+            effective: 3,
+            ancestors: [9],
+            spoken: "c",
+        },
+    ]
+    assert clean(reset, 0)
+}
+
+test "failures flag the same item under a new node id" {
+    let frames: Vec<Frame> = [
+        Frame {
+            step: "press",
+            action: 1,
+            focus: 1,
+            effective: 1,
+            ancestors: [9],
+            spoken: "Button|Some(\"Send\")",
+        },
+        Frame {
+            step: "press",
+            action: 1,
+            focus: 2,
+            effective: 2,
+            ancestors: [9],
+            spoken: "Button|Some(\"Send\")",
+        },
+    ]
+    let out = failures(frames, 0)
+    assert out.len() == 1
+    assert out[0].contains("frame #1 (press): the same item under a new node id")
+}
+
+test "dump shows the reader, ancestors and window marker" {
+    let frames: Vec<Frame> = [
+        Frame {
+            step: "press",
+            action: 1,
+            focus: 5,
+            effective: 123456,
+            ancestors: [10, 0],
+            name: "Button \"Send\"",
+            spoken: "x",
+        },
+        Frame {
+            step: "lost",
+            action: 2,
+            focus: ROOT,
+            effective: 123456,
+            ancestors: [10, 0],
+            name: "WINDOW",
+            spoken: "x",
+        },
+    ]
+    let text = dump(frames.clone(), 0)
+    assert text.contains("#0")
+    assert text.contains("reader 23456")
+    assert text.contains("up [10, 0]")
+    assert text.contains("<-- WINDOW")
+    assert !dump(frames.clone(), 1).contains("#0")
+    assert dump(frames, 1).contains("#1")
+}
+
+test "unchanged holds for a steady trace and fails on a move or window" {
+    let steady: Vec<Frame> = [
+        Frame {
+            step: "quiet",
+            action: 0,
+            focus: 5,
+            effective: 5,
+            ancestors: [1],
+            spoken: "a",
+        },
+        Frame {
+            step: "quiet",
+            action: 0,
+            focus: 5,
+            effective: 5,
+            ancestors: [1],
+            spoken: "a",
+        },
+    ]
+    assert unchanged(steady.clone(), 1)
+    assert clean(steady.clone(), 0)
+
+    let moved: Vec<Frame> = [
+        steady[0].clone(),
+        Frame {
+            step: "quiet",
+            action: 0,
+            focus: 6,
+            effective: 6,
+            ancestors: [1],
+            spoken: "b",
+        },
+    ]
+    assert !unchanged(moved, 1)
+
+    let window: Vec<Frame> = [
+        steady[0].clone(),
+        Frame {
+            step: "lost",
+            action: 0,
+            focus: ROOT,
+            effective: 5,
+            ancestors: [ROOT],
+            spoken: "a",
+        },
+    ]
+    assert !unchanged(window, 1)
+}
+
+test "a trace records an action's frames" {
+    let tree = Tree {
+        focus: 10,
+        nodes: [
+            Node { id: 0, role: "Window", children: [10] },
+            Node { id: 10, role: "Button", label: .Some("Send") },
+        ],
+    }
+    let trace = Trace {}
+    Trace.next_action(mut trace)
+    Trace.record(mut trace, "press", tree.clone())
+    assert trace.frames.len() == 1
+    assert trace.frames[0].action == 1
+    assert trace.frames[0].effective == 10
+    assert trace.frames[0].name == "Button \"Send\""
+    assert trace.frames[0].ancestors.len() == 1
+    assert trace.frames[0].ancestors[0] == 0
+    assert Trace.mark(trace.clone()) == 1
+    assert Trace.clean(trace.clone(), 0)
+    Trace.record(mut trace, "settle", tree)
+    assert Trace.unchanged(trace.clone(), 1)
+    assert trace.frames[1].action == 1
+}
+
+test "ancestors stop after 65 to guard against a cycle" {
+    let nodes: Vec<Node> = []
+    let index: u64 = 0
+    while index < 70 {
+        nodes.push(Node { id: index, role: "List", children: [index + 1] })
+        index += 1
+    }
+    let tree = Tree { focus: 70, nodes: nodes }
+    let up = ancestors(tree, 70)
+    assert up.len() == 65
+    assert up[0] == 69
+    assert up[64] == 5
+}

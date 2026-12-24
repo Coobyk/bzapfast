@@ -1,0 +1,416 @@
+//! macOS application menu: its rows, labels, shortcuts, commands and
+//! edit-event routing.
+//!
+//! Ported from the pure logic of the Rust `src/macos.rs`: the menu's shape
+//! (`build_menu`), the id-to-action table (`action`), the menu-edit mapping
+//! (`edit_event`, `native_edit`) and the hidden-window policy (`drain`).
+//! Labels carry their gettext context so the caller translates them when it
+//! builds the menu.
+//!
+//! Skipped, since they are AppKit, tray_icon/muda, egui or clipboard calls:
+//!
+//! - `build_menu`'s `Menu`, `Submenu`, `MenuItem` and `PredefinedMenuItem`
+//!   construction, and the Windows and Help menu role registration;
+//! - `attach`: the `MenuInput` egui plugin, the `MenuEvent` handler, the
+//!   repaint requests, `menu.init_for_nsapp()` and the focus viewport
+//!   command;
+//! - `native_edit`: the `NSApplication`/`NSText` responder check and the
+//!   `sendAction_to_from` call;
+//! - `edit_event`'s clipboard read (`arboard`) for `paste`;
+//! - `vibrancy`: the `NSVisualEffectView` sidebar material and its appearance
+//!   and lifetime tracking.
+
+namespace zapfast_ui.macos
+
+/// Where the menu sends people for help.
+pub const HELP_URL: str = "https://zapfast.rocks/using-zapfast/"
+
+/// A label a menu row is shown with: its gettext source and, when the same
+/// word means different things in different menus, its gettext context.
+pub struct MenuLabel {
+    pub source: str = "",
+    /// Empty for a plain `gettext` message.
+    pub context: str = "",
+}
+
+/// A plain gettext label.
+pub fn label(source: str) -> MenuLabel {
+    MenuLabel { source: source.clone(), context: "" }
+}
+
+/// A contextual label (`pgettext`), such as the application menu's "Edit"
+/// or "Zoom".
+pub fn contextual_label(context: str, source: str) -> MenuLabel {
+    MenuLabel { source: source.clone(), context: context.clone() }
+}
+
+/// Translates the label with the catalog, or its source text when the
+/// catalog has no entry.
+pub fn MenuLabel.translated(
+    l: MenuLabel,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let source = l.source.clone()
+    let context = l.context.clone()
+    if context.is_empty() {
+        return zapfast_ui.i18n.gettext(catalog, locale, source)
+    }
+    zapfast_ui.i18n.pgettext(catalog, locale, context, source)
+}
+
+/// What a row is: one of ZapFast's own items (dispatched by id), a
+/// separator, or one of AppKit's standard items.
+@derive(Copy, Eq)
+pub enum RowKind {
+    Item,
+    Separator,
+    Services,
+    Hide,
+    HideOthers,
+    ShowAll,
+    Fullscreen,
+    Minimize,
+    Maximize,
+}
+
+/// One row inside a submenu.
+pub struct MenuRow {
+    pub kind: RowKind = .Item,
+    /// Dispatch id for an `.Item`; empty for AppKit's own rows.
+    pub id: str = "",
+    /// The row's label. AppKit items that localize themselves leave it empty.
+    pub label: MenuLabel = MenuLabel {},
+    pub shortcut: Option<str> = .None,
+}
+
+pub fn MenuRow.is_item(r: MenuRow) -> bool {
+    r.kind == .Item
+}
+
+/// A submenu AppKit treats specially.
+@derive(Copy, Eq)
+pub enum SubmenuRole {
+    Plain,
+    /// `set_as_windows_menu_for_nsapp`.
+    Window,
+    /// `set_as_help_menu_for_nsapp`.
+    Help,
+}
+
+/// One submenu of the application menu.
+pub struct Submenu {
+    pub label: MenuLabel = MenuLabel {},
+    pub role: SubmenuRole = .Plain,
+    pub rows: Vec<MenuRow> = [],
+}
+
+fn item(id: str, text: MenuLabel, shortcut: Option<str>) -> MenuRow {
+    MenuRow { kind: .Item, id: id.clone(), label: text.clone(), shortcut: shortcut.clone() }
+}
+
+fn native_row(kind: RowKind, text: MenuLabel) -> MenuRow {
+    MenuRow { kind: kind, label: text.clone() }
+}
+
+fn separator() -> MenuRow {
+    MenuRow { kind: .Separator }
+}
+
+/// The whole menu, in order: the app menu, File, Edit, View, Window and
+/// Help. AppKit's own items carry no translation of ours: it localizes them.
+pub fn menu() -> Vec<Submenu> {
+    let app: Vec<MenuRow> = []
+    app.push(item("about", label("About ZapFast"), .None))
+    app.push(separator())
+    app.push(item("settings", label("Settings…"), .Some("Super+Comma")))
+    app.push(separator())
+    app.push(native_row(.Services, MenuLabel {}))
+    app.push(separator())
+    app.push(native_row(.Hide, label("Hide ZapFast")))
+    app.push(native_row(.HideOthers, MenuLabel {}))
+    app.push(native_row(.ShowAll, MenuLabel {}))
+    app.push(separator())
+    app.push(item("quit", label("Quit ZapFast"), .Some("Super+KeyQ")))
+
+    let file: Vec<MenuRow> = []
+    file.push(item("new", label("New Chat…"), .Some("Super+KeyN")))
+    file.push(separator())
+    file.push(item("close", label("Close Window"), .Some("Super+KeyW")))
+
+    // "Edit" names the menu here, while the message menu uses the word as
+    // its action: each has a message of its own, as "About" does.
+    let edit: Vec<MenuRow> = []
+    edit.push(item("undo", label("Undo"), .Some("Super+KeyZ")))
+    edit.push(item("redo", label("Redo"), .Some("Super+Shift+KeyZ")))
+    edit.push(separator())
+    edit.push(item("cut", label("Cut"), .Some("Super+KeyX")))
+    edit.push(item("copy", label("Copy"), .Some("Super+KeyC")))
+    edit.push(item("paste", label("Paste"), .Some("Super+KeyV")))
+    edit.push(item("select-all", label("Select All"), .Some("Super+KeyA")))
+    edit.push(separator())
+    edit.push(item("search", label("Find…"), .Some("Super+KeyF")))
+
+    let view: Vec<MenuRow> = []
+    view.push(item("sidebar", label("Toggle Sidebar"), .Some("Super+KeyB")))
+    view.push(separator())
+    view.push(item("zoom-in", label("Zoom In"), .Some("Super+Equal")))
+    view.push(item("zoom-out", label("Zoom Out"), .Some("Super+Minus")))
+    view.push(item("zoom-reset", label("Actual Size"), .Some("Super+Digit0")))
+    view.push(separator())
+    view.push(native_row(.Fullscreen, MenuLabel {}))
+
+    let window: Vec<MenuRow> = []
+    window.push(native_row(.Minimize, MenuLabel {}))
+    // The window's zoom, not the setting.
+    window.push(native_row(.Maximize, contextual_label("application menu", "Zoom")))
+    window.push(separator())
+    window.push(item("show-window", label("Show ZapFast"), .None))
+
+    let help: Vec<MenuRow> = []
+    help.push(item("shortcuts", label("Keyboard Shortcuts"), .Some("Super+Slash")))
+    help.push(item("help", label("ZapFast Help"), .None))
+
+    let sections: Vec<Submenu> = []
+    sections.push(Submenu { label: label("ZapFast"), role: .Plain, rows: app })
+    sections.push(Submenu { label: label("File"), role: .Plain, rows: file })
+    sections.push(Submenu {
+        label: contextual_label("application menu", "Edit"),
+        role: .Plain,
+        rows: edit,
+    })
+    sections.push(Submenu { label: label("View"), role: .Plain, rows: view })
+    sections.push(Submenu { label: label("Window"), role: .Window, rows: window })
+    sections.push(Submenu { label: label("Help"), role: .Help, rows: help })
+    sections
+}
+
+/// The action a menu item id stands for, or `.None` for AppKit's own items,
+/// menu edits and unknown ids.
+pub fn action(id: str) -> Option<zapfast_ui.model.Action> {
+    let mapped: Option<zapfast_ui.model.Action> = match id {
+        "about" => .Some(zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.About)),
+        "settings" => .Some(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Settings)),
+        "new" => .Some(zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.NewChat)),
+        "close" => .Some(zapfast_ui.model.Action.CloseWindow),
+        "quit" => .Some(zapfast_ui.model.Action.Quit),
+        "search" => .Some(zapfast_ui.model.Action.FocusSearch),
+        "sidebar" => .Some(zapfast_ui.model.Action.ToggleSidebar),
+        "zoom-in" => .Some(zapfast_ui.model.Action.ZoomBy(0.1)),
+        "zoom-out" => .Some(zapfast_ui.model.Action.ZoomBy(-0.1)),
+        "zoom-reset" => .Some(zapfast_ui.model.Action.ResetZoom),
+        "shortcuts" => .Some(zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.Shortcuts)),
+        "help" => .Some(zapfast_ui.model.Action.OpenUrl(HELP_URL)),
+        "show-window" => .Some(zapfast_ui.model.Action.ShowWindow),
+        _ => .None,
+    }
+    mapped
+}
+
+/// Whether a menu item opens a view of ours, which a hidden window has to be
+/// shown for (the same actions the Rust `drain` forwards as `ShowWindow`).
+pub fn reveals_window(id: str) -> bool {
+    id == "about"
+        || id == "settings"
+        || id == "new"
+        || id == "search"
+        || id == "shortcuts"
+}
+
+/// Turns the ids of the menu events collected this frame into actions, and
+/// when the window is hidden, raises it first for anything that opens a view
+/// of ours. Unknown ids are dropped.
+pub fn drain(hidden: bool, ids: Vec<str>) -> Vec<zapfast_ui.model.Action> {
+    let actions: Vec<zapfast_ui.model.Action> = []
+    for id in ids {
+        if action(id) is .Some(mapped) {
+            if hidden && reveals_window(id) {
+                actions.push(zapfast_ui.model.Action.ShowWindow)
+            }
+            actions.push(mapped)
+        }
+    }
+    actions
+}
+
+/// A menu item handled by egui rather than as an `Action`: the edit commands
+/// egui's text fields understand.
+@derive(Copy, Eq)
+pub enum Edit {
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Redo,
+    SelectAll,
+}
+
+/// The menu edit item id, or `.None` when it is not an edit command.
+pub fn edit(id: str) -> Option<Edit> {
+    let mapped: Option<Edit> = match id {
+        "copy" => .Some(Edit.Copy),
+        "cut" => .Some(Edit.Cut),
+        "paste" => .Some(Edit.Paste),
+        "undo" => .Some(Edit.Undo),
+        "redo" => .Some(Edit.Redo),
+        "select-all" => .Some(Edit.SelectAll),
+        _ => .None,
+    }
+    mapped
+}
+
+/// The AppKit selector for a menu edit, for a native text editor (including
+/// a file dialog's field editor) that has focus instead of egui.
+pub fn native_selector(e: Edit) -> str {
+    match e {
+        Edit.Copy => "copy:",
+        Edit.Cut => "cut:",
+        Edit.Paste => "paste:",
+        Edit.Undo => "undo:",
+        Edit.Redo => "redo:",
+        Edit.SelectAll => "selectAll:",
+    }
+}
+
+/// A key chord egui is sent: command plus `shift`, on the letter `key`.
+pub struct Chord {
+    pub key: str = "",
+    pub shift: bool = false,
+}
+
+/// The egui key chord for an edit command that is not clipboard-driven, or
+/// `.None` for copy, cut and paste, which carry data.
+pub fn chord(e: Edit) -> Option<Chord> {
+    match e {
+        Edit.Undo => .Some(Chord { key: "z", shift: false }),
+        Edit.Redo => .Some(Chord { key: "z", shift: true }),
+        Edit.SelectAll => .Some(Chord { key: "a", shift: false }),
+        _ => .None,
+    }
+}
+
+test "menu items map to actions" {
+    assert action("quit") is .Some(zapfast_ui.model.Action.Quit)
+    assert action("close") is .Some(zapfast_ui.model.Action.CloseWindow)
+    assert action("show-window") is .Some(zapfast_ui.model.Action.ShowWindow)
+    assert action("about") is .Some(zapfast_ui.model.Action.ShowDialog(zapfast_ui.model.Dialog.About))
+    assert action("settings") is .Some(zapfast_ui.model.Action.Open(zapfast_ui.model.Page.Settings))
+    if action("help") is .Some(zapfast_ui.model.Action.OpenUrl(url)) {
+        assert url == HELP_URL
+    } else {
+        assert false
+    }
+    if action("zoom-in") is .Some(zapfast_ui.model.Action.ZoomBy(step)) {
+        assert step == 0.1
+    } else {
+        assert false
+    }
+    if action("zoom-out") is .Some(zapfast_ui.model.Action.ZoomBy(step)) {
+        assert step == -0.1
+    } else {
+        assert false
+    }
+    assert action("copy") is .None
+    assert action("nope") is .None
+}
+
+test "edit items map to native selectors and key chords" {
+    assert edit("copy") is .Some(Edit.Copy)
+    assert edit("cut") is .Some(Edit.Cut)
+    assert edit("paste") is .Some(Edit.Paste)
+    assert edit("undo") is .Some(Edit.Undo)
+    assert edit("redo") is .Some(Edit.Redo)
+    assert edit("select-all") is .Some(Edit.SelectAll)
+    assert edit("new") is .None
+
+    assert native_selector(Edit.Copy) == "copy:"
+    assert native_selector(Edit.Cut) == "cut:"
+    assert native_selector(Edit.Paste) == "paste:"
+    assert native_selector(Edit.Undo) == "undo:"
+    assert native_selector(Edit.Redo) == "redo:"
+    assert native_selector(Edit.SelectAll) == "selectAll:"
+
+    assert chord(Edit.Copy) is .None
+    assert chord(Edit.Paste) is .None
+    if chord(Edit.Undo) is .Some(c) {
+        assert c.key == "z"
+        assert !c.shift
+    } else {
+        assert false
+    }
+    if chord(Edit.Redo) is .Some(c) {
+        assert c.key == "z"
+        assert c.shift
+    } else {
+        assert false
+    }
+    if chord(Edit.SelectAll) is .Some(c) {
+        assert c.key == "a"
+        assert !c.shift
+    } else {
+        assert false
+    }
+}
+
+test "hidden menu commands reveal the window first" {
+    let shown = drain(false, ["sidebar", "quit", "nope"])
+    assert shown.len() == 2
+    assert shown[0] is .ToggleSidebar
+    assert shown[1] is .Quit
+
+    let hidden = drain(true, ["settings", "quit", "search", "about"])
+    assert hidden.len() == 7
+    assert hidden[0] is .ShowWindow
+    assert hidden[1] is .Open
+    assert hidden[2] is .Quit
+    assert hidden[3] is .ShowWindow
+    assert hidden[4] is .FocusSearch
+    assert hidden[5] is .ShowWindow
+    assert hidden[6] is .ShowDialog
+}
+
+test "menu carries the localized labels and shortcuts" {
+    let sections = menu()
+    assert sections.len() == 6
+    assert sections[0].label.source == "ZapFast"
+    assert sections[1].label.source == "File"
+    assert sections[2].label.source == "Edit"
+    assert sections[2].label.context == "application menu"
+    assert sections[3].label.source == "View"
+    assert sections[4].label.source == "Window"
+    assert sections[4].role == .Window
+    assert sections[5].label.source == "Help"
+    assert sections[5].role == .Help
+
+    assert sections[0].rows[0].id == "about"
+    assert sections[0].rows[2].id == "settings"
+    assert sections[0].rows[2].shortcut == .Some("Super+Comma")
+    assert sections[0].rows[4].kind == .Services
+    assert sections[0].rows[4].is_item() == false
+    assert sections[0].rows[6].kind == .Hide
+    assert sections[0].rows[6].label.source == "Hide ZapFast"
+    assert sections[0].rows[10].id == "quit"
+
+    assert sections[2].rows[0].shortcut == .Some("Super+KeyZ")
+    assert sections[2].rows[1].shortcut == .Some("Super+Shift+KeyZ")
+    assert sections[2].rows[6].id == "select-all"
+    assert sections[2].rows[8].id == "search"
+
+    assert sections[3].rows[4].shortcut == .Some("Super+Digit0")
+    assert sections[4].rows[1].kind == .Maximize
+    assert sections[4].rows[1].label.source == "Zoom"
+    assert sections[4].rows[1].label.context == "application menu"
+    assert sections[4].rows[3].shortcut is .None
+}
+
+test "labels translate through the catalog" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert label("About ZapFast").translated(catalog, zapfast_ui.i18n.Locale.German) == "About ZapFast"
+    let entries: Map<str, Vec<str>> = Map.new()
+    entries.insert(zapfast_ui.i18n.contextual_key("application menu", "Edit"), ["Bearbeiten"])
+    let with_translation = zapfast_ui.i18n.Catalog { entries: entries }
+    assert contextual_label("application menu", "Edit").translated(
+        with_translation,
+        zapfast_ui.i18n.Locale.German,
+    ) == "Bearbeiten"
+}

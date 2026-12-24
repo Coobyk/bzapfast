@@ -1,0 +1,869 @@
+//! The demo tour's scripts and state rules.
+//!
+//! Ported from the pure logic of `src/demo/tour.rs`: the four script names
+//! and durations, the launch tour's cue list (its times, gestures, targets
+//! and typed text), the cue cursor that fires each cue as time reaches it,
+//! the failure state for a missing target, the deferred release of a held
+//! click, the pointer's eased travel between targets, the wheel scroll spans
+//! over the transcript, the deduplicated input trace, restarting a tour, and
+//! the drive clock that waits out its start delay and ends after its
+//! duration.
+//!
+//! Skipped, because they draw egui, resolve painted targets, read or write
+//! the filesystem, or depend on the rest of the demo harness:
+//!
+//! - resolving a [`Target`] against the painted UI (`Tour::target`,
+//!   `Tour::bubble`, the label collection in `observe`, `Context` reads and
+//!   temp rects), whose coordinates the caller passes to [`Tour.frame`];
+//! - turning a gesture into egui `Event`s (`Tour::input_at`'s `RawInput` pushes,
+//!   `press`, `Dropped`, the dropped files from the media folder, and
+//!   `Gesture::Remote`'s `fn(&mut App)` — here only its name);
+//! - the window frame loop, the capture recorder (`capture::Frames`,
+//!   `capture_at`), the video-call feeds (`feeds::Feeds`) and the repaint
+//!   timer (`ctx.request_repaint_after`, `Instant`), which [`Tour.drive`]
+//!   reports as [`Drive`];
+//! - `Tour::observe`'s `session::respond` and reading every painted text
+//!   label's position;
+//! - building the app for the tour (`prepare`, `common_setup`, `show_photos`,
+//!   `Script::prepare`) and the other scripts' cues (`whats_new`, `calls`,
+//!   `whats_new_21`), which live in their own Rust modules.
+
+namespace zapfast_ui.demo_tour
+
+/// Length of the input-driven launch tour, excluding its optional start
+/// delay, in seconds.
+pub const DURATION: f32 = 41.0
+/// Length of the "what's new" tour, in seconds.
+pub const WHATS_NEW_DURATION: f32 = 86.0
+/// Length of the calls tour, in seconds.
+pub const CALLS_DURATION: f32 = 39.0
+/// Length of the 0.21 "what's new" tour, in seconds.
+pub const WHATS_NEW_21_DURATION: f32 = 49.0
+
+/// Names accepted by `--demo-tour-script`.
+pub const SCRIPT_NAMES: [str; 4] = ["launch", "whats-new", "calls", "whats-new-21"]
+
+/// How long a `Move` takes to travel to its target, in seconds.
+pub const POINTER_MOVE_SECS: f32 = 0.28
+
+/// A point in the window.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Where the pointer rests before the first movement.
+pub const POINTER_START: Point = Point { x: 680.0, y: 440.0 }
+
+/// Which scripted tour to play.
+@derive(Copy, Eq)
+pub enum Script {
+    /// The 41-second launch tour: search, replies, GIFs, stickers, themes.
+    Launch,
+    /// What ZapFast 0.16 added, about 90 seconds.
+    WhatsNew,
+    /// A one-to-one video call, a voice call answered, and a group's video
+    /// call, about 40 seconds.
+    Calls,
+    /// What ZapFast 0.21 added, about 45 seconds.
+    WhatsNew21,
+}
+
+pub fn Script.from_name(name: str) -> Option<Script> {
+    if name == "launch" {
+        return .Some(.Launch)
+    }
+    if name == "whats-new" {
+        return .Some(.WhatsNew)
+    }
+    if name == "calls" {
+        return .Some(.Calls)
+    }
+    if name == "whats-new-21" {
+        return .Some(.WhatsNew21)
+    }
+    .None
+}
+
+pub fn Script.name(s: Script) -> str {
+    match s {
+        .Launch => "launch",
+        .WhatsNew => "whats-new",
+        .Calls => "calls",
+        .WhatsNew21 => "whats-new-21",
+    }
+}
+
+/// Length of the tour, excluding its optional start delay.
+pub fn Script.duration(s: Script) -> f32 {
+    match s {
+        .Launch => DURATION,
+        .WhatsNew => WHATS_NEW_DURATION,
+        .Calls => CALLS_DURATION,
+        .WhatsNew21 => WHATS_NEW_21_DURATION,
+    }
+}
+
+/// A wheel scroll over the transcript: from, until, and points a second.
+pub struct ScrollSpan {
+    pub from: f32 = 0.0
+    pub until: f32 = 0.0
+    pub speed: f32 = 0.0
+}
+
+/// Wheel scrolls over the transcript: from, until, and points a second.
+pub fn Script.scrolls(s: Script) -> Vec<ScrollSpan> {
+    if s == .Launch {
+        return [ScrollSpan { from: 3.6, until: 4.6, speed: 340.0 }]
+    }
+    []
+}
+
+/// What a gesture points at in the painted UI. Resolving one to a point
+/// needs the drawing layer; the tour only carries the name.
+@derive(Eq)
+pub enum Target {
+    Label(str),
+    Widget(str),
+    Bubble(str),
+    /// Inside a bubble's lower corner, in its margin, clear of the text and
+    /// media that take clicks for themselves.
+    BubbleCorner(str),
+    Picker,
+    Gif,
+    Sticker,
+    /// An icon control without text, by its place in the Tab order.
+    Stop(zapfast_ui.ui_focus.Stop),
+    /// The chat search calendar's day of the newest result.
+    NewestHitDay,
+    /// The oldest result in the chat search pane.
+    OldestHit,
+    /// A sticker shelf tab: 0 recent, 1 favorites, then the packs.
+    Shelf(u64),
+    /// An icon button without text, by its tooltip.
+    Button(str),
+    /// The reactions under a message in the open chat.
+    Reactions(str),
+}
+
+/// A mouse button a gesture presses.
+@derive(Copy, Eq)
+pub enum Button {
+    Primary,
+    Secondary,
+}
+
+/// One step of a script: what input it supplies or where it points.
+pub enum Gesture {
+    Key {
+        key: zapfast_ui.keys.Key,
+        modifiers: zapfast_ui.keys.Modifiers,
+        label: str,
+    },
+    /// A key without a caption, for editing text.
+    Press {
+        key: zapfast_ui.keys.Key,
+        modifiers: zapfast_ui.keys.Modifiers,
+    },
+    Text {
+        character: str,
+    },
+    Move {
+        target: Target,
+    },
+    Click {
+        button: Button,
+    },
+    /// A click with modifiers held, captioned.
+    ClickWith {
+        button: Button,
+        modifiers: zapfast_ui.keys.Modifiers,
+        label: str,
+    },
+    /// Turns the wheel where the pointer is, by points; negative scrolls
+    /// down.
+    Wheel {
+        points: f32,
+    },
+    /// What the other side of a call or the network does, which no input
+    /// here causes: the demo backend's part, named here.
+    Remote {
+        name: str,
+    },
+    /// Drops files from the tour's media folder where the pointer is,
+    /// captioned.
+    Drop {
+        names: Vec<str>,
+        label: str,
+    },
+}
+
+/// One scheduled gesture: `at` seconds into the tour.
+pub struct Cue {
+    pub at: f32 = 0.0
+    pub gesture: Gesture = .Text { character: "" },
+}
+
+/// Modifiers for a shortcut: Command, with the platform's key.
+pub fn command_modifiers(macos: bool) -> zapfast_ui.keys.Modifiers {
+    zapfast_ui.keys.Modifiers {
+        ctrl: !macos,
+        shift: false,
+        alt: false,
+        command: true,
+        mac_cmd: macos,
+    }
+}
+
+pub fn Script.cues(s: Script, macos: bool) -> Vec<Cue> {
+    if s == .Launch {
+        return launch_script(macos)
+    }
+    // The other scripts live in their own Rust modules, not ported yet.
+    []
+}
+
+fn launch_script(macos: bool) -> Vec<Cue> {
+    let command = command_modifiers(macos)
+    let none = zapfast_ui.keys.NONE
+    let alt = zapfast_ui.keys.ALT
+    let cues: Vec<Cue> = []
+    cues.push(Cue { at: 0.0, gesture: .Key { key: .K, modifiers: command, label: "Ctrl + K · Search chats" } })
+    cues.push(Cue { at: 0.8, gesture: .Move { target: .Label("Rust Berlin") } })
+    cues.push(Cue { at: 1.15, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 1.7, gesture: .Key { key: .Escape, modifiers: none, label: "Esc · Return to the chat" } })
+    cues.push(Cue { at: 2.1, gesture: .Key { key: .ArrowUp, modifiers: alt, label: "Alt + ↑ · Previous chat" } })
+    cues.push(Cue { at: 2.6, gesture: .Key { key: .ArrowDown, modifiers: alt, label: "Alt + ↓ · Next chat" } })
+    cues.push(Cue { at: 3.1, gesture: .Key { key: .ArrowUp, modifiers: alt, label: "Alt + ↑ · Previous chat" } })
+    cues.push(Cue { at: 4.8, gesture: .Key { key: .End, modifiers: command, label: "Ctrl + End · Latest messages" } })
+    cues.push(Cue { at: 5.4, gesture: .Move { target: .Bubble("ada-voice") } })
+    cues.push(Cue { at: 5.8, gesture: .Click { button: .Secondary } })
+    cues.push(Cue { at: 6.25, gesture: .Move { target: .Label("Reply") } })
+    cues.push(Cue { at: 6.7, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 8.1, gesture: .Key { key: .Enter, modifiers: none, label: "Enter · Complete emoji" } })
+    cues.push(Cue { at: 8.7, gesture: .Key { key: .Enter, modifiers: none, label: "Enter · Send reply" } })
+    cues.push(Cue { at: 9.4, gesture: .Move { target: .Picker } })
+    cues.push(Cue { at: 9.8, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 10.5, gesture: .Move { target: .Label("GIF") } })
+    cues.push(Cue { at: 10.9, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 11.5, gesture: .Move { target: .Widget("gif-search") } })
+    cues.push(Cue { at: 11.9, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 12.6, gesture: .Key { key: .Enter, modifiers: none, label: "Enter · Search GIFs" } })
+    cues.push(Cue { at: 13.3, gesture: .Move { target: .Gif } })
+    cues.push(Cue { at: 13.8, gesture: .Key { key: .Escape, modifiers: none, label: "Esc · Close GIF search" } })
+    cues.push(Cue { at: 15.9, gesture: .Move { target: .Picker } })
+    cues.push(Cue { at: 16.3, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 17.0, gesture: .Move { target: .Label("Stickers") } })
+    cues.push(Cue { at: 17.4, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 18.0, gesture: .Move { target: .Sticker } })
+    cues.push(Cue { at: 18.5, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 20.2, gesture: .Key { key: .ArrowDown, modifiers: alt, label: "Alt + ↓ · Next chat" } })
+    cues.push(Cue { at: 21.6, gesture: .Key { key: .Enter, modifiers: none, label: "Enter · Complete mention" } })
+    cues.push(Cue { at: 23.0, gesture: .Key { key: .Enter, modifiers: none, label: "Enter · Send message" } })
+    cues.push(Cue { at: 24.0, gesture: .Key { key: .B, modifiers: command, label: "Ctrl + B · Hide chat list" } })
+    cues.push(Cue { at: 25.0, gesture: .Key { key: .B, modifiers: command, label: "Ctrl + B · Show chat list" } })
+    cues.push(Cue { at: 26.0, gesture: .Move { target: .Label("Rust Berlin") } })
+    cues.push(Cue { at: 26.5, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 28.0, gesture: .Key { key: .Escape, modifiers: none, label: "Esc · Close group info" } })
+    cues.push(Cue { at: 28.6, gesture: .Key { key: .Slash, modifiers: command, label: "Ctrl + / · Keyboard shortcuts" } })
+    cues.push(Cue { at: 31.8, gesture: .Key { key: .Escape, modifiers: none, label: "Esc · Close shortcuts" } })
+    cues.push(Cue { at: 32.5, gesture: .Key { key: .Comma, modifiers: command, label: "Ctrl + , · Settings" } })
+    cues.push(Cue { at: 33.0, gesture: .Move { target: .Label("Dark") } })
+    cues.push(Cue { at: 33.35, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 33.5, gesture: .Move { target: .Label("Light") } })
+    cues.push(Cue { at: 33.85, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 34.5, gesture: .Key { key: .Escape, modifiers: none, label: "Esc · Back to chats" } })
+    cues.push(Cue { at: 36.0, gesture: .Key { key: .ArrowUp, modifiers: alt, label: "Alt + ↑ · Previous chat" } })
+    cues.push(Cue { at: 37.5, gesture: .Key { key: .Comma, modifiers: command, label: "Ctrl + , · Settings" } })
+    cues.push(Cue { at: 38.0, gesture: .Move { target: .Label("Light") } })
+    cues.push(Cue { at: 38.35, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 38.5, gesture: .Move { target: .Label("Dark") } })
+    cues.push(Cue { at: 38.85, gesture: .Click { button: .Primary } })
+    cues.push(Cue { at: 39.2, gesture: .Key { key: .Escape, modifiers: none, label: "Esc · Back to chats" } })
+    let typing: [(f32, str); 5] = [
+        (0.2, "Rust"),
+        (7.1, "See you tonight! :smile"),
+        (12.1, "party"),
+        (20.8, "@mi"),
+        (21.9, " see you in the front row!"),
+    ]
+    for pair in typing {
+        let index: u64 = 0
+        for character in pair.1.chars() {
+            let text: str = ""
+            text.push_scalar(character)
+            cues.push(Cue {
+                at: pair.0 + index.to_f32() * 0.025,
+                gesture: .Text { character: text },
+            })
+            index += 1
+        }
+    }
+    cues.sort_by { a, b =>
+        if a.at < b.at {
+            .Less
+        } else if a.at > b.at {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    cues
+}
+
+/// One input event in the recorded trace.
+@derive(Eq)
+pub enum TraceKind {
+    Pointer {
+        x: f32,
+        y: f32,
+    },
+    Click {
+        x: f32,
+        y: f32,
+        button: str,
+    },
+    Keys {
+        label: str,
+    },
+}
+
+/// One entry in the recorded input trace.
+pub struct TraceEntry {
+    pub at: f32 = 0.0
+    pub kind: TraceKind = .Pointer { x: 0.0, y: 0.0 },
+}
+
+/// A pointer travelling from one point to another.
+@derive(Copy, Eq)
+pub struct Motion {
+    pub began: f32 = 0.0
+    pub from: Point = Point {},
+    pub to: Point = Point {},
+}
+
+/// A click with modifiers held, and the frame that lifts them again.
+@derive(Copy, Eq)
+pub struct Held {
+    pub button: Option<Button> = .None,
+    pub modifiers: zapfast_ui.keys.Modifiers = zapfast_ui.keys.NONE,
+}
+
+/// What one frame of the tour supplies to the window.
+pub struct Frame {
+    /// The held click's release before the frame's cues: a button when the
+    /// click comes up, then no button when its modifiers are cleared.
+    pub release: Option<Held> = .None,
+    /// The cues that fired this frame, in order.
+    pub cues: Vec<Cue> = [],
+    /// The pointer after its eased travel.
+    pub pointer: Point = POINTER_START,
+    /// Points the transcript scrolls this frame.
+    pub scroll: f32 = 0.0,
+    /// Whether the tour has failed (a missing target).
+    pub failed: bool = false,
+}
+
+/// What the tour's clock says a frame should do.
+pub enum Drive {
+    /// No start yet: waiting for Space or capture.
+    Idle,
+    /// Waiting out the start delay.
+    Waiting {
+        remaining: f32,
+    },
+    /// Playing: repaint on the next frame.
+    Running,
+    /// Over (finished or failed).
+    Finished,
+    /// A capture drives the tour's clock instead.
+    Capture,
+}
+
+/// The tour's state: its script cursor, pointer, held click, trace and
+/// clock.
+pub struct Tour {
+    pub script: Script = .Launch
+    pub cues: Vec<Cue> = []
+    /// The next cue to fire.
+    pub next: u64 = 0
+    /// The previous frame's time, for the wheel scrolls.
+    pub previous: f32 = 0.0
+    pub pointer: Point = POINTER_START
+    pub motion: Option<Motion> = .None
+    pub holding: Option<Held> = .None
+    pub trace: Vec<TraceEntry> = []
+    /// The trace has been saved; [`Tour.take_save`] answers true once.
+    pub saved: bool = false
+    pub failed: bool = false
+    /// The tour's start time, once it has started.
+    pub start: Option<f32> = .None
+    /// A wait before the start, consumed by the next drive.
+    pub delay: Option<f32> = .None
+    /// The capture's tour time for the frame in progress.
+    pub capture_at: Option<f32> = .None
+    /// Shortcut captions use the platform's key labels.
+    pub macos: bool = false,
+}
+
+/// The launch tour, or `script`.
+pub fn Tour.new(script: Script, macos: bool) -> Tour {
+    Tour {
+        script: script,
+        cues: script.cues(macos),
+        macos: macos,
+    }
+}
+
+/// A tour over `cues`, for a script the caller supplies.
+pub fn Tour.with_cues(cues: Vec<Cue>) -> Tour {
+    Tour { cues: cues.clone() }
+}
+
+/// The pointer's progress along a move: clamped to 0..1 and eased.
+pub fn ease(progress: f32) -> f32 {
+    let t = std.f32.clamp(progress, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Points a wheel scroll moves the transcript between two frame times.
+pub fn scroll_points(at: f32, previous: f32, span: ScrollSpan) -> f32 {
+    let start = std.f32.max(previous, span.from)
+    let end = std.f32.min(at, span.until)
+    std.f32.max(end - start, 0.0) * span.speed
+}
+
+pub fn Tour.scroll_for(t: Tour, at: f32) -> f32 {
+    let total: f32 = 0.0
+    for span in t.script.scrolls() {
+        total += scroll_points(at, t.previous, span)
+    }
+    total
+}
+
+pub fn Tour.trace_click(mut t: Tour, at: f32, button: Button) {
+    let name = if button == .Secondary { "right" } else { "left" }
+    t.trace.push(TraceEntry {
+        at: at,
+        kind: .Click { x: t.pointer.x, y: t.pointer.y, button: name },
+    })
+}
+
+pub fn Tour.caption(mut t: Tour, at: f32, label: str) {
+    t.trace.push(TraceEntry {
+        at: at,
+        kind: .Keys { label: zapfast_ui.keys.label(label, t.macos) },
+    })
+}
+
+/// Records the pointer's position unless the trace's last entry is the
+/// pointer at the same spot.
+pub fn Tour.record_pointer(mut t: Tour, at: f32) {
+    let point = t.pointer.clone()
+    let repeated: bool = false
+    if t.trace.len() > 0 {
+        let last = t.trace[t.trace.len() - 1].clone()
+        if last.kind is .Pointer { x, y } {
+            if x == point.x && y == point.y {
+                repeated = true
+            }
+        }
+    }
+    if !repeated {
+        t.trace.push(TraceEntry { at: at, kind: .Pointer { x: point.x, y: point.y } })
+    }
+}
+
+/// The release of a held click: the button comes up a frame after it went
+/// down, and the modifiers clear a frame after that.
+pub fn Tour.release_held(mut t: Tour) -> Option<Held> {
+    if t.holding is .Some(held) {
+        if held.button is .Some(button) {
+            t.holding = .Some(Held { button: .None, modifiers: held.modifiers })
+            return .Some(Held { button: .Some(button), modifiers: held.modifiers })
+        }
+        t.holding = .None
+        return .Some(Held { button: .None, modifiers: zapfast_ui.keys.NONE })
+    }
+    .None
+}
+
+/// Eases the pointer toward a move's target; once it arrives, the motion
+/// ends.
+pub fn Tour.update_pointer(mut t: Tour, at: f32) {
+    if t.motion is .Some(m) {
+        let progress = (at - m.began) / POINTER_MOVE_SECS
+        let eased = ease(progress)
+        t.pointer = Point {
+            x: m.from.x + (m.to.x - m.from.x) * eased,
+            y: m.from.y + (m.to.y - m.from.y) * eased,
+        }
+        if progress >= 1.0 {
+            t.motion = .None
+        }
+    }
+}
+
+/// One frame at `at`: lifts a held click, fires every due cue in order,
+/// eases the pointer, scrolls the transcript and records the trace. Each
+/// `Move` takes the next resolved target from `targets`; a missing target
+/// fails the tour and stops the frame.
+pub fn Tour.frame(mut t: Tour, at: f32, targets: Vec<Option<Point>>) -> Frame {
+    if t.failed {
+        return Frame { pointer: t.pointer.clone(), failed: true }
+    }
+    let release = t.release_held()
+    let fired: Vec<Cue> = []
+    let target_index: u64 = 0
+    while t.next < t.cues.len() && at >= t.cues[t.next].at {
+        let gesture = t.cues[t.next].gesture.clone()
+        if gesture is .Move { target: _ } {
+            let target: Option<Point> = if target_index < targets.len() {
+                targets[target_index].clone()
+            } else {
+                .None
+            }
+            if target is .Some(point) {
+                t.motion = .Some(Motion { began: at, from: t.pointer.clone(), to: point })
+                target_index += 1
+            } else {
+                t.failed = true
+                return Frame {
+                    release: release.clone(),
+                    cues: fired.clone(),
+                    pointer: t.pointer.clone(),
+                    failed: true,
+                }
+            }
+        } else if gesture is .Click { button } {
+            t.trace_click(at, button)
+        } else if gesture is .ClickWith { button, modifiers, label } {
+            t.holding = .Some(Held { button: .Some(button), modifiers: modifiers })
+            t.trace_click(at, button)
+            t.caption(at, label.clone())
+        } else if gesture is .Key { key: _, modifiers: _, label } {
+            t.caption(at, label.clone())
+        } else if gesture is .Drop { names: _, label } {
+            t.caption(at, label.clone())
+        }
+        fired.push(t.cues[t.next].clone())
+        t.next += 1
+    }
+    t.update_pointer(at)
+    let scroll = t.scroll_for(at)
+    t.record_pointer(at)
+    t.previous = at
+    Frame {
+        release: release,
+        cues: fired,
+        pointer: t.pointer.clone(),
+        scroll: scroll,
+        failed: false,
+    }
+}
+
+/// Space's replay: prepares the app again, starts now, and clears the
+/// previous run's progress.
+pub fn Tour.restart(mut t: Tour, now: f32) {
+    t.start = .Some(now)
+    t.delay = .None
+    t.next = 0
+    t.previous = 0.0
+    t.motion = .None
+    t.trace.clear()
+    t.saved = false
+    t.failed = false
+}
+
+/// The drive clock: takes the delay once, then reports whether the start is
+/// still ahead, the tour plays, or it is over.
+pub fn Tour.drive(mut t: Tour, now: f32) -> Drive {
+    if t.capture_at is .Some {
+        return .Capture
+    }
+    if t.delay is .Some(wait) {
+        t.delay = .None
+        t.start = .Some(now + wait)
+    }
+    if t.start is .Some(start) {
+        if now < start {
+            return .Waiting { remaining: start - now }
+        }
+        if (now - start) < t.script.duration() && !t.failed {
+            return .Running
+        }
+        return .Finished
+    }
+    .Idle
+}
+
+/// True the first time the trace is to be saved.
+pub fn Tour.take_save(mut t: Tour) -> bool {
+    if t.saved {
+        return false
+    }
+    t.saved = true
+    true
+}
+
+test "scripts resolve their names, durations and scrolls" {
+    assert SCRIPT_NAMES.len() == 4
+    assert Script.from_name("launch") == .Some(.Launch)
+    assert Script.from_name("whats-new") == .Some(.WhatsNew)
+    assert Script.from_name("calls") == .Some(.Calls)
+    assert Script.from_name("whats-new-21") == .Some(.WhatsNew21)
+    assert Script.from_name("long") == .None
+    assert Script.Launch.name() == "launch"
+    assert Script.WhatsNew.name() == "whats-new"
+    assert Script.Calls.name() == "calls"
+    assert Script.WhatsNew21.name() == "whats-new-21"
+    assert Script.Launch.duration() == DURATION
+    assert Script.WhatsNew.duration() == 86.0
+    assert Script.Calls.duration() == 39.0
+    assert Script.WhatsNew21.duration() == 49.0
+    let spans = Script.Launch.scrolls()
+    assert spans.len() == 1
+    assert spans[0].from == 3.6
+    assert spans[0].until == 4.6
+    assert spans[0].speed == 340.0
+    assert Script.Calls.scrolls().len() == 0
+}
+
+test "cues fire as time reaches them and not before" {
+    let t = Tour.with_cues([
+        Cue { at: 0.0, gesture: .Move { target: .Label("first") } },
+        Cue { at: 0.5, gesture: .Click { button: .Primary } },
+        Cue { at: 1.0, gesture: .Text { character: "x" } },
+    ])
+    let first = t.frame(0.0, [.Some(Point { x: 100.0, y: 200.0 })])
+    assert first.cues.len() == 1
+    assert first.cues[0].gesture is .Move { .. }
+    assert t.next == 1
+    let early = t.frame(0.49, [])
+    assert early.cues.len() == 0
+    assert t.next == 1
+    let fired = t.frame(1.0, [])
+    assert fired.cues.len() == 2
+    assert fired.cues[0].gesture is .Click { .. }
+    assert fired.cues[1].gesture is .Text { .. }
+    assert t.next == 3
+    let done = t.frame(2.0, [])
+    assert done.cues.len() == 0
+    assert done.pointer.x == 100.0
+    assert done.pointer.y == 200.0
+}
+
+test "a move without a target fails the tour and stops the cues" {
+    let t = Tour.with_cues([
+        Cue { at: 0.0, gesture: .Move { target: .Picker } },
+        Cue { at: 0.1, gesture: .Click { button: .Primary } },
+    ])
+    let frame = t.frame(0.0, [.None])
+    assert frame.failed
+    assert t.failed
+    assert frame.cues.len() == 0
+    assert t.next == 0
+    let after = t.frame(0.2, [.Some(Point { x: 1.0, y: 1.0 })])
+    assert after.failed
+    assert after.cues.len() == 0
+    assert t.next == 0
+}
+
+test "the pointer eases to a move target and stops after 0.28 seconds" {
+    let t = Tour.with_cues([Cue { at: 0.0, gesture: .Move { target: .Picker } }])
+    let start = t.frame(0.0, [.Some(Point { x: 680.0, y: 800.0 })])
+    assert start.pointer.y == 440.0
+    assert t.motion is .Some
+    let half = t.frame(0.14, [])
+    assert std.f32.abs(half.pointer.y - 620.0) < 0.001
+    let modest = t.frame(0.07, [])
+    assert std.f32.abs(modest.pointer.y - 496.25) < 0.001
+    let landed = t.frame(0.28, [])
+    assert landed.pointer.y == 800.0
+    assert t.motion is .None
+    assert t.frame(0.5, []).pointer.y == 800.0
+    assert ease(0.0) == 0.0
+    assert ease(0.5) == 0.5
+    assert ease(1.0) == 1.0
+    assert ease(-1.0) == 0.0
+    assert ease(2.0) == 1.0
+}
+
+test "the wheel scroll spreads across its span and stops" {
+    let span = ScrollSpan { from: 3.6, until: 4.6, speed: 340.0 }
+    assert scroll_points(3.0, 2.9, span) == 0.0
+    assert scroll_points(3.5, 3.0, span) == 0.0
+    assert std.f32.abs(scroll_points(4.0, 3.8, span) - 68.0) < 0.001
+    assert scroll_points(5.0, 4.6, span) == 0.0
+    let t = Tour { script: .Launch }
+    t.previous = 4.0
+    let frame = t.frame(4.6, [])
+    assert std.f32.abs(frame.scroll - 0.6 * 340.0) < 0.001
+    // After the span the transcript stays put.
+    let quiet = t.frame(4.7, [])
+    assert quiet.scroll == 0.0
+}
+
+test "a click with modifiers releases a frame later and then clears them" {
+    let t = Tour.with_cues([Cue {
+        at: 0.0,
+        gesture: .ClickWith {
+            button: .Secondary,
+            modifiers: zapfast_ui.keys.SHIFT,
+            label: "Shift click",
+        },
+    }])
+    let down = t.frame(0.0, [])
+    assert down.release is .None
+    assert down.cues.len() == 1
+    assert t.holding is .Some
+    let up = t.frame(0.1, [])
+    if up.release is .Some(held) {
+        assert held.button == .Some(.Secondary)
+        assert held.modifiers == zapfast_ui.keys.SHIFT
+    } else {
+        assert false
+    }
+    let cleared = t.frame(0.2, [])
+    if cleared.release is .Some(held) {
+        assert held.button is .None
+        assert held.modifiers == zapfast_ui.keys.NONE
+    } else {
+        assert false
+    }
+    assert t.holding is .None
+    let idle = t.frame(0.3, [])
+    assert idle.release is .None
+}
+
+test "the trace records pointer moves, clicks and captions without repeats" {
+    let t = Tour.with_cues([
+        Cue { at: 0.0, gesture: .Click { button: .Secondary } },
+        Cue { at: 0.1, gesture: .Key { key: .Escape, modifiers: zapfast_ui.keys.NONE, label: "Esc" } },
+    ])
+    t.frame(0.0, [])
+    assert t.trace.len() == 2
+    assert t.trace[0].kind is .Click { .. }
+    assert t.trace[1].kind is .Pointer { .. }
+    t.frame(0.1, [])
+    assert t.trace.len() == 4
+    assert t.trace[2].kind is .Keys { .. }
+    assert t.trace[3].kind is .Pointer { .. }
+    t.frame(0.2, [])
+    assert t.trace.len() == 4
+
+    let mac = Tour.new(.Launch, true)
+    mac.frame(0.0, [])
+    if mac.trace[0].kind is .Keys { label } {
+        assert label.starts_with("⌘")
+    } else {
+        assert false
+    }
+    let pc = Tour.new(.Launch, false)
+    pc.frame(0.0, [])
+    if pc.trace[0].kind is .Keys { label } {
+        assert label == "Ctrl + K · Search chats"
+    } else {
+        assert false
+    }
+}
+
+test "restarting clears the run and the delay" {
+    let t = Tour.with_cues([
+        Cue { at: 0.0, gesture: .Move { target: .Picker } },
+        Cue { at: 0.5, gesture: .Click { button: .Primary } },
+    ])
+    t.frame(1.0, [.Some(Point { x: 1.0, y: 2.0 })])
+    assert t.next == 2
+    assert t.trace.len() > 0
+    t.delay = .Some(2.0)
+    t.saved = true
+    t.restart(100.0)
+    assert t.next == 0
+    assert t.previous == 0.0
+    assert t.motion is .None
+    assert t.trace.len() == 0
+    assert !t.saved
+    assert !t.failed
+    assert t.start is .Some
+    assert t.delay is .None
+    assert t.drive(100.0) is .Running
+}
+
+test "the drive waits out its delay, runs, then finishes once" {
+    let t = Tour.with_cues([])
+    assert t.drive(0.0) is .Idle
+    t.delay = .Some(0.5)
+    assert t.drive(10.0) is .Waiting
+    if t.start is .Some(start) {
+        assert start == 10.5
+    } else {
+        assert false
+    }
+    assert t.drive(10.2) is .Waiting
+    assert t.drive(10.5) is .Running
+    assert t.drive(51.4) is .Running
+    assert t.drive(51.5) is .Finished
+    assert t.take_save()
+    assert !t.take_save()
+    t.capture_at = .Some(3.0)
+    assert t.drive(99.0) is .Capture
+}
+
+test "the launch script is ordered and starts with its first shortcut" {
+    let t = Tour.new(.Launch, false)
+    assert t.cues.len() == 113
+    let first = t.cues[0].clone()
+    assert first.at == 0.0
+    if first.gesture is .Key { key, modifiers, label } {
+        assert key == .K
+        assert modifiers == command_modifiers(false)
+        assert label == "Ctrl + K · Search chats"
+    } else {
+        assert false
+    }
+    let index: u64 = 1
+    while index < t.cues.len() {
+        assert t.cues[index - 1].at <= t.cues[index].at
+        index += 1
+    }
+    let last = t.cues[t.cues.len() - 1].clone()
+    assert last.at == 39.2
+    let typed: Vec<Cue> = [cue.clone() for cue in t.cues.clone() if cue.at == 0.2]
+    assert typed.len() == 1
+    if typed[0].gesture is .Text { character } {
+        assert character == "R"
+    }
+    // A typed word lands one character at a time, a twenty-fifth of a
+    // second apart.
+    let rust: Vec<Cue> = [cue.clone() for cue in t.cues.clone() if cue.at >= 0.2 && cue.at < 0.3]
+    assert rust.len() == 4
+    let mac = Tour.new(.Launch, true)
+    if mac.cues[0].gesture is .Key { modifiers, .. } {
+        assert !modifiers.ctrl
+        assert modifiers.mac_cmd
+    } else {
+        assert false
+    }
+    let rust_targets: Vec<str> = []
+    for cue in t.cues {
+        if cue.gesture is .Move { target: .Label(name) } {
+            if name == "Rust Berlin" {
+                rust_targets.push(name.clone())
+            }
+        }
+    }
+    assert rust_targets.len() == 2
+}
+
+test "shortcut command modifiers follow the platform" {
+    let mac = command_modifiers(true)
+    assert mac.command
+    assert !mac.ctrl
+    assert mac.mac_cmd
+    let pc = command_modifiers(false)
+    assert pc.command
+    assert pc.ctrl
+    assert !pc.mac_cmd
+}

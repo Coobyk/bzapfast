@@ -1,0 +1,535 @@
+//! Echo cancellation's buffering and alignment rules, ported from the pure
+//! logic of `src/call_audio/echo.rs`.
+//!
+//! The far end's voice is taken as the call's speaker played it, mixed to
+//! mono into a bounded ring, and brought from the device's rate to the
+//! engine's 16 kHz by a linear downsampler that carries its position across
+//! calls. The canceller reads whatever the speaker played since the previous
+//! chunk, follows a new speaker stream afresh, drops a backlog that is too
+//! old to line up, and assembles whole 10 ms reference chunks. The device
+//! path's delay is only a hint, and the reference's and microphone's levels
+//! are metered for the log.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! own sound processing, threads and real AEC3 state): the `sonora` and
+//! `sonora-aec3` echo canceller, its render/capture processing and tuned
+//! chain settings, `rtrb`'s lock-free ring and the audio callbacks,
+//! `fastframe_audio::Clock` and its latency readings (the caller passes
+//! milliseconds here), `AudioDump` and `ZAPFAST_CALL_AUDIO_DUMP`, and the
+//! logging.
+
+namespace zapfast_ui.call_echo
+
+/// The engine's audio clock: 16 kHz mono.
+pub const RATE: u32 = 16_000
+/// One processing chunk: 10 ms at [`RATE`], 160 samples.
+pub const CHUNK: u64 = 160
+/// The far end's samples the ring holds at a device's rate, mono: a second
+/// at 48 kHz, far more than a reader ever leaves behind.
+pub const RING_SAMPLES: u64 = 48_000
+/// How far behind the reference may fall before what is queued is dropped,
+/// in milliseconds.
+pub const BACKLOG_MS: u32 = 250
+/// The largest delay hint an `i32` holds, in milliseconds.
+priv const MAX_DELAY_MS: u64 = 2_147_483_647
+
+/// Turns a stream of samples at a device's rate into samples at [`RATE`],
+/// one at a time, carrying its position across calls so no block boundary
+/// drifts.
+///
+/// Linear interpolation, as the speaker's own conversion up from [`RATE`]
+/// is: at 48 kHz, three times the engine's rate, it hands back exactly the
+/// samples the engine gave the speaker.
+pub struct Downsampler {
+    /// Input samples per output sample.
+    pub step: f64 = 1.0
+    /// Where the next output sample lies, in input samples after `last`.
+    pub at: f64 = 1.0
+    pub last: f32 = 0.0
+}
+
+pub fn Downsampler.new(from: u32) -> Downsampler {
+    let safe = std.num.max(from, 1)
+    Downsampler {
+        step: safe.to_f64() / RATE.to_f64(),
+        // The first output sample is the first input sample.
+        at: 1.0,
+        last: 0.0,
+    }
+}
+
+/// Feeds one input sample and returns the engine-rate samples it produced.
+pub fn Downsampler.push(mut d: Downsampler, sample: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    while d.at < 1.0 {
+        let fraction = d.at.to_f32()
+        out.push(d.last + (sample - d.last) * fraction)
+        d.at += d.step
+    }
+    d.at -= 1.0
+    d.last = sample
+    out
+}
+
+/// A signal's mean square over a stretch, as a level in dBFS.
+pub struct Level {
+    pub energy: f64 = 0.0
+    pub samples: u64 = 0
+}
+
+pub fn Level.add(mut level: Level, samples: [f32]) {
+    for sample in samples {
+        let value = sample.to_f64()
+        level.energy += value * value
+    }
+    level.samples += samples.len()
+}
+
+/// The level so far, and a fresh start; full-scale square waves are 0 dBFS.
+pub fn Level.take(mut level: Level) -> str {
+    let energy = level.energy
+    let samples = level.samples
+    level.energy = 0.0
+    level.samples = 0
+    if samples == 0 {
+        return "none"
+    }
+    let mean = energy / samples.to_f64()
+    if mean <= 0.0 {
+        return "silent"
+    }
+    let db = 10.0 * std.f64.log10(mean)
+    std.text.join([std.text.fmt_f64_fixed_ties_even(db, 1), " dBFS"], "")
+}
+
+/// The far end's voice as one call's speaker played it: the current stream's
+/// bounded ring, its rate and the speaker's reported latency.
+pub struct FarEnd {
+    /// Which stream this is, so a reader notices a new one and starts afresh;
+    /// 0 before a tap opens.
+    pub generation: u64 = 0
+    /// Channels of the current tap, at least 1.
+    pub channels: u16 = 1
+    /// The rate the ring's samples are at, 0 until the tap is configured.
+    pub rate: u32 = 0
+    /// The speaker's clock, for its latency, once the stream is open.
+    pub output_latency_ms: Option<u64> = .None
+    /// Mono samples written by the tap and not yet read.
+    pub queued: Vec<f32> = []
+}
+
+/// A tap for a new speaker stream. It replaces the stream before it: once it
+/// is opened, the old one is not playing any more. Returns the new generation.
+pub fn FarEnd.open_tap(mut far: FarEnd) -> u64 {
+    far.generation += 1
+    far.channels = 1
+    far.rate = 0
+    far.output_latency_ms = .None
+    far.queued.clear()
+    far.generation
+}
+
+/// Configures the tap of one stream. A tap from an older stream does not
+/// touch the current one.
+pub fn FarEnd.configure(mut far: FarEnd, generation: u64, sample_rate: u32, channels: u16) {
+    if generation == far.generation {
+        far.channels = std.num.max(channels, 1)
+        far.rate = sample_rate
+    }
+}
+
+/// Gives the current stream's clock latency, so the canceller knows the
+/// speaker's latency.
+pub fn FarEnd.played_through(mut far: FarEnd, latency_ms: u64) {
+    if far.generation > 0 {
+        far.output_latency_ms = .Some(latency_ms)
+    }
+}
+
+/// Takes what the call's speaker plays, on its audio thread: mixes it to one
+/// channel into the ring and drops what does not fit, never waiting.
+pub fn FarEnd.rendered(mut far: FarEnd, generation: u64, out: [f32]) {
+    if generation != far.generation {
+        return
+    }
+    let channels = std.num.max(far.channels, 1).to_u64()
+    let frames = out.len() / channels
+    let space = RING_SAMPLES - far.queued.len()
+    let room = std.num.min(space, frames)
+    for index in 0..room {
+        let base = index * channels
+        let sum: f32 = 0.0
+        for offset in 0..channels {
+            sum += out[base + offset]
+        }
+        far.queued.push(sum / channels.to_f32())
+    }
+}
+
+/// Whether `waiting` samples are more than a [`BACKLOG_MS`] backlog at `rate`.
+pub fn is_stale(waiting: u64, rate: u32) -> bool {
+    let limit = rate.to_u64() * BACKLOG_MS.to_u64() / 1000
+    waiting > limit
+}
+
+/// How long the device path between the two is, as the devices report it, in
+/// milliseconds; a path longer than an `i32` holds is capped.
+pub fn delay_hint(input_ms: u64, output_ms: u64) -> i32 {
+    if input_ms > MAX_DELAY_MS || output_ms > MAX_DELAY_MS - input_ms {
+        return 2_147_483_647
+    }
+    (input_ms + output_ms).to_i32()
+}
+
+/// What one [`Canceller.listen`] did: the delay hint, whether it followed
+/// the speaker afresh, the whole reference chunks it produced, and how many.
+pub struct Listened {
+    pub delay_ms: i32 = 0
+    pub reset: bool = false
+    pub reference: Vec<Vec<f32>> = []
+    pub fed: u64 = 0
+}
+
+/// One microphone stream's canceller: it processes the microphone at
+/// [`RATE`], [`CHUNK`] samples at a time, against whatever the call's speaker
+/// played since the chunk before.
+pub struct Canceller {
+    pub far_end: FarEnd = FarEnd {}
+    /// The speaker stream last read, or 0 before the first.
+    pub generation: u64 = 0
+    pub down: Downsampler = Downsampler {}
+    /// Far-end samples at [`RATE`] not yet a whole chunk.
+    pub render: Vec<f32> = []
+    /// How many samples `render` holds.
+    pub filled: u64 = 0
+    /// The reference's and the microphone's energy since the last report.
+    pub reference: Level = Level {}
+    pub capture: Level = Level {}
+    /// Reference chunks fed since the last microphone chunk.
+    pub fed: u64 = 0
+    /// The microphone's clock, for its latency.
+    pub input_latency_ms: Option<u64> = .None
+}
+
+pub fn Canceller.new() -> Canceller {
+    Canceller {
+        far_end: FarEnd {},
+        generation: 0,
+        down: Downsampler.new(RATE),
+        render: [],
+        filled: 0,
+        reference: Level {},
+        capture: Level {},
+        fed: 0,
+        input_latency_ms: .None,
+    }
+}
+
+/// Opens a new speaker stream and returns its tap id.
+pub fn Canceller.tap(mut c: Canceller) -> u64 {
+    c.far_end.open_tap()
+}
+
+/// Configures the speaker stream the tap belongs to.
+pub fn Canceller.configure_speaker(
+    mut c: Canceller,
+    generation: u64,
+    sample_rate: u32,
+    channels: u16,
+) {
+    c.far_end.configure(generation, sample_rate, channels)
+}
+
+/// Gives the current speaker stream's reported latency.
+pub fn Canceller.played_through(mut c: Canceller, latency_ms: u64) {
+    c.far_end.played_through(latency_ms)
+}
+
+/// Feeds the speaker's played output into the far-end ring.
+pub fn Canceller.rendered(mut c: Canceller, generation: u64, out: [f32]) {
+    c.far_end.rendered(generation, out)
+}
+
+/// Feeds the canceller everything the speaker played since the last chunk,
+/// and says how long the device path between the two is, as the devices
+/// report it, in milliseconds.
+pub fn Canceller.listen(mut c: Canceller) -> Listened {
+    let input_ms = if c.input_latency_ms is .Some(ms) { ms } else { 0 }
+    if c.far_end.generation == 0 {
+        return Listened { delay_ms: delay_hint(input_ms, 0) }
+    }
+    let output_ms = if c.far_end.output_latency_ms is .Some(ms) { ms } else { 0 }
+    let delay = delay_hint(input_ms, output_ms)
+    let rate = c.far_end.rate
+    let waiting = c.far_end.queued.len()
+    let stale = is_stale(waiting, rate)
+    let fresh = c.far_end.generation != c.generation
+    if fresh || rate == 0 || stale {
+        // A new stream, one not yet playing, or a backlog of sound from
+        // before this reader was looking: none of it lines up with what the
+        // microphone hears now.
+        c.generation = c.far_end.generation
+        c.down = Downsampler.new(rate)
+        c.filled = 0
+        c.render.clear()
+        c.far_end.queued.clear()
+        return Listened { delay_ms: delay, reset: fresh || stale }
+    }
+    let samples = c.far_end.queued.clone()
+    c.far_end.queued.clear()
+    let chunks: Vec<Vec<f32>> = []
+    for sample in samples {
+        for at_rate in c.down.push(sample) {
+            c.render.push(at_rate)
+            if c.render.len() == CHUNK {
+                let complete = c.render.clone()
+                c.reference.add(complete.clone())
+                c.fed += 1
+                chunks.push(complete)
+                c.render.clear()
+            }
+        }
+    }
+    c.filled = c.render.len()
+    let fed = chunks.len()
+    Listened { delay_ms: delay, reset: false, reference: chunks, fed: fed }
+}
+
+/// Takes the far end's echo out of one chunk of the microphone, in place.
+///
+/// The native engine's capture and processing are skipped here; this keeps
+/// the input chunk's level for the report and resets the per-chunk fed count,
+/// as the Rust `Canceller::process` does around the chain.
+pub fn Canceller.process(mut c: Canceller, chunk: [f32]) -> Listened {
+    let result = c.listen()
+    c.capture.add(chunk)
+    c.fed = 0
+    result
+}
+
+/// How much of the echo the canceller takes out, the delay it found, which
+/// speaker stream the reference comes from, and the reference's and the
+/// microphone's levels since the last report, for the log: numbers about the
+/// signal, never the signal.
+pub fn Canceller.report(
+    mut c: Canceller,
+    erle_db: f64,
+    erl_db: f64,
+    delay_ms: i32,
+) -> str {
+    let stream = if c.generation == 0 {
+        "none yet"
+    } else {
+        "${c.generation}"
+    }
+    let reference = c.reference.take()
+    let microphone = c.capture.take()
+    std.text.join([
+        "echo reduced ",
+        std.text.fmt_f64_fixed_ties_even(erle_db, 1),
+        " dB, echo return loss ",
+        std.text.fmt_f64_fixed_ties_even(erl_db, 1),
+        " dB, delay ",
+        "${delay_ms}",
+        " ms, speaker stream ",
+        stream,
+        ", reference ",
+        reference,
+        ", microphone ",
+        microphone,
+    ], "")
+}
+
+test "downsampling keeps the device position across calls" {
+    let down = Downsampler.new(48_000)
+    let out: Vec<f32> = []
+    for i in 0..30 {
+        for value in down.push(i.to_f32()) {
+            out.push(value)
+        }
+    }
+    // 48 kHz is three times the engine's rate; the first output is one
+    // sample late, as the speaker's own interpolation down is.
+    assert out.len() == 10
+    assert out[0] == 0.0
+    assert out[1] == 3.0
+    assert out[9] == 27.0
+}
+
+test "any device rate comes back at the engine rate" {
+    for rate in [44_100u32, 48_000, 96_000, 22_050, 16_000] {
+        let down = Downsampler.new(rate)
+        let count: u64 = 0
+        for _ in 0..(rate.to_u64() * 10) {
+            for _ in down.push(0.25) {
+                count += 1
+            }
+        }
+        let want = RATE.to_u64() * 10
+        assert count <= want + 1
+        assert count + 1 >= want
+    }
+}
+
+test "a level reports dBFS and starts afresh" {
+    let level = Level {}
+    assert level.take() == "none"
+    level.add([0.5, 0.5])
+    assert level.take() == "-6.0 dBFS"
+    assert level.take() == "none"
+    level.add([0.0, 0.0])
+    assert level.take() == "silent"
+}
+
+test "the tap mixes the speaker to one channel and never blocks" {
+    let far = FarEnd {}
+    let generation = far.open_tap()
+    far.configure(generation, 48_000, 2)
+    far.rendered(generation, [0.5, 0.1, -0.2, -0.4])
+    assert far.queued.len() == 2
+    assert far.queued[0] == 0.3
+    assert (far.queued[1] + 0.3).abs() < 1e-6
+    // A reader that stopped reading loses what does not fit.
+    let block: Vec<f32> = []
+    for _ in 0..9_600 {
+        block.push(0.1)
+    }
+    for _ in 0..20 {
+        far.rendered(generation, block)
+    }
+    assert far.queued.len() == RING_SAMPLES
+}
+
+test "an old tap does not touch the new speaker stream" {
+    let far = FarEnd {}
+    let first = far.open_tap()
+    far.configure(first, 48_000, 2)
+    let second = far.open_tap()
+    far.configure(second, 44_100, 1)
+    far.rendered(first, [0.5, 0.5])
+    far.rendered(second, [0.25])
+    assert far.rate == 44_100
+    assert far.channels == 1
+    assert far.queued.len() == 1
+    assert far.queued[0] == 0.25
+}
+
+test "device latency adds into the delay hint and caps" {
+    assert delay_hint(30, 45) == 75
+    assert delay_hint(3_000_000_000, 0) == 2_147_483_647
+    assert delay_hint(2_147_483_647, 1) == 2_147_483_647
+    let c = Canceller.new()
+    c.input_latency_ms = .Some(30)
+    let silent = c.listen()
+    assert silent.delay_ms == 30
+    let generation = c.tap()
+    c.configure_speaker(generation, 16_000, 1)
+    c.played_through(45)
+    let with_stream = c.listen()
+    assert with_stream.delay_ms == 75
+    assert with_stream.reset
+}
+
+test "a new speaker stream replaces the old and its backlog is dropped" {
+    let c = Canceller.new()
+    let first = c.tap()
+    c.configure_speaker(first, 48_000, 2)
+    let heard = c.listen()
+    assert heard.reset
+    assert c.generation == first
+    let second = c.tap()
+    c.configure_speaker(second, 44_100, 1)
+    let block: Vec<f32> = []
+    for _ in 0..44_100 {
+        block.push(0.2)
+    }
+    c.rendered(second, block)
+    assert c.far_end.queued.len() == 44_100
+    let followed = c.listen()
+    assert followed.delay_ms == 0
+    assert followed.reset
+    assert c.generation == second
+    assert c.far_end.queued.len() == 0
+    assert followed.fed == 0
+}
+
+test "a stale backlog is dropped instead of fed" {
+    assert !is_stale(12_000, 48_000)
+    assert is_stale(12_001, 48_000)
+    let c = Canceller.new()
+    let generation = c.tap()
+    c.configure_speaker(generation, 48_000, 1)
+    c.listen()
+    let block: Vec<f32> = []
+    for _ in 0..12_001 {
+        block.push(0.5)
+    }
+    c.rendered(generation, block)
+    let result = c.listen()
+    assert result.reset
+    assert result.fed == 0
+    assert result.reference.len() == 0
+    assert c.far_end.queued.len() == 0
+}
+
+test "far-end samples become whole engine-rate reference chunks" {
+    let c = Canceller.new()
+    let generation = c.tap()
+    c.configure_speaker(generation, RATE, 1)
+    c.listen()
+    let first: Vec<f32> = []
+    for i in 0..161 {
+        first.push(i.to_f32())
+    }
+    c.rendered(generation, first)
+    let listened = c.listen()
+    assert listened.fed == 1
+    assert listened.reference.len() == 1
+    assert listened.reference[0].len() == 160
+    assert listened.reference[0][0] == 0.0
+    assert listened.reference[0][159] == 159.0
+    assert c.filled == 0
+    assert c.fed == 1
+    assert c.reference.take() == "39.3 dBFS"
+    // A partial chunk carries into the next listen rather than being padded
+    // or dropped.
+    let partial: Vec<f32> = []
+    for _ in 0..80 {
+        partial.push(1.0)
+    }
+    c.rendered(generation, partial)
+    let first_half = c.listen()
+    assert first_half.fed == 0
+    assert c.filled == 80
+    c.rendered(generation, partial)
+    let second_half = c.listen()
+    assert second_half.fed == 1
+    assert second_half.reference[0][0] == 160.0
+    assert second_half.reference[0][159] == 1.0
+    assert c.filled == 0
+}
+
+test "the report names the stream and starts its levels afresh" {
+    let c = Canceller.new()
+    let generation = c.tap()
+    c.configure_speaker(generation, RATE, 1)
+    c.listen()
+    let samples: Vec<f32> = []
+    for _ in 0..161 {
+        samples.push(0.5)
+    }
+    c.rendered(generation, samples)
+    let listened = c.process([0.5])
+    assert listened.fed == 1
+    assert c.fed == 0
+    let report = c.report(-40.0, -10.0, 60)
+    assert report.contains("echo reduced -40.0 dB")
+    assert report.contains("delay 60 ms")
+    assert report.contains("speaker stream ${generation}")
+    assert report.contains("microphone -6.0 dBFS")
+    let again = c.report(0.0, 0.0, 0)
+    assert again.contains("reference none")
+    assert again.contains("microphone none")
+    let cold = Canceller.new()
+    assert cold.report(0.0, 0.0, 0).contains("speaker stream none yet")
+}

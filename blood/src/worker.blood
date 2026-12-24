@@ -1,0 +1,1216 @@
+//! The pure rules of ZapFast's Rust worker, from `src/backend/worker.rs`.
+//!
+//! This slice keeps the decisions and helper rules that need no connection,
+//! archive, filesystem or protobuf:
+//!
+//! - the command queue rules around a running search, commands queued while
+//!   the archive unlocks, and the newest preferred-device pick;
+//! - the serial-forward queue that runs one batch at a time and starts the
+//!   next job when the running one is acked;
+//! - download deadline and progress rules (`percent`, `seconds_left`) and
+//!   the automatic attachment-size gate;
+//! - history-sync type filtering, avatar cache freshness and privacy recovery
+//!   backoff;
+//! - media file extension validation, MIME routing for inline audio and video,
+//!   and the safe-name alphabet;
+//! - timestamp normalization, removal boundaries, reaction emoji fallback,
+//!   mention partitioning, group-edit refusal, sticker hashes, registered
+//!   number selection, receipt routing and read-receipt batching;
+//! - GIF page offsets and the pin action's target/kind.
+//!
+//! Skipped, because they need the connection, archive, filesystem, protobuf
+//! or localized strings:
+//! - the `Worker` struct itself, `RuntimeEvent`, the tokio tasks and wakers,
+//!   event emission, session generations, cancellation and the WhatsApp
+//!   client (`Bot`, `Client`, `Command`/`Event` wiring);
+//! - protobuf decoding/encoding and message classification (`classify`,
+//!   `parse_history`, `parse_conversation`, `message_target`,
+//!   `reaction_target`, `message_secret_from_raw`, `ensure_message_secret`,
+//!   `pin_action` reads its key in Rust);
+//! - every archive query and write (`store_message`, `apply_history`,
+//!   `delete_message_here`, `clear_boundary`, `archive_range`, removal
+//!   queues, watchdogs and send bookkeeping);
+//! - attachment transfer and naming: `download_attachment`, `fetch_attachment`,
+//!   `LimitedWriter`, `Progress`'s channel and clock, staging/publication,
+//!   `named_media_path`, `media_path`, `media_key` (SHA-256),
+//!   `slot_media_path`, `numbered_path`, `temporary_attachment_path`,
+//!   `walk_media`, `discard_attachment_staging`, `confirmed_download`,
+//!   `with_attachment_deadline`;
+//! - uploads and message building (`prepare_media`, `prepare_document`,
+//!   `prepare_sticker`, `outgoing_text`, `outgoing_location`, `attach_preview`,
+//!   `attach_quote`, `forwarded_*`, `spell_out_*`);
+//! - network and media work: GIF search/download/cache, link previews,
+//!   avatar download/store/cropping, contact lookups, group metadata, status
+//!   media, stickers, calls, polls, presence, receipts' privacy fetch;
+//! - forwarding's destination checks and archive writes
+//!   (`destination_writable`, `forward_writable`, `next_writable_forward`,
+//!   `forward_jobs`), though its pure queue is here;
+//! - localization (`sticker_failure`, `archive_failure`, `failure_text`,
+//!   `invite_error`, `group_edit_refusal_text`, `attachment_limit_text`) and
+//!   the translation catalog;
+//! - helpers ported elsewhere: `fallback_name` and `keeps_its_name`
+//!   (`zapfast_ui.contact_names`), `forward_limit` (`zapfast_ui.model`), and
+//!   calls/polls/stickers/statuses in their own modules.
+//!
+//! Time spans are in seconds or milliseconds here (the Rust code uses
+//! `Duration`): `attachment_deadline_secs` and `seconds_left` keep the same
+//! arithmetic. Commands are modeled by the variants the queue rules look at;
+//! an unlisted command is `.Other`.
+
+namespace zapfast_ui.worker
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Delay after the last history chunk before sync is complete.
+pub const SYNC_QUIET_SECS: u64 = 20
+/// Profile-picture cache lifetime.
+pub const AVATAR_FRESH_SECS: u64 = 24 * 60 * 60
+/// Phone history-request timeout.
+pub const PHONE_PATIENCE_SECS: u64 = 30
+/// Phone history-request batch size.
+pub const PHONE_BATCH: i32 = 50
+/// `HistorySync.sync_type` for on-demand history responses.
+pub const ON_DEMAND: i32 = 6
+/// Maximum attachment-preview dimension.
+pub const THUMBNAIL_SIDE: u32 = 96
+/// WhatsApp's profile pictures are 640 pixels square.
+pub const PROFILE_PICTURE_SIDE: u32 = 640
+/// Sticker download batch size for the picker.
+pub const STICKER_FETCH_LIMIT: u64 = 40
+/// Picker stickers that arrive between two refreshes of its shelves.
+pub const SHELF_REFRESH_EVERY: u64 = 4
+/// How many starred messages the list shows.
+pub const STARRED_LIMIT: u64 = 200
+/// WhatsApp keeps at most three pinned chats without WhatsApp Plus.
+pub const PINNED_CHATS: u64 = 3
+/// WhatsApp Plus raises the pinned-chat limit to twenty.
+pub const PLUS_PINNED_CHATS: u64 = 20
+/// Seven days: the pin length WhatsApp offers for a pinned message.
+pub const PIN_SECS: i64 = 7 * 24 * 60 * 60
+/// How long private content waits for phone lock state before it is shown.
+pub const PRIVACY_GRACE_SECS: u64 = 10
+/// How long ZapFast stays "available" after the window loses focus.
+pub const PRESENCE_LINGER_SECS: u64 = 10
+/// How many timed-out phone-history requests are remembered.
+pub const LATE_OLDER_LIMIT: u64 = 32
+/// How many of a chat's newest messages are searched for one the phone has.
+pub const PHONE_RANGE_LOOKBACK: u64 = 20
+/// The automatic download limit's refusal.
+pub const ATTACHMENT_LIMIT_ERROR: str =
+    "This attachment is larger than the 64 MiB automatic download limit"
+/// The deadline of a download of unknown or small size.
+pub const ATTACHMENT_TIMEOUT_SECS: u64 = 120
+/// A GIPHY request or GIF thumbnail download must finish within this time.
+pub const GIF_TIMEOUT_SECS: u64 = 30
+/// The slowest transfer the deadline allows for beyond that: 128 KiB/s.
+pub const ATTACHMENT_SLOWEST_RATE: u64 = 128 * 1024
+/// The most bytes a media file's name keeps before its extension.
+pub const MAX_STEM_BYTES: u64 = 200
+
+// ---------------------------------------------------------------------------
+// History sync and avatar freshness
+// ---------------------------------------------------------------------------
+
+/// Whether a history chunk of `sync_type` is the chat history a fresh link
+/// waits for, and so earns the "Loading chat history" banner.
+///
+/// Only the bootstrap, recent and full chunks carry it. Status, push-name and
+/// non-blocking chunks arrive after an ordinary reconnect and have no
+/// progress figure, so they do not say history is loading.
+pub fn loads_chat_history(sync_type: i32) -> bool {
+    let chat_history: [i32; 3] = [0, 2, 3]
+    for history_type in chat_history {
+        if sync_type == history_type {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a profile picture's cached copy must be looked up again. An
+/// unknown age is due, as a forced lookup always is.
+pub fn avatar_lookup_due(age_secs: Option<u64>, force: bool) -> bool {
+    if force {
+        return true
+    }
+    if age_secs is .Some(age) {
+        return age >= AVATAR_FRESH_SECS
+    }
+    true
+}
+
+/// Waits longer after each failed lock-state recovery, so a collection the
+/// server keeps refusing is not rebuilt every few seconds.
+pub fn privacy_backoff_secs(attempts: u32) -> u64 {
+    let exponent: u64 = std.num.min(attempts.saturating_sub(1), 5).to_u64()
+    let multiplier: u64 = 1 << exponent
+    let wait: u64 = 30 * multiplier
+    std.num.min(wait, 15 * 60)
+}
+
+// ---------------------------------------------------------------------------
+// Downloads and progress
+// ---------------------------------------------------------------------------
+
+/// How long a download of `size` bytes may take, re-upload request included.
+pub fn attachment_deadline_secs(size: Option<u64>) -> u64 {
+    let bytes = size ?? 0
+    ATTACHMENT_TIMEOUT_SECS + bytes / ATTACHMENT_SLOWEST_RATE
+}
+
+/// Whether an attachment's declared size is over the automatic limit.
+pub fn attachment_is_too_large(size: Option<u64>) -> bool {
+    if size is .Some(bytes) {
+        return bytes > zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT
+    }
+    false
+}
+
+/// `done` out of `total` as a whole percent, or nothing for an unknown size.
+pub fn percent(done: u64, total: u64) -> Option<u8> {
+    if total == 0 {
+        return .None
+    }
+    let clamped = std.num.min(done, total)
+    .Some((clamped * 100 / total).to_u8())
+}
+
+/// How long `rest` bytes take at the pace `moved` took `elapsed_ms`, once a
+/// second has passed: earlier the pace is mostly noise.
+pub fn seconds_left(elapsed_ms: u64, moved: u64, rest: u64) -> Option<u32> {
+    if elapsed_ms < 1000 || moved == 0 {
+        return .None
+    }
+    let elapsed = elapsed_ms.to_f64() / 1000.0
+    let wait = std.f64.ceil(elapsed * rest.to_f64() / moved.to_f64())
+    .Some(wait.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Media names and MIME routing
+// ---------------------------------------------------------------------------
+
+/// Replaces every character that is not ASCII alphanumeric with `_`.
+pub fn sanitize(id: str) -> str {
+    let out = std.text.with_capacity(id.len())
+    for character in id.chars() {
+        let alnum = (character >= '0' && character <= '9')
+            || (character >= 'A' && character <= 'Z')
+            || (character >= 'a' && character <= 'z')
+        if alnum {
+            out.push_scalar(character)
+        } else {
+            out.push_scalar('_')
+        }
+    }
+    out
+}
+
+/// Rejects the whole extension instead of repairing path syntax or
+/// truncating it. This alphabet is safe on Unix and Windows alike.
+pub fn safe_extension(extension: str) -> str {
+    if extension.is_empty() || extension.len() > 16 {
+        return "bin"
+    }
+    for i in 0..extension.len() {
+        let b = extension.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || b == '-'
+        if !ok {
+            return "bin"
+        }
+    }
+    std.text.ascii_lower_str(extension)
+}
+
+/// The extension for a media file from its name, or from its MIME type.
+pub fn extension_for(mime: str, file_name: Option<str>) -> str {
+    if file_name is .Some(name) {
+        let dot: Option<u64> = try {
+            Option.Some(name.rfind(".")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        if dot is .Some(at) {
+            return safe_extension(name[at + 1..name.len()].clone())
+        }
+    }
+    let parts = mime.split(";")
+    let base = if parts.len() > 0 { parts[0].clone() } else { mime.clone() }
+    if base == "image/jpeg" {
+        return safe_extension("jpg")
+    }
+    if base == "image/png" {
+        return safe_extension("png")
+    }
+    if base == "image/webp" {
+        return safe_extension("webp")
+    }
+    if base == "image/gif" {
+        return safe_extension("gif")
+    }
+    if base == "video/mp4" {
+        return safe_extension("mp4")
+    }
+    if base == "video/3gpp" {
+        return safe_extension("3gp")
+    }
+    if base == "audio/ogg" {
+        return safe_extension("ogg")
+    }
+    if base == "audio/mpeg" {
+        return safe_extension("mp3")
+    }
+    if base == "audio/mp4" {
+        return safe_extension("m4a")
+    }
+    if base == "audio/aac" {
+        return safe_extension("aac")
+    }
+    if base == "audio/wav" {
+        return safe_extension("wav")
+    }
+    if base == "application/pdf" {
+        return safe_extension("pdf")
+    }
+    if base == "text/plain" {
+        return safe_extension("txt")
+    }
+    let slash: Option<u64> = try {
+        Option.Some(base.find("/")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if slash is .Some(at) {
+        return safe_extension(base[at + 1..base.len()].clone())
+    }
+    "bin"
+}
+
+/// Cuts `text` to at most `max` bytes, never inside a character.
+pub fn cut_to_bytes(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let cut = max
+    while cut > 0 && !std.text.is_char_boundary(text, cut) {
+        cut -= 1
+    }
+    text[0..cut].clone()
+}
+
+/// The mimetype an attached audio file is sent under as an audio message,
+/// or `None` when phones cannot play it inline (WAV, FLAC, AIFF and the
+/// like), so it goes as a document.
+pub fn whatsapp_audio_mime(mime: str) -> Option<str> {
+    if mime == "audio/mpeg" || mime == "audio/mp3" {
+        return .Some("audio/mpeg")
+    }
+    if mime == "audio/mp4" || mime == "audio/m4a" || mime == "audio/x-m4a" {
+        return .Some("audio/mp4")
+    }
+    if mime == "audio/aac" {
+        return .Some("audio/aac")
+    }
+    if mime == "audio/amr" {
+        return .Some("audio/amr")
+    }
+    if mime == "audio/ogg" {
+        return .Some("audio/ogg")
+    }
+    .None
+}
+
+/// Whether an attached video goes as a video message: phones play only MP4
+/// inline, and WhatsApp drops other containers silently.
+pub fn whatsapp_video_mime(mime: str) -> bool {
+    mime == "video/mp4"
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps, names and small decisions
+// ---------------------------------------------------------------------------
+
+/// Normalizes WhatsApp timestamps to seconds.
+pub fn seconds(timestamp: i64) -> i64 {
+    if timestamp > 100_000_000_000 {
+        timestamp / 1000
+    } else {
+        std.num.max(timestamp, 0)
+    }
+}
+
+/// Where a deleted or cleared chat ends: the last message the deleting
+/// device knew about, or the moment of the action when it sent no range.
+pub fn removal_point(last_message: Option<i64>, action: i64) -> i64 {
+    if last_message is .Some(timestamp) {
+        if timestamp > 0 {
+            return seconds(timestamp)
+        }
+    }
+    action
+}
+
+/// Displayed emoji for a reaction: `text`, else `grouping_key` when the text
+/// is empty or blank.
+pub fn reaction_emoji(text: Option<str>, grouping_key: Option<str>) -> Option<str> {
+    if text is .Some(value) {
+        let trimmed = value.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    if grouping_key is .Some(value) {
+        let trimmed = value.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// JIDs to put in `mentioned_jid`, and whether everyone should be notified.
+pub fn participant_mentions(mentions: Vec<str>) -> (Vec<str>, bool) {
+    let mention_all = false
+    let jids: Vec<str> = []
+    for id in mentions {
+        if id == zapfast_ui.mentions.ALL_ID {
+            mention_all = true
+        } else {
+            jids.push(id.clone())
+        }
+    }
+    (jids.clone(), mention_all)
+}
+
+/// Whether WhatsApp refused a group change because we may not make it,
+/// rather than failing to carry it out.
+pub fn group_edit_refused(error: str) -> bool {
+    for word in ["forbidden", "not-authorized", "code=401", "code=403"] {
+        if error.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// Stable sticker hash across messages and the phone's recent list: the
+/// SHA-256 digest, else the encrypted-SHA-256 digest, in lowercase hex.
+pub fn sticker_hash(sha256: Option<Vec<u8>>, enc_sha256: Option<Vec<u8>>) -> Option<str> {
+    if sha256 is .Some(bytes) {
+        if bytes.len() > 0 {
+            return .Some(std.text.to_hex(bytes.clone()))
+        }
+    }
+    if enc_sha256 is .Some(bytes) {
+        if bytes.len() > 0 {
+            return .Some(std.text.to_hex(bytes.clone()))
+        }
+    }
+    .None
+}
+
+/// WhatsApp's answer to a registration check, as far as the number matters.
+pub struct AnswerJid {
+    pub user: str = ""
+    pub is_pn: bool = false
+}
+
+/// The number WhatsApp has an account under, from its answer to a
+/// registration check. It can differ from the number typed (many Brazilian
+/// mobiles are still registered without the ninth digit). The typed number
+/// stands when the answer names no phone number.
+pub fn registered_number(
+    typed: str,
+    jid: Option<AnswerJid>,
+    pn_jid: Option<AnswerJid>,
+) -> str {
+    if jid is .Some(answer) {
+        if usable_number(answer.clone()) {
+            return answer.user.clone()
+        }
+    }
+    if pn_jid is .Some(answer) {
+        if usable_number(answer.clone()) {
+            return answer.user.clone()
+        }
+    }
+    typed.clone()
+}
+
+priv fn usable_number(jid: AnswerJid) -> bool {
+    if !jid.is_pn || jid.user.is_empty() {
+        return false
+    }
+    for i in 0..jid.user.len() {
+        let b = jid.user.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a receipt outside groups goes out. With receipts on it goes to
+/// the sender. With them off in the account, WhatsApp still tells our own
+/// devices, so the phone stops counting the message as unread or unheard;
+/// whatsapp-rust sends that private form only to a person, never a status or
+/// a broadcast list. Until it knows, nothing goes.
+pub fn receipt_goes(
+    wanted: bool,
+    account_allows: bool,
+    library_hides: bool,
+    is_list_or_status: bool,
+) -> bool {
+    if account_allows {
+        return wanted
+    }
+    library_hides && !is_list_or_status
+}
+
+/// API offsets count raw entries, including any without a playable rendition.
+pub fn gif_next_offset(
+    query: str,
+    offset: u64,
+    count: u64,
+    total: Option<u64>,
+) -> Option<u64> {
+    if count == 0 {
+        return .None
+    }
+    let next = offset + count
+    let max: u64 = if query.trim().is_empty() { 499 } else { 4999 }
+    if next > max {
+        return .None
+    }
+    if total is .Some(known) {
+        if next < known {
+            return .Some(next)
+        }
+        return .None
+    }
+    if count >= 24 {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin action
+// ---------------------------------------------------------------------------
+
+/// A pin message's target and kind, without its protobuf.
+pub struct PinInChat {
+    pub key_id: Option<str> = .None
+    pub unpin_for_all: bool = false
+}
+
+/// The message a pin names, whether it pins or unpins it, and for how long.
+pub fn pin_action(pin: PinInChat, duration: u32) -> Option<(str, bool, u32)> {
+    if pin.key_id is .Some(id) {
+        if !id.is_empty() {
+            let pinned = !pin.unpin_for_all
+            return .Some((id.clone(), pinned, duration))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Command queue rules
+// ---------------------------------------------------------------------------
+
+/// The settings a worker keeps while its archive is still locked.
+@derive(Eq)
+pub struct DevicePreferences {
+    pub microphone: Option<str> = .None
+    pub speaker: Option<str> = .None
+    pub camera: Option<str> = .None
+}
+
+/// The commands the queue rules decide about; anything else is `.Other`.
+@derive(Eq)
+pub enum Command {
+    SearchMessages { query: str },
+    SaveDraft { chat: str, text: str },
+    SetDownloadFolder(Option<str>),
+    SetKeepChatsArchived(bool),
+    SetPreferredDevices(DevicePreferences),
+    Reconnect,
+    RemoveAccount,
+    Shutdown,
+    Other,
+}
+
+/// What a scan does with the commands queued behind it.
+pub struct BehindASearch {
+    /// The newest search typed while the scan ran, dropped when the queue
+    /// ends the worker.
+    pub pending: Option<str> = .None
+    /// The other commands, in the order they arrived.
+    pub run: Vec<Command> = []
+    /// A shutdown is waiting behind them.
+    pub shutdown: bool = false
+    /// The account is being removed behind them.
+    pub removed: bool = false
+}
+
+/// Sorts what was queued behind a running scan: the newest search replaces
+/// the older ones, the other commands keep their order, and a shutdown is
+/// reported last so running them cannot be skipped by it. A queue that ends
+/// the worker takes the scan with it, since the window joins it while it
+/// would run.
+pub fn behind_a_search(queued: Vec<Command>) -> BehindASearch {
+    let pending: Option<str> = .None
+    let run: Vec<Command> = []
+    let shutdown = false
+    let removed = false
+    let stop = false
+    for command in queued {
+        if stop {
+            continue
+        }
+        match command {
+            .SearchMessages { query } => pending = .Some(query.clone()),
+            .Shutdown => {
+                shutdown = true
+                stop = true
+            }
+            .RemoveAccount => {
+                removed = true
+                run.push(Command.RemoveAccount)
+            }
+            other => run.push(other.clone()),
+        }
+    }
+    if shutdown || removed {
+        pending = .None
+    }
+    BehindASearch {
+        pending: pending,
+        run: run,
+        shutdown: shutdown,
+        removed: removed,
+    }
+}
+
+/// The devices picked in Settings last among commands queued before the
+/// worker existed.
+pub fn newest_device_preferences(queued: Vec<Command>) -> Option<DevicePreferences> {
+    let i = queued.len()
+    while i > 0 {
+        i -= 1
+        if queued[i].clone() is .SetPreferredDevices(devices) {
+            return .Some(devices.clone())
+        }
+    }
+    .None
+}
+
+/// Keeps a setting that arrived while the archive was locked, in place of an
+/// older value of the same one. Anything else needs the archive and is
+/// dropped.
+pub fn keep_locked_setting(mut kept: Vec<Command>, command: Command) -> Vec<Command> {
+    let tag = setting_tag(command.clone())
+    if tag == 0 {
+        return kept.clone()
+    }
+    kept.retain { older => setting_tag(older.clone()) != tag }
+    kept.push(command.clone())
+    kept.clone()
+}
+
+priv fn setting_tag(command: Command) -> u32 {
+    match command {
+        .SetDownloadFolder(_) => 1,
+        .SetKeepChatsArchived(_) => 2,
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serial forward queue
+// ---------------------------------------------------------------------------
+
+/// One queued forward: where it goes and its disappearing timer. The
+/// protobuf body stays with the caller in Rust.
+@derive(Eq)
+pub struct ForwardJob {
+    pub to_chat: str = ""
+    pub jid: str = ""
+    pub expiration: Option<u32> = .None
+}
+
+/// Pure queue behind a serial forward. One batch runs at a time; a batch
+/// that arrives while one runs waits behind it, in order.
+pub struct ForwardQueue {
+    pub remaining: Vec<(str, ForwardJob)> = []
+    pub current: Option<str> = .None
+}
+
+/// What an ack does to the serial forward queue.
+@derive(Eq)
+pub enum ForwardStep {
+    /// The ack belongs to something else.
+    Ignore,
+    Next { id: str, payload: ForwardJob },
+    Finished,
+}
+
+pub fn ForwardQueue.new() -> ForwardQueue {
+    ForwardQueue {}
+}
+
+/// Queues a batch and returns the job to start now, when the queue is idle.
+pub fn ForwardQueue.push(
+    mut q: ForwardQueue,
+    jobs: Vec<(str, ForwardJob)>,
+) -> Option<(str, ForwardJob)> {
+    if q.current is .Some(_) {
+        for job in jobs {
+            q.remaining.push(job.clone())
+        }
+        return .None
+    }
+    if jobs.len() == 0 {
+        return .None
+    }
+    let first = jobs[0].clone()
+    q.current = .Some(first.0.clone())
+    let i: u64 = 1
+    while i < jobs.len() {
+        q.remaining.push(jobs[i].clone())
+        i += 1
+    }
+    .Some(first.clone())
+}
+
+/// The next queued job starts when the running one is acked; an ack naming
+/// another id is ignored.
+pub fn ForwardQueue.ack(mut q: ForwardQueue, id: str) -> ForwardStep {
+    if q.current is .None {
+        return .Ignore
+    }
+    let running = q.current ?? ""
+    if running != id {
+        return .Ignore
+    }
+    if q.remaining.len() == 0 {
+        q.current = .None
+        return .Finished
+    }
+    let next = q.remaining[0].clone()
+    let _ = q.remaining.remove(0) ?? ("", ForwardJob {})
+    q.current = .Some(next.0.clone())
+    .Next { id: next.0.clone(), payload: next.1.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Read-receipt batching
+// ---------------------------------------------------------------------------
+
+/// One receipt batch: the broadcast list it came through (if any), the
+/// sender receipts go back to (if any), and the message ids.
+@derive(Eq)
+pub struct ReceiptBatch {
+    pub list: Option<str> = .None
+    pub sender: Option<str> = .None
+    pub ids: Vec<str> = []
+}
+
+/// Groups receipt ids by broadcast list and sender. A direct message keeps
+/// its sender only when it came through a list; a group message always
+/// keeps it. The order matches the Rust `BTreeMap`: list first, then sender,
+/// with `None` sorting before `Some`.
+pub fn read_receipt_batches(
+    is_group: bool,
+    ids: Vec<(str, str, Option<str>)>,
+) -> Vec<ReceiptBatch> {
+    let batches: Vec<ReceiptBatch> = []
+    for (id, sender, list) in ids {
+        let kept_sender: Option<str> = .None
+        let keep = is_group
+        if !keep {
+            if list is .Some(_) {
+                kept_sender = .Some(sender.clone())
+            }
+        } else {
+            kept_sender = .Some(sender.clone())
+        }
+        let index = batches.find_index { batch =>
+            batch.list == list && batch.sender == kept_sender
+        }
+        if index is .Some(at) {
+            batches[at].ids.push(id.clone())
+        } else {
+            batches.push(ReceiptBatch {
+                list: list.clone(),
+                sender: kept_sender.clone(),
+                ids: [id.clone()],
+            })
+        }
+    }
+    batches.sort_by { a, b =>
+        match option_key(a.list.clone()).cmp(option_key(b.list.clone())) {
+            .Equal => option_key(a.sender.clone()).cmp(option_key(b.sender.clone())),
+            other => other,
+        }
+    }
+    batches.clone()
+}
+
+/// A sortable key for the map's `Option` ordering: `None` before `Some`.
+priv fn option_key(value: Option<str>) -> str {
+    if value is .Some(text) {
+        "1${text}"
+    } else {
+        "0"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "only chat history chunks say history is loading" {
+    let waiting: [i32; 3] = [0, 2, 3]
+    for sync_type in waiting {
+        assert loads_chat_history(sync_type)
+    }
+    let other: [i32; 7] = [1, 4, 5, ON_DEMAND, 9, 7, -1]
+    for sync_type in other {
+        assert !loads_chat_history(sync_type)
+    }
+}
+
+test "an unknown or old avatar is looked up, a forced one always" {
+    let hour: u64 = 60 * 60
+    assert !avatar_lookup_due(.Some(hour), false)
+    assert avatar_lookup_due(.Some(hour), true)
+    assert avatar_lookup_due(.None, false)
+    assert !avatar_lookup_due(.Some(AVATAR_FRESH_SECS - 1), false)
+    assert avatar_lookup_due(.Some(AVATAR_FRESH_SECS), false)
+}
+
+test "privacy recovery backs off up to fifteen minutes" {
+    assert privacy_backoff_secs(0) == 30
+    assert privacy_backoff_secs(1) == 30
+    assert privacy_backoff_secs(2) == 60
+    assert privacy_backoff_secs(5) == 480
+    assert privacy_backoff_secs(6) == 900
+    assert privacy_backoff_secs(100) == 900
+}
+
+test "the download deadline grows with the file" {
+    assert attachment_deadline_secs(.None) == ATTACHMENT_TIMEOUT_SECS
+    assert attachment_deadline_secs(.Some(1024)) == ATTACHMENT_TIMEOUT_SECS
+    assert attachment_deadline_secs(.Some(zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT))
+        == ATTACHMENT_TIMEOUT_SECS + 512
+    assert attachment_deadline_secs(.Some(2 * 1024 * 1024 * 1024)) > 4 * 60 * 60
+}
+
+test "attachment limit rejects only oversized metadata" {
+    assert !attachment_is_too_large(.None)
+    assert !attachment_is_too_large(.Some(zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT))
+    assert attachment_is_too_large(.Some(zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT + 1))
+}
+
+test "percent clamps to the total and skips an unknown size" {
+    assert percent(0, 100) == .Some(0)
+    assert percent(50, 100) == .Some(50)
+    assert percent(150, 100) == .Some(100)
+    assert percent(5, 0) is .None
+}
+
+test "seconds left follows the pace and waits a second" {
+    assert seconds_left(500, 10, 90) is .None
+    assert seconds_left(2000, 0, 90) is .None
+    assert seconds_left(2000, 10, 90) == .Some(18)
+    assert seconds_left(2000, 30, 1) == .Some(1)
+}
+
+test "media extensions reject path syntax and invalid values" {
+    let invalid: [str; 29] = [
+        "",
+        "../",
+        "../outside",
+        "..\\",
+        "..\\outside",
+        "/tmp/outside",
+        "\\outside",
+        "C:outside",
+        "C:/outside",
+        "C:\\outside",
+        "\\\\server\\share\\outside",
+        "//server/share/outside",
+        "jpg:stream",
+        "tar.gz",
+        "..jpg",
+        ".",
+        "..",
+        " jpg",
+        "jpg ",
+        "j pg",
+        "jpg\t",
+        "jpg\n",
+        "jp\u{0}g",
+        "p\u{f1}g",
+        "\u{ff50}\u{ff4e}\u{ff47}",
+        "jpg_",
+        "12345678901234567",
+        "jpg.tmp",
+        "jpg/",
+    ]
+    for extension in invalid {
+        assert safe_extension(extension.clone()) == "bin"
+        let mime = "application/${extension}"
+        assert extension_for(mime, .None) == "bin"
+    }
+    for mime in ["", "png", "application", "application/"] {
+        assert extension_for(mime, .None) == "bin"
+    }
+    for name in [
+        "file.",
+        "file./outside",
+        "file.\\outside",
+        "file.\\..\\outside",
+        "file.C:outside",
+        "file.C:/outside",
+        "file.C:\\outside",
+        "file.\\\\host\\share",
+        "file.jpg:stream",
+        "file.jpg ",
+        "file.jp g",
+        "file.jp\tg",
+        "file.jp\ng",
+        "file.jp\u{0}g",
+        "file.p\u{f1}g",
+        "file.jpg_",
+        "file.12345678901234567",
+        "file..",
+    ] {
+        assert extension_for("image/jpeg", .Some(name.clone())) == "bin"
+    }
+}
+
+priv fn ascii_upper(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for character in text.chars() {
+        out.push_char(std.text.upper_char(character))
+    }
+    out
+}
+
+test "media extensions preserve common formats and the length boundary" {
+    for extension in [
+        "jpg",
+        "jpeg",
+        "png",
+        "webp",
+        "gif",
+        "mp4",
+        "3gp",
+        "ogg",
+        "opus",
+        "mp3",
+        "m4a",
+        "aac",
+        "wav",
+        "pdf",
+        "txt",
+        "docx",
+        "xlsx",
+        "zip",
+        "x-unknown",
+        "1234567890123456",
+    ] {
+        let upper = ascii_upper(extension.clone())
+        assert safe_extension(upper.clone()) == extension
+        assert extension_for("application/${upper}", .None) == extension
+        assert extension_for("application/octet-stream", .Some("file.${upper}")) == extension
+    }
+    assert safe_extension("12345678901234567") == "bin"
+    assert extension_for("image/jpeg", .None) == "jpg"
+    assert extension_for("video/mp4; codecs=avc1", .None) == "mp4"
+    assert extension_for("application/vndzip", .None) == "vndzip"
+}
+
+test "sanitize folds every non-alphanumeric character" {
+    assert sanitize("abc/123-x.y") == "abc_123_x_y"
+    assert sanitize("caf\u{e9}") == "caf_"
+    assert sanitize("") == ""
+}
+
+test "cut to bytes keeps whole characters" {
+    let text = "caf\u{e9}"
+    assert cut_to_bytes(text.clone(), 5) == "caf\u{e9}"
+    assert cut_to_bytes(text.clone(), 4) == "caf"
+    assert cut_to_bytes(text.clone(), 3) == "caf"
+    assert cut_to_bytes(text.clone(), 0) == ""
+}
+
+test "audio goes inline only when phones can play it" {
+    assert whatsapp_audio_mime("audio/mpeg") == .Some("audio/mpeg")
+    assert whatsapp_audio_mime("audio/mp3") == .Some("audio/mpeg")
+    assert whatsapp_audio_mime("audio/x-m4a") == .Some("audio/mp4")
+    assert whatsapp_audio_mime("audio/amr") == .Some("audio/amr")
+    assert whatsapp_audio_mime("audio/ogg; codecs=opus") is .None
+    assert whatsapp_audio_mime("audio/wav") is .None
+    assert whatsapp_audio_mime("audio/flac") is .None
+}
+
+test "only mp4 video is sent as a video message" {
+    assert whatsapp_video_mime("video/mp4")
+    assert !whatsapp_video_mime("video/quicktime")
+    assert !whatsapp_video_mime("video/webm")
+    assert !whatsapp_video_mime("video/3gpp")
+}
+
+test "millisecond timestamps are normalized" {
+    assert seconds(1_700_000_000) == 1_700_000_000
+    assert seconds(1_700_000_000_000) == 1_700_000_000
+    assert seconds(-1) == 0
+}
+
+test "a removal ends at the last known message or the action" {
+    assert removal_point(.None, 1_700_000_000) == 1_700_000_000
+    assert removal_point(.Some(0), 1_700_000_000) == 1_700_000_000
+    assert removal_point(.Some(-5), 1_700_000_000) == 1_700_000_000
+    assert removal_point(.Some(1_700_000_000), 1) == 1_700_000_000
+    assert removal_point(.Some(1_700_000_000_000), 1) == 1_700_000_000
+}
+
+test "a reaction emoji prefers text then its grouping key" {
+    assert reaction_emoji(.Some(" \u{1f44d} "), .Some("\u{2764}")) == .Some("\u{1f44d}")
+    assert reaction_emoji(.Some("  "), .Some(" \u{2764} ")) == .Some("\u{2764}")
+    assert reaction_emoji(.None, .Some("")) is .None
+    assert reaction_emoji(.None, .None) is .None
+}
+
+test "mentions keep participant jids and flag everyone" {
+    let (jids, all) = participant_mentions([
+        "1@s.whatsapp.net",
+        zapfast_ui.mentions.ALL_ID,
+        "2@s.whatsapp.net",
+    ])
+    assert all
+    assert jids == ["1@s.whatsapp.net", "2@s.whatsapp.net"]
+    let (plain, everyone) = participant_mentions(["1@s.whatsapp.net"])
+    assert !everyone
+    assert plain == ["1@s.whatsapp.net"]
+}
+
+test "refused group edits are told from failures" {
+    assert group_edit_refused("received a server error response: code=403, text='forbidden'")
+    assert group_edit_refused("received a server error response: code=401, text='not-authorized'")
+    assert !group_edit_refused("IQ request timed out")
+    assert !group_edit_refused(
+        "received a server error response: code=500, text='internal-server-error'"
+    )
+}
+
+test "a sticker hash prefers the plain digest and skips empty ones" {
+    assert sticker_hash(.Some([1, 2, 255]), .Some([9])) == .Some("0102ff")
+    assert sticker_hash(.Some([]), .Some([10])) == .Some("0a")
+    assert sticker_hash(.None, .None) is .None
+    assert sticker_hash(.Some([]), .Some([])) is .None
+}
+
+test "the registered number comes from WhatsApp's answer" {
+    let pn = AnswerJid { user: "557188887777", is_pn: true }
+    let lid = AnswerJid { user: "200000000000001", is_pn: false }
+    assert registered_number("5571988887777", .Some(pn.clone()), .None) == "557188887777"
+    assert registered_number("5571988887777", .Some(lid.clone()), .Some(pn.clone()))
+        == "557188887777"
+    assert registered_number("5571988887777", .Some(lid), .None) == "5571988887777"
+    let bad = AnswerJid { user: "12x", is_pn: true }
+    assert registered_number("15550000001", .Some(bad), .None) == "15550000001"
+}
+
+test "a hidden receipt reaches only our own devices for a person" {
+    assert receipt_goes(true, true, false, false)
+    assert !receipt_goes(false, true, false, false)
+    assert !receipt_goes(true, false, false, false)
+    assert !receipt_goes(true, false, true, true)
+    assert receipt_goes(true, false, true, false)
+    assert receipt_goes(false, false, true, false)
+}
+
+test "gif pages use raw counts and stop at the end or API limit" {
+    assert gif_next_offset("cats", 24, 24, .Some(60)) == .Some(48)
+    assert gif_next_offset("cats", 48, 12, .Some(60)) is .None
+    assert gif_next_offset("cats", 24, 0, .Some(60)) is .None
+    assert gif_next_offset("cats", 0, 24, .None) == .Some(24)
+    assert gif_next_offset("cats", 24, 8, .None) is .None
+    assert gif_next_offset("", 480, 24, .Some(1000)) is .None
+    assert gif_next_offset("cats", 4992, 24, .Some(10000)) is .None
+}
+
+test "a pin reads its target and unpin type" {
+    let pin = PinInChat { key_id: .Some("m1") }
+    assert pin_action(pin, 0) == .Some(("m1", true, 0))
+    let unpin = PinInChat { key_id: .Some("m1"), unpin_for_all: true }
+    assert pin_action(unpin, 604800) == .Some(("m1", false, 604800))
+    assert pin_action(PinInChat {}, 0) is .None
+    assert pin_action(PinInChat { key_id: .Some("") }, 0) is .None
+}
+
+test "a shutdown behind a search keeps the commands queued before it" {
+    let behind = behind_a_search([
+        Command.SearchMessages { query: "a" },
+        Command.SearchMessages { query: "ab" },
+        Command.SaveDraft {
+            chat: "1@s.whatsapp.net",
+            text: "unsent",
+        },
+        Command.Shutdown,
+    ])
+    assert behind.shutdown
+    assert behind.pending is .None
+    assert behind.run.len() == 1
+    match behind.run[0] {
+        .SaveDraft { chat, text } => {
+            assert chat == "1@s.whatsapp.net"
+            assert text == "unsent"
+        }
+        _ => assert false
+    }
+}
+
+test "a search behind an account removal is dropped" {
+    let behind = behind_a_search([
+        Command.SearchMessages { query: "a" },
+        Command.RemoveAccount,
+    ])
+    assert behind.removed
+    assert behind.pending is .None
+    assert behind.run.len() == 1
+    let removal = false
+    match behind.run[0] {
+        .RemoveAccount => removal = true,
+        _ => {}
+    }
+    assert removal
+}
+
+test "a queue that does not end the worker keeps the newest search" {
+    let behind = behind_a_search([
+        Command.SearchMessages { query: "a" },
+        Command.SearchMessages { query: "ab" },
+    ])
+    assert behind.pending == .Some("ab")
+    assert behind.run.is_empty()
+    assert !behind.shutdown
+    assert !behind.removed
+}
+
+test "the newest device pick wins among commands queued before the link" {
+    let older = DevicePreferences { microphone: .Some("old-mic") }
+    let newer = DevicePreferences { microphone: .Some("new-mic") }
+    let queued: Vec<Command> = [
+        Command.SetPreferredDevices(older),
+        Command.Reconnect,
+        Command.SetPreferredDevices(newer.clone()),
+    ]
+    let found = newest_device_preferences(queued)
+    assert found is .Some
+    let picked = found ?? DevicePreferences {}
+    assert picked.microphone == .Some("new-mic")
+    assert newest_device_preferences([Command.Reconnect]) is .None
+}
+
+test "settings sent while the archive is locked are kept" {
+    let kept: Vec<Command> = []
+    let updated = keep_locked_setting(mut kept, Command.SetDownloadFolder(.Some("old")))
+    let updated = keep_locked_setting(mut updated, Command.SetKeepChatsArchived(false))
+    let updated = keep_locked_setting(mut updated, Command.SearchMessages { query: "a" })
+    let updated = keep_locked_setting(mut updated, Command.SetDownloadFolder(.Some("new")))
+    assert updated.len() == 2
+    match updated[0] {
+        .SetKeepChatsArchived(value) => assert !value,
+        _ => assert false,
+    }
+    match updated[1] {
+        .SetDownloadFolder(folder) => assert folder == .Some("new"),
+        _ => assert false,
+    }
+}
+
+test "a serial forward starts the next job on the running one's ack" {
+    let queue = ForwardQueue.new()
+    let none = queue.push([])
+    assert none is .None
+
+    let job = ForwardJob { to_chat: "a" }
+    let first = queue.push([("only", job)])
+    assert first is .Some
+    let pair = first ?? ("", ForwardJob {})
+    assert pair.0 == "only"
+    assert pair.1.to_chat == "a"
+    assert queue.ack("only") == .Finished
+    assert queue.current is .None
+
+    let first = queue.push([
+        ("a", ForwardJob { to_chat: "a" }),
+        ("b", ForwardJob { to_chat: "b" }),
+        ("c", ForwardJob { to_chat: "c" }),
+    ])
+    let pair = first ?? ("", ForwardJob {})
+    assert pair.0 == "a"
+    // A second batch waits behind the running one, in order.
+    let waiting = queue.push([("d", ForwardJob { to_chat: "d" })])
+    assert waiting is .None
+    assert queue.ack("other") == .Ignore
+
+    match queue.ack("a") {
+        .Next { id, payload } => {
+            assert id == "b"
+            assert payload.to_chat == "b"
+        }
+        _ => assert false
+    }
+    match queue.ack("b") {
+        .Next { id, payload } => {
+            assert id == "c"
+            assert payload.to_chat == "c"
+        }
+        _ => assert false
+    }
+    match queue.ack("c") {
+        .Next { id, payload } => {
+            assert id == "d"
+            assert payload.to_chat == "d"
+        }
+        _ => assert false
+    }
+    assert queue.ack("d") == .Finished
+    assert queue.current is .None
+    assert queue.remaining.is_empty()
+}
+
+test "read receipt batches go to the list with their sender" {
+    let list = "123@broadcast"
+    let direct = read_receipt_batches(false, [
+        ("a", "peer@s.whatsapp.net", .None),
+        ("b", "peer@s.whatsapp.net", .Some(list.clone())),
+        ("c", "peer@s.whatsapp.net", .None),
+    ])
+    assert direct.len() == 2
+    assert direct[0].list is .None
+    assert direct[0].sender is .None
+    assert direct[0].ids == ["a", "c"]
+    assert direct[1].list == .Some(list)
+    assert direct[1].sender == .Some("peer@s.whatsapp.net")
+    assert direct[1].ids == ["b"]
+
+    let group = read_receipt_batches(true, [("g", "peer@s.whatsapp.net", .None)])
+    assert group.len() == 1
+    assert group[0].list is .None
+    assert group[0].sender == .Some("peer@s.whatsapp.net")
+    assert group[0].ids == ["g"]
+}

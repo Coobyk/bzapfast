@@ -1,0 +1,421 @@
+//! Status ("story") update state rules: retention, ordering, viewing,
+//! download policy and audience resolution.
+//!
+//! Ported from the pure logic of `src/backend/worker/statuses.rs`, together
+//! with the status statements in `src/archive.rs` (`statuses`,
+//! `prune_statuses`, `put_status`, `mark_status_viewed`, `remove_status`)
+//! and the `StatusUpdate` rules in `src/model.rs`.
+//!
+//! Skipped, since they are the archive, protocol, network or task layer:
+//!
+//! - the SQLite `statuses` table, its schema, transactions and row decoding;
+//! - protobuf decoding and encoding (`wa::Message`, `ImageMessage`,
+//!   `VideoMessage`, `ProtocolMessage`), and the raw message kept for
+//!   re-downloads;
+//! - media downloads and the tasks spawned for them (`download_status_media`,
+//!   `fetch_status_media`, `status_downloaded`), and the media cache path;
+//! - posting through `Client::status()`, the phone's status privacy sync and
+//!   the read receipt's network call (`mark_as_read`);
+//! - image picking through `rfd`, localized failure strings and event
+//!   emission;
+//! - the worker's full canonicalization (device suffixes, our own ids); the
+//!   privacy-id mapping a status audience needs is modelled by [`LidMap`].
+
+namespace zapfast_ui.statuses
+
+/// How long a status post stays in the feed, in seconds.
+pub const STATUS_LIFE_SECS: i64 = zapfast_ui.model.STATUS_LIFE_SECS
+
+/// The people a status post goes to, as the phone's distribution mode names
+/// them.
+@derive(Copy, Eq)
+pub enum Distribution {
+    Contacts,
+    AllowList,
+    DenyList,
+    CloseFriends,
+    CustomList,
+    /// A mode this build does not know: never permission to use everyone.
+    Unknown,
+}
+
+/// Why a status has nobody to go to.
+@derive(Copy, Eq)
+pub enum NoAudience {
+    /// The audience resolves to nobody, or its mode is unknown.
+    Nobody,
+    /// The deny list names a privacy id whose number this account does not
+    /// know, so the saved contact it is cannot be left out.
+    Unmatched,
+}
+
+/// One privacy id and the phone number it stands for.
+pub struct LidPair {
+    pub lid: str = ""
+    pub phone: str = ""
+}
+
+/// The privacy-id to phone-number mappings this account knows. The worker's
+/// `canonical` also folds device suffixes and our own ids; that part stays in
+/// Rust.
+pub struct LidMap {
+    pub pairs: Vec<LidPair> = []
+}
+
+/// The canonical id: a known privacy id becomes its phone number, anything
+/// else is itself.
+pub fn canonical(m: LidMap, id: str) -> str {
+    for pair in m.pairs {
+        if id == pair.lid {
+            return pair.phone.clone()
+        }
+    }
+    id.clone()
+}
+
+/// The people a status goes to for one known audience mode: a restricted
+/// audience that names no member is never widened to everyone. Recipients
+/// are ordered, and deduplicated, by canonical identity.
+pub fn status_audience(
+    mode: Distribution,
+    saved: Vec<str>,
+    allowed: Vec<str>,
+    selected: Vec<str>,
+    lids: LidMap,
+) -> Result<Vec<str>, NoAudience> {
+    let recipients: Vec<str> = []
+    if mode == .Contacts {
+        for id in saved.clone() {
+            recipients.push(id.clone())
+        }
+    } else if mode == .AllowList {
+        for id in allowed.clone() {
+            recipients.push(id.clone())
+        }
+    } else if mode == .DenyList {
+        // A privacy id the phone excludes could still receive the post
+        // until its number is known: refuse rather than guess.
+        for id in allowed.clone() {
+            if id.ends_with("@lid") && canonical(lids.clone(), id.clone()).ends_with("@lid") {
+                return .Err(.Unmatched)
+            }
+        }
+        let excluded: Vec<str> = []
+        for id in allowed.clone() {
+            excluded.push(canonical(lids.clone(), id.clone()))
+        }
+        for id in saved.clone() {
+            if !excluded.contains(canonical(lids.clone(), id.clone())) {
+                recipients.push(id.clone())
+            }
+        }
+    } else if mode == .CloseFriends || mode == .CustomList {
+        for id in selected.clone() {
+            recipients.push(id.clone())
+        }
+    } else {
+        return .Err(.Nobody)
+    }
+    recipients.sort_by { a, b =>
+        canonical(lids.clone(), a.clone()).cmp(canonical(lids.clone(), b.clone()))
+    }
+    let unique: Vec<str> = []
+    for id in recipients {
+        let key = canonical(lids.clone(), id.clone())
+        let seen = false
+        for kept in unique.clone() {
+            if canonical(lids.clone(), kept.clone()) == key {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            unique.push(id.clone())
+        }
+    }
+    if unique.len() == 0 {
+        .Err(.Nobody)
+    } else {
+        .Ok(unique)
+    }
+}
+
+/// What a status post downloads: its picture or its video (a round video is
+/// a video too). In the worker this is read from the message's image, video
+/// or round-video field; here the off-thread content is already classified.
+pub enum StatusMedia {
+    Image(zapfast_ui.model.Media),
+    Video(zapfast_ui.model.Media),
+}
+
+/// The post's picture or video, when a text or other post has none.
+pub fn StatusMedia.of_content(c: zapfast_ui.model.Content) -> Option<StatusMedia> {
+    match c {
+        .Image { media, .. } => .Some(.Image(media.clone())),
+        .Video { media, .. } => .Some(.Video(media.clone())),
+        _ => .None,
+    }
+}
+
+pub fn StatusMedia.mime(m: StatusMedia) -> str {
+    match m {
+        .Image(media) => media.mime.clone(),
+        .Video(media) => media.mime.clone(),
+    }
+}
+
+/// A picture downloads under the automatic limit; a video only once the
+/// person opens the post, so its limit is unlimited.
+pub fn StatusMedia.limit(m: StatusMedia) -> u64 {
+    match m {
+        .Image(_) => zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT,
+        .Video(_) => std.u64.MAX,
+    }
+}
+
+/// A picture downloads on arrival; a video waits for the viewer.
+pub fn StatusMedia.downloads_on_arrival(m: StatusMedia) -> bool {
+    m is .Image(_)
+}
+
+/// The feed's posts in memory, mirroring the archive's `statuses` table.
+pub struct Feed {
+    pub statuses: Vec<zapfast_ui.model.StatusUpdate> = []
+}
+
+/// Every post, newest first, as the archive's `statuses` query returns it.
+pub fn list(feed: Feed) -> Vec<zapfast_ui.model.StatusUpdate> {
+    let rows = feed.statuses.clone()
+    rows.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+    rows
+}
+
+/// The cutoff before which a post's 24 hours are up at `now` (unix secs).
+pub fn prune_before(now: i64) -> i64 {
+    now - STATUS_LIFE_SECS
+}
+
+/// Forgets posts posted before `before` (unix secs), as
+/// `Archive::prune_statuses` does (`timestamp < before`). Returns how many
+/// were removed.
+pub fn Feed.prune(mut f: Feed, before: i64) -> u64 {
+    let kept: Vec<zapfast_ui.model.StatusUpdate> = []
+    let removed: u64 = 0
+    for row in f.statuses {
+        if row.timestamp < before {
+            removed = removed + 1
+        } else {
+            kept.push(row.clone())
+        }
+    }
+    f.statuses = kept
+    removed
+}
+
+/// Files or replaces a post, as the archive's `put_status` upsert does: the
+/// sender, time and `from_me` stay from the first copy, a new name or
+/// background fills a missing one, the content is refreshed, and the viewed
+/// state is kept.
+pub fn Feed.put(mut f: Feed, post: zapfast_ui.model.StatusUpdate) {
+    let index = f.statuses.find_index { row => row.id == post.id }
+    if index is .Some(at) {
+        f.statuses[at].content = post.content.clone()
+        if post.sender_name is .Some(name) {
+            f.statuses[at].sender_name = .Some(name.clone())
+        }
+        if post.background is .Some(background) {
+            f.statuses[at].background = .Some(background)
+        }
+    } else {
+        f.statuses.push(post.clone())
+    }
+}
+
+/// Marks one post seen on this device. A missing id is a no-op, as the
+/// archive's `UPDATE` is.
+pub fn Feed.mark_viewed(mut f: Feed, id: str) {
+    let index = f.statuses.find_index { row => row.id == id }
+    if index is .Some(at) {
+        f.statuses[at].viewed = true
+    }
+}
+
+/// Forgets one post, as `Archive::remove_status` does (a revoke).
+pub fn Feed.remove(mut f: Feed, id: str) {
+    let kept: Vec<zapfast_ui.model.StatusUpdate> = []
+    for row in f.statuses {
+        if row.id != id {
+            kept.push(row.clone())
+        }
+    }
+    f.statuses = kept
+}
+
+/// The viewed state a newly filed post starts with: our own posts are
+/// already shown here; anyone else's wait until the viewer reaches them.
+pub fn initial_viewed(from_me: bool) -> bool {
+    from_me
+}
+
+/// A text post in the feed carries no link preview.
+pub fn feed_content(c: zapfast_ui.model.Content) -> zapfast_ui.model.Content {
+    match c {
+        .Text { text, .. } => .Text { text: text.clone(), preview: .None },
+        other => other.clone(),
+    }
+}
+
+/// A viewed post tells its poster only when the account sends read receipts
+/// and its privacy allows another person's status broadcast.
+pub fn sends_view_receipt(receipts: bool, receipt_allowed: bool) -> bool {
+    receipts && receipt_allowed
+}
+
+test "a status downloads its picture on arrival and its video on request" {
+    let picture = zapfast_ui.model.Content.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media { mime: "image/jpeg" },
+        motion: .None,
+    }
+    let media = StatusMedia.of_content(picture) ?? .Image(zapfast_ui.model.Media {})
+    assert StatusMedia.mime(media.clone()) == "image/jpeg"
+    assert StatusMedia.limit(media.clone()) == zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT
+    assert StatusMedia.downloads_on_arrival(media)
+
+    let video = zapfast_ui.model.Content.Video {
+        caption: .None,
+        media: zapfast_ui.model.Media { mime: "video/mp4" },
+        seconds: .Some(4),
+        gif: false,
+        note: false,
+    }
+    let media = StatusMedia.of_content(video) ?? .Video(zapfast_ui.model.Media {})
+    assert StatusMedia.mime(media.clone()) == "video/mp4"
+    assert StatusMedia.limit(media.clone()) == std.u64.MAX
+    assert !StatusMedia.downloads_on_arrival(media)
+
+    let text = zapfast_ui.model.Content.text("hello")
+    assert StatusMedia.of_content(text) is .None
+}
+
+test "a restricted audience never widens to everyone" {
+    let saved: Vec<str> = ["15550000001@s.whatsapp.net", "15550000002@s.whatsapp.net"]
+    let none: Vec<str> = []
+    let lids = LidMap {}
+
+    for mode in [Distribution.CloseFriends, Distribution.CustomList] {
+        let result = status_audience(mode, saved.clone(), none.clone(), none.clone(), lids.clone())
+        assert result is .Err(.Nobody)
+    }
+    let result = status_audience(Distribution.AllowList, saved.clone(), none.clone(), none.clone(), lids.clone())
+    assert result is .Err(.Nobody)
+    let result = status_audience(Distribution.Contacts, none.clone(), none.clone(), none.clone(), lids.clone())
+    assert result is .Err(.Nobody)
+
+    let selected: Vec<str> = ["15550000003@s.whatsapp.net"]
+    let result = status_audience(Distribution.CustomList, saved.clone(), none.clone(), selected.clone(), lids.clone())
+    if result is .Ok(recipients) {
+        assert recipients == selected
+    } else {
+        assert false
+    }
+}
+
+test "a deny list excludes by canonical identity" {
+    let saved: Vec<str> = ["15550000001@s.whatsapp.net", "15550000002@s.whatsapp.net"]
+    let excluded: Vec<str> = ["42@lid"]
+    let none: Vec<str> = []
+    let lids = LidMap {
+        pairs: [LidPair { lid: "42@lid", phone: "15550000002@s.whatsapp.net" }],
+    }
+    let result = status_audience(Distribution.DenyList, saved, excluded, none, lids)
+    if result is .Ok(recipients) {
+        assert recipients == ["15550000001@s.whatsapp.net"]
+    } else {
+        assert false
+    }
+}
+
+test "a deny list with an unknown privacy id refuses" {
+    let saved: Vec<str> = ["15550000002@s.whatsapp.net"]
+    let excluded: Vec<str> = ["42@lid"]
+    let none: Vec<str> = []
+    let result = status_audience(Distribution.DenyList, saved, excluded, none, LidMap {})
+    assert result is .Err(.Unmatched)
+}
+
+test "old posts are pruned and the feed is newest first" {
+    let now: i64 = 1000000
+    let feed = Feed {}
+    feed.put(zapfast_ui.model.StatusUpdate {
+        id: "old",
+        sender: "ada@s.whatsapp.net",
+        timestamp: now - STATUS_LIFE_SECS,
+    })
+    feed.put(zapfast_ui.model.StatusUpdate {
+        id: "new",
+        sender: "ada@s.whatsapp.net",
+        timestamp: now - 10,
+    })
+    feed.put(zapfast_ui.model.StatusUpdate {
+        id: "older",
+        sender: "bob@s.whatsapp.net",
+        timestamp: now - STATUS_LIFE_SECS - 1,
+    })
+    assert list(feed.clone())[0].id == "new"
+
+    let removed = feed.prune(prune_before(now))
+    assert removed == 1
+    let ids: Vec<str> = [row.id.clone() for row in list(feed.clone())]
+    // A post stamped exactly at the cutoff is still kept by the archive's
+    // strict `<` comparison, though `is_live` no longer shows it.
+    assert ids == ["new", "old"]
+}
+
+test "put keeps the viewed state and fills a missing name" {
+    let feed = Feed {}
+    feed.put(zapfast_ui.model.StatusUpdate {
+        id: "s1",
+        sender: "ada@s.whatsapp.net",
+        sender_name: .None,
+        timestamp: 100,
+        content: zapfast_ui.model.Content.text("first"),
+    })
+    feed.mark_viewed("s1")
+    feed.put(zapfast_ui.model.StatusUpdate {
+        id: "s1",
+        sender: "other@s.whatsapp.net",
+        sender_name: .Some("Ada"),
+        timestamp: 200,
+        content: zapfast_ui.model.Content.text("second"),
+        background: .Some(0xFF112233),
+    })
+    let row = list(feed.clone())[0].clone()
+    assert row.sender == "ada@s.whatsapp.net"
+    assert row.timestamp == 100
+    assert row.sender_name == .Some("Ada")
+    assert row.background == .Some(0xFF112233)
+    assert row.viewed
+    assert row.content.summary() == "second"
+}
+
+test "a revoke removes its post and viewing honors receipt settings" {
+    let feed = Feed {}
+    feed.put(zapfast_ui.model.StatusUpdate { id: "s1", timestamp: 1 })
+    feed.put(zapfast_ui.model.StatusUpdate { id: "s2", timestamp: 2 })
+    feed.remove("s1")
+    let ids: Vec<str> = [row.id.clone() for row in list(feed.clone())]
+    assert ids == ["s2"]
+
+    assert initial_viewed(true)
+    assert !initial_viewed(false)
+    assert sends_view_receipt(true, true)
+    assert !sends_view_receipt(true, false)
+    assert !sends_view_receipt(false, true)
+    let post = feed_content(zapfast_ui.model.Content.Text {
+        text: "hi",
+        preview: .Some(zapfast_ui.model.LinkPreview {}),
+    })
+    assert post is .Text { preview: .None, .. }
+    assert post.summary() == "hi"
+}

@@ -1,0 +1,834 @@
+//! Serial background phone-history prefetch.
+//!
+//! Ported from `src/backend/worker/prefetch.rs`: the request queue, the
+//! prioritisation rules (open chat, then pinned, then the ten most recently
+//! active unpinned chats), the per-chat page cap, the account-wide and
+//! per-chat exponential backoff, and the rotation that keeps one silent chat
+//! from holding the others.
+//!
+//! Timing, the network and the archive stay in the Rust worker: the caller
+//! passes the current monotonic time in milliseconds (`now`), sends the
+//! request itself, and reports the phone's answer, timeout or send failure.
+//! `state.prebuild` (`needs_chats`) tells the caller when to feed a fresh
+//! chat list in through `set_chats`.
+
+namespace zapfast_ui.prefetch
+
+/// Time between background requests, in milliseconds. Each one wakes the
+/// phone, and an iPhone says "Syncing with WhatsApp" for it, so they stay
+/// rare (#737).
+pub const HISTORY_GAP_MS: i64 = 300_000
+
+/// Pages one chat may be asked for in a session. Without it a chat with a long
+/// history would be drained in one run, and the phone asked for page after
+/// page until it said it had nothing more.
+pub const HISTORY_MAX_PAGES: u64 = 5
+
+/// Unanswered background requests before a chat waits for reconnect.
+priv const HISTORY_MAX_TIMEOUTS: u64 = 3
+
+/// Unpinned recent chats the prefetch asks after the pins.
+priv const RECENT_LIMIT: u64 = 10
+
+/// One chat's unanswered requests and the earliest time it may retry.
+pub struct Retry {
+    pub failures: u64 = 0
+    pub due: i64 = 0
+}
+
+pub struct State {
+    pub on: bool = false
+    pub focused: Option<str> = .None
+    /// The chats still to ask, in the order they are asked. It is built from
+    /// the chat list when that changes and kept in memory in between: the tick
+    /// reads no archive and scans no chat.
+    pub queue: Vec<str> = []
+    /// Pages the phone answered per chat in this session, which is what the
+    /// cap counts. A request that timed out is not one.
+    pub pages: Map<str, u64> = Map.new()
+    /// Chats the phone said it has no more of, until the link reconnects.
+    pub exhausted: Set<str> = Set.new()
+    /// The chat list changed, or the switch did: the queue has to be built
+    /// again, and only then.
+    pub rebuild: bool = false
+    pub history_due: Option<i64> = .None
+    /// Send failures still back off the account, since another chat may fail too.
+    pub history_failures: u64 = 0
+    /// A silent phone response backs off its chat without delaying the others.
+    pub history_retries: Map<str, Retry> = Map.new()
+    pub history_chat: Option<str> = .None
+}
+
+pub fn State.configure(mut s: State, on: bool, focused: Option<str>) {
+    // The wanted chats changed, either because the switch moved or because
+    // the reader opened another one: the queue is built again, and only
+    // then. Without the second half the pump would keep asking the chat
+    // that was open until the next chat list arrived.
+    if on != s.on || focused != s.focused {
+        s.rebuild = true
+    }
+    s.on = on
+    s.focused = focused.clone()
+    if !on {
+        // Nothing more is asked. A request already in flight keeps its
+        // place, so its answer is still matched when it lands instead of
+        // being forgotten here.
+        s.queue.clear()
+    }
+}
+
+/// After reconnect, phone history may be available again.
+///
+/// An in-flight request keeps `history_chat`: the worker still waits for
+/// it in `pending_older`, and its answer or its timeout is what frees the
+/// turn and rotates the chat.
+pub fn State.on_connected(mut s: State) {
+    s.exhausted.clear()
+    s.history_failures = 0
+    s.history_retries.clear()
+    s.history_due = .None
+    s.rebuild = true
+}
+
+/// A new link is a new session: the pages a chat was asked for are not
+/// carried over, so every target starts again from the top. Nothing is
+/// open on the other side either: the app clears its open chat when it
+/// handles the logout, and a focus kept here would have the pump asking a
+/// chat nobody is looking at.
+pub fn State.reset_session(mut s: State) {
+    let on = s.on
+    s.focused = .None
+    s.queue = []
+    s.pages = Map.new()
+    s.exhausted = Set.new()
+    s.rebuild = on
+    s.history_due = .None
+    s.history_failures = 0
+    s.history_retries = Map.new()
+    s.history_chat = .None
+}
+
+/// Whether the queue has to be built from the chat list before the next
+/// request. Only `true` after a switch change, a reconnect or a relink.
+pub fn State.needs_chats(s: State) -> bool {
+    s.rebuild
+}
+
+/// Rebuilds the queue from the chat list: chats that are gone, that the
+/// phone has no more of, or that reached the cap leave, and the ones that
+/// are new join at the back. The order the rest already had is kept, so a
+/// chat that rotated away does not jump back to the front because a
+/// message arrived.
+pub fn State.set_chats(mut s: State, chats: Vec<zapfast_ui.model.Chat>) {
+    let wanted = targets(chats, s.on, s.focused.clone())
+    let kept: Vec<str> = []
+    let queued = s.queue.clone()
+    for chat in queued {
+        if wanted.contains(chat.clone()) && may_ask(s, chat.clone()) {
+            kept.push(chat.clone())
+        }
+    }
+    s.queue = kept
+    for chat in wanted {
+        if !s.queue.contains(chat.clone()) && may_ask(s, chat.clone()) {
+            s.queue.push(chat.clone())
+        }
+    }
+    s.rebuild = false
+    // The open chat is asked first, wherever the rebuild left it: a chat
+    // that is new to the queue joins at the back, and the one the reader
+    // is looking at must not wait behind the ones the snapshot already held.
+    s.promote_focused()
+}
+
+/// Whether this chat still has a turn in this session.
+priv fn may_ask(s: State, chat: str) -> bool {
+    if s.exhausted.contains(chat.clone()) {
+        return false
+    }
+    let pages: u64 = s.pages.lookup(chat.clone()) ?? 0
+    if pages >= HISTORY_MAX_PAGES {
+        return false
+    }
+    if s.history_retries.lookup(chat.clone()) is .Some(retry) {
+        if retry.failures >= HISTORY_MAX_TIMEOUTS {
+            return false
+        }
+    }
+    true
+}
+
+/// The open chat is asked first, wherever it is in the queue.
+priv fn State.promote_focused(mut s: State) {
+    let focused = s.focused.clone()
+    if focused is .Some(chat_id) {
+        if s.queue.contains(chat_id.clone()) {
+            let next: Vec<str> = []
+            next.push(chat_id.clone())
+            for chat in s.queue {
+                if chat != chat_id {
+                    next.push(chat.clone())
+                }
+            }
+            s.queue = next
+        }
+    }
+}
+
+/// Selects a ready chat without letting a neighbour's retry delay block it.
+pub fn State.next_history(s: State, now: i64, phone_busy: bool) -> Option<str> {
+    if !s.on || phone_busy || s.history_chat is .Some(_) {
+        return .None
+    }
+    if s.history_due is .Some(due) {
+        if now < due {
+            return .None
+        }
+    }
+    let queue = s.queue.clone()
+    for chat in queue {
+        if may_ask(s, chat.clone()) {
+            let ready = if s.history_retries.lookup(chat.clone()) is .Some(retry) {
+                now >= retry.due
+            } else {
+                true
+            }
+            if ready {
+                return .Some(chat.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn State.start_history(mut s: State, chat: str) {
+    s.history_chat = .Some(chat.clone())
+}
+
+/// The reader's request takes over the one that was in flight. Its answer
+/// is the page the reader is waiting for, not a background page: it must
+/// not spend the background budget, rotate the queue or start the
+/// background cooldown.
+pub fn State.promote(mut s: State, chat: str) {
+    if s.history_chat is .Some(active) {
+        if active == chat {
+            s.history_chat = .None
+        }
+    }
+}
+
+/// Whether the queue still holds this chat.
+pub fn State.holds(s: State, chat: str) -> bool {
+    s.queue.contains(chat)
+}
+
+/// Marks the queue for a rebuild. The target set is otherwise only read
+/// when the chat list changes, so a chat that becomes active afterwards
+/// has to be able to ask for one.
+pub fn State.touch(mut s: State) {
+    s.rebuild = true
+}
+
+/// True when this completion belongs to the prefetch request.
+pub fn State.finish_history(mut s: State, chat: str, more: bool, now: i64) -> bool {
+    if !owns(s, chat.clone()) {
+        return false
+    }
+    s.history_chat = .None
+    s.history_failures = 0
+    let _ = s.history_retries.remove(chat.clone())
+    s.history_due = .Some(now + HISTORY_GAP_MS)
+    s.count_page(chat.clone())
+    if more {
+        // The phone has more, but the other chats get their turn first.
+        s.rotate(chat.clone())
+    } else {
+        s.exhausted.insert(chat.clone())
+        s.leave(chat.clone())
+    }
+    true
+}
+
+/// A matched late background answer breaks its chat's timeout streak,
+/// without completing a newer turn or changing account-wide backoff.
+pub fn State.answered_late(mut s: State, chat: str) {
+    if s.history_retries.remove(chat.clone()) is .Some(_) {
+        // A chat paused by the timeout limit may have left the queue.
+        s.touch()
+    }
+}
+
+/// Backs off only the chat whose background request went unanswered.
+pub fn State.timeout_history(mut s: State, chat: str, now: i64) -> bool {
+    if !owns(s, chat.clone()) {
+        return false
+    }
+    s.history_chat = .None
+    let failures = if s.history_retries.lookup(chat.clone()) is .Some(retry) {
+        retry.failures.saturating_add(1)
+    } else {
+        1
+    }
+    let delay = backoff_delay(failures)
+    s.history_retries.insert(chat.clone(), Retry {
+        failures: failures,
+        due: now + delay,
+    })
+    s.history_due = .Some(now + HISTORY_GAP_MS)
+    // A turn spent, not a page read: the cap counts what the phone
+    // actually answered. Retry exhaustion only pauses this chat until
+    // reconnect; it does not mean the phone has no older history.
+    s.rotate(chat.clone())
+    true
+}
+
+/// A request that could not be sent backs off the whole account.
+pub fn State.fail_history(mut s: State, chat: str, now: i64) -> bool {
+    if !owns(s, chat.clone()) {
+        return false
+    }
+    s.history_chat = .None
+    s.history_failures = s.history_failures.saturating_add(1)
+    let delay = backoff_delay(s.history_failures)
+    s.history_due = .Some(now + delay)
+    // A send failure may affect every chat. Keep the account backoff,
+    // without counting it as a page or a silent response from this chat.
+    s.rotate(chat.clone())
+    true
+}
+
+/// Forgets a chat that is gone or emptied. It holds neither the history
+/// turn nor a place in the queue, so a request for it that can never be
+/// answered does not keep the others waiting until the next reconnect.
+pub fn State.forget_chat(mut s: State, chat: str) {
+    if s.history_chat is .Some(active) {
+        if active == chat {
+            s.history_chat = .None
+        }
+    }
+    s.leave(chat.clone())
+    let _ = s.pages.remove(chat.clone())
+    let _ = s.exhausted.remove(chat.clone())
+    let _ = s.history_retries.remove(chat.clone())
+}
+
+priv fn State.count_page(mut s: State, chat: str) {
+    let pages: u64 = s.pages.lookup(chat.clone()) ?? 0
+    s.pages.insert(chat.clone(), pages.saturating_add(1))
+}
+
+/// The front chat could not be asked this turn (the phone is offline, or
+/// the reader's own request for it is out). Move it behind the others.
+pub fn State.defer(mut s: State, chat: str) {
+    s.rotate(chat.clone())
+}
+
+/// The phone has said this chat has nothing older: it leaves the queue
+/// until the link reconnects.
+pub fn State.exhaust(mut s: State, chat: str) {
+    s.exhausted.insert(chat.clone())
+    s.leave(chat.clone())
+}
+
+/// Moves a chat to the back of the queue, or drops it once it has had the
+/// pages it is allowed in this session.
+priv fn State.rotate(mut s: State, chat: str) {
+    s.leave(chat.clone())
+    if may_ask(s, chat.clone()) {
+        s.queue.push(chat.clone())
+    }
+}
+
+priv fn State.leave(mut s: State, chat: str) {
+    let kept: Vec<str> = []
+    for queued in s.queue {
+        if queued != chat {
+            kept.push(queued.clone())
+        }
+    }
+    s.queue = kept
+}
+
+/// Whether the in-flight request is this chat's.
+priv fn owns(s: State, chat: str) -> bool {
+    if s.history_chat is .Some(active) {
+        active == chat
+    } else {
+        false
+    }
+}
+
+/// Milliseconds to wait after `failures` consecutive failures: 30 s
+/// doubling per failure, capped at fifteen minutes.
+priv fn backoff_delay(failures: u64) -> i64 {
+    let shift = std.num.min(failures.saturating_sub(1), 5)
+    let scale: u64 = 1 << shift
+    let delay: u64 = std.num.min(30_000 * scale, 900_000)
+    delay.to_i64()
+}
+
+/// Open chat first, then pinned (top first), then the ten most recently active
+/// unpinned chats that are not archived. Empty while the switch is off.
+/// Channels and broadcast lists are never asked: the phone keeps no history
+/// for them that it would send.
+pub fn targets(chats: Vec<zapfast_ui.model.Chat>, on: bool, focused: Option<str>) -> Vec<str> {
+    if !on {
+        return []
+    }
+    let out: Vec<str> = []
+    let pinned: Vec<zapfast_ui.model.Chat> = []
+    let recent: Vec<zapfast_ui.model.Chat> = []
+    let focus = focused.clone()
+    for chat in chats {
+        if zapfast_ui.model.ChatKind.from_id(chat.id) == .Broadcast {
+            continue
+        }
+        // The chat that was open can be gone: it was deleted while it was
+        // focused, and the pump must not keep asking for it.
+        if focus == .Some(chat.id.clone()) {
+            out.push(chat.id.clone())
+        }
+        if chat.pinned {
+            pinned.push(chat.clone())
+        } else if !chat.archived {
+            recent.push(chat.clone())
+        }
+    }
+    pinned.sort_by { a, b => b.pinned_at.cmp(a.pinned_at) }
+    for chat in pinned {
+        push_unique(mut out, chat.id.clone())
+    }
+    recent.sort_by { a, b => b.last_activity.cmp(a.last_activity) }
+    let taken: u64 = 0
+    for chat in recent {
+        if taken >= RECENT_LIMIT {
+            break
+        }
+        push_unique(mut out, chat.id.clone())
+        taken += 1
+    }
+    out
+}
+
+priv fn push_unique(mut out: Vec<str>, id: str) {
+    if !out.contains(id.clone()) {
+        out.push(id.clone())
+    }
+}
+
+fn chat(id: str, last_activity: i64, pinned: bool, pinned_at: i64, archived: bool) -> zapfast_ui.model.Chat {
+    let c = zapfast_ui.model.Chat.new(id.clone(), id.clone())
+    c.last_activity = last_activity
+    c.pinned = pinned
+    c.pinned_at = pinned_at
+    c.archived = archived
+    c
+}
+
+test "a chat leaves the queue at the page cap" {
+    let state = State {}
+    state.configure(true, .Some("a"))
+    state.set_chats([chat("a", 1, false, 0, false)])
+    let now: i64 = 100_000
+    let asked: u64 = 0
+    loop {
+        let next = state.next_history(now, false)
+        let .Some(id) = next else { break }
+        state.start_history(id.clone())
+        assert state.finish_history(id.clone(), true, now)
+        asked += 1
+        assert asked <= HISTORY_MAX_PAGES + 1
+        now += HISTORY_GAP_MS
+    }
+    assert asked == HISTORY_MAX_PAGES
+    assert state.next_history(now, false) is .None
+}
+
+test "a failing chat goes to the back of the queue" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([
+        chat("a", 30, false, 0, false),
+        chat("b", 20, false, 0, false),
+        chat("c", 10, false, 0, false),
+    ])
+    let now: i64 = 1_000
+    assert state.next_history(now, false) == .Some("a")
+    state.start_history("a")
+    assert state.fail_history("a", now)
+    assert state.next_history(now + 30_000, false) == .Some("b")
+    state.start_history("b")
+    assert state.fail_history("b", now + 30_000)
+    assert state.next_history(now + 90_000, false) == .Some("c")
+    state.start_history("c")
+    assert state.finish_history("c", true, now + 90_000)
+    assert state.next_history(now + 90_000 + HISTORY_GAP_MS, false) == .Some("a")
+}
+
+test "silent chats do not extend the gap for other chats" {
+    let state = State {}
+    state.configure(true, .None)
+    let chats: Vec<zapfast_ui.model.Chat> = []
+    let index: i64 = 0
+    while index < 8 {
+        chats.push(chat("chat-${index}", 8 - index, false, 0, false))
+        index += 1
+    }
+    state.set_chats(chats)
+    let now: i64 = 1_000
+    let index: u64 = 0
+    while index < 7 {
+        let id = "chat-${index}"
+        assert state.next_history(now, false) == .Some(id.clone())
+        state.start_history(id.clone())
+        assert state.timeout_history(id.clone(), now)
+        assert state.next_history(now + HISTORY_GAP_MS - 1, false) is .None
+        now += HISTORY_GAP_MS
+        index += 1
+    }
+    assert state.next_history(now, false) == .Some("chat-7")
+}
+
+test "send failures keep the account backoff" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)])
+    let now: i64 = 1_000
+    let delays: Vec<i64> = [30_000, 60_000, 120_000]
+    for delay in delays {
+        let id = state.next_history(now, false) ?? ""
+        state.start_history(id.clone())
+        assert state.fail_history(id.clone(), now)
+        now += delay
+        assert state.next_history(now - 1, false) is .None
+    }
+    assert state.next_history(now, false) is .Some
+    assert state.history_retries.len() == 0
+}
+
+test "successful pages reset only their own chat" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)])
+    let now: i64 = 1_000
+    state.start_history("a")
+    assert state.timeout_history("a", now)
+    state.start_history("b")
+    assert state.timeout_history("b", now + HISTORY_GAP_MS)
+    state.start_history("a")
+    assert state.timeout_history("a", now + HISTORY_GAP_MS * 2)
+    state.start_history("b")
+    assert state.finish_history("b", true, now + HISTORY_GAP_MS * 3)
+    assert !state.history_retries.contains("b")
+    if state.history_retries.lookup("a") is .Some(retry) {
+        assert retry.failures == 2
+        assert retry.due == now + HISTORY_GAP_MS * 2 + 60_000
+    } else {
+        assert false
+    }
+    assert state.next_history(now + HISTORY_GAP_MS * 5, false) == .Some("a")
+}
+
+test "repeated timeouts pause only their chat until reconnect" {
+    let state = State {}
+    state.configure(true, .None)
+    let chats: Vec<zapfast_ui.model.Chat> = [chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)]
+    state.set_chats(chats.clone())
+    let now: i64 = 1_000
+    let count: u64 = 0
+    while count < HISTORY_MAX_TIMEOUTS {
+        state.start_history("a")
+        assert state.timeout_history("a", now)
+        now += 900_000
+        count += 1
+    }
+    state.configure(false, .None)
+    assert state.next_history(now, false) is .None
+    state.configure(true, .Some("a"))
+    state.set_chats(chats.clone())
+    assert !state.holds("a")
+    assert !state.exhausted.contains("a")
+    assert state.next_history(now, false) == .Some("b")
+    assert state.next_history(now, true) is .None
+    state.on_connected()
+    state.set_chats(chats.clone())
+    assert state.next_history(now, false) == .Some("a")
+}
+
+test "a late answer reopens only its chat's timeout pause" {
+    let state = State {}
+    state.configure(true, .None)
+    let chats: Vec<zapfast_ui.model.Chat> = [chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)]
+    state.set_chats(chats.clone())
+    let now: i64 = 1_000
+    let count: u64 = 0
+    while count < HISTORY_MAX_TIMEOUTS {
+        state.start_history("a")
+        assert state.timeout_history("a", now)
+        now += 900_000
+        count += 1
+    }
+    assert !state.holds("a")
+    state.start_history("b")
+    assert state.fail_history("b", now)
+    let due = state.history_due
+    now += 30_000
+    assert state.next_history(now, false) == .Some("b")
+    state.start_history("b")
+    state.answered_late("a")
+    assert state.needs_chats()
+    assert state.history_failures == 1
+    assert state.history_due == due
+    state.set_chats(chats.clone())
+    assert state.holds("a")
+    assert state.next_history(now, false) is .None
+    assert state.finish_history("b", true, now)
+    assert state.next_history(now + HISTORY_GAP_MS, false) == .Some("a")
+    assert !state.pages.contains("a")
+}
+
+test "forgetting a chat removes its retry and rejects stale failures" {
+    let state = State {}
+    state.configure(true, .None)
+    let chats: Vec<zapfast_ui.model.Chat> = [chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)]
+    state.set_chats(chats.clone())
+    let now: i64 = 1_000
+    state.start_history("a")
+    assert !state.timeout_history("b", now)
+    assert state.history_retries.len() == 0
+    assert state.timeout_history("a", now)
+    state.forget_chat("a")
+    assert !state.history_retries.contains("a")
+    state.start_history("b")
+    assert !state.timeout_history("a", now)
+    assert !state.history_retries.contains("a")
+    assert state.finish_history("b", true, now)
+    state.set_chats(chats.clone())
+    assert state.next_history(now + HISTORY_GAP_MS, false) == .Some("b")
+    state.defer("b")
+    assert state.next_history(now + HISTORY_GAP_MS, false) == .Some("a")
+}
+
+test "a chat the phone has no more of leaves the queue" {
+    let state = State {}
+    state.configure(true, .None)
+    let chats: Vec<zapfast_ui.model.Chat> = [chat("a", 30, false, 0, false), chat("b", 20, false, 0, false)]
+    state.set_chats(chats.clone())
+    let now: i64 = 1_000
+    state.start_history("a")
+    assert state.finish_history("a", false, now)
+    assert state.next_history(now + HISTORY_GAP_MS, false) == .Some("b")
+    state.start_history("b")
+    assert state.finish_history("b", false, now + HISTORY_GAP_MS)
+    assert state.next_history(now + 60_000, false) is .None
+    // A reconnect is when the phone may have history for us again.
+    state.on_connected()
+    state.set_chats(chats.clone())
+    assert state.next_history(now + 60_000, false) == .Some("a")
+}
+
+test "the chat list refreshes the queue without undoing the rotation" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 30, false, 0, false), chat("b", 20, false, 0, false)])
+    assert !state.needs_chats()
+    let now: i64 = 1_000
+    state.start_history("a")
+    assert state.finish_history("a", true, now)
+    state.set_chats([
+        chat("a", 30, false, 0, false),
+        chat("b", 20, false, 0, false),
+        chat("new", 40, false, 0, false),
+    ])
+    assert state.next_history(now + HISTORY_GAP_MS, false) == .Some("b")
+    state.set_chats([chat("b", 20, false, 0, false), chat("new", 40, false, 0, false)])
+    assert !state.queue.contains("a")
+}
+
+test "targets put focused then pinned then recent" {
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        chat("pin-low", 1, true, 1, false),
+        chat("pin-high", 2, true, 9, false),
+        chat("old", 10, false, 0, false),
+        chat("focus", 50, false, 0, false),
+        chat("archived", 90, false, 0, true),
+        chat("r1", 40, false, 0, false),
+    ]
+    assert targets(chats, false, .Some("focus")).is_empty()
+    assert targets(chats, true, .Some("focus")) == ["focus", "pin-high", "pin-low", "r1", "old"]
+    assert targets(chats, true, .None) == ["pin-high", "pin-low", "focus", "r1", "old"]
+}
+
+test "recent order keeps every pin and ten unpinned" {
+    let chats: Vec<zapfast_ui.model.Chat> = [chat("pin", 1, true, 1, false)]
+    let index: i64 = 0
+    while index < 12 {
+        chats.push(chat("r${index}", 100 - index, false, 0, false))
+        index += 1
+    }
+    let ids = targets(chats, true, .None)
+    assert ids[0] == "pin"
+    assert ids.len() == 11
+    assert !ids.contains("r10")
+    assert !ids.contains("r11")
+}
+
+test "history waits for the user and backs off on failure" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)])
+    let now: i64 = 1_000
+    assert state.next_history(now, true) is .None
+    assert state.next_history(now, false) == .Some("a")
+    state.start_history("a")
+    assert state.next_history(now, false) is .None
+    assert state.fail_history("a", now)
+    assert state.next_history(now, false) is .None
+    assert state.next_history(now + 30_000, false) == .Some("b")
+    state.start_history("b")
+    assert state.finish_history("b", false, now + 30_000)
+    assert state.next_history(now + 31_000, false) is .None
+    assert state.next_history(now + 30_000 + HISTORY_GAP_MS, false) == .Some("a")
+}
+
+test "a foreign history ack does not advance the queue" {
+    let state = State {}
+    state.configure(true, .Some("a"))
+    state.set_chats([chat("a", 1, false, 0, false)])
+    state.start_history("a")
+    assert !state.finish_history("other", true, 1_000)
+    assert state.next_history(1_000, false) is .None
+}
+
+test "a focused chat that is gone is not asked for" {
+    let chats: Vec<zapfast_ui.model.Chat> = [chat("a", 1, false, 0, false)]
+    assert targets(chats, true, .Some("gone")) == ["a"]
+    assert targets(chats, true, .Some("a")) == ["a"]
+}
+
+test "turning the switch off stops the queue" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 1, false, 0, false)])
+    let now: i64 = 1_000
+    assert state.next_history(now, false) == .Some("a")
+    state.start_history("a")
+    state.configure(false, .None)
+    assert state.next_history(now, false) is .None
+    assert state.finish_history("a", true, now)
+    assert state.next_history(now + HISTORY_GAP_MS, false) is .None
+}
+
+test "opening another chat moves the pump to it" {
+    let state = State {}
+    state.configure(true, .Some("a"))
+    state.set_chats([chat("a", 1, false, 0, false), chat("b", 2, false, 0, false)])
+    assert !state.needs_chats()
+    state.configure(true, .Some("b"))
+    assert state.needs_chats()
+    state.set_chats([chat("a", 1, false, 0, false), chat("b", 2, false, 0, false)])
+    assert state.next_history(1_000, false) == .Some("b")
+}
+
+test "a relink forgets the pages of the session" {
+    let state = State {}
+    state.configure(true, .Some("a"))
+    state.set_chats([chat("a", 1, false, 0, false)])
+    let now: i64 = 1_000
+    let count: u64 = 0
+    while count < HISTORY_MAX_PAGES {
+        state.start_history("a")
+        assert state.finish_history("a", true, now)
+        count += 1
+    }
+    assert state.next_history(now + HISTORY_GAP_MS, false) is .None
+    state.reset_session()
+    assert state.on
+    assert state.focused is .None
+    assert state.needs_chats()
+    state.set_chats([chat("a", 1, false, 0, false)])
+    assert state.next_history(now + HISTORY_GAP_MS, false) == .Some("a")
+}
+
+test "reconnect keeps the inflight chat so the timeout rotates it" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 30, false, 0, false), chat("b", 20, false, 0, false)])
+    let now: i64 = 1_000
+    let first = state.next_history(now, false) ?? ""
+    assert first == "a"
+    state.start_history(first.clone())
+    state.on_connected()
+    assert state.history_chat == .Some("a")
+    assert state.fail_history("a", now)
+    assert state.next_history(now + 31_000, false) == .Some("b")
+}
+
+test "a promoted request stops being the background's" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 1, false, 0, false), chat("b", 2, false, 0, false)])
+    let now: i64 = 1_000
+    state.start_history("a")
+    state.promote("a")
+    assert !state.finish_history("a", true, now)
+    assert state.next_history(now, false) is .Some
+}
+
+test "a failed request does not spend the page budget" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 1, false, 0, false), chat("b", 2, false, 0, false)])
+    let now: i64 = 1_000
+    let count: u64 = 0
+    while count < HISTORY_MAX_PAGES * 3 {
+        state.start_history("a")
+        assert state.fail_history("a", now)
+        now += 900_000
+        count += 1
+    }
+    assert may_ask(state, "a")
+}
+
+test "the open chat is promoted after the rebuild" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 1, false, 0, false), chat("b", 2, false, 0, false)])
+    state.configure(true, .Some("c"))
+    state.set_chats([
+        chat("a", 1, false, 0, false),
+        chat("b", 2, false, 0, false),
+        chat("c", 3, false, 0, false),
+    ])
+    assert state.next_history(1_000, false) == .Some("c")
+}
+
+test "defer moves the head behind the others" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 30, false, 0, false), chat("b", 20, false, 0, false)])
+    let now: i64 = 1_000
+    assert state.next_history(now, false) == .Some("a")
+    state.defer("a")
+    assert state.next_history(now, false) == .Some("b")
+}
+
+test "an exhausted chat leaves the queue" {
+    let state = State {}
+    state.configure(true, .None)
+    state.set_chats([chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)])
+    state.exhaust("a")
+    let now: i64 = 1_000
+    assert state.next_history(now, false) == .Some("b")
+    state.set_chats([chat("a", 2, false, 0, false), chat("b", 1, false, 0, false)])
+    assert !state.holds("a")
+}
+
+test "channels are never asked" {
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        chat("1@newsletter", 9, true, 9, false),
+        chat("status@broadcast", 8, false, 0, false),
+        chat("a@s.whatsapp.net", 1, false, 0, false),
+    ]
+    assert targets(chats, true, .Some("1@newsletter")) == ["a@s.whatsapp.net"]
+}

@@ -1,0 +1,1767 @@
+//! Archive records, query result shaping, merge and ordering rules.
+//!
+//! Ported from the pure parts of `src/archive.rs`: the public result records,
+//! how rows shape into chats, messages and statuses, the delivery/status rank
+//! table, the search pattern, contact and chat snapshot merges, the privacy-id
+//! chat merge with its app-state versions and removed-chat mute restore, the
+//! duplicate-message content/reaction settlement, the status merge, the read
+//! and unread bookkeeping, and the list/page/mention orderings.
+//!
+//! Skipped from the Rust file, because they need SQLite, JSON, files, the
+//! clock or the worker:
+//! - opening the SQLCipher archive, `SCHEMA`, `MIGRATIONS`, indexes and
+//!   triggers, the `Batch` savepoint wrapper, `register_search_key`'s SQL
+//!   function registration and every `prepare`/`execute`/`query_row` call;
+//! - the SQL of each query: the `chats`/`messages` joins and column lists,
+//!   `SEARCH_COLUMNS`/`SEARCHED_TEXT`, `UNREAD_WINDOW_START`,
+//!   `UNREAD_NEWER_THAN`, `UNREAD_MENTIONING`, `MARK_MOTION`,
+//!   `CHAT_JOIN`, the `json_extract` filters, `ORDER BY`, `LIMIT`,
+//!   `ON CONFLICT` upserts and deletion barriers;
+//! - JSON encode/decode of `Content`, reactions, mentions, settings and
+//!   status content (including the `Content::Unsupported { what: "unreadable" }`
+//!   fallback for rows a newer build wrote);
+//! - filesystem checks (`Path::exists`/`is_file`), sticker file walks and
+//!   attachment path coalescing across carousel/motion/audio entries;
+//! - `jiff::Timestamp::now()` clock reads, `rusqlite::Error` plumbing, logging,
+//!   and the worker's calls into the archive.
+//!
+//! The caller supplies row fields in memory, applies the decisions here and
+//! performs the SQL write or file work.
+
+namespace zapfast_ui.archive
+
+/// How the archive orders messages after a timestamp: a row without a
+/// `history_order` sorts after rows that have one (the SQL
+/// `COALESCE(history_order, 9223372036854775807)`).
+pub const MAX_HISTORY_ORDER: i64 = 9223372036854775807
+
+/// The most album items one `gallery_media` / `gallery_around` answer carries.
+pub const GALLERY_PAGE: u64 = 200
+
+/// How many recent phone stickers `phone_stickers` lists.
+pub const STICKER_LIMIT: u64 = 120
+
+/// `meta` keys for the phone's "Keep chats archived" and when it changed.
+pub const UNARCHIVE_CHATS: str = "unarchive_chats"
+pub const UNARCHIVE_CHATS_AT: str = "unarchive_chats_at"
+
+/// `meta` keys for the phone's "Disable link previews" and when it changed.
+pub const LINK_PREVIEWS_DISABLED: str = "link_previews_disabled"
+pub const LINK_PREVIEWS_DISABLED_AT: str = "link_previews_disabled_at"
+
+/// Outcome of deleting or clearing a chat.
+pub struct Removed {
+    /// Whether a chat row was present before the change.
+    pub existed: bool = false,
+    /// Attachment paths the removed messages pointed at.
+    pub media: Vec<str> = [],
+}
+
+/// Recent phone sticker metadata, last-used time, and optional local file.
+pub struct PhoneSticker {
+    pub hash: str = ""
+    pub raw: Vec<u8> = []
+    pub last_used: i64 = 0
+    pub path: Option<str> = .None,
+}
+
+/// Downloaded chat sticker with its last-seen time and source message.
+pub struct ArchivedSticker {
+    pub last_used: i64 = 0,
+    pub path: str = "",
+    pub raw: Option<Vec<u8>> = .None,
+}
+
+/// One copy of a message that a merge met twice, standing in for the
+/// `messages` row fields the duplicate settlement reads.
+pub struct MessageCopy {
+    pub chat: str = ""
+    /// The stored JSON, written back verbatim when a newer build wrote
+    /// content this one cannot read.
+    pub json: str = ""
+    /// What this build reads `json` as; `.None` for content a newer build
+    /// wrote that it cannot read.
+    pub content: Option<zapfast_ui.model.Content> = .None,
+    pub edited: bool = false,
+    pub reactions: Vec<zapfast_ui.model.Reaction> = [],
+}
+
+/// How a merge settles the reactions of a message it meets twice.
+@derive(Copy, Eq)
+pub enum Reactions {
+    /// As the upsert left them: the kept row's, or the other copy's when the
+    /// kept row has none. A privacy-id merge keeps this rule.
+    Kept,
+    /// Both copies', one per person.
+    Both,
+}
+
+/// What settling one merged message should write.
+pub struct SettleDecision {
+    /// The content to store (ignored when `raw_json` names a newer build's
+    /// copy to write verbatim).
+    pub content: zapfast_ui.model.Content = zapfast_ui.model.Content.text("")
+    pub edited: bool = false,
+    /// Whether the row differs from the kept copy.
+    pub changed: bool = false,
+    /// The chat whose raw protobuf supplies the row's `raw`
+    /// (`COALESCE` onto the kept row).
+    pub raw_from: Option<str> = .None
+    /// The stored JSON to write verbatim when it came from a newer build.
+    pub raw_json: Option<str> = .None
+}
+
+/// A known privacy-id number to phone-number mapping.
+pub struct LidMapping {
+    pub lid: str = ""
+    pub pn: str = ""
+}
+
+/// The mute a deleted chat keeps in `chat_removals`.
+pub struct ChatMute {
+    pub muted_until: Option<i64> = .None,
+    pub mute_updated_at: Option<i64> = .None,
+}
+
+/// The chat columns the archive's chat merges read and write, with the
+/// app-state version timestamps that order them.
+pub struct ChatState {
+    pub name: str = ""
+    pub last_activity: i64 = 0,
+    pub unread: u32 = 0,
+    pub read_through: Option<i64> = .None,
+    pub pending_read: Option<i64> = .None,
+    pub marked_unread: bool = false,
+    pub pending_unread: Option<i64> = .None,
+    pub pinned: bool = false,
+    pub pinned_at: i64 = 0,
+    pub pin_updated_at: Option<i64> = .None,
+    pub muted_until: Option<i64> = .None,
+    pub mute_updated_at: Option<i64> = .None,
+    pub locked: bool = false,
+    pub lock_updated_at: Option<i64> = .None,
+    pub archived: bool = false,
+    pub archive_updated_at: Option<i64> = .None,
+    pub ephemeral_expiration: Option<u32> = .None,
+    pub ephemeral_setting_timestamp: Option<i64> = .None,
+    pub notification_sound: Option<str> = .None,
+    pub voice_speed: Option<f32> = .None,
+    pub history_start: bool = false,
+    pub is_parent_group: bool = false,
+    pub group_subject_known: bool = false,
+}
+
+/// What a privacy-id chat merge decided.
+pub struct ChatMerge {
+    pub state: ChatState = ChatState {},
+    /// Whether the merge carried versioned app state (pin/mute/lock/archive).
+    pub changed: bool = false,
+    /// Whether a mute saved for the removed chat came back.
+    pub restored: bool = false,
+}
+
+/// The position a message takes in the archive's ordering.
+@derive(Eq)
+pub struct MessagePosition {
+    pub timestamp: i64 = 0,
+    pub history_order: Option<i64> = .None,
+    pub rowid: i64 = 0,
+}
+
+/// One incoming message the unread-mention scan considers.
+pub struct MentionRow {
+    pub id: str = ""
+    pub mentions: Vec<zapfast_ui.model.MentionRef> = [],
+    pub position: MessagePosition = MessagePosition {},
+}
+
+/// The unread window's boundary: its oldest second and how many messages of
+/// that second belong to the window.
+pub struct UnreadWindow {
+    pub oldest_second: Option<i64> = .None,
+    pub room: u64 = 0,
+}
+
+/// A message's id and timestamp, for read-position shaping.
+pub struct MessageStamp {
+    pub id: str = ""
+    pub timestamp: i64 = 0,
+}
+
+/// What removing through a timestamp does to a chat.
+pub enum Removal {
+    /// Newer messages remain, so only the range up to the point is removed.
+    Partial,
+    /// No newer messages and the whole chat row is deleted.
+    Delete,
+    /// No newer messages and the chat row is kept with its messages cleared.
+    Clear,
+}
+
+fn larger(a: i64, b: i64) -> i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn larger_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn smaller_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn latest_optional(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if x > y {
+                return .Some(x)
+            }
+            return .Some(y)
+        }
+        return .Some(x)
+    }
+    b
+}
+
+/// A stored SQL timestamp as the comparison treats it (`NULL` as -1).
+fn or_neg_one(value: Option<i64>) -> i64 {
+    if value is .Some(v) {
+        v
+    } else {
+        -1
+    }
+}
+
+fn history_key(order: Option<i64>) -> i64 {
+    if order is .Some(value) {
+        value
+    } else {
+        MAX_HISTORY_ORDER
+    }
+}
+
+fn status_rank(status: zapfast_ui.model.Delivery) -> i64 {
+    match status {
+        .None => 0,
+        .Pending => 1,
+        .Sent => 2,
+        .Delivered => 3,
+        .Read => 4,
+        .Played => 5,
+        .Failed => 6,
+    }
+}
+
+fn status_from_rank(rank: i64) -> zapfast_ui.model.Delivery {
+    match rank {
+        1 => .Pending,
+        2 => .Sent,
+        3 => .Delivered,
+        4 => .Read,
+        5 => .Played,
+        6 => .Failed,
+        _ => .None,
+    }
+}
+
+/// Timestamp column for a remembered delivery stage.
+pub fn stamp_column(status: zapfast_ui.model.Delivery) -> Option<str> {
+    match status {
+        .Delivered => .Some("delivered_at"),
+        .Read => .Some("read_at"),
+        .Played => .Some("read_at"),
+        _ => .None,
+    }
+}
+
+/// Advances a message's delivery state the way `set_status` does: `Failed`
+/// may replace any state, and every other state only moves forward. `.None`
+/// means the stored state stands.
+pub fn delivery_after(
+    current: zapfast_ui.model.Delivery,
+    next: zapfast_ui.model.Delivery,
+) -> Option<zapfast_ui.model.Delivery> {
+    if next == .Failed {
+        return .Some(.Failed)
+    }
+    if status_rank(current) < status_rank(next) {
+        return .Some(next)
+    }
+    .None
+}
+
+/// Whether a receipt at `target` advances an outgoing message whose stored
+/// state is `status` (the `advance_statuses` filter: sent or later, below the
+/// target).
+pub fn advances_delivery(
+    status: zapfast_ui.model.Delivery,
+    target: zapfast_ui.model.Delivery,
+) -> bool {
+    status_rank(status) >= 2 && status_rank(status) < status_rank(target)
+}
+
+/// Whether an incoming message may be marked played.
+pub fn can_mark_played(status: zapfast_ui.model.Delivery) -> bool {
+    status_rank(status) < status_rank(.Played)
+}
+
+/// The chat kind's stored name.
+pub fn kind_name(kind: zapfast_ui.model.ChatKind) -> str {
+    match kind {
+        .Direct => "direct",
+        .Group => "group",
+        .Broadcast => "broadcast",
+    }
+}
+
+/// The chat kind for a stored name; unknown names read as direct, as
+/// `kind_from_name` does.
+pub fn kind_from_name(name: str) -> zapfast_ui.model.ChatKind {
+    match name {
+        "group" => .Group,
+        "broadcast" => .Broadcast,
+        _ => .Direct,
+    }
+}
+
+/// A stored saved name, unless it is only a phone number: history once filed
+/// WhatsApp's masked number as one, hiding the profile name.
+pub fn saved_name(name: Option<str>) -> Option<str> {
+    if name is .Some(value) {
+        if !zapfast_ui.model.is_number_only(value.clone()) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// A `LIKE` pattern that finds `needle` anywhere, folded as the searched text
+/// is and with its wildcards taken as text, or `.None` for a blank needle.
+pub fn search_pattern(needle: str) -> Option<str> {
+    let trimmed = needle.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    // A lone accent folds to nothing; kept as typed, it matches nothing
+    // rather than every message.
+    let key = zapfast_ui.util.search_key(trimmed.clone())
+    let base = if key.is_empty() { trimmed.clone() } else { key }
+    let escaped = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    .Some("%${escaped}%")
+}
+
+/// Builds the chat list's latest-message summary from a decoded message
+/// content and row fields.
+pub fn last_message(
+    content: zapfast_ui.model.Content,
+    from_me: bool,
+    sender: str,
+    sender_name: Option<str>,
+    status_rank: i64,
+) -> zapfast_ui.model.LastMessage {
+    zapfast_ui.model.LastMessage {
+        labelled: content.clone().labelled(),
+        from_me: from_me,
+        sender: sender.clone(),
+        sender_name: sender_name.clone(),
+        summary: content.clone().summary(),
+        full: content.clone().full_summary(),
+        status: status_from_rank(status_rank),
+    }
+}
+
+/// Keeps a group subject only when the metadata offered a non-blank name;
+/// incomplete metadata leaves the subject unresolved for a later request.
+pub fn group_name(name: Option<str>) -> Option<str> {
+    if name is .Some(value) {
+        if !value.trim().is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// A fetched group description: blank text is stored as empty, and nonblank
+/// text verbatim.
+pub fn group_description(description: str) -> str {
+    if description.trim().is_empty() {
+        return ""
+    }
+    description.clone()
+}
+
+/// Merges a contact snapshot the way `upsert_contact` does: a push-name-only
+/// update leaves the saved name and first name alone, a saved name without a
+/// first name drops the old one, and `saved` only ever turns on.
+pub fn merge_contact(
+    existing: zapfast_ui.model.Contact,
+    incoming: zapfast_ui.model.Contact,
+) -> zapfast_ui.model.Contact {
+    let first_name: Option<str> = if incoming.full_name is .None {
+        existing.first_name.clone()
+    } else {
+        incoming.first_name.clone()
+    }
+    let full_name: Option<str> = if incoming.full_name is .Some(_) {
+        incoming.full_name.clone()
+    } else {
+        existing.full_name.clone()
+    }
+    let push_name: Option<str> = if incoming.push_name is .Some(_) {
+        incoming.push_name.clone()
+    } else {
+        existing.push_name.clone()
+    }
+    zapfast_ui.model.Contact {
+        id: incoming.id.clone(),
+        full_name: full_name,
+        first_name: first_name,
+        push_name: push_name,
+        saved: existing.saved || incoming.saved,
+    }
+}
+
+/// Whether a merge may replace this content with another copy's: an
+/// unsupported or unreadable placeholder, or a phone-only one other than
+/// view-once, which is the message's final state on a linked device.
+pub fn replaceable(content: zapfast_ui.model.Content) -> bool {
+    match content {
+        .Unsupported { .. } => true,
+        .PhoneOnly { view_once: false, .. } => true,
+        _ => false,
+    }
+}
+
+fn fills_paths_from(base: zapfast_ui.model.Content, other: zapfast_ui.model.Content) -> bool {
+    if zapfast_ui.model.Content.media(base.clone()) is .Some(media) {
+        if media.path is .None {
+            if zapfast_ui.model.Content.media(other.clone()) is .Some(other_media) {
+                if other_media.path is .Some(_) {
+                    return true
+                }
+            }
+        }
+    }
+    if other.clone().sticker_audio() is .Some(sound) {
+        if sound.path is .Some(_) {
+            if base.clone().sticker_audio() is .None {
+                return true
+            }
+            if base.clone().sticker_audio() is .Some(own) {
+                if own.path is .None {
+                    return true
+                }
+            }
+        }
+    }
+    if base.clone() is .Image { motion: .None, .. } {
+        if other.clone() is .Image { motion: .Some(other_motion), .. } {
+            if other_motion.path is .Some(_) {
+                return true
+            }
+        }
+    } else if base.clone() is .Image { motion: .Some(own), .. } {
+        if own.path is .None {
+            if other.clone() is .Image { motion: .Some(other_motion), .. } {
+                if other_motion.path is .Some(_) {
+                    return true
+                }
+            }
+        }
+    }
+    if base.clone() is .Interactive { card: .Some(card), .. } {
+        if other.clone() is .Interactive { card: .Some(other_card), .. } {
+            let index = 0u64
+            for item in card.carousel {
+                if index < other_card.carousel.len() {
+                    if item.image is .Some(image) {
+                        if image.path is .None {
+                            if other_card.carousel[index].image is .Some(other_image) {
+                                if other_image.path is .Some(_) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                index += 1
+            }
+        }
+    }
+    false
+}
+
+fn gains_paths(base: zapfast_ui.model.Content, copies: Vec<MessageCopy>) -> bool {
+    for copy in copies {
+        if copy.content is .Some(other) {
+            if fills_paths_from(base.clone(), other.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Settles a merged message's content the way `settle_content` does: a
+/// deletion for everyone on either copy stands, real content beats a
+/// placeholder (together with its raw message), content a newer build wrote
+/// is kept verbatim, a downloaded file either copy knows stays, and the kept
+/// row's edited flag moves only with the content it describes.
+pub fn settle_content(
+    kept: zapfast_ui.model.Content,
+    kept_edited: bool,
+    copies: Vec<MessageCopy>,
+) -> SettleDecision {
+    let revoked = false
+    for copy in copies.clone() {
+        if copy.content is .Some(.Revoked) {
+            revoked = true
+        }
+    }
+    if revoked {
+        if kept.clone() is .Revoked {
+            return SettleDecision {
+                content: kept.clone(),
+                edited: kept_edited,
+                changed: false,
+            }
+        }
+        return SettleDecision {
+            content: .Revoked,
+            edited: false,
+            changed: true,
+        }
+    }
+    let content = kept.clone()
+    let edited = kept_edited
+    let raw_from: Option<str> = .None
+    let raw_json: Option<str> = .None
+    let took = false
+    if replaceable(kept.clone()) {
+        for copy in copies.clone() {
+            let usable = if copy.content is .Some(other) {
+                !replaceable(other)
+            } else {
+                true
+            }
+            if usable {
+                took = true
+                raw_from = .Some(copy.chat.clone())
+                edited = copy.edited
+                if copy.content is .Some(other) {
+                    content = other.clone()
+                } else {
+                    raw_json = .Some(copy.json.clone())
+                }
+                break
+            }
+        }
+    }
+    if raw_json is .Some(_) {
+        return SettleDecision {
+            content: content.clone(),
+            edited: edited,
+            changed: true,
+            raw_from: raw_from,
+            raw_json: raw_json,
+        }
+    }
+    for copy in copies.clone() {
+        if copy.content is .Some(other) {
+            let current = content.clone()
+            content = current.fill_local_paths(other.clone())
+        }
+    }
+    let changed = took || edited != kept_edited || gains_paths(kept.clone(), copies.clone())
+    SettleDecision {
+        content: content.clone(),
+        edited: edited,
+        changed: changed,
+        raw_from: raw_from,
+    }
+}
+
+/// A reactor's phone-number id, when they reacted under a privacy id whose
+/// number is known.
+pub fn reactor(sender: str, lids: Vec<LidMapping>) -> str {
+    if sender.ends_with("@lid") {
+        let lid = sender[0..sender.len() - 4]
+        for row in lids {
+            if row.lid == lid {
+                return "${row.pn}@s.whatsapp.net"
+            }
+        }
+    }
+    sender.clone()
+}
+
+/// Adds the reactions of both copies to the kept row's, one per person: a
+/// reactor known by a privacy id counts as its phone number. Where both
+/// copies hold one from the same person, the kept row's stays.
+pub fn merge_reactions(
+    kept: Vec<zapfast_ui.model.Reaction>,
+    copies: Vec<MessageCopy>,
+    lids: Vec<LidMapping>,
+) -> Vec<zapfast_ui.model.Reaction> {
+    let merged: Vec<zapfast_ui.model.Reaction> = []
+    let people: Vec<str> = []
+    for reaction in kept {
+        merged.push(reaction.clone())
+        people.push(reactor(reaction.sender.clone(), lids.clone()))
+    }
+    for copy in copies {
+        for reaction in copy.reactions {
+            let person = reactor(reaction.sender.clone(), lids.clone())
+            if !people.contains(person.clone()) {
+                merged.push(zapfast_ui.model.Reaction {
+                    sender: person.clone(),
+                    from_me: reaction.from_me,
+                    emoji: reaction.emoji.clone(),
+                })
+                people.push(person)
+            }
+        }
+    }
+    merged
+}
+
+/// Whether two reaction lists differ, so the caller knows to write them.
+pub fn reactions_differ(
+    a: Vec<zapfast_ui.model.Reaction>,
+    b: Vec<zapfast_ui.model.Reaction>,
+) -> bool {
+    if a.len() != b.len() {
+        return true
+    }
+    let index = 0u64
+    while index < a.len() {
+        let left = a[index].clone()
+        let right = b[index].clone()
+        if left.sender != right.sender || left.from_me != right.from_me || left.emoji != right.emoji {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+/// Upserts a reaction, or removes it when the emoji is empty.
+pub fn apply_reaction(
+    reactions: Vec<zapfast_ui.model.Reaction>,
+    sender: str,
+    from_me: bool,
+    emoji: str,
+) -> Vec<zapfast_ui.model.Reaction> {
+    let kept: Vec<zapfast_ui.model.Reaction> = []
+    for reaction in reactions {
+        if reaction.sender != sender {
+            kept.push(reaction.clone())
+        }
+    }
+    if !emoji.is_empty() {
+        kept.push(zapfast_ui.model.Reaction {
+            sender: sender.clone(),
+            from_me: from_me,
+            emoji: emoji.clone(),
+        })
+    }
+    kept
+}
+
+/// The mute a returning chat takes from `chat_removals`, unless the arriving
+/// snapshot carries a newer mute of its own.
+pub fn restored_mute(snapshot: Option<i64>, removed: Option<ChatMute>) -> ChatMute {
+    if removed is .Some(mute) {
+        if mute.mute_updated_at is .Some(_) {
+            return mute
+        }
+        if snapshot is .None {
+            return mute
+        }
+    }
+    ChatMute {
+        muted_until: snapshot,
+        mute_updated_at: .None,
+    }
+}
+
+/// Merges an arriving chat snapshot onto a stored row, as `upsert_chat`'s
+/// `ON CONFLICT` update does: the name is replaced, activity only moves
+/// forward, and a versioned archive/pin/mute state keeps what is stored.
+pub fn merge_chat_snapshot(
+    existing: ChatState,
+    snapshot: ChatState,
+    removed_mute: Option<ChatMute>,
+) -> ChatState {
+    let out = existing.clone()
+    let returning = restored_mute(snapshot.muted_until.clone(), removed_mute)
+    out.name = snapshot.name.clone()
+    out.group_subject_known = snapshot.group_subject_known
+    out.last_activity = larger(existing.last_activity, snapshot.last_activity)
+    if existing.archive_updated_at is .None {
+        out.archived = snapshot.archived
+    }
+    if existing.pin_updated_at is .None {
+        out.pinned = snapshot.pinned
+        out.pinned_at = snapshot.pinned_at
+    }
+    if existing.mute_updated_at is .None {
+        out.muted_until = returning.muted_until.clone()
+        out.mute_updated_at = returning.mute_updated_at.clone()
+    }
+    out.is_parent_group = existing.is_parent_group || snapshot.is_parent_group
+    out
+}
+
+/// Whether a versioned app-state update (`pin_updated_at`, `mute_updated_at`,
+/// `lock_updated_at`, `archive_updated_at`) is accepted: absent or not newer
+/// than `at`.
+pub fn accepts_version(stored: Option<i64>, at: i64) -> bool {
+    if stored is .Some(value) {
+        return value <= at
+    }
+    true
+}
+
+/// Whether an incoming state at `incoming` is at least as new as `stored`:
+/// missing timestamps count as -1.
+pub fn newer_or_equal(stored: Option<i64>, incoming: Option<i64>) -> bool {
+    or_neg_one(incoming) >= or_neg_one(stored)
+}
+
+/// A message brings an archived chat back only when it is strictly newer than
+/// the archive change that hid it.
+pub fn unarchive_for_message(archived: bool, updated_at: Option<i64>, at: i64) -> bool {
+    if !archived {
+        return false
+    }
+    if updated_at is .Some(value) {
+        return value < at
+    }
+    true
+}
+
+/// The phone's timestamped boolean settings ("Keep chats archived",
+/// "Disable link previews"): a change older than the stored one does not
+/// apply. Returns the setting in force and whether the change was accepted.
+pub fn apply_newest_setting(
+    stored_at: Option<i64>,
+    stored_value: Option<bool>,
+    incoming: bool,
+    at: i64,
+) -> (bool, bool) {
+    if stored_at is .Some(value) {
+        if value > at {
+            let force = if stored_value is .Some(old) { old } else { incoming }
+            return (force, false)
+        }
+    }
+    (incoming, true)
+}
+
+/// Reads a stored boolean setting (`"1"` is on).
+pub fn parse_setting(value: Option<str>) -> Option<bool> {
+    if value is .Some(text) {
+        return .Some(text == "1")
+    }
+    .None
+}
+
+/// Merges a privacy-id chat into its canonical phone-number chat, following
+/// `put_lid`'s chat half: the phone title only follows a blank or phone
+/// default, activity/unread/read positions move to the newer or larger value,
+/// app-state versions compare newest-wins, milliseconds in timer timestamps
+/// are compared as seconds, and a mute saved for a removed chat is restored
+/// unless the merged row carries a newer mute.
+pub fn merge_chat_state(
+    existing: ChatState,
+    incoming: ChatState,
+    pn_name: str,
+    removed_mute: Option<ChatMute>,
+) -> ChatMerge {
+    let out = existing.clone()
+    let had_versioned = incoming.pin_updated_at is .Some(_)
+        || incoming.mute_updated_at is .Some(_)
+        || incoming.lock_updated_at is .Some(_)
+        || incoming.archive_updated_at is .Some(_)
+    if out.name.is_empty() || out.name == pn_name {
+        out.name = incoming.name.clone()
+    }
+    out.last_activity = larger(existing.last_activity, incoming.last_activity)
+    out.unread = larger_u32(existing.unread, incoming.unread)
+    out.read_through = latest_optional(existing.read_through.clone(), incoming.read_through.clone())
+    out.pending_read = latest_optional(existing.pending_read.clone(), incoming.pending_read.clone())
+    out.marked_unread = existing.marked_unread || incoming.marked_unread
+    out.pending_unread = latest_optional(
+        existing.pending_unread.clone(),
+        incoming.pending_unread.clone(),
+    )
+    if incoming.ephemeral_setting_timestamp is .Some(raw) {
+        let stamp = zapfast_ui.disappearing.normalize_setting_timestamp(raw)
+        let wins = if out.ephemeral_setting_timestamp is .Some(old) {
+            stamp >= zapfast_ui.disappearing.normalize_setting_timestamp(old)
+        } else {
+            true
+        }
+        if wins {
+            out.ephemeral_expiration = incoming.ephemeral_expiration.clone()
+            out.ephemeral_setting_timestamp = .Some(stamp)
+        }
+    }
+    if out.notification_sound is .None {
+        out.notification_sound = incoming.notification_sound.clone()
+    }
+    if out.voice_speed is .None {
+        out.voice_speed = incoming.voice_speed.clone()
+    }
+    if incoming.history_start {
+        out.history_start = true
+    }
+    if incoming.pin_updated_at is .Some(_) {
+        if newer_or_equal(existing.pin_updated_at.clone(), incoming.pin_updated_at.clone()) {
+            out.pinned = incoming.pinned
+            out.pinned_at = incoming.pinned_at
+        }
+        out.pin_updated_at = latest_optional(existing.pin_updated_at.clone(), incoming.pin_updated_at.clone())
+    }
+    if incoming.mute_updated_at is .Some(_) {
+        if newer_or_equal(existing.mute_updated_at.clone(), incoming.mute_updated_at.clone()) {
+            out.muted_until = incoming.muted_until.clone()
+        }
+        out.mute_updated_at = latest_optional(existing.mute_updated_at.clone(), incoming.mute_updated_at.clone())
+    }
+    if incoming.lock_updated_at is .Some(_) {
+        if newer_or_equal(existing.lock_updated_at.clone(), incoming.lock_updated_at.clone()) {
+            out.locked = incoming.locked
+        }
+        out.lock_updated_at = latest_optional(existing.lock_updated_at.clone(), incoming.lock_updated_at.clone())
+    } else if existing.lock_updated_at is .None {
+        out.locked = existing.locked || incoming.locked
+    }
+    if incoming.archive_updated_at is .Some(_) {
+        if newer_or_equal(
+            existing.archive_updated_at.clone(),
+            incoming.archive_updated_at.clone(),
+        ) {
+            out.archived = incoming.archived
+        }
+        out.archive_updated_at = latest_optional(
+            existing.archive_updated_at.clone(),
+            incoming.archive_updated_at.clone(),
+        )
+    }
+    let restored = false
+    if removed_mute is .Some(removal) {
+        if removal.muted_until is .Some(_) || removal.mute_updated_at is .Some(_) {
+            let stale = if out.mute_updated_at is .Some(have) {
+                have < or_neg_one(removal.mute_updated_at.clone())
+            } else {
+                true
+            }
+            if stale {
+                out.muted_until = removal.muted_until.clone()
+                out.mute_updated_at = removal.mute_updated_at.clone()
+                restored = true
+            }
+        }
+    }
+    ChatMerge {
+        state: out,
+        changed: had_versioned,
+        restored: restored,
+    }
+}
+
+/// What `remove_chat_through` does once its cutoff is advanced.
+pub fn removal_plan(has_newer: bool, delete: bool) -> Removal {
+    if has_newer {
+        return .Partial
+    }
+    if delete {
+        return .Delete
+    }
+    .Clear
+}
+
+/// The cutoff after `remove_chat_through`: it only moves forward.
+pub fn removal_point(old: Option<i64>, through: i64) -> i64 {
+    if old is .Some(value) {
+        return larger(value, through)
+    }
+    through
+}
+
+/// The incoming message count after a read through a boundary.
+pub fn unread_after_read(unread: u32, remaining: u32) -> u32 {
+    smaller_u32(unread, remaining)
+}
+
+/// A history snapshot's unread count limited by a more recent read here.
+pub fn history_unread(through: Option<i64>, unread: u32, remaining: u32) -> u32 {
+    if through is .None {
+        return unread
+    }
+    smaller_u32(unread, remaining)
+}
+
+/// The chat's marked-unread flag after a count arrives: a positive count
+/// replaces the empty mark, while zero leaves it alone.
+pub fn marked_unread_after_count(marked: bool, unread: u32) -> bool {
+    if unread > 0 {
+        return false
+    }
+    marked
+}
+
+/// Whether `mark_unread` may set the empty unread mark: only a chat with no
+/// counted unread messages.
+pub fn mark_unread_allowed(unread: u32) -> bool {
+    unread == 0
+}
+
+/// The pending-unread queue value after a new mark at `at`.
+pub fn pending_unread_after_mark(pending: Option<i64>, at: i64) -> i64 {
+    let previous = if pending is .Some(value) { value } else { 0 }
+    return larger(previous + 1, at)
+}
+
+/// The pending read/unread marker after the phone confirms through `through`;
+/// `.None` means it was cleared.
+pub fn pending_after_sync(pending: Option<i64>, through: i64) -> Option<i64> {
+    if pending is .Some(value) {
+        if value <= through {
+            return .None
+        }
+    }
+    pending
+}
+
+/// The phone's read position after a read at `timestamp`, never backwards.
+pub fn read_through_after(current: Option<i64>, timestamp: i64) -> i64 {
+    let at = if current is .Some(value) { value } else { 0 }
+    larger(at, timestamp)
+}
+
+/// The phone's read position after a receipt for one message.
+pub fn read_through_for_message(current: Option<i64>, timestamp: i64) -> i64 {
+    read_through_after(current, timestamp)
+}
+
+/// Whether a history unread mark may apply: a mark made here and still
+/// pending for the phone is newer.
+pub fn history_marked_unread(
+    pending_unread: Option<i64>,
+    current: bool,
+    marked: bool,
+) -> bool {
+    if pending_unread is .None {
+        return marked
+    }
+    current
+}
+
+/// Whether an incoming row counts as a real message for read positions: a
+/// timer notice is not a message position.
+pub fn counts_for_read(id: str) -> bool {
+    !zapfast_ui.model.timer_notice_id(id.clone())
+}
+
+/// Whether an incoming row counts in the unread window: call entries and
+/// timer notices are local, not incoming messages.
+pub fn counts_as_incoming(id: str) -> bool {
+    !zapfast_ui.model.local_message_id(id.clone())
+}
+
+/// The newest real message timestamp at or before `through`, as
+/// `latest_real_message_timestamp` reads it.
+pub fn latest_real_timestamp(rows: Vec<MessageStamp>, through: i64) -> Option<i64> {
+    let found = false
+    let best = 0
+    for row in rows {
+        if counts_for_read(row.id.clone()) && row.timestamp <= through {
+            if !found || row.timestamp > best {
+                found = true
+                best = row.timestamp
+            }
+        }
+    }
+    if found {
+        return .Some(best)
+    }
+    .None
+}
+
+/// The chat's activity after one of our messages is restamped to `new_stamp`:
+/// if activity came from the old stamp, it follows the newest message, and
+/// never falls below `new_stamp`.
+pub fn restamped_activity(
+    last_activity: i64,
+    old_stamp: i64,
+    new_stamp: i64,
+    newest_message: Option<i64>,
+) -> i64 {
+    let base = if last_activity == old_stamp {
+        if newest_message is .Some(newest) {
+            newest
+        } else {
+            new_stamp
+        }
+    } else {
+        last_activity
+    }
+    larger(base, new_stamp)
+}
+
+/// Whether the unread mention window fits entirely in `stamps_newest_first`.
+pub fn unread_window(stamps_newest_first: Vec<i64>, unread: u32) -> UnreadWindow {
+    if unread == 0 {
+        return UnreadWindow {}
+    }
+    let count = unread.to_u64()
+    if stamps_newest_first.len() < count {
+        return UnreadWindow {}
+    }
+    let second = stamps_newest_first[count - 1]
+    let newer: u64 = 0
+    for stamp in stamps_newest_first.clone() {
+        if stamp > second {
+            newer += 1
+        }
+    }
+    UnreadWindow {
+        oldest_second: .Some(second),
+        room: count - newer,
+    }
+}
+
+/// The newest `room` message positions of the window's oldest second, as the
+/// unread-mention scan builds its lookup set.
+pub fn window_positions(positions: Vec<MessagePosition>, room: u64) -> Vec<MessagePosition> {
+    let out = positions.clone()
+    out.sort_by { a, b =>
+        match history_key(b.history_order.clone()).cmp(history_key(a.history_order.clone())) {
+            .Equal => b.rowid.cmp(a.rowid),
+            other => other,
+        }
+    }
+    if out.len() > room {
+        return out.slice(0, room)
+    }
+    out
+}
+
+/// Whether two message positions are the same row in the ordering.
+pub fn same_position(a: MessagePosition, b: MessagePosition) -> bool {
+    a.timestamp == b.timestamp
+        && history_key(a.history_order.clone()) == history_key(b.history_order.clone())
+        && a.rowid == b.rowid
+}
+
+/// The oldest of a chat's unread newest incoming messages that mentions us
+/// (under any id in `ours`) or everyone. `rows` are the mentioning rows from
+/// the oldest second onward, oldest first (as `UNREAD_MENTIONING` reads them).
+pub fn oldest_unread_mention(
+    rows: Vec<MentionRow>,
+    window: UnreadWindow,
+    room_positions: Vec<MessagePosition>,
+    ours: [str],
+) -> Option<str> {
+    let sorted = rows.clone()
+    sorted.sort_by { a, b => position_order(a.position.clone(), b.position.clone()) }
+    for row in sorted {
+        if window.oldest_second is .Some(second) {
+            if row.position.timestamp == second {
+                let in_room = false
+                for position in room_positions.clone() {
+                    if same_position(position, row.position.clone()) {
+                        in_room = true
+                    }
+                }
+                if !in_room {
+                    continue
+                }
+            }
+        }
+        for mention in row.mentions.clone() {
+            let converted = zapfast_ui.mentions.MentionRef {
+                user: mention.user.clone(),
+                id: mention.id.clone(),
+            }
+            if zapfast_ui.mentions.names_us(converted, ours.clone()) {
+                return .Some(row.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Compares two message positions: timestamp, then `history_order` (missing
+/// sorted last), then `rowid`.
+pub fn position_order(a: MessagePosition, b: MessagePosition) -> std.Ordering {
+    match a.timestamp.cmp(b.timestamp) {
+        .Equal => match history_key(a.history_order.clone()).cmp(history_key(b.history_order.clone())) {
+            .Equal => a.rowid.cmp(b.rowid),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+/// Whether `candidate` lies before the paging anchor.
+pub fn paged_before(anchor: MessagePosition, candidate: MessagePosition) -> bool {
+    if position_order(candidate, anchor) is .Less {
+        return true
+    }
+    false
+}
+
+/// Whether `candidate` lies after the album anchor.
+pub fn paged_after(anchor: MessagePosition, candidate: MessagePosition) -> bool {
+    if position_order(candidate, anchor) is .Greater {
+        return true
+    }
+    false
+}
+
+/// Sorts message positions newest first, as `messages` scans them before
+/// reversing.
+pub fn newest_first(rows: Vec<MessagePosition>) -> Vec<MessagePosition> {
+    let out = rows.clone()
+    out.sort_by { a, b => position_order(b.clone(), a.clone()) }
+    out
+}
+
+/// Sorts message positions oldest first.
+pub fn oldest_first(rows: Vec<MessagePosition>) -> Vec<MessagePosition> {
+    let out = rows.clone()
+    out.sort_by { a, b => position_order(a.clone(), b.clone()) }
+    out
+}
+
+/// The chat list's order: newest activity first, keeping input order on ties.
+pub fn chats_newest_first(chats: Vec<zapfast_ui.model.Chat>) -> Vec<zapfast_ui.model.Chat> {
+    let out = chats.clone()
+    out.sort_by { a, b => b.last_activity.cmp(a.last_activity) }
+    out
+}
+
+/// Sorts and deduplicates the attachment paths `files_only_in` checks.
+pub fn unique_paths(paths: Vec<str>) -> Vec<str> {
+    let sorted = paths.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = []
+    for path in sorted {
+        let seen = false
+        let index = 0u64
+        while index < out.len() {
+            if out[index] == path {
+                seen = true
+            }
+            index += 1
+        }
+        if !seen {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// The album window around an anchor: `behind` items at or before it and
+/// `ahead` items after it, with the later half rounded in favor of the past.
+pub fn gallery_window(limit: u64) -> (u64, u64) {
+    let ahead = limit / 2
+    let behind = limit - ahead
+    (behind, ahead)
+}
+
+/// Adds one message's album items to a page, keeping each message's items
+/// together: the page stops before a message once it holds `limit` items,
+/// and a carousel can carry the page a few items past it rather than being
+/// cut in half. With `newest_first`, the message's items arrive newest first
+/// and are turned back round as the SQL's rows are.
+pub fn gallery_extend(
+    list: Vec<zapfast_ui.model.MediaItem>,
+    items: Vec<zapfast_ui.model.MediaItem>,
+    limit: u64,
+    newest_first: bool,
+) -> Vec<zapfast_ui.model.MediaItem> {
+    let out = list.clone()
+    if out.len() >= limit {
+        return out
+    }
+    let ordered: Vec<zapfast_ui.model.MediaItem> = []
+    if newest_first {
+        let index = items.len()
+        while index > 0 {
+            index -= 1
+            ordered.push(items[index].clone())
+        }
+    } else {
+        for item in items {
+            ordered.push(item.clone())
+        }
+    }
+    for item in ordered {
+        out.push(item.clone())
+    }
+    out
+}
+
+fn media_for_status(content: zapfast_ui.model.Content) -> Option<zapfast_ui.model.Media> {
+    if content.clone() is .Image { media, .. } {
+        return .Some(media.clone())
+    }
+    if content.clone() is .Video { media, .. } {
+        return .Some(media.clone())
+    }
+    .None
+}
+
+/// The downloaded file a status post carries, if it is an image or video
+/// that already has a local path.
+pub fn status_media_path(content: zapfast_ui.model.Content) -> Option<str> {
+    if media_for_status(content.clone()) is .Some(media) {
+        if media.path is .Some(path) {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+/// Merges an arrived status update into a stored one as `put_status` does:
+/// the seen state stays, a better poster name is taken when offered, and a
+/// picture or video that already downloaded keeps its path.
+pub fn merge_status(
+    existing: zapfast_ui.model.StatusUpdate,
+    incoming: zapfast_ui.model.StatusUpdate,
+) -> zapfast_ui.model.StatusUpdate {
+    let content = incoming.content.clone()
+    if status_media_path(content.clone()) is .None {
+        if status_media_path(existing.content.clone()) is .Some(file) {
+            content = match content.clone() {
+                .Image { caption, media, motion } => .Image {
+                    caption: caption.clone(),
+                    media: zapfast_ui.model.Media { path: .Some(file.clone()), ..media.clone() },
+                    motion: motion.clone(),
+                },
+                .Video { caption, media, seconds, gif, note } => .Video {
+                    caption: caption.clone(),
+                    media: zapfast_ui.model.Media { path: .Some(file.clone()), ..media.clone() },
+                    seconds: seconds.clone(),
+                    gif: gif,
+                    note: note,
+                },
+                _ => content.clone(),
+            }
+        }
+    }
+    let sender_name = if incoming.sender_name is .Some(_) {
+        incoming.sender_name.clone()
+    } else {
+        existing.sender_name.clone()
+    }
+    let background = if incoming.background is .Some(_) {
+        incoming.background.clone()
+    } else {
+        existing.background.clone()
+    }
+    zapfast_ui.model.StatusUpdate {
+        id: incoming.id.clone(),
+        sender: incoming.sender.clone(),
+        sender_name: sender_name,
+        timestamp: incoming.timestamp,
+        from_me: incoming.from_me,
+        content: content.clone(),
+        background: background,
+        viewed: existing.viewed,
+        download_failed: existing.download_failed,
+    }
+}
+
+const CHAT: str = "15550002222@s.whatsapp.net"
+const LID_CHAT: str = "100000001@lid"
+
+fn message(chat: str, id: str, timestamp: i64) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: chat.clone(),
+        sender: chat.clone(),
+        timestamp: timestamp,
+    }
+}
+
+fn position(timestamp: i64, history_order: Option<i64>, rowid: i64) -> MessagePosition {
+    MessagePosition {
+        timestamp: timestamp,
+        history_order: history_order,
+        rowid: rowid,
+    }
+}
+
+fn copy(chat: str, content: zapfast_ui.model.Content, edited: bool) -> MessageCopy {
+    MessageCopy {
+        chat: chat.clone(),
+        content: .Some(content.clone()),
+        edited: edited,
+    }
+}
+
+fn image(path: Option<str>) -> zapfast_ui.model.Content {
+    .Image {
+        caption: .None,
+        media: zapfast_ui.model.Media { path: path.clone() },
+        motion: .None,
+    }
+}
+
+fn reaction(sender: str, emoji: str) -> zapfast_ui.model.Reaction {
+    zapfast_ui.model.Reaction {
+        sender: sender.clone(),
+        emoji: emoji.clone(),
+    }
+}
+
+test "saved names drop masked numbers and keep real names" {
+    assert saved_name(.Some("Slavic")) is .Some("Slavic")
+    assert saved_name(.Some("+55\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}46")) is .None
+    assert saved_name(.Some("+1 555 000 0000")) is .None
+    assert saved_name(.None) is .None
+}
+
+test "chat kinds round trip through their stored names" {
+    assert kind_name(.Direct) == "direct"
+    assert kind_name(.Group) == "group"
+    assert kind_name(.Broadcast) == "broadcast"
+    assert kind_from_name("group") == .Group
+    assert kind_from_name("broadcast") == .Broadcast
+    assert kind_from_name("something else") == .Direct
+}
+
+test "delivery ranks move forward and failed replaces any state" {
+    assert delivery_after(.Pending, .Sent) is .Some(.Sent)
+    assert delivery_after(.Sent, .Pending) is .None
+    assert delivery_after(.Delivered, .Delivered) is .None
+    assert delivery_after(.Read, .Failed) is .Some(.Failed)
+    assert delivery_after(.Failed, .Read) is .None
+    assert stamp_column(.Delivered) is .Some("delivered_at")
+    assert stamp_column(.Played) is .Some("read_at")
+    assert stamp_column(.Sent) is .None
+    assert advances_delivery(.Sent, .Delivered)
+    assert !advances_delivery(.Delivered, .Delivered)
+    assert !advances_delivery(.Pending, .Delivered)
+    assert can_mark_played(.Sent)
+    assert !can_mark_played(.Played)
+}
+
+test "search patterns fold case and escape wildcards" {
+    assert search_pattern("  ") is .None
+    assert search_pattern("Você") is .Some("%você%")
+    assert search_pattern("50%_off") is .Some("%50\\%\\_off%")
+    assert search_pattern("a\\b") is .Some("%a\\\\b%")
+}
+
+test "a chat's last message shapes its summary and status" {
+    let last = last_message(
+        zapfast_ui.model.Content.text("hi there"),
+        false,
+        CHAT.clone(),
+        .None,
+        2,
+    )
+    assert last.summary == "hi there"
+    assert last.full == "hi there"
+    assert !last.labelled
+    assert last.status == .Sent
+    let photo = last_message(image(.None), true, CHAT.clone(), .None, 0)
+    assert photo.labelled
+    assert photo.summary == "Photo"
+}
+
+test "a contact merge keeps push names and resets first names with saved names" {
+    let saved = zapfast_ui.model.Contact {
+        id: CHAT.clone(),
+        full_name: .Some("My Dih"),
+        first_name: .Some("My Dih"),
+    }
+    let push = zapfast_ui.model.Contact {
+        id: CHAT.clone(),
+        push_name: .Some("dih"),
+    }
+    let merged = merge_contact(saved.clone(), push)
+    assert merged.full_name is .Some("My Dih")
+    assert merged.first_name is .Some("My Dih")
+    assert merged.push_name is .Some("dih")
+    let renamed = merge_contact(merged, zapfast_ui.model.Contact {
+        id: CHAT.clone(),
+        full_name: .Some("Dih"),
+    })
+    assert renamed.first_name is .None
+    assert renamed.push_name is .Some("dih")
+    let marked = merge_contact(renamed, zapfast_ui.model.Contact {
+        id: CHAT.clone(),
+        saved: true,
+    })
+    assert marked.saved
+}
+
+test "copy settlement prefers real content over a placeholder" {
+    let kept = zapfast_ui.model.Content.Unsupported { what: "message".clone() }
+    let copy_row = copy(LID_CHAT.clone(), zapfast_ui.model.Content.text("real"), true)
+    let decision = settle_content(kept.clone(), false, [copy_row])
+    assert decision.changed
+    assert decision.raw_from is .Some("100000001@lid")
+    assert decision.edited
+    assert decision.raw_json is .None
+    if decision.content is .Text { text, .. } {
+        assert text == "real"
+    } else {
+        assert false
+    }
+}
+
+test "copy settlement keeps a deletion and never replaces view-once" {
+    let revoked = settle_content(
+        zapfast_ui.model.Content.text("old"),
+        false,
+        [copy(LID_CHAT.clone(), .Revoked, false)],
+    )
+    assert revoked.changed
+    assert revoked.content is .Revoked
+    let view_once = zapfast_ui.model.Content.PhoneOnly { view_once: true }
+    let kept = settle_content(
+        view_once.clone(),
+        false,
+        [copy(LID_CHAT.clone(), zapfast_ui.model.Content.text("other"), false)],
+    )
+    assert !kept.changed
+    assert kept.raw_from is .None
+}
+
+test "copy settlement writes a newer build's content verbatim" {
+    let longer = MessageCopy {
+        chat: LID_CHAT.clone(),
+        json: "{\"kind\":\"new\"}".clone(),
+        content: .None,
+        edited: true,
+        reactions: [],
+    }
+    let decision = settle_content(
+        zapfast_ui.model.Content.Unsupported { what: "message".clone() },
+        false,
+        [longer],
+    )
+    assert decision.changed
+    assert decision.raw_json is .Some("{\"kind\":\"new\"}")
+    assert decision.edited
+}
+
+test "copy settlement keeps downloaded files from either copy" {
+    let kept = image(.None)
+    let decision = settle_content(
+        kept,
+        false,
+        [copy(LID_CHAT.clone(), image(.Some("/media/photo.jpg")), false)],
+    )
+    assert decision.changed
+    if decision.content is .Image { media, .. } {
+        assert media.path is .Some("/media/photo.jpg")
+    } else {
+        assert false
+    }
+}
+
+test "reactions merge one per person across privacy ids" {
+    let kept: Vec<zapfast_ui.model.Reaction> = [reaction("a@lid", "👍")]
+    let copies: Vec<MessageCopy> = [
+        MessageCopy {
+            chat: CHAT.clone(),
+            reactions: [reaction("1@s.whatsapp.net", "❤"), reaction("b@lid", "😂")],
+            ..MessageCopy {}
+        },
+    ]
+    let lids: Vec<LidMapping> = [LidMapping { lid: "a", pn: "1" }]
+    let merged = merge_reactions(kept.clone(), copies.clone(), lids.clone())
+    assert merged.len() == 2
+    assert merged[0].sender == "a@lid"
+    assert merged[1].sender == "b@lid"
+    assert reactions_differ(kept, merged)
+    let unset = apply_reaction(merged, "a@lid", false, "")
+    assert unset.len() == 1
+    let set = apply_reaction(unset, "c@lid", true, "🔥")
+    assert set.len() == 2
+    assert set[1].emoji == "🔥"
+}
+
+test "a newer app-state version wins and equal timestamps apply" {
+    let existing = ChatState {
+        pinned: false,
+        pin_updated_at: .Some(200),
+        muted_until: .Some(0),
+        mute_updated_at: .Some(200),
+        archived: false,
+        archive_updated_at: .Some(200),
+    }
+    let older = ChatState {
+        pinned: true,
+        pin_updated_at: .Some(100),
+        muted_until: .None,
+        mute_updated_at: .Some(100),
+        archived: true,
+        archive_updated_at: .Some(100),
+    }
+    let merged = merge_chat_state(existing.clone(), older, "", .None)
+    assert !merged.state.pinned
+    assert merged.state.muted_until is .Some(0)
+    assert !merged.state.archived
+    assert merged.changed
+    let equal = ChatState {
+        pinned: true,
+        pin_updated_at: .Some(200),
+        archived: true,
+        archive_updated_at: .Some(200),
+        ..ChatState {}
+    }
+    let merged = merge_chat_state(existing, equal, "", .None)
+    assert merged.state.pinned
+    assert merged.state.archived
+    assert accepts_version(.Some(200), 200)
+    assert !accepts_version(.Some(200), 199)
+    assert accepts_version(.None, 0)
+}
+
+test "a privacy-id merge carries the newer timer and restores a removed mute" {
+    let phone = ChatState {
+        ephemeral_expiration: .Some(604_800),
+        ephemeral_setting_timestamp: .Some(1_795_455_896_000),
+        muted_until: .None,
+        mute_updated_at: .None,
+        name: "15550002222",
+    }
+    let lid = ChatState {
+        ephemeral_expiration: .Some(0),
+        ephemeral_setting_timestamp: .Some(1_795_466_124),
+        name: "Ada",
+    }
+    let removed = ChatMute {
+        muted_until: .Some(0),
+        mute_updated_at: .Some(50),
+    }
+    let merged = merge_chat_state(phone, lid, "15550002222", .Some(removed))
+    assert merged.state.ephemeral_expiration is .Some(0)
+    assert merged.state.ephemeral_setting_timestamp is .Some(1_795_466_124)
+    assert merged.state.muted_until is .Some(0)
+    assert merged.restored
+    assert merged.state.name == "Ada"
+}
+
+test "a returning chat keeps a removed mute unless its snapshot is newer" {
+    let removed = ChatMute {
+        muted_until: .Some(0),
+        mute_updated_at: .Some(100),
+    }
+    let restored = restored_mute(.None, .Some(removed.clone()))
+    assert restored.muted_until is .Some(0)
+    let explicit = restored_mute(.Some(500), .Some(removed.clone()))
+    assert explicit.muted_until is .Some(0)
+    let unversioned = restored_mute(.Some(500), .None)
+    assert unversioned.muted_until is .Some(500)
+    assert unversioned.mute_updated_at is .None
+    let pinned = merge_chat_snapshot(
+        ChatState { pinned: true, pin_updated_at: .Some(200) },
+        ChatState { pinned: false, name: "New" },
+        .None,
+    )
+    assert pinned.pinned
+    assert pinned.name == "New"
+}
+
+test "phone timestamped settings keep the newest value" {
+    let (value, accepted) = apply_newest_setting(.Some(200), .Some(true), false, 100)
+    assert value
+    assert !accepted
+    let (value, accepted) = apply_newest_setting(.Some(200), .Some(true), false, 300)
+    assert !value
+    assert accepted
+    let (value, accepted) = apply_newest_setting(.None, .None, true, 100)
+    assert value
+    assert accepted
+    assert parse_setting(.Some("1")) is .Some(true)
+    assert parse_setting(.Some("0")) is .Some(false)
+    assert parse_setting(.None) is .None
+    assert unarchive_for_message(true, .Some(200), 100) == false
+    assert unarchive_for_message(true, .Some(200), 201)
+    assert unarchive_for_message(true, .None, 1)
+    assert unarchive_for_message(false, .None, 1) == false
+}
+
+test "unread and read positions follow receipts without moving back" {
+    assert unread_after_read(4, 2) == 2
+    assert unread_after_read(4, 9) == 4
+    assert history_unread(.None, 4, 2) == 4
+    assert history_unread(.Some(100), 4, 2) == 2
+    assert !marked_unread_after_count(true, 3)
+    assert marked_unread_after_count(true, 0)
+    assert mark_unread_allowed(0)
+    assert !mark_unread_allowed(1)
+    assert pending_unread_after_mark(.None, 400) == 400
+    assert pending_unread_after_mark(.Some(10), 5) == 11
+    assert pending_after_sync(.Some(10), 10) is .None
+    assert pending_after_sync(.Some(10), 9) is .Some(10)
+    assert read_through_after(.Some(100), 50) == 100
+    assert read_through_after(.None, 50) == 50
+    assert history_marked_unread(.None, false, true)
+    assert !history_marked_unread(.Some(1), false, true)
+    assert counts_for_read("zapfast-timer-1") == false
+    assert counts_for_read("m1")
+    assert counts_as_incoming("zapfast-call-1") == false
+    assert counts_as_incoming("m1")
+    let stamps: Vec<MessageStamp> = [
+        MessageStamp { id: "zapfast-timer-1".clone(), timestamp: 300 },
+        MessageStamp { id: "m2".clone(), timestamp: 200 },
+        MessageStamp { id: "m1".clone(), timestamp: 100 },
+    ]
+    assert latest_real_timestamp(stamps.clone(), 250) is .Some(200)
+    assert latest_real_timestamp(stamps, 50) is .None
+    assert restamped_activity(200, 200, 140, .Some(150)) == 150
+    assert restamped_activity(500, 200, 140, .Some(150)) == 500
+    assert restamped_activity(200, 200, 140, .None) == 140
+    assert restamped_activity(10, 10, 120, .None) == 120
+}
+
+test "message paging orders by timestamp, history order, then row" {
+    let a = position(100, .None, 1)
+    let b = position(100, .Some(1), 2)
+    assert position_order(b.clone(), a.clone()) is .Less
+    assert paged_before(a.clone(), b.clone())
+    assert paged_after(b.clone(), a.clone())
+    let c = position(100, .Some(2), 3)
+    assert position_order(b.clone(), c.clone()) is .Less
+    let d = position(101, .None, 1)
+    assert position_order(d.clone(), c.clone()) is .Greater
+    assert same_position(b.clone(), position(100, .Some(1), 2))
+    assert newest_first([a.clone(), b.clone(), d.clone()])[0].timestamp == 101
+    assert oldest_first([d.clone(), b.clone()])[0].rowid == 2
+}
+
+test "the unread mention window only counts its oldest second's room" {
+    let two = unread_window([500, 400, 300, 200], 2)
+    assert two.oldest_second is .Some(400)
+    assert two.room == 1
+    let window = unread_window([500, 400, 300, 300], 4)
+    assert window.oldest_second is .Some(300)
+    assert window.room == 2
+    let room = window_positions([
+        position(300, .None, 1),
+        position(300, .Some(5), 2),
+        position(300, .Some(5), 3),
+    ], 2)
+    assert room.len() == 2
+    let ours = ["15550000000@s.whatsapp.net"]
+    let rows: Vec<MentionRow> = [
+        MentionRow {
+            id: "old".clone(),
+            mentions: [zapfast_ui.model.MentionRef { user: "me", id: "15550000000@s.whatsapp.net" }],
+            position: position(300, .None, 1),
+        },
+        MentionRow {
+            id: "new".clone(),
+            mentions: [zapfast_ui.model.MentionRef { user: "me", id: "15550000000@s.whatsapp.net" }],
+            position: position(300, .Some(5), 3),
+        },
+    ]
+    let found = oldest_unread_mention(rows.clone(), window, room.clone(), ours.clone())
+    assert found is .Some("new")
+    let all = oldest_unread_mention(rows, UnreadWindow {}, room, ours)
+    assert all is .Some("new")
+    assert oldest_unread_mention([], UnreadWindow {}, [], ["15550000000@s.whatsapp.net"]) is .None
+}
+
+test "the album window and page keep a message's items together" {
+    let (behind, ahead) = gallery_window(5)
+    assert behind == 3
+    assert ahead == 2
+    let (behind, ahead) = gallery_window(1)
+    assert behind == 1
+    assert ahead == 0
+    let first = zapfast_ui.model.MediaItem { id: "m1".clone() }
+    let second = zapfast_ui.model.MediaItem { id: "m2".clone() }
+    let page = gallery_extend([first.clone()], [second.clone(), zapfast_ui.model.MediaItem { id: "m2b".clone() }], 1, false)
+    assert page.len() == 1
+    let page = gallery_extend([], [second.clone(), zapfast_ui.model.MediaItem { id: "m2b".clone() }], 1, false)
+    assert page.len() == 2
+    assert page[0].id == "m2"
+    let turned = gallery_extend([], [second.clone(), first.clone()], 10, true)
+    assert turned[0].id == "m1"
+}
+
+test "removing a chat picks a partial, delete or clear plan" {
+    assert removal_plan(true, true) is .Partial
+    assert removal_plan(false, true) is .Delete
+    assert removal_plan(false, false) is .Clear
+    assert removal_point(.Some(200), 100) == 200
+    assert removal_point(.None, 100) == 100
+}
+
+test "a status merge keeps seen state and a downloaded picture" {
+    let existing = zapfast_ui.model.StatusUpdate {
+        id: "s1".clone(),
+        sender: CHAT.clone(),
+        sender_name: .Some("Ada".clone()),
+        timestamp: 100,
+        content: image(.Some("/media/status.jpg")),
+        viewed: true,
+        background: .Some(2),
+    }
+    let incoming = zapfast_ui.model.StatusUpdate {
+        id: "s1".clone(),
+        sender: CHAT.clone(),
+        sender_name: .None,
+        timestamp: 100,
+        content: image(.None),
+        viewed: false,
+    }
+    let merged = merge_status(existing.clone(), incoming)
+    assert merged.viewed
+    assert merged.sender_name is .Some("Ada")
+    assert merged.background is .Some(2)
+    assert status_media_path(merged.content.clone()) is .Some("/media/status.jpg")
+    assert status_media_path(zapfast_ui.model.Content.text("hi")) is .None
+}
+
+test "group names drop blanks and descriptions keep blanks distinct" {
+    assert group_name(.Some("  Team  ")) is .Some("  Team  ")
+    assert group_name(.Some("   ")) is .None
+    assert group_name(.None) is .None
+    assert group_description("   ") == ""
+    assert group_description(" Desc ") == " Desc "
+}
+
+test "path lists sort and deduplicate" {
+    let paths = unique_paths(["/b".clone(), "/a".clone(), "/b".clone()])
+    assert paths.len() == 2
+    assert paths[0] == "/a"
+    assert paths[1] == "/b"
+}
+
+test "the chat list sorts by newest activity" {
+    let chats = chats_newest_first([
+        zapfast_ui.model.Chat { id: "a".clone(), last_activity: 100 },
+        zapfast_ui.model.Chat { id: "b".clone(), last_activity: 300 },
+        zapfast_ui.model.Chat { id: "c".clone(), last_activity: 200 },
+    ])
+    assert chats[0].id == "b"
+    assert chats[1].id == "c"
+    assert chats[2].id == "a"
+}

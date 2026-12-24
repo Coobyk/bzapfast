@@ -1,0 +1,839 @@
+//! Pure camera rules ported from the pure logic of the Rust `src/camera.rs`:
+//! choosing a capture mode to fit a call's budget and rate, the even output
+//! size, the BT.601 YUV 4:2:0 conversion of every capture layout, nearest
+//! sample scaling into the delivered size, and the viewfinder's frame and
+//! error state.
+//!
+//! Skipped, because they need devices, threads, codecs, egui or a clock:
+//! - listing and opening cameras (`cameras`, `Source`, every `backend`,
+//!   `granted_fps` stays here because it is pure);
+//! - reading, skipping and stopping frames, the capture thread and `Read`;
+//! - the viewfinder thread (`view`), its `Arc`/`Mutex` sharing and the egui
+//!   repaint it requests;
+//! - MJPEG decoding through the `image` crate (`to_i420` returns `.None` for
+//!   `Pixel.Mjpeg`, so a decoded RGB frame is passed in as `Pixel.Rgb`);
+//! - the Linux `fourcc` and macOS `settable` format tables, which are device
+//!   enumeration and not rules;
+//! - `Instant`, so a caller stamps a frame itself.
+
+namespace zapfast_ui.camera
+
+/// A pixel layout this module converts from.
+@derive(Copy, Eq)
+pub enum Pixel {
+    I420,
+    Nv12,
+    Yuyv,
+    Mjpeg,
+    Rgb,
+    Bgr,
+    Gray,
+}
+
+/// One way a camera can deliver: a size, a rate and a layout.
+@derive(Copy, Eq)
+pub struct Mode {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub fps: u32 = 0,
+    pub pixel: Pixel = .I420,
+}
+
+/// The largest photo the viewfinder takes, either way round.
+pub const PHOTO_BUDGET: (u64, u64) = (1920, 1080)
+
+/// The largest picture the viewfinder shows while it waits, either way round:
+/// converting the whole frame each time held a 1080p camera to a few frames a
+/// second, so the full frame is converted once, when the photo is taken.
+pub const PREVIEW_BUDGET: (u64, u64) = (960, 540)
+
+/// The rate a call plans for from what the driver reports. Windows cameras
+/// through Media Foundation can report 1 fps while delivering 15 or 30;
+/// planning for 1 fps sizes every frame for a whole second and makes every
+/// fifth one a keyframe, which floods the link until the measured cadence
+/// corrects it. Too high a guess only makes frames smaller until then, so a
+/// rate below 5 is taken as unknown.
+pub fn granted_fps(reported: u32) -> u32 {
+    if reported < 5 { 30 } else { reported }
+}
+
+/// How a call opens its camera: the layout picked for the budget and rate,
+/// the even size frames are delivered at, and the rate planned for.
+@derive(Copy, Eq)
+pub struct Plan {
+    pub mode: Mode = Mode {},
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub fps: u32 = 0,
+}
+
+/// Opens the best mode for `budget` at `fps` and works out what the call gets
+/// from it: the camera's own shape within the budget, both sides even, and
+/// the rate a call plans for (see [`granted_fps`]).
+pub fn plan(modes: [Mode], budget: (u64, u64), fps: u32) -> Option<Plan> {
+    let selected = choose_mode(modes, budget, fps)?
+    let size = fit_even((selected.width.to_u64(), selected.height.to_u64()), budget)
+    .Some(Plan {
+        mode: selected,
+        width: size.0,
+        height: size.1,
+        fps: granted_fps(selected.fps),
+    })
+}
+
+/// The mode a call asks for: the largest size that fits the budget either
+/// way round at a usable rate, raw YUV before MJPEG at the same size since it
+/// costs no decoding. A camera with only bigger pictures gives its smallest.
+pub fn choose_mode(modes: [Mode], budget: (u64, u64), fps: u32) -> Option<Mode> {
+    let long = std.num.max(budget.0, budget.1)
+    let short = std.num.min(budget.0, budget.1)
+    let minimum = std.num.min(fps, 15)
+    let usable: Vec<Mode> = []
+    for mode in modes {
+        if mode.fps >= minimum && mode.width >= 2 && mode.height >= 2 {
+            usable.push(mode.clone())
+        }
+    }
+    let fitting: Vec<Mode> = []
+    for mode in usable {
+        if fits_mode(mode, long, short) {
+            fitting.push(mode.clone())
+        }
+    }
+    let pool = if fitting.is_empty() { usable } else { fitting }
+    let chosen: Option<Mode> = .None
+    let best_pixels: u64 = 0
+    let best_rate: u32 = 0
+    let best_preference: u32 = 0
+    for mode in pool {
+        let pixels = mode.width.to_u64() * mode.height.to_u64()
+        let size = if fits_mode(mode, long, short) {
+            pixels
+        } else {
+            std.u64.MAX - pixels
+        }
+        let rate = std.num.min(mode.fps, fps)
+        let preference = pixel_preference(mode.pixel)
+        let better = if chosen is .None {
+            true
+        } else if size != best_pixels {
+            size > best_pixels
+        } else if rate != best_rate {
+            rate > best_rate
+        } else {
+            // Ties go to the last mode, as `max_by_key` does.
+            preference >= best_preference
+        }
+        if better {
+            chosen = .Some(mode.clone())
+            best_pixels = size
+            best_rate = rate
+            best_preference = preference
+        }
+    }
+    chosen
+}
+
+/// Raw YUV first, then YUYV, then MJPEG; the rest cost a conversion.
+priv fn pixel_preference(pixel: Pixel) -> u32 {
+    match pixel {
+        .I420 => 3,
+        .Nv12 => 3,
+        .Yuyv => 2,
+        .Mjpeg => 1,
+        _ => 0,
+    }
+}
+
+/// Whether `mode` fits the budget either way round.
+priv fn fits_mode(mode: Mode, long: u64, short: u64) -> bool {
+    let width = mode.width.to_u64()
+    let height = mode.height.to_u64()
+    std.num.max(width, height) <= long && std.num.min(width, height) <= short
+}
+
+/// Rounds a non-negative value to an even count, at least 2.
+priv fn even(value: f64) -> u64 {
+    let rounded = std.f64.round(value).to_u64()
+    std.num.max((rounded / 2) * 2, 2)
+}
+
+/// Scales `size` to the largest even size with the same shape that fits
+/// `bounds` either way round, never upscaling.
+pub fn fit_even(size: (u64, u64), bounds: (u64, u64)) -> (u64, u64) {
+    if size.0 == 0 || size.1 == 0 {
+        return (even(bounds.0.to_f64()), even(bounds.1.to_f64()))
+    }
+    let long = std.num.max(bounds.0, bounds.1)
+    let short = std.num.min(bounds.0, bounds.1)
+    let fit_w = if size.0 >= size.1 { long } else { short }
+    let fit_h = if size.0 >= size.1 { short } else { long }
+    let scale = std.f64.min(
+        std.f64.min(
+            fit_w.to_f64() / size.0.to_f64(),
+            fit_h.to_f64() / size.1.to_f64(),
+        ),
+        1.0,
+    )
+    (even(size.0.to_f64() * scale), even(size.1.to_f64() * scale))
+}
+
+/// A YUV 4:2:0 picture with both sides even.
+pub struct I420 {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub y: Vec<u8> = []
+    pub u: Vec<u8> = []
+    pub v: Vec<u8> = []
+}
+
+/// The picture at `size`, packed as Y, then U, then V, nearest sample.
+pub fn I420.scale(picture: I420, size: (u64, u64)) -> Vec<u8> {
+    let width = size.0
+    let height = size.1
+    let chroma_w = width / 2
+    let chroma_h = height / 2
+    let out: Vec<u8> = []
+    out.push_bytes(sample(
+        picture.y.clone(),
+        (picture.width, picture.height),
+        (width, height),
+    ))
+    out.push_bytes(sample(
+        picture.u.clone(),
+        (picture.width / 2, picture.height / 2),
+        (chroma_w, chroma_h),
+    ))
+    out.push_bytes(sample(
+        picture.v.clone(),
+        (picture.width / 2, picture.height / 2),
+        (chroma_w, chroma_h),
+    ))
+    out
+}
+
+/// One plane at another size, taking the nearest sample.
+///
+/// The source column of every output column is worked out once per plane
+/// rather than once per pixel: a 1080p camera scaled for a call is a division
+/// per pixel otherwise, on the thread that has to keep up with the camera.
+priv fn sample(from: Vec<u8>, from_size: (u64, u64), to_size: (u64, u64)) -> Vec<u8> {
+    if from_size.0 == to_size.0 && from_size.1 == to_size.1 {
+        return from.slice(0, std.num.min(from.len(), to_size.0 * to_size.1))
+    }
+    let out: Vec<u8> = []
+    if to_size.0 == 0 || to_size.1 == 0 {
+        return out
+    }
+    let columns: Vec<u64> = []
+    let column: u64 = 0
+    while column < to_size.0 {
+        columns.push(column * from_size.0 / to_size.0)
+        column += 1
+    }
+    let row: u64 = 0
+    while row < to_size.1 {
+        let start = row * from_size.1 / to_size.1 * from_size.0
+        let row_holds = start + from_size.0 <= from.len()
+        let x: u64 = 0
+        while x < to_size.0 {
+            let source = columns[x]
+            if row_holds && source < from_size.0 {
+                out.push(from[start + source])
+            } else {
+                out.push(128u8)
+            }
+            x += 1
+        }
+        row += 1
+    }
+    out
+}
+
+/// Converts one camera frame to YUV 4:2:0, dropping an odd last row or
+/// column. YU12 requires even dimensions. `.None` when the data does not hold
+/// a whole frame, or for `Pixel.Mjpeg`, whose decoder is skipped.
+pub fn to_i420(pixel: Pixel, data: [u8], width: u64, height: u64) -> Option<I420> {
+    match pixel {
+        .I420 => planar_to_i420(data, width, height, width),
+        .Yuyv => yuyv_to_i420(data, width, height),
+        .Nv12 => nv12_to_i420(data, width, height, width),
+        .Mjpeg => .None,
+        .Rgb => rgb_to_i420(data, width, height, false),
+        .Bgr => rgb_to_i420(data, width, height, true),
+        .Gray => gray_to_i420(data, width, height),
+    }
+}
+
+/// V4L2 YU12 stores Y, U, V in one buffer; chroma rows have half the luma
+/// stride.
+pub fn planar_to_i420(
+    data: [u8],
+    width: u64,
+    height: u64,
+    stride: u64,
+) -> Option<I420> {
+    if width < 2
+        || height < 2
+        || width % 2 != 0
+        || height % 2 != 0
+        || stride < width
+        || stride % 2 != 0
+    {
+        return .None
+    }
+    let y_len = mul_opt(stride, height)?
+    let chroma_stride = stride / 2
+    let chroma_len = mul_opt(chroma_stride, height / 2)?
+    let total = add_opt(y_len, mul_opt(chroma_len, 2)?)?
+    if data.len() < total {
+        return .None
+    }
+    .Some(I420 {
+        width: width,
+        height: height,
+        y: plane(data, 0, stride, width, height),
+        u: plane(data, y_len, chroma_stride, width / 2, height / 2),
+        v: plane(data, y_len + chroma_len, chroma_stride, width / 2, height / 2),
+    })
+}
+
+/// Copies `rows` rows of `columns` bytes out of `data`, each `row_stride`
+/// apart, into one tight plane.
+priv fn plane(
+    data: [u8],
+    offset: u64,
+    row_stride: u64,
+    columns: u64,
+    rows: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let row: u64 = 0
+    while row < rows {
+        let start = offset + row * row_stride
+        out.push_bytes(data[start..start + columns])
+        row += 1
+    }
+    out
+}
+
+pub fn yuyv_to_i420(data: [u8], width: u64, height: u64) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let pixels = mul_opt(width, height)?
+    let needed = mul_opt(pixels, 2)?
+    if even_w == 0 || even_h == 0 || data.len() < needed {
+        return .None
+    }
+    let stride = mul_opt(width, 2)?
+    let pairs = even_w / 2
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let line_start = row * stride
+        let line_end = line_start + even_w * 2
+        let line = data[line_start..line_end]
+        let column: u64 = 0
+        while column < even_w {
+            y.push(line[column * 2])
+            column += 1
+        }
+        if row % 2 == 0 {
+            let next_start = (row + 1) * stride
+            let next_end = next_start + even_w * 2
+            let next = data[next_start..next_end]
+            let pair: u64 = 0
+            while pair < pairs {
+                let at = pair * 4
+                let u_sum = line[at + 1].to_u64() + next[at + 1].to_u64()
+                let v_sum = line[at + 3].to_u64() + next[at + 3].to_u64()
+                u.push((u_sum / 2).to_u8())
+                v.push((v_sum / 2).to_u8())
+                pair += 1
+            }
+        }
+        row += 1
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// V4L2 NV12 stores the Y plane and then interleaved UV rows in one buffer,
+/// both with the driver's row stride. Apple's ISP pads its portrait modes'
+/// rows (720 wide in 768 bytes), so reading rows `width` apart shears them.
+pub fn nv12_to_i420(
+    data: [u8],
+    width: u64,
+    height: u64,
+    stride: u64,
+) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let chroma_rows = height / 2 + height % 2
+    let half_w_even = width / 2 + width % 2
+    let chroma_stride = std.num.max(stride, mul_opt(half_w_even, 2)?)
+    let y_len = mul_opt(stride, height)?
+    let total = add_opt(y_len, mul_opt(chroma_stride, chroma_rows)?)?
+    if even_w == 0 || even_h == 0 || stride < width || data.len() < total {
+        return .None
+    }
+    let y: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let start = row * stride
+        y.push_bytes(data[start..start + even_w])
+        row += 1
+    }
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let chroma_row: u64 = 0
+    while chroma_row < even_h / 2 {
+        let start = y_len + chroma_row * chroma_stride
+        let line = data[start..start + even_w]
+        let column: u64 = 0
+        while column < even_w / 2 {
+            u.push(line[column * 2])
+            v.push(line[column * 2 + 1])
+            column += 1
+        }
+        chroma_row += 1
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// BT.601 studio range, which is what H.264 decoders assume by default.
+pub fn rgb_to_i420(
+    data: [u8],
+    width: u64,
+    height: u64,
+    bgr: bool,
+) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let pixels = mul_opt(width, height)?
+    let needed = mul_opt(pixels, 3)?
+    if even_w == 0 || even_h == 0 || data.len() < needed {
+        return .None
+    }
+    let y: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let column: u64 = 0
+        while column < even_w {
+            let at = (row * width + column) * 3
+            let first = data[at].to_i64()
+            let second = data[at + 1].to_i64()
+            let third = data[at + 2].to_i64()
+            let r = if bgr { third } else { first }
+            let b = if bgr { first } else { third }
+            y.push(clamp_u8(shadow8(66 * r + 129 * second + 25 * b + 128) + 16))
+            column += 1
+        }
+        row += 1
+    }
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let column: u64 = 0
+        while column < even_w {
+            let sum_r: i64 = 0
+            let sum_g: i64 = 0
+            let sum_b: i64 = 0
+            let dy: u64 = 0
+            while dy < 2 {
+                let dx: u64 = 0
+                while dx < 2 {
+                    let at = ((row + dy) * width + (column + dx)) * 3
+                    let first = data[at].to_i64()
+                    let second = data[at + 1].to_i64()
+                    let third = data[at + 2].to_i64()
+                    sum_r += if bgr { third } else { first }
+                    sum_g += second
+                    sum_b += if bgr { first } else { third }
+                    dx += 1
+                }
+                dy += 1
+            }
+            let r = sum_r / 4
+            let g = sum_g / 4
+            let b = sum_b / 4
+            let uu = shadow8(-38 * r - 74 * g + 112 * b + 128) + 128
+            let vv = shadow8(112 * r - 94 * g - 18 * b + 128) + 128
+            u.push(clamp_u8(uu))
+            v.push(clamp_u8(vv))
+            column += 2
+        }
+        row += 2
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// A grey frame: the luma plane is the picture, the chroma planes are neutral.
+pub fn gray_to_i420(data: [u8], width: u64, height: u64) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let needed = mul_opt(width, height)?
+    if even_w == 0 || even_h == 0 || data.len() < needed {
+        return .None
+    }
+    let y: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let start = row * width
+        y.push_bytes(data[start..start + even_w])
+        row += 1
+    }
+    let chroma_len = even_w * even_h / 4
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let at: u64 = 0
+    while at < chroma_len {
+        u.push(128u8)
+        v.push(128u8)
+        at += 1
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// Arithmetic shift right by 8 bits, as Rust's signed `>>` on the BT.601
+/// terms, rounded toward negative infinity.
+priv fn shadow8(value: i64) -> i64 {
+    if value >= 0 {
+        value / 256
+    } else {
+        -((-value + 255) / 256)
+    }
+}
+
+priv fn clamp_u8(value: i64) -> u8 {
+    std.num.clamp(value, 0, 255).to_u8()
+}
+
+priv fn mul_opt(a: u64, b: u64) -> Option<u64> {
+    let value: Option<u64> = try {
+        .Some(std.u64.checked_mul(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+    value
+}
+
+priv fn add_opt(a: u64, b: u64) -> Option<u64> {
+    let value: Option<u64> = try {
+        .Some(std.u64.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+    value
+}
+
+/// The newest frame the viewfinder holds: the camera's delivered size and the
+/// smaller size its preview is shown at.
+@derive(Copy)
+pub struct Snapshot {
+    /// The camera's delivered size, both sides even.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// The size the preview picture is drawn at, inside [`PREVIEW_BUDGET`].
+    pub preview_width: u64 = 0
+    pub preview_height: u64 = 0,
+}
+
+pub fn Snapshot.new(size: (u64, u64)) -> Snapshot {
+    let preview = fit_even(size, PREVIEW_BUDGET)
+    Snapshot {
+        width: size.0,
+        height: size.1,
+        preview_width: preview.0,
+        preview_height: preview.1,
+    }
+}
+
+/// The viewfinder's state: only the newest frame is kept, and an error once
+/// the camera fails stops a photo being taken while the last picture stays on
+/// screen.
+pub struct Viewfinder {
+    pub latest: Option<Snapshot> = .None
+    pub error: Option<str> = .None,
+}
+
+/// The picture to show, once the camera has delivered one.
+pub fn Viewfinder.preview(v: Viewfinder) -> Option<Snapshot> {
+    v.latest
+}
+
+/// The newest frame at full size, as the photo, while the camera still
+/// delivers: one that stopped keeps a last frame that is not one to take.
+pub fn Viewfinder.photo(v: Viewfinder) -> Option<Snapshot> {
+    if v.error is .Some(_) {
+        return .None
+    }
+    v.latest
+}
+
+/// Why the camera could not open or stopped delivering.
+pub fn Viewfinder.error(v: Viewfinder) -> Option<str> {
+    v.error.clone()
+}
+
+/// Keeps a frame the camera delivered, replacing the previous one.
+pub fn Viewfinder.install(mut v: Viewfinder, frame: Snapshot) {
+    v.latest = .Some(frame)
+}
+
+/// Records why the camera stopped; the last frame is kept but no longer
+/// offered as a photo.
+pub fn Viewfinder.fail(mut v: Viewfinder, error: str) {
+    v.error = .Some(error.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "yu12 keeps luma and separate chroma planes" {
+    let data: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 40, 50, 180, 200]
+    let picture = to_i420(.I420, data, 4, 2) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert picture.u == [40, 50]
+    assert picture.v == [180, 200]
+    assert picture.scale((4, 2)) == [1, 2, 3, 4, 5, 6, 7, 8, 40, 50, 180, 200]
+}
+
+test "yu12 skips padding in each plane" {
+    let data: [u8; 12] = [1, 2, 99, 99, 3, 4, 99, 99, 50, 99, 200, 99]
+    let picture = planar_to_i420(data, 2, 2, 4) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4]
+    assert picture.u == [50]
+    assert picture.v == [200]
+}
+
+test "yu12 preserves multiple chroma rows with padding" {
+    let data: Vec<u8> = []
+    let row: u8 = 0
+    while row < 4 {
+        data.push(row)
+        data.push(row)
+        data.push(row)
+        data.push(row)
+        data.push(99)
+        data.push(99)
+        data.push(99)
+        data.push(99)
+        row += 1
+    }
+    for pair in [[40u8, 41], [42, 43], [180, 181], [182, 183]] {
+        data.push(pair[0])
+        data.push(pair[1])
+        data.push(99)
+        data.push(99)
+    }
+    let picture = planar_to_i420(data, 4, 4, 8) ?? I420 {}
+    assert picture.y == [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+    assert picture.u == [40, 41, 42, 43]
+    assert picture.v == [180, 181, 182, 183]
+}
+
+test "yu12 refuses short frames and invalid layouts" {
+    let full: [u8; 12] = [0; 12]
+    let length: u64 = 0
+    while length < 12 {
+        assert (planar_to_i420(full[0..length], 2, 2, 4) is .None)
+        length += 1
+    }
+    let zeros: [u8; 32] = [0; 32]
+    assert (planar_to_i420(zeros, 0, 2, 2) is .None)
+    assert (planar_to_i420(zeros, 2, 0, 2) is .None)
+    assert (planar_to_i420(zeros, 3, 2, 4) is .None)
+    assert (planar_to_i420(zeros, 2, 3, 2) is .None)
+    assert (planar_to_i420(zeros, 4, 2, 2) is .None)
+    assert (planar_to_i420(zeros, 2, 2, 3) is .None)
+    assert (planar_to_i420(zeros, 2, 2, std.u64.MAX - 1) is .None)
+}
+
+test "an iriun only mode is usable without a format fallback" {
+    let mode = Mode { width: 1280, height: 720, fps: 30, pixel: .I420 }
+    let chosen = choose_mode([mode], (1280, 720), 25)
+    assert chosen is .Some(_)
+    let picked = chosen ?? Mode {}
+    assert picked == mode
+}
+
+test "yuyv keeps every luma sample and averages chroma down" {
+    let data: [u8; 8] = [10, 100, 20, 200, 30, 110, 40, 210]
+    let picture = to_i420(.Yuyv, data, 2, 2) ?? I420 {}
+    assert picture.y == [10, 20, 30, 40]
+    assert picture.u == [105]
+    assert picture.v == [205]
+}
+
+test "nv12 splits its interleaved chroma" {
+    let data: [u8; 6] = [1, 2, 3, 4, 50, 60]
+    let picture = to_i420(.Nv12, data, 2, 2) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4]
+    assert picture.u == [50]
+    assert picture.v == [60]
+}
+
+test "nv12 skips padding in luma and chroma rows" {
+    let data: [u8; 12] = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60, 0, 0]
+    let picture = nv12_to_i420(data, 2, 2, 4) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4]
+    assert picture.u == [50]
+    assert picture.v == [60]
+}
+
+test "nv12 keeps every chroma row with padding" {
+    let data: [u8; 24] = [
+        1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8, 0, 0,
+        50, 60, 0, 0, 51, 61, 0, 0,
+    ]
+    let picture = nv12_to_i420(data, 2, 4, 4) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert picture.u == [50, 51]
+    assert picture.v == [60, 61]
+}
+
+test "nv12 refuses short frames and strides narrower than the picture" {
+    let short: [u8; 10] = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60]
+    assert (nv12_to_i420(short, 2, 2, 4) is .None)
+    let narrow: [u8; 6] = [1, 2, 3, 4, 50, 60]
+    assert (nv12_to_i420(narrow, 2, 2, 1) is .None)
+    let empty: [u8; 0] = []
+    assert (nv12_to_i420(empty, std.u64.MAX, 2, std.u64.MAX) is .None)
+}
+
+test "white and black land at the ends of studio range" {
+    let white = to_i420(.Rgb, [255u8; 12], 2, 2) ?? I420 {}
+    assert white.y == [235, 235, 235, 235]
+    assert white.u == [128]
+    let black = to_i420(.Bgr, [0u8; 12], 2, 2) ?? I420 {}
+    assert black.y == [16, 16, 16, 16]
+}
+
+test "an odd or short frame is cropped or refused" {
+    let gray: [u8; 15] = [7; 15]
+    let picture = to_i420(.Gray, gray, 5, 3) ?? I420 {}
+    assert picture.width == 4
+    assert picture.height == 2
+    let short: [u8; 4] = [0; 4]
+    assert (to_i420(.Yuyv, short, 2, 2) is .None)
+}
+
+test "mjpeg is left to the image decoder" {
+    let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
+    assert (to_i420(.Mjpeg, jpeg, 4, 2) is .None)
+}
+
+test "a frame is scaled into the delivered size" {
+    let picture = I420 {
+        width: 4,
+        height: 4,
+        y: [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ],
+        u: [1, 2, 3, 4],
+        v: [5, 6, 7, 8],
+    }
+    assert picture.scale((2, 2)) == [0, 2, 8, 10, 1, 5]
+}
+
+test "the size fits the budget either way round without upscaling" {
+    assert fit_even((1920, 1080), (1280, 720)) == (1280, 720)
+    assert fit_even((1080, 1920), (1280, 720)) == (720, 1280)
+    assert fit_even((640, 480), (1280, 720)) == (640, 480)
+    assert fit_even((641, 481), (1280, 720)) == (640, 480)
+}
+
+test "an implausibly low reported rate is planned as thirty" {
+    assert granted_fps(0) == 30
+    assert granted_fps(1) == 30
+    assert granted_fps(4) == 30
+    assert granted_fps(5) == 5
+    assert granted_fps(15) == 15
+}
+
+test "a call asks for the largest mode that fits at a usable rate" {
+    let modes = [
+        Mode { width: 1920, height: 1080, fps: 30, pixel: .Mjpeg },
+        Mode { width: 1280, height: 720, fps: 30, pixel: .Mjpeg },
+        Mode { width: 1280, height: 720, fps: 10, pixel: .Yuyv },
+        Mode { width: 640, height: 480, fps: 30, pixel: .Yuyv },
+    ]
+    let chosen = choose_mode(modes, (1280, 720), 20) ?? Mode {}
+    assert chosen.width == 1280
+    assert chosen.height == 720
+    assert chosen.pixel == .Mjpeg
+    let tie = [
+        Mode { width: 640, height: 480, fps: 30, pixel: .Mjpeg },
+        Mode { width: 640, height: 480, fps: 30, pixel: .Yuyv },
+    ]
+    assert (choose_mode(tie, (1280, 720), 20) ?? Mode {}).pixel == .Yuyv
+    let big = [
+        Mode { width: 3840, height: 2160, fps: 30, pixel: .Mjpeg },
+        Mode { width: 1920, height: 1080, fps: 30, pixel: .Mjpeg },
+    ]
+    assert (choose_mode(big, (1280, 720), 20) ?? Mode {}).width == 1920
+    let upright = [Mode { width: 720, height: 1280, fps: 30, pixel: .Nv12 }]
+    assert (choose_mode(upright, (1280, 720), 20) ?? Mode {}).height == 1280
+}
+
+test "a plan pairs the chosen mode with its even size and planned rate" {
+    let modes = [Mode { width: 1920, height: 1080, fps: 30, pixel: .Yuyv }]
+    let opened = plan(modes, PHOTO_BUDGET, 30) ?? Plan {}
+    assert opened.width == 1920
+    assert opened.height == 1080
+    assert opened.fps == 30
+    assert opened.mode.width == 1920
+    let smaller = [Mode { width: 1280, height: 720, fps: 30, pixel: .Yuyv }]
+    let preview = plan(smaller, PREVIEW_BUDGET, 25) ?? Plan {}
+    assert preview.width == 960
+    assert preview.height == 540
+    assert preview.fps == 30
+    let none: [Mode; 0] = []
+    assert (plan(none, (1280, 720), 25) is .None)
+}
+
+test "a viewfinder shows the newest frame and stops taking photos once it fails" {
+    let viewfinder = Viewfinder {}
+    assert (viewfinder.preview() is .None)
+    assert (viewfinder.photo() is .None)
+    let frame = Snapshot.new((1920, 1080))
+    assert frame.width == 1920
+    assert frame.height == 1080
+    assert frame.preview_width == 960
+    assert frame.preview_height == 540
+    viewfinder.install(frame)
+    assert viewfinder.preview() is .Some(_)
+    assert viewfinder.photo() is .Some(_)
+    viewfinder.fail("gone")
+    assert viewfinder.error() == .Some("gone")
+    assert viewfinder.preview() is .Some(_)
+    assert (viewfinder.photo() is .None)
+}

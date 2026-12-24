@@ -1,0 +1,355 @@
+//! Voice-message clip rules, ported from the pure logic of `src/voice.rs`:
+//! the Opus/OGG constants, the decoded-length limit, loudness normalization,
+//! the 0–100 waveform bars, mono resampling to 48 kHz and the OGG page scan
+//! that drops repeated beginning-of-stream pages.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! encode, decode or allocate codec state):
+//! - `decode`/`decode_at_most`'s OGG packet reader and the `opus` decoder
+//!   (`Stream`, `Stream::open`) and its out-of-memory-sized scratch buffer;
+//!   only the packet accounting ([`decode_accepts`]) and page filtering
+//!   ([`without_stray_first_pages`]) are pure;
+//! - `encode` with the `opus` encoder, the `ogg` packet writer and the
+//!   `OpusHead`/`OpusTags` framing;
+//! - the ignored `probe` test, which reads a file from the environment.
+//!
+//! The microphone take's live recording state (the chunking, loudness buffer
+//! and stop/timeout rules) is already ported in `zapfast_ui.audio`.
+
+namespace zapfast_ui.voice
+
+/// Opus sample rate used for every mono clip.
+pub const RATE: u32 = 48_000
+/// One Opus frame: 20 ms.
+pub const FRAME: u64 = 960
+/// Maximum decoded Opus packet: 120 ms of stereo samples.
+pub const LONGEST_PACKET: u64 = 5_760 * 2
+/// Number of bars in a WhatsApp voice-message waveform.
+pub const BARS: u64 = 64
+/// Target bitrate for speech, similar to the phone.
+pub const BITRATE: i32 = 32_000
+/// The longest clip decoded for playing, in seconds: an hour, about 700 MB of
+/// samples. A file of near-empty Opus packets decodes thousands of times
+/// larger than it is, so the decoded length is what has to be bounded.
+pub const LONGEST_CLIP_SECONDS: u64 = 60 * 60
+
+/// The most samples `decode` will accept at [`RATE`].
+pub fn max_decoded_samples() -> u64 {
+    RATE.to_u64() * LONGEST_CLIP_SECONDS
+}
+
+/// Whether appending one decoded packet, minus its encoder lookahead `skip`,
+/// would take `have` samples past `limit`. The lookahead is bounded by the
+/// packet's own length, as the Rust decoder does.
+pub fn decode_accepts(have: u64, mono: u64, skip: u64, limit: u64) -> bool {
+    let drop = std.num.min(skip, mono)
+    have + mono - drop <= limit
+}
+
+/// The samples a decoded packet leaves after its lookahead is removed.
+pub fn decoded_after_skip(mono: u64, skip: u64) -> u64 {
+    mono - std.num.min(skip, mono)
+}
+
+/// Normalizes a quiet recording to just below full scale, with capped gain.
+/// A silent clip is left as it is.
+pub fn normalize(samples: Vec<f32>) -> Vec<f32> {
+    let peak: f32 = 0.0
+    for sample in samples {
+        peak = std.f32.max(peak, std.f32.abs(sample))
+    }
+    if peak <= 0.0 {
+        return samples.clone()
+    }
+    let gain = std.f32.clamp(0.89 / peak, 1.0, 10.0)
+    if gain <= 1.0 {
+        return samples.clone()
+    }
+    let out: Vec<f32> = []
+    for sample in samples {
+        out.push(sample * gain)
+    }
+    out
+}
+
+/// Builds WhatsApp's 0–100 waveform bars from clip loudness. An empty clip
+/// gives a silent waveform of [`BARS`] bars.
+pub fn waveform(samples: [f32]) -> Vec<u8> {
+    if samples.len() == 0 {
+        let silent: Vec<u8> = []
+        for _ in 0..BARS {
+            silent.push(0)
+        }
+        return silent
+    }
+    let slice = (samples.len() + BARS - 1) / BARS
+    let loudness: Vec<f32> = []
+    let at = 0
+    while at < samples.len() {
+        let end = std.num.min(at + slice, samples.len())
+        let sum: f32 = 0.0
+        for index in at..end {
+            sum += samples[index] * samples[index]
+        }
+        loudness.push(std.f32.sqrt(sum / (end - at).to_f32()))
+        at = end
+    }
+    let loudest: f32 = 0.0
+    for value in loudness {
+        loudest = std.f32.max(loudest, value)
+    }
+    let bars: Vec<u8> = []
+    for value in loudness {
+        if loudest > 0.0 {
+            bars.push(std.f32.round(value / loudest * 100.0).to_u8())
+        } else {
+            bars.push(0)
+        }
+    }
+    while bars.len() < BARS {
+        bars.push(0)
+    }
+    bars
+}
+
+/// Mixes interleaved channels to mono and resamples to [`RATE`].
+pub fn mono_at_rate(interleaved: [f32], channels: u16, rate: u32) -> Vec<f32> {
+    let count = std.num.max(channels, 1).to_u64()
+    let mono: Vec<f32> = []
+    let at = 0
+    while at + count <= interleaved.len() {
+        let sum: f32 = 0.0
+        for offset in 0..count {
+            sum += interleaved[at + offset]
+        }
+        mono.push(sum / count.to_f32())
+        at += count
+    }
+    if rate == RATE || rate == 0 || mono.len() == 0 {
+        return mono
+    }
+    let ratio = rate.to_f64() / RATE.to_f64()
+    let out_len = std.f64.floor(mono.len().to_f64() / ratio).to_u64()
+    let out: Vec<f32> = []
+    for index in 0..out_len {
+        let position = index.to_f64() * ratio
+        let left = std.f64.floor(position).to_u64()
+        let t = (position - left.to_f64()).to_f32()
+        let a = mono[left]
+        let b = if left + 1 < mono.len() {
+            mono[left + 1]
+        } else {
+            a
+        }
+        out.push(a + (b - a) * t)
+    }
+    out
+}
+
+/// The OGG file without the beginning-of-stream pages that repeat one of
+/// a stream already begun. Some phones write such a page in the middle of
+/// a voice message; the phone skips it, the `ogg` reader refuses the whole
+/// file. Every other page, malformed ones included, is kept for the reader
+/// to judge.
+pub fn without_stray_first_pages(bytes: [u8]) -> Vec<u8> {
+    let header: u64 = 27
+    let begins_stream: u8 = 0x02
+    let begun: Vec<u32> = []
+    let strays: Vec<(u64, u64)> = []
+    let at = 0
+    while at + header <= bytes.len() {
+        if !(bytes[at] == 79 && bytes[at + 1] == 103 && bytes[at + 2] == 103 && bytes[at + 3] == 83) {
+            break
+        }
+        let segments = bytes[at + 26].to_u64()
+        if at + header + segments > bytes.len() {
+            break
+        }
+        let body: u64 = 0
+        for index in 0..segments {
+            body += bytes[at + header + index].to_u64()
+        }
+        let end = at + header + segments + body
+        let serial = std.bytes.load_u32_le(bytes, at + 14)
+        if (bytes[at + 5] & begins_stream) != 0 {
+            if already_begun(begun.clone(), serial) {
+                strays.push((at, std.num.min(end, bytes.len())))
+            } else {
+                begun.push(serial)
+            }
+        }
+        at = end
+    }
+    if strays.len() == 0 {
+        return bytes.to_vec()
+    }
+    let kept: Vec<u8> = []
+    let from: u64 = 0
+    for stray in strays {
+        for index in from..stray.0 {
+            kept.push(bytes[index])
+        }
+        from = stray.1
+    }
+    for index in from..bytes.len() {
+        kept.push(bytes[index])
+    }
+    kept
+}
+
+priv fn already_begun(begun: Vec<u32>, serial: u32) -> bool {
+    for seen in begun {
+        if seen == serial {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_page(serial: u32, begins: bool) -> Vec<u8> {
+    let page: Vec<u8> = []
+    page.push(79)
+    page.push(103)
+    page.push(103)
+    page.push(83)
+    page.push(0)
+    page.push(if begins { 2 } else { 0 })
+    for _ in 0..8 {
+        page.push(0)
+    }
+    page.push((serial & 0xff).to_u8())
+    page.push(((serial >> 8) & 0xff).to_u8())
+    page.push(((serial >> 16) & 0xff).to_u8())
+    page.push(((serial >> 24) & 0xff).to_u8())
+    for _ in 0..8 {
+        page.push(0)
+    }
+    page.push(1)
+    page.push(4)
+    for _ in 0..4 {
+        page.push(0)
+    }
+    page
+}
+
+test "the waveform follows the loudness" {
+    let samples: Vec<f32> = []
+    let count: u64 = 48_000
+    for index in 0..count {
+        let ramp = index.to_f32() / count.to_f32()
+        let phase = index.to_f32() * 440.0 * std.f32.TAU / RATE.to_f32()
+        samples.push(std.f32.sin(phase) * ramp)
+    }
+    let bars = waveform(samples)
+    assert bars.len() == BARS
+    assert bars[BARS - 1] == 100
+    assert bars[0] < 10
+    let previous: u8 = 0
+    for bar in bars {
+        assert bar + 2 >= previous
+        previous = bar
+    }
+    let silent = waveform([])
+    assert silent.len() == BARS
+    for bar in silent {
+        assert bar == 0
+    }
+}
+
+test "a quiet recording is brought up but not blasted" {
+    let quiet: Vec<f32> = []
+    for _ in 0..100 {
+        quiet.push(0.2)
+        quiet.push(-0.2)
+    }
+    let raised = normalize(quiet)
+    let peak: f32 = 0.0
+    for sample in raised {
+        peak = std.f32.max(peak, std.f32.abs(sample))
+    }
+    assert (peak - 0.89).abs() < 0.01
+
+    // Gain is capped at 20 dB.
+    let faint = normalize([0.001, -0.002])
+    assert faint.len() == 2
+    assert (faint[0] - 0.01).abs() < 1e-6
+    assert (faint[1] + 0.02).abs() < 1e-6
+
+    // Already loud recordings are left alone.
+    let loud = normalize([0.95])
+    assert loud.len() == 1
+    assert loud[0] == 0.95
+    assert normalize([]).len() == 0
+}
+
+test "any input becomes mono at 48k" {
+    let stereo: Vec<f32> = []
+    let frames: u64 = 44_100
+    for index in 0..(frames * 2) {
+        if index % 2 == 0 {
+            stereo.push(1.0)
+        } else {
+            stereo.push(0.0)
+        }
+    }
+    let mono = mono_at_rate(stereo, 2, 44_100)
+    let expected = 48_000
+    let drift = if mono.len() > expected {
+        mono.len() - expected
+    } else {
+        expected - mono.len()
+    }
+    assert drift <= 2
+    for value in mono {
+        assert (value - 0.5).abs() < 1e-6
+    }
+    let same = mono_at_rate([0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25], 1, RATE)
+    assert same.len() == 10
+    for value in same {
+        assert value == 0.25
+    }
+}
+
+test "a decoded clip is bounded by its length" {
+    let limit = max_decoded_samples()
+    assert limit == 48_000 * 3600
+    assert decode_accepts(0, limit, 0, limit)
+    assert !decode_accepts(0, limit + 1, 0, limit)
+    assert decode_accepts(0, 100, 100, 0)
+    assert decoded_after_skip(100, 100) == 0
+    assert !decode_accepts(0, 100, 50, 49)
+    assert decoded_after_skip(100, 200) == 0
+}
+
+test "a repeated first page is skipped, other pages kept" {
+    let first = test_page(1, true)
+    let stray = test_page(1, true)
+    let later = test_page(1, false)
+    let other = test_page(2, true)
+    let input: Vec<u8> = []
+    for byte in first {
+        input.push(byte)
+    }
+    for byte in stray {
+        input.push(byte)
+    }
+    for byte in later {
+        input.push(byte)
+    }
+    let kept = without_stray_first_pages(input)
+    assert kept.len() == 64
+
+    // A different stream's first page is not stray, only a repeat of one begun.
+    let input2: Vec<u8> = []
+    for byte in test_page(1, true) {
+        input2.push(byte)
+    }
+    for byte in test_page(2, true) {
+        input2.push(byte)
+    }
+    for byte in test_page(2, true) {
+        input2.push(byte)
+    }
+    let kept2 = without_stray_first_pages(input2)
+    assert kept2.len() == 64
+}

@@ -1,0 +1,574 @@
+//! Pure application rules from the Rust frontend's `src/app.rs`.
+//!
+//! This module keeps the parts of the window's logic that do not need egui,
+//! the platform or the worker: which messages can join a selection, how a
+//! selection sweep extends it, how composer text is sliced and formatted,
+//! how contact names and mention tokens are built and found, when an incoming
+//! message may notify and with which sound, which actions survive the app
+//! lock, and the small window/account cycling rules.
+//!
+//! Skipped, because they need egui, graphics, the platform, the runtime or the
+//! worker:
+//! - the `App` struct and the frame loop (`attach`, `frame_ui`,
+//!   `background_frame`, `headless_frame`, repaint scheduling and the waker);
+//! - action application as a whole (`App::apply`): dialogs, toasts, account
+//!   switching and lifecycle, worker commands, clipboard and paste-key
+//!   tracking, drag and drop, camera and call-surface drawing, video and
+//!   texture management, scroll routing (`ScrollRoute`, `KeyScroll`), row
+//!   heights, animations and reply/forward jobs;
+//! - messages and localizations that need the translation catalog
+//!   (`download_notice`, `contact_failure_message`, tray menu labels), and
+//!   settings persistence and file saves;
+//! - platform integration: `wayland_session`, tray item creation and its
+//!   event type (`tray_action`, `tray_config`, `tray_colour`), window maximise
+//!   retries (`PendingMaximize`), clipboard adapters and `is_user_input`;
+//! - notification delivery itself and the app-lock password/state machine,
+//!   which stay with their hosts.
+//!
+//! Timestamps are caller-supplied Unix seconds and composer offsets are
+//! character indices, as in the Rust code. `composer_char_bytes` returns a
+//! `(start, end)` pair because Blood's standard library has no `Range` value.
+
+namespace zapfast_ui.app
+
+/// Whether a message can join a selection, matching `Worker::forward_job`.
+pub fn can_select(content: zapfast_ui.model.Content) -> bool {
+    match content {
+        .Revoked
+        | .PhoneOnly { .. }
+        | .Unsupported { .. }
+        | .Poll { .. }
+        | .Interactive { .. }
+        | .Call { .. }
+        | .DisappearingTimer { .. } => false,
+        _ => true,
+    }
+}
+
+/// Adds the messages from `anchor` to `to` to a selection, in either
+/// direction, keeping the chat's order and skipping content that cannot be
+/// forwarded. `ids` is returned extended and in chat order.
+pub fn add_range(
+    messages: Vec<zapfast_ui.model.Message>,
+    ids: Vec<str>,
+    anchor: str,
+    to: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        out.push(id.clone())
+    }
+    let from = find_position(messages.clone(), anchor)
+    let to_at = find_position(messages.clone(), to)
+    if from is .Some(from_at) {
+        if to_at is .Some(to_index) {
+            let (low, high) = if from_at <= to_index { (from_at, to_index) } else { (to_index, from_at) }
+            let i = low
+            while i <= high {
+                let message = messages[i].clone()
+                if can_select(message.content.clone()) && !out.contains(message.id.clone()) {
+                    out.push(message.id)
+                }
+                i += 1
+            }
+            out.sort_by { a, b =>
+                position_of(messages.clone(), a.clone()).cmp(position_of(messages.clone(), b.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Where `id` sits in the chat's message list, or the end when it is gone.
+fn position_of(messages: Vec<zapfast_ui.model.Message>, id: str) -> u64 {
+    if find_position(messages.clone(), id) is .Some(at) {
+        return at
+    }
+    messages.len()
+}
+
+/// The index of the message with `id`, when it is in the list.
+fn find_position(messages: Vec<zapfast_ui.model.Message>, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for message in messages {
+        if message.id == id {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The composer characters in `start..end`, if the range is a real one.
+pub fn composer_char_range(text: str, start: u64, end: u64) -> Option<str> {
+    if start >= end {
+        return .None
+    }
+    if end > text.char_count() {
+        return .None
+    }
+    let out = ""
+    let index: u64 = 0
+    for character in text.chars() {
+        if index >= start && index < end {
+            out.push_scalar(character)
+        }
+        index += 1
+    }
+    .Some(out)
+}
+
+/// The byte range of composer characters `start..end`, as `(start, end)`.
+pub fn composer_char_bytes(text: str, start: u64, end: u64) -> (u64, u64) {
+    let byte_start = text.len()
+    let byte_end = text.len()
+    let index: u64 = 0
+    for (byte, _character) in text.char_indices() {
+        if index == start {
+            byte_start = byte
+        }
+        if index == end {
+            byte_end = byte
+        }
+        index += 1
+    }
+    (byte_start, byte_end)
+}
+
+/// The non-whitespace span inside `from..to`, if it holds anything.
+fn trimmed_span(chars: Vec<std.text.Char>, from: u64, to: u64) -> Option<(u64, u64)> {
+    let lead = from
+    while lead < to {
+        if !std.text.is_whitespace(chars[lead]) {
+            break
+        }
+        lead += 1
+    }
+    if lead >= to {
+        return .None
+    }
+    let trail = to
+    while trail > lead {
+        if !std.text.is_whitespace(chars[trail - 1]) {
+            break
+        }
+        trail -= 1
+    }
+    .Some((lead, trail))
+}
+
+/// The character ranges of `text` to wrap in `format`'s markers for a
+/// selection. Markup does not close a marker after a space and reads one line
+/// at a time, so each range stops short of the whitespace at its edges, and a
+/// selection over several lines gets a range per line that has text. Monospace
+/// is one range, since its marker is not limited to a line on the phone.
+pub fn composer_format_spans(
+    text: str,
+    start: u64,
+    end: u64,
+    format: zapfast_ui.model.ComposerFormat,
+) -> Vec<(u64, u64)> {
+    let chars: Vec<std.text.Char> = []
+    for character in text.chars() {
+        chars.push(character)
+    }
+    let spans: Vec<(u64, u64)> = []
+    if format == .Monospace {
+        if trimmed_span(chars, start, end) is .Some(span) {
+            spans.push(span)
+        }
+        return spans
+    }
+    let line_start = start
+    let i = start
+    while i < end {
+        if chars[i] == '\n' {
+            if trimmed_span(chars, line_start, i) is .Some(span) {
+                spans.push(span)
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if trimmed_span(chars, line_start, end) is .Some(span) {
+        spans.push(span)
+    }
+    spans
+}
+
+/// The composer's link that a preview would be made for.
+pub fn composer_link(text: str) -> Option<str> {
+    if zapfast_ui.safety.first_link(text) is .Some(url) {
+        if zapfast_ui.safety.preview_url(url.clone()) is .Some {
+            return .Some(url.clone())
+        }
+    }
+    .None
+}
+
+/// Builds WhatsApp's full and short contact names. A first name is required
+/// for the short form, and a number-only name reads as none.
+pub fn compose_name(first: str, last: str) -> (Option<str>, Option<str>) {
+    let first = first.trim()
+    let last = last.trim()
+    if first.is_empty() && last.is_empty() {
+        return (.None, .None)
+    }
+    let full = if last.is_empty() {
+        first.clone()
+    } else if first.is_empty() {
+        last.clone()
+    } else {
+        "${first} ${last}"
+    }
+    if zapfast_ui.model.is_number_only(full.clone()) {
+        return (.None, .None)
+    }
+    let short: Option<str> = if !first.is_empty() {
+        .Some(first.clone())
+    } else {
+        .None
+    }
+    (.Some(full), short)
+}
+
+/// Whether `text` contains `@user` as a mention token: the character after
+/// the token must not be a digit.
+pub fn contains_mention_token(text: str, user: str) -> bool {
+    let token = "@${user}"
+    let rest = text.clone()
+    loop {
+        let found: Option<u64> = try {
+            .Some(rest.find(token.clone())?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(at) = found else { return false }
+        let after = rest[at + token.len()..rest.len()]
+        if after.is_empty() {
+            return true
+        }
+        let character = std.text.decode_char(after, 0).c
+        if character < '0' || character > '9' {
+            return true
+        }
+        rest = rest[at + 1..rest.len()].clone()
+    }
+}
+
+/// Where `token` appears as a mention name: the character after it must not
+/// be alphanumeric, so `@Ada` does not match `@Ada1`.
+pub fn find_named_mention(text: str, token: str) -> Option<u64> {
+    let from: u64 = 0
+    let limit = text.len()
+    while from < limit {
+        let found: Option<u64> = try {
+            .Some(text.find_from(token.clone(), from)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(at) = found else { return .None }
+        let after = at + token.len()
+        if after >= limit {
+            return .Some(at)
+        }
+        let character = std.text.decode_char(text, after).c
+        if !std.text.is_alphanumeric(character) {
+            return .Some(at)
+        }
+        from = at + 1
+    }
+    .None
+}
+
+/// The stored mention rows for the given chat or JID ids.
+pub fn mention_refs(ids: Vec<str>) -> Vec<zapfast_ui.model.MentionRef> {
+    let refs: Vec<zapfast_ui.model.MentionRef> = []
+    for id in ids {
+        let parts = id.split("@")
+        let user = parts[0].clone()
+        if !user.is_empty() {
+            refs.push(zapfast_ui.model.MentionRef {
+                user: user,
+                id: id.clone(),
+            })
+        }
+    }
+    refs
+}
+
+/// Whether an incoming message in this chat warrants a desktop notification.
+///
+/// Archived chats stay silent, direct and group alike, and speak up again
+/// once they are unarchived. Muted and locked chats give no signal that one
+/// arrived, and delayed reconnect backlogs are not news.
+pub fn notification_eligible(
+    chat: zapfast_ui.model.Chat,
+    now: i64,
+    message_at: i64,
+) -> bool {
+    if chat.archived || chat.unread == 0 || chat.muted(now) || chat.locked {
+        return false
+    }
+    now - message_at <= 60
+}
+
+/// The sound a notification plays. A chat's own sound wins, even for
+/// mentions, so a chat set to no sound stays silent. Otherwise a group message
+/// that mentions or answers us plays the mention sound, and other group
+/// messages stay silent while group sounds are off.
+pub fn notification_sound(
+    settings: zapfast_ui.settings.Settings,
+    chat_sound: Option<zapfast_ui.settings.NotificationSound>,
+    is_group: bool,
+    for_us: bool,
+) -> zapfast_ui.settings.NotificationSound {
+    if chat_sound is .Some(sound) {
+        return sound.clone()
+    }
+    if for_us {
+        return settings.mention_sound.clone()
+    }
+    if is_group && !settings.group_sounds {
+        return .none
+    }
+    settings.message_sound.clone()
+}
+
+/// What may still happen while the app lock is on: the lock screen's own
+/// actions, the window and the tray, and settings results that show
+/// nothing. Everything else would show or change what the lock hides.
+pub fn allowed_while_locked(action: zapfast_ui.model.Action) -> bool {
+    match action {
+        .UnlockApp
+        | .LockApp
+        | .ForgotAppPassword(_)
+        | .UnlinkLockedApp
+        | .ShowWindow
+        | .HideWindow
+        | .CloseWindow
+        | .Quit
+        | .ReloadThemes
+        | .ZoomBy(_)
+        | .ResetZoom
+        | .SettingsChanged
+        | .SetChatSound { .. }
+        | .SetNotificationSound { .. }
+        | .SetDownloadFolder(_) => true,
+        _ => false,
+    }
+}
+
+/// The index `step` along from `active` among `len` accounts, wrapping round,
+/// when there is another account to go to.
+pub fn cycled(active: u64, len: u64, step: i64) -> Option<u64> {
+    if len <= 1 {
+        return .None
+    }
+    if step > 0 {
+        return .Some((active + 1) % len)
+    }
+    if step < 0 {
+        return .Some((active + len - 1) % len)
+    }
+    .Some(active % len)
+}
+
+/// Whether the tray item should be made now. Turning the setting off leaves
+/// an item already made until the next start.
+pub fn wants_tray_item(allowed: bool, keep_running: bool, exists: bool) -> bool {
+    allowed && keep_running && !exists
+}
+
+/// Whether closing the window keeps ZapFast running. On macOS the Dock
+/// brings the window back, so closing it keeps ZapFast running as other Mac
+/// apps do; elsewhere only a tray item a panel shows can bring it back.
+pub fn closing_keeps_running(dock: bool, tray_shown: bool, keep_running: bool) -> bool {
+    dock || (tray_shown && keep_running)
+}
+
+test "selection includes all forwardable messages in chat order" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "first", content: zapfast_ui.model.Content.text("one") },
+        zapfast_ui.model.Message { id: "second", content: zapfast_ui.model.Content.text("two") },
+        zapfast_ui.model.Message { id: "gone", content: .Revoked },
+        zapfast_ui.model.Message { id: "fourth", content: zapfast_ui.model.Content.text("four") },
+        zapfast_ui.model.Message { id: "fifth", content: zapfast_ui.model.Content.text("five") },
+    ]
+    let empty: Vec<str> = []
+    let ids = add_range(messages, empty, "fifth", "second")
+    assert ids.len() == 3
+    assert ids[0] == "second"
+    assert ids[1] == "fourth"
+    assert ids[2] == "fifth"
+    // An existing selection keeps its entries, and the order is still the chat's.
+    let kept = add_range(
+        messages,
+        ["fifth"],
+        "fourth",
+        "fourth",
+    )
+    assert kept.len() == 2
+    assert kept[0] == "fourth"
+    assert kept[1] == "fifth"
+    // Unknown anchors change nothing.
+    let unchanged = add_range(messages, ["first"], "missing", "fifth")
+    assert unchanged.len() == 1
+    assert unchanged[0] == "first"
+}
+
+test "revoked and unsupported content cannot be selected" {
+    assert !can_select(.Revoked)
+    assert !can_select(.Unsupported { what: "sticker" })
+    assert can_select(zapfast_ui.model.Content.text("hello"))
+    assert can_select(.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media {},
+        motion: .None,
+    })
+}
+
+test "composer character and byte ranges follow Unicode characters" {
+    let text = "Hi 👋 café!"
+    assert composer_char_range(text, 3, 6) is .Some("👋 c")
+    assert composer_char_range(text, 3, 3) is .None
+    assert composer_char_range(text, 0, 100) is .None
+    let (start, end) = composer_char_bytes(text, 3, 6)
+    assert start == 3
+    assert end == 9
+    assert text[start..end] == "👋 c"
+    // A range past the end collapses to the text length.
+    let (_, past) = composer_char_bytes(text, 0, 100)
+    assert past == text.len()
+}
+
+test "composer formatting trims edge spaces and wraps each line" {
+    let bold = composer_format_spans("say hello there", 3, 10, .Bold)
+    assert bold == [(4, 9)]
+    let italic = composer_format_spans("one \n\n  two é\n", 0, 14, .Italic)
+    assert italic == [(0, 3), (8, 13)]
+    let strike = composer_format_spans("👋 a\nb 👋", 2, 5, .Strikethrough)
+    assert strike == [(2, 3), (4, 5)]
+    assert composer_format_spans("a  \n b", 1, 5, .Bold).len() == 0
+    // Monospace spans lines as one range.
+    assert composer_format_spans(" a\nb ", 0, 5, .Monospace) == [(1, 4)]
+    assert composer_format_spans("Hi 👋 café!", 3, 9, .Bold) == [(3, 9)]
+}
+
+test "the composer previews only a usable web link" {
+    let link = composer_link("see https://example.com and more")
+    assert link is .Some
+    assert composer_link("no link here") is .None
+    assert composer_link("ftp://example.com") is .None
+}
+
+test "contact names keep a full and short form" {
+    let (full, short) = compose_name("  Ada  ", " Lovelace ")
+    assert full is .Some("Ada Lovelace")
+    assert short is .Some("Ada")
+    let (full, short) = compose_name("Ada", "")
+    assert full is .Some("Ada")
+    assert short is .Some("Ada")
+    let (full, short) = compose_name("", "Lovelace")
+    assert full is .Some("Lovelace")
+    assert short is .None
+    let (full, short) = compose_name("+55 41", "1234")
+    assert full is .None
+    assert short is .None
+    let (full, short) = compose_name("-", "")
+    assert full is .Some("-")
+    assert short is .Some("-")
+}
+
+test "mention tokens ignore a following digit" {
+    assert contains_mention_token("hi @alice!", "alice")
+    assert contains_mention_token("hi @alice", "alice")
+    assert !contains_mention_token("hi @alice1", "alice")
+    assert contains_mention_token("hi @alice and @alice!", "alice")
+    assert find_named_mention("hi @Ada.", "@Ada") == .Some(3)
+    assert find_named_mention("hi @Ada1", "@Ada") is .None
+    assert find_named_mention("no one", "@Ada") is .None
+    let refs = mention_refs(["1555@s.whatsapp.net", "bad", "987@lid", ""])
+    assert refs.len() == 3
+    assert refs[0].user == "1555"
+    assert refs[0].id == "1555@s.whatsapp.net"
+    assert refs[1].user == "bad"
+    assert refs[2].user == "987"
+}
+
+test "archived, muted, locked and stale chats do not notify" {
+    let now: i64 = 1_000
+    let chat = zapfast_ui.model.Chat { unread: 1 }
+    assert notification_eligible(chat, now, now)
+    let archived = zapfast_ui.model.Chat { unread: 1, archived: true }
+    assert !notification_eligible(archived, now, now)
+    let read = zapfast_ui.model.Chat { unread: 0 }
+    assert !notification_eligible(read, now, now)
+    let muted = zapfast_ui.model.Chat { unread: 1, muted_until: .Some(now + 10) }
+    assert !notification_eligible(muted, now, now)
+    let locked = zapfast_ui.model.Chat { unread: 1, locked: true }
+    assert !notification_eligible(locked, now, now)
+    assert !notification_eligible(chat, now, now - 61)
+    assert notification_eligible(chat, now, now - 60)
+}
+
+test "chat notification sounds win over group and mention defaults" {
+    let settings = zapfast_ui.settings.Settings {
+        group_sounds: false,
+        message_sound: .receive,
+        mention_sound: .alert,
+    }
+    assert notification_sound(settings, .None, false, false) == .receive
+    assert notification_sound(settings, .None, true, false) == .none
+    assert notification_sound(settings, .None, true, true) == .alert
+    assert notification_sound(settings, .Some(.none), true, true) == .none
+    assert notification_sound(settings, .Some(.system), false, false) == .system
+    let default_group = zapfast_ui.settings.Settings { group_sounds: true }
+    assert notification_sound(default_group, .None, true, false) == .receive
+}
+
+test "the app lock admits only window, lock and quiet settings actions" {
+    assert allowed_while_locked(.UnlockApp)
+    assert allowed_while_locked(.LockApp)
+    assert allowed_while_locked(.ForgotAppPassword(true))
+    assert allowed_while_locked(.ShowWindow)
+    assert allowed_while_locked(.Quit)
+    assert allowed_while_locked(.SettingsChanged)
+    assert allowed_while_locked(.SetNotificationSound {
+        mention: true,
+        sound: "none",
+    })
+    assert allowed_while_locked(.SetChatSound {
+        chat: "a@s.whatsapp.net",
+        sound: .None,
+    })
+    assert !allowed_while_locked(.SendText {
+        chat: "a@s.whatsapp.net",
+        text: "hi",
+        quoting: .None,
+    })
+    assert !allowed_while_locked(.OpenChat("a@s.whatsapp.net"))
+    assert !allowed_while_locked(.OpenMessage {
+        chat: "a@s.whatsapp.net",
+        message: "m1",
+    })
+}
+
+test "account cycling wraps when more than one account exists" {
+    assert cycled(0, 1, 1) is .None
+    assert cycled(0, 3, 1) == .Some(1)
+    assert cycled(2, 3, 1) == .Some(0)
+    assert cycled(0, 3, -1) == .Some(2)
+    assert cycled(1, 3, 0) == .Some(1)
+}
+
+test "tray and close rules follow the host platform" {
+    assert wants_tray_item(true, true, false)
+    assert !wants_tray_item(true, false, false)
+    assert !wants_tray_item(false, true, false)
+    assert !wants_tray_item(true, true, true)
+    assert closing_keeps_running(true, false, false)
+    assert closing_keeps_running(false, true, true)
+    assert !closing_keeps_running(false, true, false)
+    assert !closing_keeps_running(false, false, true)
+}

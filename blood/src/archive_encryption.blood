@@ -1,0 +1,504 @@
+//! Archive encryption key, header and migration rules.
+//!
+//! Ported from `src/archive/encryption.rs`: SQLite's plaintext header check,
+//! the OS keyring's archive key rules, the keyring identity, the SQLCipher
+//! key literal, and the decisions around opening, migrating and moving an
+//! encrypted archive. The caller probes the filesystem and the keyring and
+//! performs the actions this module names.
+//!
+//! Skipped from the Rust module (kept in the worker):
+//! - SQLite and SQLCipher: opening a connection, `PRAGMA key`,
+//!   `cipher_version`, `SELECT count(*) FROM sqlite_master`,
+//!   `PRAGMA journal_mode = DELETE`, `ATTACH ... KEY`, `sqlcipher_export`,
+//!   copying `user_version` and `application_id`, `PRAGMA integrity_check`,
+//!   `tmp_store = MEMORY`, and the read-only connection flags;
+//! - the platform keyring stores (Secret Service, Apple Keychain, Windows
+//!   Credential Manager), generating a random key (`getrandom`), and saving,
+//!   reading back or deleting credentials;
+//! - filesystem work: creating folders, `exists`/`try_exists` and metadata,
+//!   reading the 16-byte header, `canonicalize`, creating `0600` files,
+//!   `sync_all`, deleting a stale staging file and renaming the verified
+//!   staging file over the archive;
+//! - zeroizing key buffers and the error chains (`anyhow::Context`).
+
+namespace zapfast_ui.archive_encryption
+
+/// SQLite's plaintext database header: the first 16 bytes of a plain file.
+pub const HEADER: [u8; 16] = [
+    'S', 'Q', 'L', 'i', 't', 'e', ' ', 'f',
+    'o', 'r', 'm', 'a', 't', ' ', '3', 0,
+]
+
+/// The service name every archive keyring entry is stored under.
+pub const KEYRING_SERVICE: str = "rocks.zapfast.ZapFast"
+
+/// An archive key is 32 random bytes.
+pub const KEY_LEN: u64 = 32
+
+/// The keyring identity's prefix; the rest is a digest of the folder, never
+/// the path itself.
+pub const IDENTITY_PREFIX: str = "archive-"
+
+/// The extension of the sibling staging file a plaintext archive is exported
+/// into: `archive.db` becomes `archive.db.encrypting`.
+pub const STAGING_EXTENSION: str = "db.encrypting"
+
+/// How the Windows store spells `ERROR_NOT_ENOUGH_MEMORY`, which
+/// `CredWriteW` returns when Credential Manager is full. The store keeps its
+/// error type private, so its text is what can be matched.
+pub const WINDOWS_CREDENTIALS_FULL: str = "Windows error code 8"
+
+// Source strings used by the decisions below.
+pub const NO_PARENT: str = "Archive has no parent directory"
+pub const KEYRING_OPEN_FAILED: str = "The OS keyring could not open ZapFast's archive key"
+pub const KEYRING_UNAVAILABLE: str = "Unlock your OS keyring and restart ZapFast"
+pub const INVALID_KEY: str = "The archive key in the OS keyring is invalid"
+pub const MISSING_KEY: str =
+    "The archive is encrypted but its OS keyring key is missing. Restore the original keyring; the archive has not been changed"
+pub const SAVE_FAILED: str = "Could not save the archive key in the OS keyring"
+pub const VERIFY_COPY_FAILED: str = "Could not verify the copied archive key"
+pub const COPIED_KEY_NOT_RETAINED: str = "The OS keyring did not retain the copied archive key"
+pub const VERIFY_SAVED_FAILED: str = "Could not verify the saved archive key"
+pub const SAVED_KEY_NOT_RETAINED: str = "The OS keyring did not retain the archive key"
+pub const UNSUPPORTED_CIPHER: str = "This build does not support encrypted archives"
+pub const UNLOCK_FAILED: str = "The archive could not be unlocked with its OS keyring key"
+pub const CLOSE_PROGRAMS: str = "Close other programs using the archive before migrating it"
+pub const INTEGRITY_FAILED: str = "The encrypted archive failed its integrity check"
+pub const REPLACE_FAILED: str = "Could not replace the archive with its encrypted copy"
+pub const WINDOWS_FULL: str =
+    "Windows Credential Manager is full. Remove entries you no longer need in Credential Manager and try again"
+
+/// What the caller found at an archive path before opening it.
+@derive(Eq)
+pub struct ArchiveProbe {
+    pub exists: bool = false,
+    /// File length in bytes; zero for a missing file.
+    pub len: u64 = 0,
+    /// The first 16 bytes of a non-empty file, when they could be read.
+    pub header: Option<Vec<u8>> = .None,
+}
+
+/// The kind of archive found at a path.
+@derive(Eq)
+pub enum ArchiveKind {
+    Missing,
+    Empty,
+    Plaintext,
+    Encrypted,
+}
+
+/// Classification from the caller's probe. A non-empty file whose header could
+/// not be read (shorter than 16 bytes) is treated as encrypted: the Rust code
+/// fails that read instead, so the caller should propagate its I/O error.
+pub fn classify(p: ArchiveProbe) -> ArchiveKind {
+    if !p.exists {
+        return .Missing
+    }
+    if p.len == 0 {
+        return .Empty
+    }
+    if p.header is .Some(header) {
+        if std.bytes.eq(header, HEADER) {
+            return .Plaintext
+        }
+    }
+    .Encrypted
+}
+
+/// Whether an archive is still plaintext. A missing or empty file counts as
+/// plaintext (there is nothing to preserve); otherwise only SQLite's header
+/// does.
+pub fn is_plaintext(p: ArchiveProbe) -> bool {
+    match classify(p) {
+        .Missing => true,
+        .Empty => true,
+        .Plaintext => true,
+        .Encrypted => false,
+    }
+}
+
+/// Whether the first bytes are SQLite's plaintext header.
+pub fn plaintext_header(header: [u8]) -> bool {
+    std.bytes.eq(header, HEADER)
+}
+
+/// What opening a normal archive must do before `keyed` opens it.
+@derive(Eq)
+pub enum OpenPlan {
+    /// The path is missing: create an empty private file, then open it with
+    /// the key, creating the encrypted database.
+    CreateEmpty,
+    /// A non-empty plaintext archive: export it into the staging file, verify
+    /// it, and rename it over the archive.
+    Migrate,
+    /// An empty or already encrypted file: open it with the key as it is.
+    Open,
+}
+
+/// The opening plan for the probed archive. `open_plan` mirrors `open`'s
+/// branches; the migration itself runs only after this decision.
+pub fn open_plan(p: ArchiveProbe) -> OpenPlan {
+    match classify(p) {
+        .Missing => .CreateEmpty,
+        .Plaintext => .Migrate,
+        .Empty => .Open,
+        .Encrypted => .Open,
+    }
+}
+
+/// Whether a read-only export can open the archive without migrating or
+/// creating anything: only an already encrypted file qualifies.
+pub fn read_only_usable(p: ArchiveProbe) -> bool {
+    match classify(p) {
+        .Encrypted => true,
+        _ => false,
+    }
+}
+
+/// The sibling staging path for an archive, or `None` when the path has no
+/// file name to replace. A stale staging file is discarded before an export
+/// and after a successful open; an interruption therefore leaves at most one.
+pub fn staging_path(archive_path: str) -> Option<str> {
+    let staged: Option<str> = try {
+        Option.Some(std.path.with_extension(archive_path, STAGING_EXTENSION)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    staged
+}
+
+/// The source archive must be out of WAL before it can be exported; the
+/// caller sets `PRAGMA journal_mode = DELETE` and checks this result.
+pub fn journal_mode_is_delete(mode: str) -> bool {
+    mode == "delete"
+}
+
+/// SQLCipher's `PRAGMA cipher_version` must name a cipher; an empty string
+/// means the build has none.
+pub fn cipher_available(version: str) -> bool {
+    !version.is_empty()
+}
+
+/// The exported staging file must pass SQLite's `PRAGMA integrity_check`
+/// before it may replace the archive.
+pub fn integrity_ok(result: str) -> bool {
+    result == "ok"
+}
+
+/// The keyring identity for an archive folder. The argument must already be
+/// the canonical folder path (filesystem work); the label is a SHA-256 hex
+/// digest, never a user path, phone number or message data.
+pub fn keyring_identity(canonical_parent: str) -> str {
+    "${IDENTITY_PREFIX}${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical_parent)))}"
+}
+
+/// The keyring identity of the archive at `archive_path`, while its folder
+/// exists. The caller canonicalizes the parent before calling
+/// `keyring_identity`; this only resolves the parent.
+pub fn archive_identity(archive_path: str) -> Option<str> {
+    if std.path.parent_view(archive_path) is .Some(parent) {
+        return .Some(keyring_identity(parent))
+    }
+    .None
+}
+
+/// SQLCipher's key literal: `x'` followed by 64 lowercase hex digits and `'`.
+pub fn key_literal(key: [u8; 32]) -> str {
+    "x'${std.enc.hex_32(key)}'"
+}
+
+/// Whether a keyring secret has the one valid archive-key length.
+pub fn key_length_ok(secret: [u8]) -> bool {
+    secret.len() == KEY_LEN
+}
+
+/// Whether a saved key read back equals the generated key. Creation and key
+/// copying both read back before touching the only copy of the history.
+pub fn key_saved(saved: [u8], expected: [u8; 32]) -> bool {
+    std.bytes.eq(saved, expected)
+}
+
+/// What the OS keyring returned when asked for an archive key.
+pub enum KeyLookup {
+    Found(Vec<u8>),
+    Missing,
+    Failed,
+}
+
+/// Why the key rules refuse to continue, leaving the archive untouched.
+@derive(Eq)
+pub enum KeyRefusal {
+    /// The stored credential is not 32 bytes.
+    InvalidKey,
+    /// The archive is encrypted but the keyring has no key for it.
+    MissingKey,
+    /// The keyring could not be read; the user must unlock it.
+    KeyringUnavailable,
+}
+
+/// What unlocking an archive does with its keyring entry.
+@derive(Eq)
+pub enum KeyAction {
+    /// Reuse the stored 32-byte key.
+    UseStored,
+    /// No key exists yet (or the archive is gone); generate one, save it, and
+    /// read it back.
+    Create,
+    /// Refuse and leave the archive unchanged.
+    Refuse(KeyRefusal),
+}
+
+/// The message for a key refusal.
+pub fn refusal_message(refusal: KeyRefusal) -> str {
+    match refusal {
+        .InvalidKey => INVALID_KEY,
+        .MissingKey => MISSING_KEY,
+        .KeyringUnavailable => KEYRING_UNAVAILABLE,
+    }
+}
+
+/// The `key_from_entry` decision. A valid stored key is reused. An invalid
+/// credential is replaced only when no archive remains at the path (Start
+/// over moved the unreadable archive aside), never while it protects one. A
+/// missing key creates one only when the archive is plaintext (or missing);
+/// an encrypted archive with no key is refused untouched.
+pub fn key_action(
+    lookup: KeyLookup,
+    path_exists: bool,
+    archive_plaintext: bool,
+) -> KeyAction {
+    match lookup {
+        .Found(secret) => {
+            if key_length_ok(secret) {
+                .UseStored
+            } else if !path_exists {
+                .Create
+            } else {
+                .Refuse(.InvalidKey)
+            }
+        }
+        .Missing => {
+            if archive_plaintext {
+                .Create
+            } else {
+                .Refuse(.MissingKey)
+            }
+        }
+        .Failed => .Refuse(.KeyringUnavailable),
+    }
+}
+
+/// Why moving an archive's keyring key is refused.
+@derive(Eq)
+pub enum CopyRefusal {
+    InvalidKey,
+    MissingKey,
+    KeyringUnavailable,
+}
+
+/// What to do with the archive key when an archive moves folders.
+@derive(Eq)
+pub enum CopyDecision {
+    /// Nothing to copy: the old archive is plaintext or missing, its folder
+    /// is gone, or both archives already share a folder.
+    Skip,
+    /// Save the stored key under the new folder's identity and read it back
+    /// before the only copy of the history moves under it.
+    Copy,
+    /// Refuse and leave both folders unchanged.
+    Refuse(CopyRefusal),
+}
+
+/// The message for a copy refusal.
+pub fn copy_refusal_message(refusal: CopyRefusal) -> str {
+    match refusal {
+        .InvalidKey => INVALID_KEY,
+        .MissingKey => MISSING_KEY,
+        .KeyringUnavailable => KEYRING_UNAVAILABLE,
+    }
+}
+
+/// The `copy_archive_key_in` decision. A plaintext archive has no key; a
+/// gone folder or the same folder has nothing to move. Otherwise the old key
+/// must exist and be valid before it is copied to the new folder.
+pub fn copy_decision(
+    old_plaintext: bool,
+    old_parent_exists: bool,
+    same_folder: bool,
+    lookup: KeyLookup,
+) -> CopyDecision {
+    if old_plaintext || !old_parent_exists || same_folder {
+        return .Skip
+    }
+    match lookup {
+        .Found(secret) => {
+            if key_length_ok(secret) {
+                .Copy
+            } else {
+                .Refuse(.InvalidKey)
+            }
+        }
+        .Missing => .Refuse(.MissingKey),
+        .Failed => .Refuse(.KeyringUnavailable),
+    }
+}
+
+/// How the caller's keyring delete went.
+@derive(Eq)
+pub enum DeleteOutcome {
+    Deleted,
+    NoEntry,
+    Failed,
+}
+
+/// Forgetting a key succeeds when it was deleted or was already gone (a
+/// removed account may have lost it); another keyring failure is an error.
+pub fn forget_key_ok(outcome: DeleteOutcome) -> bool {
+    match outcome {
+        .Deleted => true,
+        .NoEntry => true,
+        .Failed => false,
+    }
+}
+
+/// Whether a keyring failure is a full Windows Credential Manager, told by
+/// the store's text for `ERROR_NOT_ENOUGH_MEMORY`.
+pub fn windows_credentials_full(is_platform_failure: bool, detail: str) -> bool {
+    is_platform_failure && detail == WINDOWS_CREDENTIALS_FULL
+}
+
+/// A keyring error as one message. A full Credential Manager says what to do
+/// instead of repeating the store's text; any other failure is reported once,
+/// as the keyring put it.
+pub fn keyring_message(is_platform_failure: bool, detail: str) -> str {
+    if windows_credentials_full(is_platform_failure, detail.clone()) {
+        WINDOWS_FULL
+    } else {
+        detail.clone()
+    }
+}
+
+test "missing and empty archives count as plaintext" {
+    assert is_plaintext(ArchiveProbe {})
+    assert is_plaintext(ArchiveProbe { exists: true, len: 0 })
+    assert classify(ArchiveProbe {}) == .Missing
+    assert classify(ArchiveProbe { exists: true, len: 0 }) == .Empty
+}
+
+test "sqlite's header identifies a plaintext archive" {
+    let header = std.bytes.of_str("SQLite format 3")
+    header.push_byte(0)
+    let plain = ArchiveProbe { exists: true, len: 4096, header: .Some(header) }
+    assert classify(plain.clone()) == .Plaintext
+    assert is_plaintext(plain)
+    assert plaintext_header(b"SQLite format 3\0")
+}
+
+test "anything else is encrypted" {
+    let header = std.bytes.of_str("not a sqlite file")
+    let encrypted = ArchiveProbe { exists: true, len: 4096, header: .Some(header) }
+    assert classify(encrypted.clone()) == .Encrypted
+    assert !is_plaintext(encrypted.clone())
+    assert !plaintext_header(b"not a sqlite file")
+    assert read_only_usable(encrypted)
+}
+
+test "open plan creates missing, migrates plaintext and opens encrypted" {
+    let missing = ArchiveProbe {}
+    assert open_plan(missing) == .CreateEmpty
+
+    let empty = ArchiveProbe { exists: true, len: 0 }
+    assert open_plan(empty) == .Open
+
+    let header = std.bytes.of_str("SQLite format 3")
+    header.push_byte(0)
+    let plain = ArchiveProbe { exists: true, len: 4096, header: .Some(header) }
+    assert open_plan(plain) == .Migrate
+
+    let encrypted_header = std.bytes.of_str("encrypted-bytes!")
+    let encrypted = ArchiveProbe { exists: true, len: 4096, header: .Some(encrypted_header) }
+    assert open_plan(encrypted.clone()) == .Open
+    assert read_only_usable(encrypted)
+}
+
+test "a valid stored key is reused and an invalid one is replaced only when the archive is gone" {
+    let valid = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    assert key_length_ok(valid)
+    assert key_action(KeyLookup.Found(valid.clone()), true, false) == .UseStored
+    assert key_action(KeyLookup.Found(valid), false, true) == .UseStored
+
+    let short = std.bytes.of_str("too short")
+    assert key_action(KeyLookup.Found(short.clone()), true, false) == .Refuse(.InvalidKey)
+    assert key_action(KeyLookup.Found(short.clone()), true, true) == .Refuse(.InvalidKey)
+    assert key_action(KeyLookup.Found(short), false, true) == .Create
+}
+
+test "a missing key is created for plaintext and refused for encrypted archives" {
+    assert key_action(KeyLookup.Missing, true, true) == .Create
+    assert key_action(KeyLookup.Missing, false, true) == .Create
+    assert key_action(KeyLookup.Missing, true, false) == .Refuse(.MissingKey)
+    assert key_action(KeyLookup.Failed, true, true) == .Refuse(.KeyringUnavailable)
+    assert refusal_message(.MissingKey) == MISSING_KEY
+    assert refusal_message(.InvalidKey) == INVALID_KEY
+    assert refusal_message(.KeyringUnavailable) == KEYRING_UNAVAILABLE
+}
+
+test "copying a key skips plaintext and the same folder, otherwise needs a valid key" {
+    let valid = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    assert copy_decision(true, true, false, KeyLookup.Missing) == .Skip
+    assert copy_decision(false, false, false, KeyLookup.Missing) == .Skip
+    assert copy_decision(false, true, true, KeyLookup.Missing) == .Skip
+    assert copy_decision(false, true, false, KeyLookup.Found(valid.clone())) == .Copy
+
+    let short = std.bytes.of_str("short")
+    assert copy_decision(false, true, false, KeyLookup.Found(short)) == .Refuse(.InvalidKey)
+    assert copy_decision(false, true, false, KeyLookup.Missing) == .Refuse(.MissingKey)
+    assert copy_decision(false, true, false, KeyLookup.Failed) == .Refuse(.KeyringUnavailable)
+    assert copy_refusal_message(.MissingKey) == MISSING_KEY
+}
+
+test "key literal is sqlcipher's x'hex' form" {
+    let key = std.crypto.sha256(std.bytes.of_str("test"))
+    let literal = key_literal(key)
+    assert literal ==
+        "x'9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'"
+    assert literal.len() == 67
+    assert key_saved(std.enc.hex_decode_vec("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")?, key)
+    assert !key_saved(std.bytes.of_str("wrong"), key)
+}
+
+test "keyring identities hash the folder and include the archive prefix" {
+    let digest = "a3476f9d4fbff40629284378e7d08f7a907d136deb77c2706918785d3e5a34ff"
+    assert keyring_identity("/home/servitrum/state/accounts/1") == "archive-${digest}"
+    assert archive_identity("/home/servitrum/state/accounts/1/archive.db") ==
+        .Some("archive-${digest}")
+    assert archive_identity("/") is .None
+}
+
+test "staging path keeps the database name and adds the encrypting extension" {
+    assert staging_path("archive.db") == .Some("archive.db.encrypting")
+    assert staging_path("/state/accounts/1/archive.db") ==
+        .Some("/state/accounts/1/archive.db.encrypting")
+}
+
+test "migration checks require a cipher, delete journal mode and a clean integrity check" {
+    assert cipher_available("4.5.6 community")
+    assert !cipher_available("")
+    assert journal_mode_is_delete("delete")
+    assert !journal_mode_is_delete("wal")
+    assert integrity_ok("ok")
+    assert !integrity_ok("corrupt")
+}
+
+test "forgetting a key treats a missing entry as already forgotten" {
+    assert forget_key_ok(.Deleted)
+    assert forget_key_ok(.NoEntry)
+    assert !forget_key_ok(.Failed)
+}
+
+test "a full windows credential manager says what to do, other failures once" {
+    assert windows_credentials_full(true, WINDOWS_CREDENTIALS_FULL)
+    assert keyring_message(true, WINDOWS_CREDENTIALS_FULL) == WINDOWS_FULL
+    assert keyring_message(true, "Windows error code 5") == "Windows error code 5"
+    assert keyring_message(false, WINDOWS_CREDENTIALS_FULL) == WINDOWS_CREDENTIALS_FULL
+}

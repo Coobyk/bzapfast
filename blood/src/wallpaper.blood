@@ -1,0 +1,194 @@
+//! Chat wallpaper naming, import selection and image-fitting bounds.
+//!
+//! Ported from the pure logic of the Rust `src/wallpaper.rs`: the extensions a
+//! copied wallpaper image may have, the `wallpaper.<ext>` name ZapFast keeps,
+//! the extension picked for an imported image (copied as it is when small,
+//! re-encoded to JPEG or PNG when it exceeds `MAX_SIDE`), the earlier copies to
+//! remove once a new one is in place, and the aspect-preserving bound an
+//! imported image keeps.
+//!
+//! Skipped, since they need the filesystem, image codecs, egui or a thread:
+//! `decode`, `import`, `remove` and `encode`'s file and codec work,
+//! `CustomImage`'s decoding thread and channel, `show_now`, and everything that
+//! paints the wallpaper (`paint`, `paint_rect`, `Look`, the texture cache and
+//! upload, `rasterize`, `forget_image`).
+//!
+//! The cover-fit crop (`cover_uv`) and doodle tint (`doodle_ink`) from the same
+//! Rust module already live in `zapfast_ui.backdrop`, along with the
+//! `MAX_SIDE` and `EXTENSIONS` constants, so they are not repeated here.
+
+namespace zapfast_ui.wallpaper
+
+/// A picture's pixel dimensions.
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// An image format as `image::guess_format` reports it. Formats beyond the
+/// four ZapFast copies as they are can still be imported when they need
+/// re-encoding to fit `MAX_SIDE`.
+@derive(Copy, Eq)
+pub enum Format {
+    Jpeg,
+    Png,
+    Webp,
+    Gif,
+    Other,
+}
+
+/// What importing a source image into ZapFast's state folder produces.
+@derive(Eq)
+pub struct Import {
+    /// The extension of the file ZapFast keeps (`wallpaper.<extension>`).
+    pub extension: str = ""
+    /// The size the kept copy has.
+    pub size: Size = Size {}
+    /// Whether the copy is decoded and re-encoded, and so is not byte for
+    /// byte the source.
+    pub reencoded: bool = false
+}
+
+/// `wallpaper.<extension>`, the single file name ZapFast keeps its copy under.
+pub fn file_name(extension: str) -> str {
+    "wallpaper.${extension}"
+}
+
+/// The extensions of earlier wallpaper copies to delete once `extension` is
+/// written, so exactly one copy stays in the state folder.
+pub fn stale_extensions(extension: str) -> Vec<str> {
+    let stale = Vec.new<str>()
+    for other in zapfast_ui.backdrop.EXTENSIONS {
+        if other != extension {
+            stale.push(other.clone())
+        }
+    }
+    stale
+}
+
+/// Whether an image of `width` x `height` is already within `MAX_SIDE`.
+pub fn fits(width: u32, height: u32) -> bool {
+    std.num.max(width, height) <= zapfast_ui.backdrop.MAX_SIDE
+}
+
+/// The size an image of `width` x `height` keeps: unchanged when either side
+/// is at most `MAX_SIDE`, otherwise scaled down, preserving its shape, until
+/// the longer side is `MAX_SIDE`. Matches `image::DynamicImage::resize` with a
+/// square bound and nearest-ratio rounding.
+pub fn bounded_size(width: u32, height: u32) -> Size {
+    let longest = std.num.max(width, height)
+    if longest <= zapfast_ui.backdrop.MAX_SIDE {
+        return Size { width: width, height: height }
+    }
+    let scale = zapfast_ui.backdrop.MAX_SIDE.to_f64() / longest.to_f64()
+    let scaled_width = std.f64.round(width.to_f64() * scale).to_u32()
+    let scaled_height = std.f64.round(height.to_f64() * scale).to_u32()
+    Size {
+        width: std.num.max(scaled_width, 1),
+        height: std.num.max(scaled_height, 1),
+    }
+}
+
+/// The extension a decoded image of `format` is kept under when copied as it
+/// is, or `None` for a format ZapFast does not copy unchanged.
+pub fn format_extension(format: Format) -> Option<str> {
+    match format {
+        .Jpeg => .Some("jpg"),
+        .Png => .Some("png"),
+        .Webp => .Some("webp"),
+        .Gif => .Some("gif"),
+        .Other => .None,
+    }
+}
+
+/// The extension of ZapFast's copy: the source's own for an image within
+/// `MAX_SIDE`, otherwise PNG when any pixel is see-through and JPEG when not,
+/// because an oversized image is re-encoded to fit.
+pub fn imported_extension(format: Format, has_alpha: bool, oversized: bool) -> Option<str> {
+    if oversized {
+        if has_alpha {
+            return .Some("png")
+        }
+        return .Some("jpg")
+    }
+    format_extension(format)
+}
+
+/// Plans the copy ZapFast keeps for a source image of `format` and
+/// `width` x `height`: its extension and kept size, or `None` when a small
+/// image of a format ZapFast does not copy as it is cannot be imported.
+pub fn import_plan(format: Format, width: u32, height: u32, has_alpha: bool) -> Option<Import> {
+    let oversized = !fits(width, height)
+    if imported_extension(format, has_alpha, oversized) is .Some(extension) {
+        return .Some(Import {
+            extension: extension.clone(),
+            size: bounded_size(width, height),
+            reencoded: oversized,
+        })
+    }
+    .None
+}
+
+test "wallpaper copy names and removes earlier extensions" {
+    assert file_name("jpg") == "wallpaper.jpg"
+    assert file_name("webp") == "wallpaper.webp"
+    let stale = stale_extensions("png")
+    assert stale.len() == 3
+    assert stale[0] == "jpg"
+    assert stale[1] == "webp"
+    assert stale[2] == "gif"
+    assert stale_extensions("gif") == ["jpg", "png", "webp"]
+}
+
+test "bounded images keep their shape and never upscale" {
+    let small = bounded_size(64, 32)
+    assert small.width == 64 && small.height == 32
+    assert fits(2560, 2560)
+    assert !fits(2561, 1)
+    assert !fits(1, 2561)
+    // 4000 x 1000 scales to 2560 x 640, the JPEG copy's bound.
+    let wide = bounded_size(4000, 1000)
+    assert wide.width == 2560 && wide.height == 640
+    // A tall image scales its short side by the same ratio.
+    let tall = bounded_size(1000, 4000)
+    assert tall.width == 640 && tall.height == 2560
+    // The bound applies to the longer side only.
+    let square = bounded_size(3000, 3000)
+    assert square.width == 2560 && square.height == 2560
+    let empty = bounded_size(0, 0)
+    assert empty.width == 0 && empty.height == 0
+}
+
+test "small images keep their format and oversized ones re-encode" {
+    let png = import_plan(.Png, 64, 32, true) ?? Import {}
+    assert png.extension == "png"
+    assert png.size.width == 64 && png.size.height == 32
+    assert !png.reencoded
+
+    let jpeg = import_plan(.Jpeg, 100, 100, false) ?? Import {}
+    assert jpeg.extension == "jpg"
+    let webp = import_plan(.Webp, 100, 200, false) ?? Import {}
+    assert webp.extension == "webp"
+    let gif = import_plan(.Gif, 100, 100, false) ?? Import {}
+    assert gif.extension == "gif"
+
+    // A large photo keeps its shape at the bound and becomes JPEG.
+    let panorama = import_plan(.Png, 4000, 1000, false) ?? Import {}
+    assert panorama.extension == "jpg"
+    assert panorama.size.width == 2560 && panorama.size.height == 640
+    assert panorama.reencoded
+
+    // A large picture with transparency becomes PNG instead.
+    let transparent = import_plan(.Jpeg, 3000, 3000, true) ?? Import {}
+    assert transparent.extension == "png"
+    assert transparent.size.width == 2560 && transparent.size.height == 2560
+    assert transparent.reencoded
+
+    // An unlisted format is refused when copied as it is, yet a large one is
+    // re-encoded like any other picture.
+    assert import_plan(.Other, 64, 64, false) is .None
+    let large_other = import_plan(.Other, 4000, 1000, false) ?? Import {}
+    assert large_other.extension == "jpg"
+    assert large_other.reencoded
+}
