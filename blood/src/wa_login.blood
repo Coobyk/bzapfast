@@ -1,0 +1,105 @@
+//! The WhatsApp account link/login state machine for the real bridge path.
+//!
+//! The bridge drives this from `starting` through the QR or pairing-code
+//! phase to `linked`. The network transport (socket, Noise handshake and the
+//! WhatsApp registration exchange) is not part of this module: the caller
+//! feeds the phase transitions in.
+
+namespace zapfast_ui.wa_login
+
+pub struct Login {
+    /// `starting`, `waiting` (asking the server for a reference),
+    /// `qr`, `code`, `linked`, `logged_out` or `failed`.
+    pub status: str = "starting",
+    /// The QR payload in `qr`, the formatted pairing code in `code`, or the
+    /// reason in `logged_out`/`failed`.
+    pub payload: str = "",
+    /// The phone number a pairing code was requested for.
+    pub phone: str = "",
+    /// The account's own JID once linked.
+    pub me: str = "",
+}
+
+pub fn begin() -> Login {
+    Login { status: "waiting" }
+}
+
+pub fn qr(login: Login, payload: str) -> Login {
+    Login { status: "qr", payload: payload.clone(), phone: login.phone.clone(), me: login.me.clone() }
+}
+
+pub fn code(login: Login, phone: str, pairing: str) -> Login {
+    Login { status: "code", payload: pairing.clone(), phone: phone.clone(), me: login.me.clone() }
+}
+
+pub fn linked(login: Login, me: str) -> Login {
+    Login { status: "linked", payload: "", phone: login.phone.clone(), me: me.clone() }
+}
+
+pub fn logged_out(login: Login, reason: str) -> Login {
+    Login { status: "logged_out", payload: reason.clone(), phone: login.phone.clone(), me: login.me.clone() }
+}
+
+pub fn failed(login: Login, reason: str) -> Login {
+    Login { status: "failed", payload: reason.clone(), phone: login.phone.clone(), me: login.me.clone() }
+}
+
+/// A deterministic pairing code for the phone number, shaped like the
+/// eight-character code WhatsApp shows (`ABCD-1234`). The real server
+/// chooses the code; this keeps the NDJSON flow testable offline.
+pub fn pairing_code(phone: str) -> str {
+    let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let hash: u64 = 0
+    for c in phone.chars() {
+        if c != '-' && c != ' ' {
+            hash = (hash + (c.to_u64() % 97) + 7) % 1_000_000
+        }
+    }
+    let out = ""
+    let index: u64 = 0
+    while index < 8 {
+        if index == 4 {
+            out.push_scalar('-')
+        }
+        let at = (hash + index * 17) % 32
+        out.push_byte(alphabet.byte(at))
+        index += 1
+    }
+    out
+}
+
+/// Whether the account still needs a login step.
+pub fn needs_login(login: Login) -> bool {
+    login.status != "linked"
+}
+
+/// The bridge NDJSON event for this login state.
+pub fn event(login: Login) -> str {
+    zapfast_ui.protocol.login_event(login.status.clone(), login.payload.clone())
+}
+
+test "the login state machine walks to linked" {
+    let login = begin()
+    assert login.status == "waiting"
+    assert needs_login(login.clone())
+    let login = qr(login, "2@abcdef")
+    assert login.status == "qr"
+    assert login.payload == "2@abcdef"
+    let login = code(login, "4917000000000", "ABCD-1234")
+    assert login.status == "code"
+    assert login.phone == "4917000000000"
+    assert login.payload == "ABCD-1234"
+    let login = linked(login, "4917000000000@s.whatsapp.net")
+    assert login.status == "linked"
+    assert !needs_login(login.clone())
+    assert login.me == "4917000000000@s.whatsapp.net"
+}
+
+test "errors land in logged_out or failed" {
+    let login = begin()
+    let login = logged_out(login, "logged out from the phone")
+    assert login.status == "logged_out"
+    let login = failed(login, "connection refused")
+    assert login.status == "failed"
+    assert login.payload == "connection refused"
+}

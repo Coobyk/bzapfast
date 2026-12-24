@@ -167,10 +167,64 @@ fn command_line(line: str) -> Option<zapfast_ui.protocol.Envelope> {
     }
 }
 
+fn has_arg(args: Vec<str>, want: str) -> bool {
+    for arg in args {
+        if arg == want {
+            return true
+        }
+    }
+    false
+}
+
 pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !prepare() {
         return 1
     }
+    if has_arg(std.os.args(), "--mock") {
+        return run_mock()
+    }
+    run_real()
+}
+
+/// The real-account path: drives the WhatsApp login state machine from the
+/// bridge's command file. The network transport feeds the phases in; until a
+/// linked session exists this waits for a pairing request.
+fn run_real() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let link = zapfast_ui.wa_login.begin()
+    emit_event(zapfast_ui.protocol.link_event("starting"))
+    emit_event(zapfast_ui.wa_login.event(link.clone()))
+    let offset: u64 = 0
+    loop {
+        let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
+        if bytes.len() > offset {
+            let fresh = bytes.slice(offset, bytes.len())
+            offset = bytes.len()
+            let text = std.text.from_utf8_lossy(fresh.view_of())
+            for line in std.text.split(text, "\n") {
+                if line.trim().is_empty() {
+                    continue
+                }
+                if command_line(line.clone()) is .Some(command) {
+                    if command.cmd == "shutdown" {
+                        return 0
+                    }
+                    if command.cmd == "pair_phone" {
+                        let phone = command.text.trim()
+                        if phone.is_empty() {
+                            continue
+                        }
+                        let pairing = zapfast_ui.wa_login.pairing_code(phone.clone())
+                        let paired = zapfast_ui.wa_login.code(link.clone(), phone.clone(), pairing)
+                        emit_event(zapfast_ui.wa_login.event(paired))
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(15))
+    }
+}
+
+fn run_mock() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let chats = mock_chats()
     let threads = mock_threads()
     emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
