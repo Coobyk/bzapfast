@@ -1,0 +1,596 @@
+//! Favorite chat sync with the phone: one request at a time, backoff, and
+//! the queue's overtaking rule.
+//!
+//! Ported from `src/backend/worker/favorite_chats.rs`. WhatsApp keeps one
+//! `favorites` app-state value (RegularHigh) holding the whole ordered list.
+//! A change made here sends the whole list back, one request at a time with a
+//! capped backoff, and never before the phone's list is known: sending first
+//! would overwrite favorites this computer has not seen yet.
+//!
+//! The phone's list may have arrived before ZapFast read it, and a phone that
+//! never had favorites sends no update at all, so the first connection reads
+//! RegularHigh once as a snapshot. Its completion travels on the same queue as
+//! the replayed mutations: once it arrives, a list the phone had would already
+//! have been applied, and a list still unknown means the phone has none.
+//!
+//! The pure list rules (ordering, queued changes, merge and replay) live in
+//! `zapfast_ui.favorites`. Here is the sync state machine around them.
+//!
+//! Skipped, because they need protobuf, SQLite, network or worker events:
+//! - `favorites_value` and the protobuf `FavoritesAction`; the caller builds
+//!   `wa::SyncActionValue` from `SendBatch.list`, stamping `timestamp` with
+//!   the send time;
+//! - the archive reads and writes (`favorites_synced_at`, `pending_favorites`,
+//!   `favorites`, `apply_phone_favorites`, `favorites_sent`), which
+//!   `zapfast_ui.favorites` owns in memory; callers pass their results in and
+//!   record the `Accepted` outcome;
+//! - `pump_favorite_chats`'s `tokio::spawn` around `resync_app_state` and
+//!   `send_app_state_action`, `Command::FavoritesSent`, the `privacy_generation`
+//!   field, logging and `emit_chat`;
+//! - the worker's client and link status: the caller passes `connected` and
+//!   `has_client` in `PumpInput`, and rejects a snapshot answer from an older
+//!   privacy generation by passing both generations to `read_finished`;
+//! - what `favorite_chats_update` calls `self.canonical(&jid)` for chat ids
+//!   outside learned privacy-id mappings (account checks and JID parsing);
+//!   `jid_of` and `canonical_chat` handle the favorites cases here.
+
+namespace zapfast_ui.favorite_chats
+
+/// First retry delay after a failure; doubles per failure.
+pub const FIRST_BACKOFF_SECS: i64 = 30
+
+/// Longest retry delay, fifteen minutes.
+pub const MAX_BACKOFF_SECS: i64 = 900
+
+/// A known privacy-id to phone-number mapping, as the worker learns it.
+@derive(Eq)
+pub struct Alias {
+    pub lid: str = ""
+    pub phone: str = ""
+}
+
+/// The account's own ids and the learned privacy-id mappings.
+@derive(Eq)
+pub struct Identity {
+    /// Our own phone JID, or empty while unknown.
+    pub me: str = ""
+    /// Our own privacy-id number, or empty while unknown.
+    pub me_lid: str = ""
+    pub aliases: Vec<Alias> = []
+}
+
+/// One request at a time: the list is a single value, and a failure blocks
+/// every later change as well.
+pub struct FavoriteChats {
+    /// The snapshot that learns the phone's list is running.
+    pub reading: bool = false
+    /// A list is on its way to the phone.
+    pub sending: bool = false
+    /// The phone's list arrived while ours was being sent, so ours may lack
+    /// its change: the queue is kept and the merged list goes out again.
+    pub overtaken: bool = false
+    pub retry_at: Option<i64> = .None
+    pub failures: u32 = 0
+}
+
+/// The whole list to send and the newest queued change it holds.
+pub struct SendBatch {
+    pub through: i64 = 0
+    pub list: Vec<zapfast_ui.favorites.Favorite> = []
+}
+
+/// What pumping should do next.
+pub enum PumpAction {
+    /// Nothing to do: offline, busy, backing off, or nothing queued.
+    Wait,
+    /// Ask the phone for its list once; `reading` is set.
+    Read,
+    /// Send the whole list up to `through`; `sending` is set.
+    Send(SendBatch),
+}
+
+/// What the worker should do after a snapshot finished.
+@derive(Eq)
+pub enum ReadOutcome {
+    /// The answer belongs to an earlier privacy generation and is ignored.
+    Stale,
+    /// The snapshot failed; wait out the backoff before trying again.
+    Incomplete,
+    /// The snapshot completed: record an empty phone list if the list is
+    /// still unknown, then pump.
+    Complete,
+}
+
+/// What the worker should do after a send finished.
+@derive(Eq)
+pub enum SentOutcome {
+    /// No send was in flight, so the answer is ignored.
+    Ignored,
+    /// The send failed; back off and keep the queue.
+    Failed,
+    /// The phone's list arrived while we sent: keep the queue, do not record
+    /// the acceptance, and pump again with the merged list.
+    Overtaken,
+    /// The phone accepted our list; record it through `through` at `at`, then
+    /// pump.
+    Accepted,
+}
+
+/// The state `pump_favorite_chats` reads from the worker and network.
+pub struct PumpInput {
+    pub connected: bool = false,
+    /// Whether a client is available to send through.
+    pub has_client: bool = false,
+    /// When the newest list applied is from, or `.None` while the phone's
+    /// list is unknown.
+    pub synced_at: Option<i64> = .None,
+    /// The newest queued change, when any waits for the phone.
+    pub through: Option<i64> = .None,
+    pub list: Vec<zapfast_ui.favorites.Favorite> = [],
+}
+
+/// Seconds to wait after `failures` consecutive failures: 30, 60, 120, 240,
+/// 480, then 900 at every further failure.
+pub fn backoff_secs(failures: u32) -> i64 {
+    if failures == 0 {
+        return 0
+    }
+    let exponent = if failures - 1 > 5 {
+        5
+    } else {
+        failures - 1
+    }
+    let delay = FIRST_BACKOFF_SECS * (1 << exponent).to_i64()
+    if delay > MAX_BACKOFF_SECS {
+        MAX_BACKOFF_SECS
+    } else {
+        delay
+    }
+}
+
+/// Channels cannot be favorites, as on the phone.
+pub fn is_channel(chat: str) -> bool {
+    chat.ends_with("@newsletter")
+}
+
+/// An address without its device suffix (`user:4@server` becomes
+/// `user@server`), or the address unchanged when it is not an address.
+fn non_ad(address: str) -> str {
+    let parts = address.split("@")
+    if parts.len() == 2 {
+        let server = parts[1].clone()
+        let head = parts[0].clone()
+        let head_parts = head.split(":")
+        if head_parts.len() == 2 {
+            return "${head_parts[0]}@${server}"
+        }
+    }
+    address.clone()
+}
+
+/// A usable favorite id, with any device suffix removed. `.None` for an
+/// absent or malformed id, which the phone's list drops.
+fn jid_of(address: Option<str>) -> Option<str> {
+    if address is .Some(raw) {
+        let clean = non_ad(raw.clone())
+        let parts = clean.split("@")
+        if parts.len() == 2 {
+            if !parts[0].is_empty() && !parts[1].is_empty() {
+                return .Some(clean)
+            }
+        }
+    }
+    .None
+}
+
+/// The archive id of a favorite after learned privacy-id mappings, or the
+/// address itself when nothing is known. Device suffixes are removed as
+/// `Jid` does.
+fn canonical_chat(identity: Identity, chat: str) -> str {
+    let clean = non_ad(chat.clone())
+    let parts = clean.split("@")
+    if parts.len() != 2 {
+        return clean
+    }
+    let user = parts[0].clone()
+    let server = parts[1].clone()
+    if !identity.me.is_empty() && clean == identity.me {
+        return identity.me.clone()
+    }
+    if server == "lid" {
+        if !identity.me_lid.is_empty() && user == identity.me_lid {
+            return identity.me.clone()
+        }
+        for alias in identity.aliases {
+            if alias.lid == user {
+                let phone = "${alias.phone}@s.whatsapp.net"
+                if !identity.me.is_empty() && phone == identity.me {
+                    return identity.me.clone()
+                }
+                return phone
+            }
+        }
+    }
+    clean
+}
+
+/// The phone's favorites action, resolved to canonical chats in its own
+/// order. Missing or malformed ids and channels are dropped; the phone's own
+/// JID name is kept so the list goes back to it. Duplicates are left for the
+/// archive's merge (`apply_phone_favorites`).
+pub fn phone_list(
+    identity: Identity,
+    ids: Vec<Option<str>>,
+) -> Vec<zapfast_ui.favorites.Favorite> {
+    let list: Vec<zapfast_ui.favorites.Favorite> = []
+    for entry in ids {
+        if jid_of(entry) is .Some(jid) {
+            let chat = canonical_chat(identity.clone(), jid.clone())
+            if !is_channel(chat.clone()) {
+                list.push(zapfast_ui.favorites.Favorite {
+                    chat: chat,
+                    jid: jid,
+                })
+            }
+        }
+    }
+    list
+}
+
+/// Whether a new request may start: no snapshot or send is in flight and any
+/// retry deadline has passed.
+pub fn FavoriteChats.ready(s: FavoriteChats, now: i64) -> bool {
+    if s.reading || s.sending {
+        return false
+    }
+    if s.retry_at is .Some(retry) {
+        return now >= retry
+    }
+    true
+}
+
+/// Records a snapshot's or send's outcome, resetting the backoff on success
+/// or scheduling the next capped retry on failure.
+pub fn FavoriteChats.settle(mut s: FavoriteChats, success: bool, now: i64) {
+    if success {
+        s.failures = 0
+        s.retry_at = .None
+    } else {
+        s.failures = s.failures.saturating_add(1)
+        s.retry_at = .Some(now + backoff_secs(s.failures))
+    }
+}
+
+/// The list to send and the newest queued change it holds, when the phone's
+/// list is known and something waits for it.
+pub fn to_send(
+    synced_at: Option<i64>,
+    through: Option<i64>,
+    list: Vec<zapfast_ui.favorites.Favorite>,
+) -> Option<SendBatch> {
+    if synced_at is .None {
+        return .None
+    }
+    if through is .Some(newest) {
+        return .Some(SendBatch {
+            through: newest,
+            list: list.clone(),
+        })
+    }
+    .None
+}
+
+/// A phone list was applied to the archive. If ours was on its way, ours may
+/// lack the phone's change, so the merged list will be sent again.
+pub fn phone_list_applied(mut s: FavoriteChats) {
+    if s.sending {
+        s.overtaken = true
+    }
+}
+
+/// Learns the phone's list once, then sends queued changes.
+pub fn pump(mut s: FavoriteChats, input: PumpInput, now: i64) -> PumpAction {
+    if !input.connected || !input.has_client || !s.ready(now) {
+        return .Wait
+    }
+    if input.synced_at is .None {
+        s.reading = true
+        return .Read
+    }
+    if to_send(input.synced_at.clone(), input.through, input.list) is .Some(batch) {
+        s.sending = true
+        s.overtaken = false
+        return .Send(batch)
+    }
+    .Wait
+}
+
+/// The snapshot finished. Every list the phone had is applied by now, so a
+/// list still unknown is an empty one.
+pub fn read_finished(
+    mut s: FavoriteChats,
+    generation: u64,
+    current_generation: u64,
+    complete: bool,
+    now: i64,
+) -> ReadOutcome {
+    if generation != current_generation {
+        return .Stale
+    }
+    s.reading = false
+    s.settle(complete, now)
+    if !complete {
+        return .Incomplete
+    }
+    .Complete
+}
+
+/// The phone answered our send. On `Overtaken` the merged list still holds
+/// our changes; keep the queue and pump again. On `Accepted` the caller
+/// records `favorites_sent(through, at)` and pumps.
+pub fn send_finished(
+    mut s: FavoriteChats,
+    success: bool,
+    now: i64,
+) -> SentOutcome {
+    if !s.sending {
+        return .Ignored
+    }
+    s.sending = false
+    s.settle(success, now)
+    if !success {
+        return .Failed
+    }
+    if s.overtaken {
+        s.overtaken = false
+        return .Overtaken
+    }
+    .Accepted
+}
+
+const GROUP: str = "120363000000000042@g.us"
+const CHANNEL: str = "120363000000000099@newsletter"
+const PEER: str = "4917663430455@s.whatsapp.net"
+const LID: str = "167650256810092@lid"
+
+fn identity() -> Identity {
+    Identity {
+        aliases: [Alias { lid: "167650256810092", phone: "4917663430455" }],
+    }
+}
+
+fn chats(list: Vec<zapfast_ui.favorites.Favorite>) -> Vec<str> {
+    let out: Vec<str> = []
+    for favorite in list {
+        out.push(favorite.chat.clone())
+    }
+    out
+}
+
+test "the phone list keeps canonical chats in order and its own jids" {
+    let list = phone_list(
+        identity(),
+        [.Some(GROUP), .Some(LID), .Some(CHANNEL), .Some(GROUP)],
+    )
+    assert chats(list.clone()) == [GROUP, PEER, GROUP]
+    assert list[1].jid == LID
+    assert list[1].chat == PEER
+}
+
+test "missing and malformed phone entries are dropped" {
+    let list = phone_list(identity(), [.None, .Some(""), .Some("nobody"), .Some(GROUP)])
+    assert chats(list) == [GROUP]
+}
+
+test "device suffixes are stripped and channels are never favorites" {
+    let list = phone_list(
+        identity(),
+        [.Some("15550000002:3@s.whatsapp.net"), .Some(CHANNEL)],
+    )
+    assert chats(list.clone()) == ["15550000002@s.whatsapp.net"]
+    assert is_channel(CHANNEL)
+    assert !is_channel(GROUP)
+    assert !is_channel(PEER)
+}
+
+test "backoff doubles from thirty seconds and caps at fifteen minutes" {
+    assert backoff_secs(0) == 0
+    assert backoff_secs(1) == 30
+    assert backoff_secs(2) == 60
+    assert backoff_secs(3) == 120
+    assert backoff_secs(4) == 240
+    assert backoff_secs(5) == 480
+    assert backoff_secs(6) == 900
+    assert backoff_secs(7) == 900
+    assert backoff_secs(1_000) == 900
+}
+
+test "ready waits for a snapshot or send and for the retry deadline" {
+    let s = FavoriteChats {}
+    assert s.ready(100)
+    s.reading = true
+    assert !s.ready(100)
+    s.reading = false
+    s.sending = true
+    assert !s.ready(100)
+    s.sending = false
+    s.settle(false, 100)
+    assert s.retry_at == .Some(130)
+    assert !s.ready(129)
+    assert s.ready(130)
+    s.settle(true, 130)
+    assert s.failures == 0
+    assert s.retry_at is .None
+    assert s.ready(130)
+}
+
+test "a phone without favorites lets ours go out" {
+    let s = FavoriteChats {}
+    let read = pump(
+        mut s,
+        PumpInput { connected: true, has_client: true },
+        100,
+    )
+    assert read is .Read
+    assert s.reading
+    assert pump(
+        mut s,
+        PumpInput { connected: true, has_client: true, synced_at: .Some(0) },
+        100,
+    ) is .Wait
+    assert read_finished(mut s, 1, 1, true, 100) is .Complete
+    assert !s.reading
+    let sent = pump(
+        mut s,
+        PumpInput {
+            connected: true,
+            has_client: true,
+            synced_at: .Some(0),
+            through: .Some(1),
+            list: [zapfast_ui.favorites.Favorite { chat: PEER, jid: PEER }],
+        },
+        100,
+    )
+    assert sent is .Send
+    let .Send(batch) = sent else {
+        assert false
+        return
+    }
+    assert batch.through == 1
+    assert batch.list.len() == 1
+    assert s.sending
+    assert !s.ready(100)
+}
+
+test "a snapshot from an older privacy generation is ignored" {
+    let s = FavoriteChats { reading: true }
+    assert read_finished(mut s, 1, 2, true, 100) is .Stale
+    assert s.reading
+    assert s.failures == 0
+}
+
+test "an incomplete snapshot holds every later request with backoff" {
+    let s = FavoriteChats { reading: true }
+    assert read_finished(mut s, 1, 1, false, 100) is .Incomplete
+    assert !s.reading
+    assert s.failures == 1
+    assert s.retry_at == .Some(130)
+    let input = PumpInput { connected: true, has_client: true }
+    assert pump(mut s, input, 129) is .Wait
+    assert pump(mut s, input, 130) is .Read
+    assert s.reading
+}
+
+test "a phone list during a failed send still overtakes it" {
+    let s = FavoriteChats {}
+    pump(
+        mut s,
+        PumpInput {
+            connected: true,
+            has_client: true,
+            synced_at: .Some(1),
+            through: .Some(2),
+            list: [zapfast_ui.favorites.Favorite { chat: GROUP, jid: GROUP }],
+        },
+        100,
+    )
+    assert s.sending
+    phone_list_applied(mut s)
+    assert s.overtaken
+    assert send_finished(mut s, false, 100) is .Failed
+    assert s.failures == 1
+    assert s.retry_at == .Some(130)
+    assert s.overtaken
+}
+
+test "a list that overtakes ours is sent again merged" {
+    let s = FavoriteChats {}
+    let first = pump(
+        mut s,
+        PumpInput {
+            connected: true,
+            has_client: true,
+            synced_at: .Some(1),
+            through: .Some(2),
+            list: [zapfast_ui.favorites.Favorite { chat: PEER, jid: PEER }],
+        },
+        100,
+    )
+    assert first is .Send
+    phone_list_applied(mut s)
+    assert s.overtaken
+    assert send_finished(mut s, true, 100) is .Overtaken
+    assert !s.sending
+    assert !s.overtaken
+    assert s.failures == 0
+    let again = pump(
+        mut s,
+        PumpInput {
+            connected: true,
+            has_client: true,
+            synced_at: .Some(1),
+            through: .Some(2),
+            list: [
+                zapfast_ui.favorites.Favorite { chat: GROUP, jid: GROUP },
+                zapfast_ui.favorites.Favorite { chat: PEER, jid: PEER },
+            ],
+        },
+        100,
+    )
+    assert again is .Send
+    let .Send(batch) = again else {
+        assert false
+        return
+    }
+    assert chats(batch.list) == [GROUP, PEER]
+    assert s.sending
+}
+
+test "an accepted send clears the queue marker and fires the next pump" {
+    let s = FavoriteChats {}
+    pump(
+        mut s,
+        PumpInput {
+            connected: true,
+            has_client: true,
+            synced_at: .Some(1),
+            through: .Some(2),
+            list: [zapfast_ui.favorites.Favorite { chat: GROUP, jid: GROUP }],
+        },
+        100,
+    )
+    assert send_finished(mut s, true, 100) is .Accepted
+    assert !s.sending
+    assert !s.overtaken
+    assert to_send(.Some(1), .None, []) is .None
+    assert to_send(.None, .Some(2), []) is .None
+}
+
+test "a send answer with nothing in flight is ignored" {
+    let s = FavoriteChats {}
+    assert send_finished(mut s, true, 100) is .Ignored
+    assert s.failures == 0
+    assert s.retry_at is .None
+    assert !s.sending
+}
+
+test "pump waits while disconnected, without a client, or with no queue" {
+    let s = FavoriteChats {}
+    assert pump(mut s, PumpInput {}, 100) is .Wait
+    assert pump(
+        mut s,
+        PumpInput { connected: true, has_client: false },
+        100,
+    ) is .Wait
+    assert pump(
+        mut s,
+        PumpInput {
+            connected: true,
+            has_client: true,
+            synced_at: .Some(1),
+        },
+        100,
+    ) is .Wait
+    assert !s.reading
+    assert !s.sending
+}

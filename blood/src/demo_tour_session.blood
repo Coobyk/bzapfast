@@ -1,0 +1,1105 @@
+//! Local replies to the demo tour's commands, ported from the pure logic of
+//! `src/demo/tour/session.rs`.
+//!
+//! The offline tour drives the real interface, so every command it emits is
+//! answered here from the sample data: archiving a chat, creating and voting
+//! in polls, link previews, sent text, stickers and voice notes, reactions,
+//! GIF pages, blocking, disappearing timers, chat search, receipts, call
+//! controls and the call log. The state they change lives in [`Session`]; the
+//! results the tour's shell still has to apply (closing a chat, delivering a
+//! preview, GIF page or call) are [`Effect`]s.
+//!
+//! Skipped, since they draw egui, touch the filesystem, encode audio, or
+//! depend on the rest of the demo harness:
+//!
+//! - the `App` shell and its widgets: the open dialog, the actions
+//!   (`Action::CloseChat`), the backend event delivery
+//!   (`deliver_demo_event`) and `App::link_preview_arrived` are represented
+//!   by [`Effect`]s the caller applies;
+//! - the picture editor's inspection and writing (`Command::InspectPicture`,
+//!   `Command::ApplyPictureEdit`, `backend::picture_edit::write` and the
+//!   staged attachment swap);
+//! - reading a sticker file's size (`path.metadata`) and encoding or writing
+//!   a voice note (`voice::encode`, the media cache file and its path): a
+//!   voice note is filed with no bytes and no path, and a sticker's size is
+//!   supplied by the caller of [`send_sticker`];
+//! - the sample site's stock thumbnail (`stock::thumbnail(SPOTIFAST)`), so a
+//!   link preview carries no picture;
+//! - the sample clock (`crate::util::now`), which the caller passes in.
+
+namespace zapfast_ui.demo_tour_session
+
+/// The id prefix of the call entries the tour files in its chats.
+pub const TOUR_CALL_ENTRY: str = "zapfast-call-tour-"
+
+/// The title and description of the sample site's link preview.
+pub const SITE_TITLE: str = "spotifast.rocks"
+pub const SITE_DESCRIPTION: str =
+    "Spotify, native and fast. A lightweight Spotify client written in Rust with egui."
+
+/// One snapshot of the tour's live call, as its controls change it.
+///
+/// The call's phase and clock come from the shared call state; the mute,
+/// speaker and camera flags are the ones the call screen drives, which
+/// `zapfast_ui.call_state.CallUpdate` leaves to the audio and video layers.
+@derive(Eq)
+pub struct TourCall {
+    pub chat: str = ""
+    pub video: bool = false
+    pub phase: zapfast_ui.call_state.CallPhase = .Placing
+    /// When the call became active, on the caller's clock.
+    pub started: Option<i64> = .None
+    pub remote_video: bool = false
+    pub muted: bool = false
+    pub speaker_muted: bool = false
+    pub camera_on: bool = false,
+}
+
+/// The demo tour's own state: the sample chats and conversations it answers
+/// commands against, plus the search, receipt, call and call-log fields the
+/// local replies touch.
+pub struct Session {
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+    pub conversations: Map<str, zapfast_ui.account.Conversation> = Map.new()
+    pub open_chat: Option<str> = .None
+    pub poll_creating: bool = false
+    /// Whether a dialog is open; creating a poll closes it.
+    pub dialog_open: bool = false
+    /// Poll votes in flight, keyed by chat and message.
+    pub poll_voting: Vec<(str, str)> = []
+    pub gif_results: Vec<zapfast_ui.model.Gif> = []
+    pub gif_pending: bool = false
+    pub gif_error: Option<zapfast_ui.model.GifError> = .None
+    pub blocklist: Option<Set<str>> = .None
+    pub stickers_pending: bool = false
+    pub chat_search: str = ""
+    pub chat_search_hits: Vec<zapfast_ui.model.Message> = []
+    pub chat_search_truncated: bool = false
+    pub chat_search_pending: bool = false
+    pub chat_search_selected: Option<u64> = .None
+    pub message_receipts: Option<zapfast_ui.model.MessageReceipts> = .None
+    pub call: Option<TourCall> = .None
+    pub call_log: Vec<zapfast_ui.model.Message> = []
+    pub call_log_loaded: bool = false
+    pub scroll_to_bottom: bool = false,
+}
+
+/// What a local reply asks the tour's shell to do beyond changing [`Session`].
+pub enum Effect {
+    /// The open chat was archived, so its view closes.
+    CloseChat,
+    /// The preview built for `url`; handed to `App::link_preview_arrived`.
+    LinkPreview {
+        url: str,
+        preview: Option<zapfast_ui.model.ComposedPreview>,
+    },
+    /// A further page of GIF results, delivered as the backend's
+    /// `Event::Gifs`.
+    Gifs {
+        query: str,
+        offset: u64,
+        request: u64,
+        page: zapfast_ui.model.GifPage,
+    },
+    /// The call after a control changed it, delivered as the backend's
+    /// `Event::Call`.
+    Call(TourCall),
+}
+
+/// The card for a link to the sample's own site, as the worker would make
+/// it. Other links have no preview; the thumbnail picture stays in Rust.
+pub fn link_preview(url: str) -> Option<zapfast_ui.model.ComposedPreview> {
+    if url.contains(SITE_TITLE) {
+        return .Some(zapfast_ui.model.ComposedPreview {
+            preview: zapfast_ui.model.LinkPreview {
+                url: url.clone(),
+                title: .Some(SITE_TITLE),
+                description: .Some(SITE_DESCRIPTION),
+            },
+            thumbnail: .None,
+        })
+    }
+    .None
+}
+
+/// Resolves an explicit quote source rather than assuming it belongs to the
+/// destination chat.
+fn quote(
+    s: Session,
+    chat: str,
+    target: zapfast_ui.model.ReplyTarget,
+) -> Option<zapfast_ui.model.Quoted> {
+    let source = target.source_chat(chat)
+    if s.conversations.lookup(source) is .Some(conversation) {
+        for row in conversation.messages {
+            if row.id == target.id {
+                return .Some(zapfast_ui.model.Quoted {
+                    chat: target.chat.clone(),
+                    id: target.id.clone(),
+                    sender: row.sender.clone(),
+                    sender_name: row.sender_name.clone(),
+                    summary: row.summary(),
+                    labelled: .Some(row.content.labelled()),
+                    mentions: row.mentions.clone(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// A message the tour sends itself, numbered by the chat's message count.
+fn outgoing(
+    s: Session,
+    chat: str,
+    content: zapfast_ui.model.Content,
+    now: i64,
+) -> zapfast_ui.model.Message {
+    let count: u64 = 0
+    if s.conversations.lookup(chat.clone()) is .Some(conversation) {
+        count = conversation.messages.len()
+    }
+    zapfast_ui.demo.message(chat, "tour-${count}", true, now, content)
+}
+
+/// Files a message the tour sent: the chat row's preview and activity, the
+/// conversation and the scroll.
+pub fn append(mut s: Session, row: zapfast_ui.model.Message) {
+    for chat in mut s.chats {
+        if chat.id == row.chat {
+            chat.last_activity = row.timestamp
+            chat.last = .Some(zapfast_ui.model.LastMessage {
+                labelled: row.content.labelled(),
+                from_me: row.from_me,
+                sender: row.sender.clone(),
+                sender_name: row.sender_name.clone(),
+                summary: row.content.summary(),
+                full: row.content.full_summary(),
+                status: row.status,
+            })
+        }
+    }
+    if s.conversations.lookup(row.chat.clone()) is .Some(conversation) {
+        let updated = conversation.clone()
+        updated.messages.push(row.clone())
+        s.conversations.insert(row.chat.clone(), updated)
+    } else {
+        let fresh = zapfast_ui.account.Conversation {}
+        fresh.messages.push(row.clone())
+        s.conversations.insert(row.chat.clone(), fresh)
+    }
+    s.scroll_to_bottom = true
+}
+
+/// Sends a sticker from `path`, sized by `size` (the caller reads the file).
+pub fn send_sticker(
+    mut s: Session,
+    chat: str,
+    path: str,
+    size: u64,
+    quoting: Option<zapfast_ui.model.ReplyTarget>,
+    now: i64,
+) {
+    let media = zapfast_ui.demo.media("image/webp", size, .Some(192), .Some(192))
+    media.path = .Some(path.clone())
+    let row = outgoing(
+        s.clone(),
+        chat.clone(),
+        zapfast_ui.model.Content.Sticker {
+            media: media,
+            animated: false,
+            audio: .None,
+        },
+        now,
+    )
+    let quoted: Option<zapfast_ui.model.Quoted> = .None
+    if quoting is .Some(target) {
+        quoted = quote(s.clone(), chat.clone(), target.clone())
+    }
+    row.quoted = quoted
+    append(mut s, row)
+}
+
+/// Sends a voice note, filed under the tour's own id. The clip's audio bytes
+/// and waveform come from `samples`; encoding the file stays in Rust.
+pub fn send_voice(
+    mut s: Session,
+    chat: str,
+    samples: Vec<f32>,
+    quoting: Option<zapfast_ui.model.ReplyTarget>,
+    now: i64,
+) {
+    let media = zapfast_ui.demo.media("audio/ogg; codecs=opus", 0, .None, .None)
+    let raw = samples.len().to_f64() / zapfast_ui.voice.RATE.to_f64()
+    let rounded = std.f64.round(raw)
+    let seconds: u32 = if rounded < 1.0 { 1 } else { rounded.to_u32() }
+    let row = outgoing(
+        s.clone(),
+        chat.clone(),
+        zapfast_ui.model.Content.Audio {
+            media: media,
+            seconds: .Some(seconds),
+            voice_note: true,
+            waveform: zapfast_ui.voice.waveform(samples.clone()),
+        },
+        now,
+    )
+    row.id = "tour-voice"
+    let quoted: Option<zapfast_ui.model.Quoted> = .None
+    if quoting is .Some(target) {
+        quoted = quote(s.clone(), chat.clone(), target.clone())
+    }
+    row.quoted = quoted
+    append(mut s, row)
+}
+
+/// Applies one poll vote: the old selections come off, the new ones go on,
+/// and the voter count follows whether the ballot is empty.
+fn vote_poll(mut s: Session, chat: str, message: str, choices: Vec<u64>) {
+    if s.conversations.lookup(chat.clone()) is .Some(conversation) {
+        let updated = conversation.clone()
+        for row in mut updated.messages {
+            if row.id == message {
+                let content = row.content.clone()
+                if content is .Poll { question, options, state } {
+                    let poll_state = state.clone()
+                    for old in poll_state.selected.clone() {
+                        if old < poll_state.counts.len() {
+                            poll_state.counts[old] = poll_state.counts[old].saturating_sub(1)
+                        }
+                    }
+                    if poll_state.selected.len() > 0 {
+                        poll_state.voters = poll_state.voters.saturating_sub(1)
+                    }
+                    for new_choice in choices.clone() {
+                        if new_choice < poll_state.counts.len() {
+                            poll_state.counts[new_choice] += 1
+                        }
+                    }
+                    if choices.len() > 0 {
+                        poll_state.voters += 1
+                    }
+                    poll_state.selected = choices.clone()
+                    row.content = .Poll {
+                        question: question.clone(),
+                        options: options.clone(),
+                        state: poll_state,
+                    }
+                }
+            }
+        }
+        s.conversations.insert(chat.clone(), updated)
+    }
+    let kept: Vec<(str, str)> = []
+    for pair in s.poll_voting {
+        if pair.0 != chat || pair.1 != message {
+            kept.push(pair.clone())
+        }
+    }
+    s.poll_voting = kept
+}
+
+/// The text fields chat search looks at, as the archive's `SEARCHED_TEXT`.
+fn searchable_fields(content: zapfast_ui.model.Content) -> Vec<str> {
+    match content {
+        .Text { text, .. } => [text.clone()],
+        .Interactive { text, .. } => [text.clone()],
+        .Image { caption, .. } => optional_text(caption),
+        .Video { caption, .. } => optional_text(caption),
+        .Document { file_name, caption, .. } => {
+            let out: Vec<str> = [file_name.clone()]
+            if caption is .Some(text) {
+                out.push(text.clone())
+            }
+            out
+        }
+        .StickerPack { name, caption, .. } => {
+            let out: Vec<str> = [name.clone()]
+            if caption is .Some(text) {
+                out.push(text.clone())
+            }
+            out
+        }
+        .Poll { question, .. } => [question.clone()],
+        .Contact { display_name, .. } => [display_name.clone()],
+        .Location { name, .. } => optional_text(name.clone()),
+        _ => [],
+    }
+}
+
+fn optional_text(text: Option<str>) -> Vec<str> {
+    if text is .Some(value) {
+        return [value.clone()]
+    }
+    []
+}
+
+/// Whether `row` matches `query` the way `Message::text_matching` does.
+fn message_matches(row: zapfast_ui.model.Message, query: str) -> bool {
+    let needle = zapfast_ui.util.search_key(query.trim())
+    if needle.is_empty() {
+        return false
+    }
+    for field in searchable_fields(row.content) {
+        for line in field.lines() {
+            if zapfast_ui.util.search_key(line).contains(needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The call the tour last showed, changed by `muted`.
+pub fn set_call_muted(mut s: Session, muted: bool) -> Option<TourCall> {
+    if s.call is .Some(current) && current.phase.is_live() {
+        let call = current.clone()
+        call.muted = muted
+        s.call = .Some(call.clone())
+        return .Some(call)
+    }
+    .None
+}
+
+/// The call the tour last showed, with its speaker silenced or restored.
+pub fn set_call_speaker_muted(mut s: Session, muted: bool) -> Option<TourCall> {
+    if s.call is .Some(current) && current.phase.is_live() {
+        let call = current.clone()
+        call.speaker_muted = muted
+        s.call = .Some(call.clone())
+        return .Some(call)
+    }
+    .None
+}
+
+/// The call the tour last showed, with its camera turned on or off.
+pub fn set_call_camera(mut s: Session, on: bool) -> Option<TourCall> {
+    if s.call is .Some(current) && current.phase.is_live() {
+        let call = current.clone()
+        call.camera_on = on
+        s.call = .Some(call.clone())
+        return .Some(call)
+    }
+    .None
+}
+
+/// The call the tour last showed, answered: active now, with both video
+/// directions following whether the call is a video call.
+pub fn answer_call(mut s: Session, now: i64) -> Option<TourCall> {
+    if s.call is .Some(current) && current.phase.is_live() {
+        let call = current.clone()
+        call.phase = .Active
+        call.started = .Some(now)
+        call.remote_video = call.video
+        call.camera_on = call.video
+        s.call = .Some(call.clone())
+        return .Some(call)
+    }
+    .None
+}
+
+/// The tour's local answer to one command its interface emitted.
+pub fn respond(
+    mut s: Session,
+    command: zapfast_ui.backend.Command,
+    now: i64,
+) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    match command {
+        .SetArchived(chat, archived) => {
+            let found: bool = false
+            for shown in mut s.chats {
+                if shown.id == chat {
+                    shown.archived = archived
+                    found = true
+                }
+            }
+            if found && archived {
+                if s.open_chat is .Some(open) && open == chat {
+                    effects.push(.CloseChat)
+                }
+            }
+        }
+        .CreatePoll { chat, draft } => {
+            let counts: Vec<u64> = []
+            for option in draft.options.clone() {
+                counts.push(0)
+            }
+            let state = zapfast_ui.model.PollState {
+                selectable: draft.selectable(),
+                counts: counts,
+                can_vote: true,
+                history_complete: true,
+            }
+            let row = outgoing(
+                s.clone(),
+                chat.clone(),
+                zapfast_ui.model.Content.Poll {
+                    question: draft.question.clone(),
+                    options: draft.options.clone(),
+                    state: state,
+                },
+                now,
+            )
+            append(mut s, row)
+            s.poll_creating = false
+            s.dialog_open = false
+        }
+        .VotePoll { chat, message, choices } => {
+            vote_poll(mut s, chat, message, choices)
+        }
+        .FetchLinkPreview { url } => {
+            effects.push(.LinkPreview {
+                url: url.clone(),
+                preview: link_preview(url.clone()),
+            })
+        }
+        .SendText { chat, text, quoting, mentions, preview } => {
+            let quoted: Option<zapfast_ui.model.Quoted> = .None
+            if quoting is .Some(target) {
+                quoted = quote(s.clone(), chat.clone(), target.clone())
+            }
+            let content: zapfast_ui.model.Content = zapfast_ui.model.Content.text(text.clone())
+            let thumbnail: Option<Vec<u8>> = .None
+            if preview is .Some(composed) {
+                content = .Text {
+                    text: text.clone(),
+                    preview: .Some(composed.preview.clone()),
+                }
+                thumbnail = composed.thumbnail.clone()
+            }
+            let row = outgoing(s.clone(), chat.clone(), content, now)
+            row.thumbnail = thumbnail
+            row.quoted = quoted
+            let refs: Vec<zapfast_ui.model.MentionRef> = []
+            for id in mentions {
+                let parts = id.split("@")
+                let user: str = if parts.len() > 0 { parts[0] } else { "" }
+                refs.push(zapfast_ui.model.MentionRef {
+                    user: user.clone(),
+                    id: id.clone(),
+                })
+            }
+            row.mentions = refs
+            append(mut s, row)
+        }
+        .SendSticker { chat, path, quoting } => {
+            send_sticker(mut s, chat, path, 0, quoting, now)
+        }
+        .SearchGifs { query, offset, request, .. } => {
+            if offset > 0 {
+                let gifs: Vec<zapfast_ui.model.Gif> = []
+                let index = s.gif_results.len()
+                while index > 0 {
+                    index -= 1
+                    let gif = s.gif_results[index].clone()
+                    let original = gif.id.clone()
+                    gif.id = "${original}-${offset}"
+                    gifs.push(gif)
+                }
+                effects.push(.Gifs {
+                    query: query.clone(),
+                    offset: offset,
+                    request: request,
+                    page: zapfast_ui.model.GifPage {
+                        gifs: gifs,
+                        next_offset: .None,
+                    },
+                })
+            } else {
+                s.gif_pending = false
+                s.gif_error = .None
+            }
+        }
+        .SetBlocked { chat, blocked } => {
+            let ids: Set<str> = Set.new<str>()
+            if s.blocklist is .Some(existing) {
+                ids = existing.clone()
+            }
+            if blocked {
+                ids.insert(chat.clone())
+            } else {
+                let _ = ids.remove(chat.clone())
+            }
+            s.blocklist = .Some(ids)
+        }
+        .SetDisappearingTimer { chat, seconds } => {
+            for known in mut s.chats {
+                if known.id == chat {
+                    known.ephemeral_expiration = .Some(seconds)
+                }
+            }
+        }
+        .RecentStickers => {
+            s.stickers_pending = false
+        }
+        .SearchChatMessages { chat, query, from, until } => {
+            let hits: Vec<zapfast_ui.model.Message> = []
+            if s.conversations.lookup(chat.clone()) is .Some(conversation) {
+                let index = conversation.messages.len()
+                while index > 0 {
+                    index -= 1
+                    let row = conversation.messages[index].clone()
+                    let matched: bool = query.is_empty() || message_matches(row.clone(), query)
+                    let in_range: bool = true
+                    if from is .Some(start) && row.timestamp < start {
+                        in_range = false
+                    }
+                    if until is .Some(end) && row.timestamp >= end {
+                        in_range = false
+                    }
+                    if matched && in_range {
+                        hits.push(row)
+                    }
+                }
+            }
+            if s.open_chat is .Some(open) && open == chat && query == s.chat_search.trim() {
+                s.chat_search_hits = hits
+                s.chat_search_truncated = false
+                s.chat_search_pending = false
+                s.chat_search_selected = .None
+            }
+        }
+        .WatchReceipts(.Some((chat, message))) => {
+            s.message_receipts = .Some(zapfast_ui.model.MessageReceipts {
+                chat: chat.clone(),
+                message: message.clone(),
+                recipients: zapfast_ui.demo.sample_recipients(now),
+            })
+        }
+        .SendVoice { chat, samples, quoting } => {
+            send_voice(mut s, chat, samples, quoting, now)
+        }
+        .React { chat, message, emoji } => {
+            if s.conversations.lookup(chat.clone()) is .Some(conversation) {
+                let updated = conversation.clone()
+                for row in mut updated.messages {
+                    if row.id == message {
+                        let kept: Vec<zapfast_ui.model.Reaction> = []
+                        for reaction in row.reactions.clone() {
+                            if !reaction.from_me {
+                                kept.push(reaction.clone())
+                            }
+                        }
+                        if !emoji.is_empty() {
+                            kept.push(zapfast_ui.model.Reaction {
+                                sender: zapfast_ui.demo.ME,
+                                from_me: true,
+                                emoji: emoji.clone(),
+                            })
+                        }
+                        row.reactions = kept
+                    }
+                }
+                s.conversations.insert(chat.clone(), updated)
+            }
+        }
+        .SetCallMuted(muted) => {
+            if set_call_muted(mut s, muted) is .Some(call) {
+                effects.push(.Call(call))
+            }
+        }
+        .SetCallSpeakerMuted(muted) => {
+            if set_call_speaker_muted(mut s, muted) is .Some(call) {
+                effects.push(.Call(call))
+            }
+        }
+        .SetCallCamera(on) => {
+            if set_call_camera(mut s, on) is .Some(call) {
+                effects.push(.Call(call))
+            }
+        }
+        .AnswerCall => {
+            if answer_call(mut s, now) is .Some(call) {
+                effects.push(.Call(call))
+            }
+        }
+        .LoadCallLog => {
+            let log: Vec<zapfast_ui.model.Message> = zapfast_ui.demo.call_entries(now)
+            for chat in s.conversations.keys_view() {
+                if s.conversations.lookup(chat.clone()) is .Some(conversation) {
+                    for row in conversation.messages {
+                        if row.id.starts_with(TOUR_CALL_ENTRY) {
+                            log.push(row.clone())
+                        }
+                    }
+                }
+            }
+            log.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+            s.call_log = log
+            s.call_log_loaded = true
+        }
+        _ => {}
+    }
+    effects
+}
+
+fn sample_session() -> Session {
+    let chat = zapfast_ui.model.Chat.new("alice", "Alice")
+    let s = Session {}
+    s.chats.push(chat)
+    s.conversations.insert("alice", zapfast_ui.account.Conversation {})
+    s
+}
+
+fn add_message(mut s: Session, chat: str, id: str, from_me: bool, at: i64, text: str) {
+    let conversation = s.conversations.lookup(chat.clone()) ?? zapfast_ui.account.Conversation {}
+    conversation.messages.push(zapfast_ui.demo.message(
+        chat.clone(),
+        id,
+        from_me,
+        at,
+        zapfast_ui.model.Content.text(text),
+    ))
+    s.conversations.insert(chat.clone(), conversation)
+}
+
+test "a site link gets a preview and other links do not" {
+    let preview = link_preview("https://spotifast.rocks/album")
+    if preview is .Some(composed) {
+        assert composed.preview.url == "https://spotifast.rocks/album"
+        assert composed.preview.title == .Some("spotifast.rocks")
+        assert composed.preview.description is .Some
+        assert composed.thumbnail is .None
+    } else {
+        assert false
+    }
+    assert link_preview("https://example.com") is .None
+
+    let s = Session {}
+    let effects = respond(mut s, .FetchLinkPreview { url: "https://spotifast.rocks" }, 0)
+    assert effects.len() == 1
+    if effects[0] is .LinkPreview { url, preview } {
+        assert url == "https://spotifast.rocks"
+        assert preview is .Some
+    } else {
+        assert false
+    }
+}
+
+test "archiving the open chat closes it" {
+    let s = sample_session()
+    s.open_chat = .Some("alice")
+    let effects = respond(mut s, .SetArchived("alice", true), 100)
+    assert s.chats[0].archived
+    assert effects.len() == 1
+    assert effects[0] is .CloseChat
+
+    let other = sample_session()
+    other.open_chat = .Some("bob")
+    let none = respond(mut other, .SetArchived("alice", true), 100)
+    assert none.len() == 0
+    assert other.chats[0].archived
+}
+
+test "creating a poll files it with a zero-vote state" {
+    let s = sample_session()
+    s.poll_creating = true
+    s.dialog_open = true
+    let draft = zapfast_ui.model.PollDraft {
+        question: "Lunch?",
+        options: ["Pizza", "Sushi"],
+        multiple: false,
+    }
+    respond(mut s, .CreatePoll { chat: "alice", draft: draft }, 500)
+    assert !s.poll_creating
+    assert !s.dialog_open
+    assert s.scroll_to_bottom
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        assert conversation.messages.len() == 1
+        let row = conversation.messages[0].clone()
+        assert row.id == "tour-0"
+        assert row.from_me
+        if row.content is .Poll { question, options, state } {
+            assert question == "Lunch?"
+            assert options.len() == 2
+            assert options[0] == "Pizza"
+            assert state.selectable == 1
+            assert state.counts.len() == 2
+            assert state.counts[0] == 0
+            assert state.counts[1] == 0
+            assert state.can_vote
+            assert state.history_complete
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if s.chats[0].last is .Some(last) {
+        assert last.summary == "Poll: Lunch?"
+        assert last.labelled
+    } else {
+        assert false
+    }
+}
+
+test "voting moves counts and voters" {
+    let s = sample_session()
+    let draft = zapfast_ui.model.PollDraft {
+        question: "Tea?",
+        options: ["Black", "Green"],
+        multiple: true,
+    }
+    respond(mut s, .CreatePoll { chat: "alice", draft: draft }, 10)
+    s.poll_voting.push(("alice", "tour-0"))
+    respond(
+        mut s,
+        .VotePoll { chat: "alice", message: "tour-0", choices: [1] },
+        20,
+    )
+    assert s.poll_voting.len() == 0
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        if conversation.messages[0].content is .Poll { state, .. } {
+            assert state.selected == [1]
+            assert state.counts[0] == 0
+            assert state.counts[1] == 1
+            assert state.voters == 1
+        } else {
+            assert false
+        }
+    }
+    respond(
+        mut s,
+        .VotePoll { chat: "alice", message: "tour-0", choices: [0] },
+        30,
+    )
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        if conversation.messages[0].content is .Poll { state, .. } {
+            assert state.selected == [0]
+            assert state.counts[0] == 1
+            assert state.counts[1] == 0
+            assert state.voters == 1
+        } else {
+            assert false
+        }
+    }
+    respond(
+        mut s,
+        .VotePoll { chat: "alice", message: "tour-0", choices: [] },
+        40,
+    )
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        if conversation.messages[0].content is .Poll { state, .. } {
+            assert state.selected.len() == 0
+            assert state.counts[0] == 0
+            assert state.voters == 0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "sending text appends a tour message and quotes the target" {
+    let s = sample_session()
+    add_message(mut s, "alice", "m1", false, 100, "Hello")
+    let composed = zapfast_ui.model.ComposedPreview {
+        preview: zapfast_ui.model.LinkPreview {
+            url: "https://example.com",
+            title: .Some("Example"),
+            description: .None,
+        },
+        thumbnail: .Some([1, 2, 3]),
+    }
+    respond(
+        mut s,
+        .SendText {
+            chat: "alice",
+            text: "see https://example.com",
+            quoting: .Some(zapfast_ui.model.ReplyTarget { id: "m1" }),
+            mentions: ["4917@s.whatsapp.net"],
+            preview: .Some(composed),
+        },
+        200,
+    )
+    assert s.scroll_to_bottom
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        assert conversation.messages.len() == 2
+        let row = conversation.messages[1].clone()
+        assert row.id == "tour-1"
+        assert row.from_me
+        assert row.chat == "alice"
+        assert row.thumbnail is .Some
+        if row.content is .Text { text, preview } {
+            assert text == "see https://example.com"
+            if preview is .Some(link) {
+                assert link.url == "https://example.com"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        if row.quoted is .Some(quoted) {
+            assert quoted.id == "m1"
+            assert quoted.summary == "Hello"
+            assert quoted.labelled == .Some(false)
+        } else {
+            assert false
+        }
+        assert row.mentions.len() == 1
+        assert row.mentions[0].user == "4917"
+        assert row.mentions[0].id == "4917@s.whatsapp.net"
+    } else {
+        assert false
+    }
+}
+
+test "sending a sticker and a voice note" {
+    let s = sample_session()
+    respond(
+        mut s,
+        .SendSticker { chat: "alice", path: "/tmp/cat.webp", quoting: .None },
+        300,
+    )
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        assert conversation.messages.len() == 1
+        let row = conversation.messages[0].clone()
+        assert row.id == "tour-0"
+        if row.content is .Sticker { media, animated, .. } {
+            assert media.mime == "image/webp"
+            assert media.width == .Some(192)
+            assert media.path == .Some("/tmp/cat.webp")
+            assert !animated
+        } else {
+            assert false
+        }
+    }
+    let samples: Vec<f32> = [0.0, 0.5, -0.5]
+    respond(
+        mut s,
+        .SendVoice { chat: "alice", samples: samples, quoting: .None },
+        400,
+    )
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        assert conversation.messages.len() == 2
+        let row = conversation.messages[1].clone()
+        assert row.id == "tour-voice"
+        if row.content is .Audio { seconds, voice_note, waveform, .. } {
+            assert seconds == .Some(1)
+            assert voice_note
+            assert waveform.len() > 0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a further GIF page reverses and suffixes ids" {
+    let s = Session {}
+    s.gif_results = [
+        zapfast_ui.model.Gif { id: "a" },
+        zapfast_ui.model.Gif { id: "b" },
+    ]
+    let effects = respond(
+        mut s,
+        .SearchGifs { query: "cat", key: "k", offset: 2, request: 7 },
+        0,
+    )
+    assert effects.len() == 1
+    if effects[0] is .Gifs { query, offset, request, page } {
+        assert query == "cat"
+        assert offset == 2
+        assert request == 7
+        assert page.next_offset is .None
+        assert page.gifs.len() == 2
+        assert page.gifs[0].id == "b-2"
+        assert page.gifs[1].id == "a-2"
+    } else {
+        assert false
+    }
+    s.gif_pending = true
+    s.gif_error = .Some(zapfast_ui.model.GifError { message: "boom" })
+    let none = respond(
+        mut s,
+        .SearchGifs { query: "cat", key: "k", offset: 0, request: 8 },
+        0,
+    )
+    assert none.len() == 0
+    assert !s.gif_pending
+    assert s.gif_error is .None
+}
+
+test "blocking, disappearing timers and stickers update local state" {
+    let s = sample_session()
+    respond(mut s, .SetBlocked { chat: "alice", blocked: true }, 0)
+    if s.blocklist is .Some(ids) {
+        assert ids.contains("alice")
+    } else {
+        assert false
+    }
+    respond(mut s, .SetBlocked { chat: "alice", blocked: false }, 0)
+    if s.blocklist is .Some(ids) {
+        assert !ids.contains("alice")
+    } else {
+        assert false
+    }
+    respond(
+        mut s,
+        .SetDisappearingTimer { chat: "alice", seconds: 86_400 },
+        0,
+    )
+    assert s.chats[0].ephemeral_expiration == .Some(86_400)
+    s.stickers_pending = true
+    respond(mut s, .RecentStickers, 0)
+    assert !s.stickers_pending
+}
+
+test "chat search filters by query and range, newest first" {
+    let s = sample_session()
+    add_message(mut s, "alice", "m1", false, 100, "alpha one")
+    add_message(mut s, "alice", "m2", true, 200, "beta alpha")
+    add_message(mut s, "alice", "m3", false, 300, "gamma")
+    s.open_chat = .Some("alice")
+    s.chat_search = " alpha "
+    respond(
+        mut s,
+        .SearchChatMessages { chat: "alice", query: "alpha", from: .None, until: .None },
+        0,
+    )
+    assert s.chat_search_hits.len() == 2
+    assert s.chat_search_hits[0].id == "m2"
+    assert s.chat_search_hits[1].id == "m1"
+    assert !s.chat_search_truncated
+    assert !s.chat_search_pending
+    assert s.chat_search_selected is .None
+
+    respond(
+        mut s,
+        .SearchChatMessages {
+            chat: "alice",
+            query: "alpha",
+            from: .Some(100),
+            until: .Some(200),
+        },
+        0,
+    )
+    assert s.chat_search_hits.len() == 1
+    assert s.chat_search_hits[0].id == "m1"
+
+    // A search for a chat that is not open leaves the hits alone.
+    respond(
+        mut s,
+        .SearchChatMessages { chat: "bob", query: "alpha", from: .None, until: .None },
+        0,
+    )
+    assert s.chat_search_hits.len() == 1
+    assert s.chat_search_hits[0].id == "m1"
+
+    // A search for an older query does not replace the newer hits.
+    s.chat_search = "gamma"
+    respond(
+        mut s,
+        .SearchChatMessages { chat: "alice", query: "alpha", from: .None, until: .None },
+        0,
+    )
+    assert s.chat_search_hits.len() == 1
+}
+
+test "receipts and reactions update the open message" {
+    let s = sample_session()
+    add_message(mut s, "alice", "m1", true, 100, "hi")
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        let updated = conversation.clone()
+        updated.messages[0].reactions = [
+            zapfast_ui.model.Reaction { sender: "me", from_me: true, emoji: "👍" },
+            zapfast_ui.model.Reaction { sender: "bob", from_me: false, emoji: "❤" },
+        ]
+        s.conversations.insert("alice", updated)
+    }
+    respond(mut s, .WatchReceipts(.Some(("alice", "m1"))), 50)
+    if s.message_receipts is .Some(r) {
+        assert r.chat == "alice"
+        assert r.message == "m1"
+        assert r.recipients.len() > 0
+    } else {
+        assert false
+    }
+    respond(mut s, .React { chat: "alice", message: "m1", emoji: "🎉" }, 60)
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        let reactions = conversation.messages[0].reactions
+        assert reactions.len() == 2
+        assert reactions[0].sender == "bob"
+        assert reactions[1].from_me
+        assert reactions[1].emoji == "🎉"
+        assert reactions[1].sender == zapfast_ui.demo.ME
+    } else {
+        assert false
+    }
+    respond(mut s, .React { chat: "alice", message: "m1", emoji: "" }, 70)
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        let reactions = conversation.messages[0].reactions
+        assert reactions.len() == 1
+        assert reactions[0].sender == "bob"
+    } else {
+        assert false
+    }
+}
+
+test "call controls change a live call and ignore a dead one" {
+    let s = Session {}
+    s.call = .Some(TourCall {
+        chat: "alice",
+        video: true,
+        phase: .Ringing,
+    })
+    let effects = respond(mut s, .SetCallMuted(true), 10)
+    assert effects.len() == 1
+    if effects[0] is .Call(call) {
+        assert call.muted
+    } else {
+        assert false
+    }
+    respond(mut s, .SetCallSpeakerMuted(true), 11)
+    respond(mut s, .SetCallCamera(false), 12)
+    if s.call is .Some(call) {
+        assert call.muted
+        assert call.speaker_muted
+        assert !call.camera_on
+    } else {
+        assert false
+    }
+    let answered = respond(mut s, .AnswerCall, 99)
+    assert answered.len() == 1
+    if s.call is .Some(call) {
+        assert call.phase == .Active
+        assert call.started == .Some(99)
+        assert call.remote_video
+        assert call.camera_on
+    } else {
+        assert false
+    }
+    // A finished call takes no more controls.
+    s.call = .Some(TourCall { chat: "alice", phase: .Ended })
+    let none = respond(mut s, .SetCallMuted(true), 100)
+    assert none.len() == 0
+}
+
+test "the call log merges sample entries with the tour's own, newest first" {
+    let s = sample_session()
+    let call_content = zapfast_ui.model.Content.Call {
+        video: false,
+        status: .Answered,
+        duration: 5,
+    }
+    if s.conversations.lookup("alice") is .Some(conversation) {
+        let updated = conversation.clone()
+        updated.messages.push(zapfast_ui.demo.message(
+            "alice",
+            "zapfast-call-tour-1",
+            true,
+            1_000_100,
+            call_content,
+        ))
+        s.conversations.insert("alice", updated)
+    }
+    respond(mut s, .LoadCallLog, 1_000_000)
+    assert s.call_log_loaded
+    assert s.call_log.len() > 1
+    assert s.call_log[0].id == "zapfast-call-tour-1"
+    let index: u64 = 1
+    while index < s.call_log.len() {
+        assert s.call_log[index - 1].timestamp >= s.call_log[index].timestamp
+        index += 1
+    }
+}

@@ -1,0 +1,464 @@
+//! Moving pictures for the call tiles of a demo tour.
+//!
+//! Ported from the pure logic of `src/demo/tour/feeds.rs`: the environment
+//! variable and side limits, parsing `role=path` pairs, choosing the role
+//! and still for a tile, the tour clock each tile first showed video on,
+//! and a clip's frame timing and looping.
+//!
+//! Skipped, because they draw egui, decode videos, read the filesystem or
+//! depend on the demo harness:
+//!
+//! - the stock pictures and their resizing (`stock::SPACEWALK`,
+//!   `stock_frame`), which need `egui::ColorImage` and image decoding; here a
+//!   still names the stock photo file and its target height;
+//! - opening and decoding clips (`Frames::open`, `Frames::next`, the
+//!   `ColorImage` pixels, `Arc`), the waker and `Duration`; here a clip's
+//!   frames are given as their times in one pass, in seconds;
+//! - checking that a clip file exists (`PathBuf::is_file`) and warning about
+//!   malformed pairs (`log::warn!`): the caller filters to existing files;
+//! - `Feeds::show`, which reads the live `App` call, pushes frames through
+//!   `App::handle_call_video`, and decides when a call is on screen;
+//! - `Feeds::from_env`, which reads `ZAPFAST_DEMO_CALL_FEEDS` from the
+//!   process environment (the caller passes the value to [`Feeds.new`]).
+
+namespace zapfast_ui.demo_tour_feeds
+
+/// The environment variable naming the clips.
+pub const VARIABLE: str = "ZAPFAST_DEMO_CALL_FEEDS"
+
+/// Longest side of each picture: the peer fills the window, our own camera
+/// and a group's members share it.
+pub const PEER_SIDE: u32 = 1280
+pub const SELF_SIDE: u32 = 640
+pub const MEMBER_SIDE: u32 = 640
+
+/// Stock photos, by the file name `stock::Photo.name` uses.
+pub const STOCK_SPACEWALK: str = "demo-spacewalk.jpg"
+pub const STOCK_DUSK: str = "demo-dusk.jpg"
+pub const STOCK_VENUE: str = "demo-venue.jpg"
+pub const STOCK_LAUNCH: str = "demo-launch.jpg"
+
+/// Who a clip stands in for.
+@derive(Eq, Hash)
+pub enum Role {
+    Peer,
+    Me,
+    /// A group call's member by their place on the roster.
+    Member(u64),
+    /// A group call's member by chat id.
+    Id(str),
+}
+
+pub fn Role.parse(name: str) -> Role {
+    if name == "peer" {
+        return .Peer
+    }
+    if name == "self" {
+        return .Me
+    }
+    let number = parse_u64(name)
+    if number is .Some(index) {
+        return .Member(index)
+    }
+    .Id(name.clone())
+}
+
+/// Longest side of the picture for `role`.
+pub fn side_for(role: Role) -> u32 {
+    match role {
+        .Peer => PEER_SIDE,
+        .Me => SELF_SIDE,
+        _ => MEMBER_SIDE,
+    }
+}
+
+/// Reads `role=path` pairs, skipping malformed ones.
+pub fn parse(spec: str) -> Vec<(Role, str)> {
+    let pairs: Vec<(Role, str)> = []
+    for raw in spec.split(",") {
+        let pair = raw.trim()
+        if pair.is_empty() {
+            continue
+        }
+        let at = split_once(pair, "=")
+        if at is .Some(parts) {
+            let role = parts.0.trim()
+            let path = parts.1.trim()
+            if !role.is_empty() && !path.is_empty() {
+                pairs.push((Role.parse(role), path.clone()))
+            }
+        }
+    }
+    pairs
+}
+
+/// One still picture standing in for a role: its stock photo and the height
+/// it is fitted to.
+@derive(Eq)
+pub struct Still {
+    pub photo: str = ""
+    pub height: u32 = 0
+}
+
+/// The stock picture standing in for `role`, as the call screenshots use.
+pub fn still_for(role: Role) -> Still {
+    match role {
+        .Peer => Still { photo: STOCK_SPACEWALK.clone(), height: 720 },
+        .Me => Still { photo: STOCK_DUSK.clone(), height: 320 },
+        .Member(index) => {
+            let photos: [str; 4] = [
+                STOCK_VENUE.clone(),
+                STOCK_SPACEWALK.clone(),
+                STOCK_LAUNCH.clone(),
+                STOCK_DUSK.clone(),
+            ]
+            Still { photo: photos[index % 4].clone(), height: 360 }
+        }
+        .Id(_) => Still { photo: STOCK_VENUE.clone(), height: 360 },
+    }
+}
+
+/// A decoded frame due next: its time in its pass and its index.
+@derive(Copy, Eq)
+pub struct FrameTime {
+    pub at: f64 = 0.0
+    pub index: u64 = 0,
+}
+
+/// A clip decoded a few frames ahead of where it is shown.
+pub struct Clip {
+    pub path: str = ""
+    pub side: u32 = 0
+    /// Times of the clip's frames in one pass, in seconds.
+    pub frames: Vec<f64> = []
+    /// Length of one pass in seconds; zero until a decoder knows it.
+    pub length: f64 = 0.0
+    /// Where the pass being decoded starts, after the loops before it.
+    pub pass: f64 = 0.0
+    /// How many frames of the current pass have been decoded.
+    pub cursor: u64 = 0
+    /// Whether the pass being decoded has given a frame yet.
+    pub decoded: bool = false
+    /// The decoded frame due next, by its time in its pass.
+    pub next: Option<FrameTime> = .None
+    /// The index of the frame on screen.
+    pub shown: Option<u64> = .None
+    pub failed: bool = false,
+}
+
+pub fn Clip.new(path: str, side: u32) -> Clip {
+    Clip { path: path.clone(), side: side }
+}
+
+/// Back to the clip's start, for the next call.
+pub fn Clip.rewind(mut c: Clip) {
+    c.pass = 0.0
+    c.cursor = 0
+    c.decoded = false
+    c.next = .None
+    c.shown = .None
+    c.failed = false
+}
+
+/// The frame showing `elapsed` into the clip, looped.
+pub fn Clip.at(mut c: Clip, elapsed: f64) -> Option<u64> {
+    loop {
+        if c.next is .Some(frame) {
+            if c.pass + frame.at > elapsed {
+                break
+            }
+            c.shown = .Some(frame.index)
+            c.next = .None
+        }
+        if c.failed {
+            break
+        }
+        if c.cursor < c.frames.len() {
+            let due = FrameTime { at: c.frames[c.cursor], index: c.cursor }
+            c.next = .Some(due)
+            c.cursor += 1
+            c.decoded = true
+        } else {
+            let length = c.length
+            c.cursor = 0
+            // A clip that gave nothing, or has no length, cannot loop.
+            if !c.decoded || length <= 0.0 {
+                c.failed = true
+                break
+            }
+            c.pass += length
+            c.decoded = false
+        }
+    }
+    c.shown
+}
+
+/// A tile's picture: a frame of a clip, or the stock still.
+pub enum Picture {
+    Clip {
+        role: Role,
+        frame: u64,
+    },
+    Still {
+        role: Role,
+        still: Still,
+    },
+}
+
+/// The pictures a demo call's tiles show, moving or still.
+pub struct Feeds {
+    pub clips: Map<Role, Clip> = Map.new(),
+    pub stills: Map<Role, Still> = Map.new(),
+    /// The tour time each tile first showed video on this call.
+    pub began: Map<Role, f32> = Map.new(),
+}
+
+/// The clips `spec` names. A caller that has files on disk filters to the
+/// ones that exist before building the [`Clip`]s or here.
+pub fn Feeds.new(spec: str) -> Feeds {
+    let f = Feeds {}
+    for pair in parse(spec) {
+        let role = pair.0
+        let side = side_for(role.clone())
+        f.clips.insert(role.clone(), Clip.new(pair.1, side))
+    }
+    f
+}
+
+/// The next call starts its clips from the beginning.
+pub fn Feeds.rewind(mut f: Feeds) {
+    if !f.began.is_empty() {
+        f.began.clear()
+        let roles: Vec<Role> = []
+        for role in f.clips.keys_view() {
+            roles.push(role.clone())
+        }
+        for role in roles {
+            if f.clips.lookup(role.clone()) is .Some(clip) {
+                clip.rewind()
+                f.clips.insert(role.clone(), clip)
+            }
+        }
+    }
+}
+
+/// The roles offered for a group call's member: their chat id first, then
+/// their place on the roster.
+pub fn member_roles(id: str, index: u64) -> Vec<Role> {
+    [.Id(id.clone()), .Member(index)]
+}
+
+/// The picture for the first of `roles` with a clip, or the still for the
+/// last of them.
+pub fn Feeds.picture(mut f: Feeds, roles: Vec<Role>, at: f32) -> Option<Picture> {
+    if roles.is_empty() {
+        return .None
+    }
+    let owned = roles.clone()
+    let chosen: Option<Role> = .None
+    for candidate in owned {
+        if f.clips.contains(candidate.clone()) {
+            chosen = .Some(candidate.clone())
+            break
+        }
+        chosen = .Some(candidate.clone())
+    }
+    let .Some(role) = chosen else {
+        return .None
+    }
+    let began = at
+    if f.began.lookup(role.clone()) is .Some(start) {
+        began = start
+    } else {
+        f.began.insert(role.clone(), at)
+    }
+    let elapsed = std.f64.max(at.to_f64() - began.to_f64(), 0.0)
+    if f.clips.lookup(role.clone()) is .Some(clip) {
+        if clip.at(elapsed) is .Some(frame) {
+            return .Some(.Clip { role: role.clone(), frame: frame })
+        }
+    }
+    let still = if f.stills.lookup(role.clone()) is .Some(cached) {
+        cached
+    } else {
+        let fresh = still_for(role.clone())
+        f.stills.insert(role.clone(), fresh.clone())
+        fresh
+    }
+    .Some(.Still { role: role.clone(), still: still.clone() })
+}
+
+priv fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(text.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(index) = at else {
+        return .None
+    }
+    .Some((
+        text[0..index].clone(),
+        text[index + sep.len()..text.len()].clone(),
+    ))
+}
+
+priv fn parse_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+test "roles and paths are read from pairs" {
+    let pairs = parse(" peer=/a.mp4, self=/b.mp4,2=/c.mp4,4917@s.whatsapp.net=/d.mp4,junk,=x,")
+    assert pairs.len() == 4
+    assert pairs[0].0 == .Peer
+    assert pairs[0].1 == "/a.mp4"
+    assert pairs[1].0 == .Me
+    assert pairs[1].1 == "/b.mp4"
+    assert pairs[2].0 == .Member(2)
+    assert pairs[2].1 == "/c.mp4"
+    assert pairs[3].0 == .Id("4917@s.whatsapp.net")
+    assert pairs[3].1 == "/d.mp4"
+    assert Role.parse("peer") == .Peer
+    assert Role.parse("self") == .Me
+    assert Role.parse("12") == .Member(12)
+    assert Role.parse("alice") == .Id("alice")
+    assert side_for(.Peer) == PEER_SIDE
+    assert side_for(.Me) == SELF_SIDE
+    assert side_for(.Member(0)) == MEMBER_SIDE
+    assert side_for(.Id("x")) == MEMBER_SIDE
+}
+
+test "a clip moves with the clock and loops" {
+    let clip = Clip {
+        path: "/feed.mp4".clone(),
+        side: 320,
+        frames: [0.0, 0.5],
+        length: 4.0,
+    }
+    assert clip.at(0.0) == .Some(0)
+    assert clip.at(0.04) == .Some(0)
+    assert clip.at(1.0) == .Some(1)
+    let looped = clip.at(4.0 * 2.0 + 0.5)
+    assert looped == .Some(1)
+    assert !clip.failed
+    clip.rewind()
+    assert clip.pass == 0.0
+    assert clip.cursor == 0
+    assert clip.shown is .None
+    assert clip.at(0.0) == .Some(0)
+}
+
+test "a clip with no frames or no length cannot loop" {
+    let empty = Clip { frames: [], length: 4.0 }
+    assert empty.at(1.0) is .None
+    assert empty.failed
+    let timeless = Clip { frames: [0.0], length: 0.0 }
+    assert timeless.at(0.0) == .Some(0)
+    assert timeless.at(1.0) == .Some(0)
+    assert timeless.failed
+}
+
+test "without clips a video call shows stills" {
+    let feeds = Feeds.new("")
+    let local = feeds.picture([.Me], 3.0)
+    assert local is .Some
+    if local is .Some(.Still { role, still }) {
+        assert role == .Me
+        assert still.photo == STOCK_DUSK
+        assert still.height == 320
+    } else {
+        assert false
+    }
+    let remote = feeds.picture([.Peer], 3.0)
+    if remote is .Some(.Still { role, still }) {
+        assert role == .Peer
+        assert still.photo == STOCK_SPACEWALK
+        assert still.height == 720
+    } else {
+        assert false
+    }
+    let members = still_for(.Member(0))
+    assert members.photo == STOCK_VENUE
+    assert members.height == 360
+    assert still_for(.Member(1)).photo == STOCK_SPACEWALK
+    assert still_for(.Member(2)).photo == STOCK_LAUNCH
+    assert still_for(.Member(3)).photo == STOCK_DUSK
+    assert still_for(.Member(4)).photo == STOCK_VENUE
+    let by_id = still_for(.Id("4917@s.whatsapp.net"))
+    assert by_id.photo == STOCK_VENUE
+    assert by_id.height == 360
+}
+
+test "a clip takes over its role and starts when first shown" {
+    let feeds = Feeds.new("0=/member.mp4")
+    let roles = member_roles("4917@s.whatsapp.net", 0)
+    assert roles[0] == .Id("4917@s.whatsapp.net")
+    assert roles[1] == .Member(0)
+    let first = feeds.picture(roles.clone(), 10.0)
+    // The clip has no frames decoded yet, so the still stands in.
+    if first is .Some(.Still { role, still }) {
+        assert role == .Member(0)
+        assert still.photo == STOCK_VENUE
+    } else {
+        assert false
+    }
+    assert feeds.began.lookup(.Member(0)) is .Some
+    // A member with a clip at their roster place keeps that role's feed.
+    let roster = Feeds.new("0=/member.mp4")
+    assert roster.clips.contains(.Member(0))
+    // Later at the same call the clip's clock starts from the first show.
+    let clip = Clip { frames: [0.0, 0.5], length: 4.0 }
+    roster.clips.insert(.Member(0), clip)
+    let still_then = roster.picture([.Member(0)], 10.0)
+    if still_then is .Some(.Clip { role, frame }) {
+        assert role == .Member(0)
+        assert frame == 0
+    } else {
+        assert false
+    }
+    let moving = roster.picture([.Member(0)], 10.5)
+    if moving is .Some(.Clip { role, frame }) {
+        assert role == .Member(0)
+        assert frame == 1
+    } else {
+        assert false
+    }
+    roster.rewind()
+    assert roster.began.len() == 0
+    if roster.clips.lookup(.Member(0)) is .Some(clip) {
+        assert !clip.failed
+        assert clip.pass == 0.0
+        assert clip.shown is .None
+    } else {
+        assert false
+    }
+}
+
+test "a clip role wins over a still role in the list" {
+    let feeds = Feeds.new("7=/member.mp4")
+    feeds.clips.insert(.Member(7), Clip { frames: [0.0], length: 4.0 })
+    let first = feeds.picture([.Id("4917@s.whatsapp.net"), .Member(7)], 1.0)
+    if first is .Some(.Clip { role, frame }) {
+        assert role == .Member(7)
+        assert frame == 0
+    } else {
+        assert false
+    }
+    let empty = feeds.picture([], 1.0)
+    assert empty is .None
+}

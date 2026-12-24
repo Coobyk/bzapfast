@@ -1,0 +1,159 @@
+//! IME preedit and commit state rules, ported from `src/ime.rs` (#1153).
+//!
+//! On Wayland winit reports every `done` of the text-input protocol as an
+//! empty preedit, even when nothing is being composed. egui-winit sends the
+//! focused text field's cursor rectangle again after every frame that had
+//! any input event, and an input method such as fcitx5 answers each commit
+//! with another `done`, so the empty preedit, the rectangle and the `done`
+//! chase each other at the display's rate while a field has focus.
+//!
+//! An empty preedit means "clear the composition", and egui's text field
+//! ignores one while nothing is composed. So an idle empty preedit is
+//! dropped here: the frame then carries no event, egui-winit leaves the
+//! rectangle alone, and the loop stops. Every other IME event, and an empty
+//! preedit that ends a composition, passes untouched.
+//!
+//! Skipped, because they call egui itself:
+//! - `ImeEcho` as an `egui::plugin::Plugin` (its `debug_name` and
+//!   `input_hook`, which reads `RawInput::focused` and retains into
+//!   `RawInput::events`); `filter_frame` carries the same rule without
+//!   egui;
+//! - the egui `Context`/`RawInput` tests (`the_echo_leaves_a_focused_field_idle`
+//!   and its frame loop, `TextEdit` and texture handling);
+//! - `egui::Event`/`egui::ImeEvent` construction and other non-IME input
+//!   events, which always pass and are modelled as `.Other`.
+
+namespace zapfast_ui.ime
+
+/// What an input event is, as far as the echo breaker cares.
+@derive(Copy, Eq)
+pub enum ImeKind {
+    /// A composition update; an empty `text` clears it.
+    Preedit,
+    /// A composed text being committed.
+    Commit,
+    /// Any other event, IME or not; always passes.
+    Other,
+}
+
+/// One input event's kind and, for preedit and commit, its text.
+@derive(Eq)
+pub struct ImeEvent {
+    pub kind: ImeKind = .Other,
+    pub text: str = "",
+}
+
+pub fn ImeEvent.preedit(text: str) -> ImeEvent {
+    ImeEvent { kind: .Preedit, text: text.clone() }
+}
+
+pub fn ImeEvent.commit(text: str) -> ImeEvent {
+    ImeEvent { kind: .Commit, text: text.clone() }
+}
+
+pub fn ImeEvent.other() -> ImeEvent {
+    ImeEvent { kind: .Other, text: "" }
+}
+
+/// Tracks a composition across input events and drops the idle empty
+/// preedits the input method echoes back.
+pub struct ImeEcho {
+    /// Whether a composition is in progress.
+    pub composing: bool = false,
+}
+
+/// Whether `event` reaches the text field, following the composition as it
+/// goes. An empty preedit passes only when one was being composed.
+pub fn keep(mut echo: ImeEcho, event: ImeEvent) -> bool {
+    if event.kind == .Preedit {
+        if event.text.is_empty() {
+            let was = echo.composing
+            echo.composing = false
+            return was
+        }
+        echo.composing = true
+        return true
+    }
+    if event.kind == .Commit {
+        echo.composing = false
+        return true
+    }
+    true
+}
+
+/// Applies a frame's input: an unfocused window forgets any composition,
+/// then the events that reach the text field are kept in order.
+pub fn filter_frame(mut echo: ImeEcho, focused: bool, events: Vec<ImeEvent>) -> Vec<ImeEvent> {
+    if !focused {
+        echo.composing = false
+    }
+    let kept: Vec<ImeEvent> = []
+    for event in events {
+        if keep(mut echo, event.clone()) {
+            kept.push(event.clone())
+        }
+    }
+    kept
+}
+
+test "idle empty preedits are dropped and compositions pass" {
+    let echo = ImeEcho {}
+    // The input method's answer to each cursor rectangle.
+    assert !keep(mut echo, ImeEvent.preedit(""))
+    assert !keep(mut echo, ImeEvent.preedit(""))
+    // A composition, cleared and committed as winit reports it.
+    assert keep(mut echo, ImeEvent.preedit("ni"))
+    assert keep(mut echo, ImeEvent.preedit("nih"))
+    assert keep(mut echo, ImeEvent.preedit(""))
+    assert keep(mut echo, ImeEvent.commit("你"))
+    assert !keep(mut echo, ImeEvent.preedit(""))
+    // A composition cleared without a commit (Backspace over it).
+    assert keep(mut echo, ImeEvent.preedit("a"))
+    assert keep(mut echo, ImeEvent.preedit(""))
+    assert !keep(mut echo, ImeEvent.preedit(""))
+    assert !echo.composing
+    assert keep(mut echo, ImeEvent.other())
+}
+
+test "an empty preedit ends a composition and resets the state" {
+    let echo = ImeEcho {}
+    assert keep(mut echo, ImeEvent.preedit("k"))
+    assert echo.composing
+    assert keep(mut echo, ImeEvent.preedit(""))
+    assert !echo.composing
+    assert !keep(mut echo, ImeEvent.preedit(""))
+}
+
+test "a commit clears the composition without being dropped" {
+    let echo = ImeEcho {}
+    assert keep(mut echo, ImeEvent.preedit("ni"))
+    assert keep(mut echo, ImeEvent.commit("你"))
+    assert !echo.composing
+    assert !keep(mut echo, ImeEvent.preedit(""))
+}
+
+test "a frame of echoed preedits leaves no events behind" {
+    let echo = ImeEcho {}
+    let kept = filter_frame(mut echo, true, [ImeEvent.preedit(""), ImeEvent.preedit("")])
+    assert kept.len() == 0
+    let composed = filter_frame(mut echo, true, [
+        ImeEvent.preedit("ni"),
+        ImeEvent.preedit(""),
+        ImeEvent.commit("你"),
+        ImeEvent.preedit(""),
+    ])
+    assert composed.len() == 3
+    assert composed[2].kind == .Commit
+    assert composed[2].text == "你"
+}
+
+test "losing focus forgets a composition" {
+    let echo = ImeEcho {}
+    let kept = filter_frame(mut echo, true, [ImeEvent.preedit("ni")])
+    assert kept.len() == 1
+    assert echo.composing
+    let blurred = filter_frame(mut echo, false, [ImeEvent.preedit("")])
+    assert !echo.composing
+    assert blurred.len() == 0
+    assert !keep(mut echo, ImeEvent.preedit(""))
+}

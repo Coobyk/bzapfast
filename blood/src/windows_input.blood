@@ -1,0 +1,212 @@
+//! Text recovery for a Windows layout's Ctrl+Alt+Q, ported from
+//! `src/windows_input.rs`.
+//!
+//! On a layout that types `@` at Ctrl+Alt+Q, egui-winit keeps the key event
+//! but drops the text it would have typed while Ctrl is down. The raw input
+//! gets a `Text("@")` immediately after that key press, unless the backend
+//! already supplied the character itself.
+//!
+//! Skipped because they need Windows and egui (kept in the Rust shell):
+//! - `layout_types_at`: the Win32 calls (`GetKeyboardLayout`,
+//!   `MapVirtualKeyExW` with `PHYSICAL_Q` and `MAPVK_VSC_TO_VK_EX`,
+//!   `ToUnicodeEx` with the 256-byte keyboard state, the dead-key choice
+//!   `1 << 2` and the length/`@` check on its UTF-16 output);
+//! - `restore_at` over `egui::RawInput` and its `#[cfg(windows)]` gate;
+//! - the egui tests (`egui::Context`, `TextEdit`, focus, the cleared quit
+//!   shortcuts and the modifier events).
+
+namespace zapfast_ui.windows_input
+
+/// The scan code Windows reports for the physical Q key (`PHYSICAL_Q`).
+pub const PHYSICAL_Q: u16 = 0x10
+
+/// The character restored after Ctrl+Alt+Q when the layout types it.
+pub const RESTORED_TEXT: str = "@"
+
+/// The parts of an `egui::Event::Key` the recovery rule reads.
+@derive(Copy, Eq)
+pub struct KeyPress {
+    /// `physical_key: Some(Key::Q)`.
+    pub physical_q: bool = false
+    pub pressed: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+/// One event in the raw input queue: a key, a typed character, or anything
+/// else.
+@derive(Eq)
+pub enum InputEvent {
+    Key { press: KeyPress },
+    Text { text: str },
+    Other,
+}
+
+/// Whether a key event is the Ctrl+Alt+Q press (without Shift) the rule
+/// restores.
+pub fn restores_at(press: KeyPress) -> bool {
+    press.physical_q && press.pressed && press.ctrl && press.alt && !press.shift
+}
+
+/// Whether the layout's typed output is the single character `@`. Windows'
+/// `ToUnicodeEx` writes UTF-16 and reports how many code units it wrote; a
+/// dead key (no output) or a longer string is not the layout that types `@`.
+pub fn layout_output_is_at(typed: str) -> bool {
+    typed == RESTORED_TEXT
+}
+
+/// Whether to insert `Text("@")` after the event at `index`: the key is
+/// Ctrl+Alt+Q, the following event is not already text, and the layout types
+/// `@` there. A missing following event counts as not text, so a key at the
+/// end of the queue still gets its character.
+pub fn should_insert_after(
+    events: Vec<InputEvent>,
+    index: u64,
+    layout_types_at: bool,
+) -> bool {
+    if !layout_types_at {
+        return false
+    }
+    match events[index].clone() {
+        InputEvent.Key { press } => {
+            if !restores_at(press) {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    if index + 1 < events.len() {
+        match events[index + 1].clone() {
+            InputEvent.Text { .. } => false,
+            _ => true,
+        }
+    } else {
+        true
+    }
+}
+
+/// The input queue with `Text("@")` inserted after every matching Ctrl+Alt+Q
+/// press, as the Rust loop does by walking indices from the back. Walking
+/// forward is equivalent because an insertion after one event never changes
+/// whether the next original event is text.
+pub fn restore_at_if(events: Vec<InputEvent>, layout_types_at: bool) -> Vec<InputEvent> {
+    let out: Vec<InputEvent> = []
+    if !layout_types_at {
+        return events.clone()
+    }
+    for index in 0..events.len() {
+        out.push(events[index].clone())
+        if should_insert_after(events.clone(), index, true) {
+            out.push(InputEvent.Text { text: RESTORED_TEXT })
+        }
+    }
+    out
+}
+
+priv fn ctrl_alt_q() -> InputEvent {
+    InputEvent.Key {
+        press: KeyPress {
+            physical_q: true,
+            pressed: true,
+            ctrl: true,
+            alt: true,
+        },
+    }
+}
+
+test "ctrl+alt+q gets an at sign once" {
+    let input: Vec<InputEvent> = [ctrl_alt_q()]
+    let out = restore_at_if(input.clone(), true)
+    assert out.len() == 2
+    assert out[0] == input[0]
+    assert out[1] == InputEvent.Text { text: "@" }
+    // Running it again finds the text already there.
+    let again = restore_at_if(out.clone(), true)
+    assert again == out
+}
+
+test "a backend that supplied the character is left alone" {
+    let input: Vec<InputEvent> = [
+        ctrl_alt_q(),
+        InputEvent.Text { text: "@" },
+    ]
+    let out = restore_at_if(input.clone(), true)
+    assert out == input
+}
+
+test "plain ctrl+q and a layout without at keep their input" {
+    let ctrl_q = InputEvent.Key {
+        press: KeyPress {
+            physical_q: true,
+            pressed: true,
+            ctrl: true,
+        },
+    }
+    let plain: Vec<InputEvent> = [ctrl_q.clone()]
+    assert restore_at_if(plain.clone(), true) == plain
+    let shifted = InputEvent.Key {
+        press: KeyPress {
+            physical_q: true,
+            pressed: true,
+            ctrl: true,
+            alt: true,
+            shift: true,
+        },
+    }
+    let shift_input: Vec<InputEvent> = [shifted.clone()]
+    assert restore_at_if(shift_input.clone(), true) == shift_input
+    let matching: Vec<InputEvent> = [ctrl_alt_q()]
+    assert restore_at_if(matching.clone(), false) == matching
+}
+
+test "only the physical Q key press with the right modifiers restores" {
+    assert !restores_at(KeyPress {})
+    assert !restores_at(KeyPress {
+        physical_q: false,
+        pressed: true,
+        ctrl: true,
+        alt: true,
+    })
+    assert !restores_at(KeyPress {
+        physical_q: true,
+        pressed: false,
+        ctrl: true,
+        alt: true,
+    })
+    assert !restores_at(KeyPress {
+        physical_q: true,
+        pressed: true,
+        ctrl: true,
+        alt: true,
+        shift: true,
+    })
+    assert restores_at(KeyPress {
+        physical_q: true,
+        pressed: true,
+        ctrl: true,
+        alt: true,
+    })
+}
+
+test "the layout must type exactly an at sign" {
+    assert layout_output_is_at("@")
+    assert !layout_output_is_at("")
+    assert !layout_output_is_at("ä")
+    assert !layout_output_is_at("@a")
+}
+
+test "every matching key in the queue gets its own text" {
+    let input: Vec<InputEvent> = [
+        InputEvent.Other,
+        ctrl_alt_q(),
+        ctrl_alt_q(),
+    ]
+    let out = restore_at_if(input.clone(), true)
+    assert out.len() == 5
+    assert out[0] == InputEvent.Other
+    assert out[1] == ctrl_alt_q()
+    assert out[2] == InputEvent.Text { text: "@" }
+    assert out[3] == ctrl_alt_q()
+    assert out[4] == InputEvent.Text { text: "@" }
+}

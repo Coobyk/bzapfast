@@ -1,0 +1,483 @@
+//! The catch-up benchmark's synthetic backlog and its measurement math,
+//! ported from the pure logic of `src/backend/worker/catch_up_bench.rs`.
+//!
+//! The benchmark measures how long the worker takes to file a catch-up, the
+//! backlog WhatsApp sends after a long time offline. The library hands it
+//! over in batches of up to 200, all queued at once.
+//!
+//! Here live only the synthetic message generation (`backlog_message`), the
+//! size settings parsed from the benchmark's environment values, and the
+//! bookkeeping and report formatting around the timed loop. The caller
+//! supplies the clock readings; nothing opens a database or waits.
+//!
+//! Skipped from the Rust module (kept with the worker and the archive):
+//! - the archive: opening the encrypted test archive (`tempdir`), counting
+//!   stored messages (`count_messages_for_test`), marking chats read
+//!   (`archive.chats` / `set_unread`), and the tokio runtime;
+//! - the worker and its event channels: `receipt_tests::worker`,
+//!   `RuntimeEvent`, `wa_events::MessageBatch`, `BatchOrigin::OfflineDrain`,
+//!   draining the UI events channel and calling `runtime_events`;
+//! - `wa::Message` / `wa_events::InboundMessage` protobuf construction,
+//!   JIDs and the wacore timestamp, which the native side builds from
+//!   `BacklogMessage`;
+//! - reading `ZAPFAST_BENCH_*` from the environment, `Instant`/`Duration`
+//!   timing, and `println!`.
+
+namespace zapfast_ui.catch_up_bench
+
+/// Default number of messages in the timed catch-up.
+pub const DEFAULT_MESSAGES: u64 = 15_000
+/// Default number of chats the backlog is spread over.
+pub const DEFAULT_CHATS: u64 = 60
+/// Default number of older messages filed untimed before the catch-up.
+pub const DEFAULT_ARCHIVED: u64 = 0
+/// The library hands the backlog over in batches of at most this many.
+pub const BATCH: u64 = 200
+/// Timestamp base of the older, untimed messages.
+pub const ARCHIVED_AT: i64 = 1_700_000_000
+/// Timestamp base of the timed catch-up messages.
+pub const CATCH_UP_AT: i64 = 1_760_000_000
+/// Message id prefix of the older, untimed messages.
+pub const ARCHIVED_PREFIX: str = "H"
+/// Message id prefix of the timed catch-up messages.
+pub const CATCH_UP_PREFIX: str = "B"
+
+/// The benchmark's size and read knobs, parsed from its environment values.
+/// `ZAPFAST_BENCH_MESSAGES`, `ZAPFAST_BENCH_CHATS` and
+/// `ZAPFAST_BENCH_ARCHIVED` take a number; `ZAPFAST_BENCH_READ` is `1` to
+/// mark the older chats read first. A missing or unparsable value keeps the
+/// default.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub messages: u64 = DEFAULT_MESSAGES
+    pub chats: u64 = DEFAULT_CHATS
+    pub archived: u64 = DEFAULT_ARCHIVED
+    pub read: bool = false
+}
+
+/// A number from a setting's text, or `default` when it is missing or not a
+/// number: `ZAPFAST_BENCH_*` values go through `str::parse`.
+pub fn parse_setting(value: Option<str>, default: u64) -> u64 {
+    if value is .Some(text) {
+        if parsed_u64(text) is .Some(number) {
+            return number
+        }
+    }
+    default
+}
+
+/// Whether the read setting's text is `1`.
+pub fn parse_read(value: Option<str>) -> bool {
+    if value is .Some(text) {
+        return parsed_u64(text) is .Some(1)
+    }
+    false
+}
+
+/// The settings from the four raw environment values, in the order messages,
+/// chats, archived, read.
+pub fn settings_from(
+    messages: Option<str>,
+    chats: Option<str>,
+    archived: Option<str>,
+    read: Option<str>,
+) -> Settings {
+    Settings {
+        messages: parse_setting(messages, DEFAULT_MESSAGES),
+        chats: parse_setting(chats, DEFAULT_CHATS),
+        archived: parse_setting(archived, DEFAULT_ARCHIVED),
+        read: parse_read(read),
+    }
+}
+
+/// What a synthetic backlog message carries besides its ids.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A photo with a URL, keys and a thumbnail.
+    Photo,
+    /// A reply quoting an older message.
+    Reply,
+    /// Plain conversation text.
+    Text,
+}
+
+/// A photo's attachment metadata. The Rust bench fills fixed-size byte arrays
+/// with one value each, so only their lengths are kept.
+@derive(Eq)
+pub struct Image {
+    pub url: str = ""
+    pub direct_path: str = ""
+    pub mimetype: str = "image/jpeg"
+    pub media_key_len: u64 = 32
+    pub file_sha256_len: u64 = 32
+    pub file_enc_sha256_len: u64 = 32
+    pub file_length: u64 = 180_000
+    pub jpeg_thumbnail_len: u64 = 6_000
+}
+
+/// One synthetic backlog message: the data the worker builds from
+/// `InboundMessage` (chat, sender, text, quoted message and photo).
+pub struct BacklogMessage {
+    pub id: str = ""
+    pub chat: str = ""
+    pub sender: str = ""
+    pub group: bool = false
+    pub kind: Kind = .Text
+    /// Plain conversation text, for a text or reply message.
+    pub text: str = ""
+    /// The id of the message a reply quotes.
+    pub quote_id: Option<str> = .None
+    /// The quoted message's text.
+    pub quote_text: Option<str> = .None
+    /// The photo, for an image message.
+    pub image: Option<Image> = .None
+    /// When the message was sent: the bench base plus its index.
+    pub timestamp: i64 = 0
+    pub push_name: str = ""
+    /// The bench marks every backlog message offline.
+    pub offline: bool = true,
+}
+
+/// The `n`th message of the backlog: chats take turns, every third chat is a
+/// group, and every twentieth message is a photo, the next three replies and
+/// the rest plain text. `at` is the timestamp base; each message adds `n`.
+pub fn backlog_message(prefix: str, n: u64, chats: u64, at: i64) -> BacklogMessage {
+    let index = if chats == 0 { 0 } else { n % chats }
+    let group = index % 3 == 0
+    let chat = if group {
+        "1203630000${zero_padded(index, 5)}@g.us"
+    } else {
+        "1202555${zero_padded(index, 5)}@s.whatsapp.net"
+    }
+    let sender = if group {
+        "1202666${zero_padded(n % 11, 5)}@s.whatsapp.net"
+    } else {
+        chat.clone()
+    }
+    let id = "${prefix}${n}"
+    let position = n % 20
+    if position == 0 {
+        BacklogMessage {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: sender.clone(),
+            group: group,
+            kind: .Photo,
+            image: .Some(Image {
+                url: "https://mmg.example.invalid/${n}",
+                direct_path: "/v/t62/${n}",
+            }),
+            timestamp: at + n.to_i64(),
+            push_name: "Person ${n % 97}",
+        }
+    } else if position >= 1 && position <= 3 {
+        let before = if n > chats { n - chats } else { 0 }
+        BacklogMessage {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: sender.clone(),
+            group: group,
+            kind: .Reply,
+            text: "a reply number ${n} with a few more words in it",
+            quote_id: .Some("${prefix}${before}"),
+            quote_text: .Some("the message replied to"),
+            timestamp: at + n.to_i64(),
+            push_name: "Person ${n % 97}",
+        }
+    } else {
+        BacklogMessage {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: sender.clone(),
+            group: group,
+            kind: .Text,
+            text: "synthetic message ${n}: a line of ordinary chat text of ordinary length",
+            timestamp: at + n.to_i64(),
+            push_name: "Person ${n % 97}",
+        }
+    }
+}
+
+/// How many batches of `BATCH` messages the library queues for `messages`
+/// messages (none for an empty backlog).
+pub fn batch_count(messages: u64) -> u64 {
+    (messages + BATCH - 1) / BATCH
+}
+
+/// How many messages the archive holds after the catch-up: everything the
+/// timed batch added beyond the older `archived` messages already filed.
+pub fn stored_messages(messages: u64, archived: u64) -> u64 {
+    let total = archived + messages
+    if total > archived {
+        total - archived
+    } else {
+        0
+    }
+}
+
+/// The timed loop's counters: how many rounds ran, how many window events
+/// came out, and the slowest single round.
+@derive(Copy, Eq)
+pub struct Tracker {
+    pub filed: u64 = 0,
+    pub ui_events: u64 = 0,
+    pub slowest_ms: u64 = 0,
+    /// The 1-based round number of the slowest round, as the bench prints it.
+    pub slowest_round: u64 = 0,
+}
+
+/// One event's round of work took `elapsed_ms`: count it, and keep the
+/// slowest round (the first one at a given time wins, like the Rust `>`).
+pub fn Tracker.round(mut t: Tracker, elapsed_ms: u64) {
+    t.filed += 1
+    if elapsed_ms > t.slowest_ms {
+        t.slowest_ms = elapsed_ms
+        t.slowest_round = t.filed
+    }
+}
+
+/// One window event was drained from the channel after a round.
+pub fn Tracker.window_event(mut t: Tracker) {
+    t.ui_events += 1
+}
+
+/// Whole seconds the run took, in hundredths (`{:.2}` of `as_secs_f64`).
+pub fn seconds_hundredths(elapsed_ms: u64) -> u64 {
+    rounded_div(elapsed_ms, 10)
+}
+
+/// Messages filed per second, rounded to a whole number (`{:.0}`).
+pub fn rate_per_second(messages: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return 0
+    }
+    rounded_div(messages * 1000, elapsed_ms)
+}
+
+/// Milliseconds spent per message, in hundredths (`{:.2}` of ms each).
+pub fn millis_each_hundredths(messages: u64, elapsed_ms: u64) -> u64 {
+    if messages == 0 {
+        return 0
+    }
+    rounded_div(elapsed_ms * 100, messages)
+}
+
+/// The line the Rust bench prints when the catch-up is filed:
+/// `catch-up: N messages in C chats (A already archived, read|unread) filed
+/// in S s (R a second, M ms each); stored; E window events; slowest round L ms`.
+pub fn report(
+    settings: Settings,
+    elapsed_ms: u64,
+    stored: u64,
+    tracker: Tracker,
+) -> str {
+    let read_state = if settings.read { ", read" } else { ", unread" }
+    "catch-up: ${settings.messages} messages in ${settings.chats} chats (${settings.archived} already archived${read_state}) filed in ${format_hundredths(seconds_hundredths(elapsed_ms))} s (${rate_per_second(settings.messages, elapsed_ms)} a second, ${format_hundredths(millis_each_hundredths(settings.messages, elapsed_ms))} ms each); ${stored} stored; ${tracker.ui_events} window events; slowest round ${tracker.slowest_ms} ms"
+}
+
+/// A value with a decimal point, from hundredths: `1234` is `"12.34"` and
+/// `5` is `"0.05"`.
+pub fn format_hundredths(hundredths: u64) -> str {
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Divides `numerator` by `denominator`, rounding half up. The denominator
+/// is never zero at any call site here.
+priv fn rounded_div(numerator: u64, denominator: u64) -> u64 {
+    if denominator == 0 {
+        return 0
+    }
+    (numerator + denominator / 2) / denominator
+}
+
+/// `value` as decimal digits padded on the left with zeros to at least
+/// `width` characters (`{:05}` in Rust's format strings).
+priv fn zero_padded(value: u64, width: u64) -> str {
+    let text = "${value}"
+    if text.len() >= width {
+        return text
+    }
+    let out = ""
+    let missing = width - text.len()
+    for _ in 0..missing {
+        out.push("0")
+    }
+    out.push(text.clone())
+    out
+}
+
+/// An unsigned decimal number, or `.None` for empty or non-numeric text
+/// (`str::parse::<usize>` in the bench's `setting`).
+priv fn parsed_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+test "chats take turns, every third is a group" {
+    let first = backlog_message("B", 0, 60, CATCH_UP_AT)
+    assert first.group
+    assert first.chat == "120363000000000@g.us"
+    assert first.sender == "120266600000@s.whatsapp.net"
+    assert first.id == "B0"
+
+    let second = backlog_message("B", 1, 60, CATCH_UP_AT)
+    assert !second.group
+    assert second.chat == "120255500001@s.whatsapp.net"
+    assert second.sender == second.chat
+
+    let third = backlog_message("B", 3, 60, CATCH_UP_AT)
+    assert third.group
+    assert third.chat == "120363000000003@g.us"
+    // The sender cycles through eleven people, not the chat's index.
+    assert third.sender == "120266600003@s.whatsapp.net"
+    let group_member = backlog_message("B", 60, 60, CATCH_UP_AT)
+    assert group_member.group
+    assert group_member.chat == "120363000000000@g.us"
+    assert group_member.sender == "120266600005@s.whatsapp.net"
+}
+
+test "every twentieth message is a photo" {
+    let photo = backlog_message("B", 20, 60, CATCH_UP_AT)
+    assert photo.kind == .Photo
+    assert photo.image is .Some
+    let image = photo.image ?? Image {}
+    assert image.url == "https://mmg.example.invalid/20"
+    assert image.direct_path == "/v/t62/20"
+    assert image.mimetype == "image/jpeg"
+    assert image.file_length == 180_000
+    assert image.jpeg_thumbnail_len == 6_000
+    assert photo.timestamp == CATCH_UP_AT + 20
+    assert photo.push_name == "Person 20"
+    assert photo.offline
+}
+
+test "the next three messages are replies" {
+    for n in 1..4 {
+        let index = 20 + n
+        let reply = backlog_message("B", index, 60, CATCH_UP_AT)
+        assert reply.kind == .Reply
+        assert reply.text == "a reply number ${index} with a few more words in it"
+        assert reply.image is .None
+        assert reply.quote_text is .Some
+        assert reply.quote_text is .Some("the message replied to")
+    }
+    let reply = backlog_message("B", 21, 60, CATCH_UP_AT)
+    assert reply.quote_id is .Some("B0")
+    let later = backlog_message("B", 81, 60, CATCH_UP_AT)
+    assert later.quote_id is .Some("B21")
+}
+
+test "the rest is plain text and never quotes" {
+    let plain = backlog_message("H", 4, 60, ARCHIVED_AT)
+    assert plain.kind == .Text
+    assert plain.text == "synthetic message 4: a line of ordinary chat text of ordinary length"
+    assert plain.quote_id is .None
+    assert plain.image is .None
+    assert plain.timestamp == ARCHIVED_AT + 4
+}
+
+test "settings default and parse" {
+    let defaults = settings_from(.None, .None, .None, .None)
+    assert defaults.messages == 15_000
+    assert defaults.chats == 60
+    assert defaults.archived == 0
+    assert !defaults.read
+
+    let parsed = settings_from(.Some("500"), .Some("12"), .Some("20"), .Some("1"))
+    assert parsed.messages == 500
+    assert parsed.chats == 12
+    assert parsed.archived == 20
+    assert parsed.read
+
+    assert parse_setting(.Some(""), 7) == 7
+    assert parse_setting(.Some("-3"), 7) == 7
+    assert parse_setting(.Some("fast"), 7) == 7
+    assert parse_setting(.Some("0"), 7) == 0
+    assert parse_setting(.Some("99999999999999999999999"), 7) == 7
+    assert !parse_read(.Some("2"))
+    assert !parse_read(.Some("true"))
+}
+
+test "batches cover the backlog in chunks of 200" {
+    assert batch_count(0) == 0
+    assert batch_count(1) == 1
+    assert batch_count(200) == 1
+    assert batch_count(201) == 2
+    assert batch_count(15_000) == 75
+}
+
+test "stored counts only the timed messages" {
+    assert stored_messages(15_000, 0) == 15_000
+    assert stored_messages(15_000, 3_000) == 15_000
+    assert stored_messages(0, 0) == 0
+}
+
+test "the slowest round is kept and ties keep the first" {
+    let t = Tracker {}
+    t.round(5)
+    t.round(10)
+    t.round(10)
+    t.round(4)
+    assert t.filed == 4
+    assert t.slowest_ms == 10
+    assert t.slowest_round == 2
+    t.window_event()
+    t.window_event()
+    assert t.ui_events == 2
+}
+
+test "the report formats like the bench's line" {
+    let s = Settings {
+        messages: 15_000,
+        chats: 60,
+        archived: 0,
+        read: false,
+    }
+    let t = Tracker { ui_events: 15_000, slowest_ms: 12 }
+    let line = report(s, 3_000, 15_000, t)
+    assert line == "catch-up: 15000 messages in 60 chats (0 already archived, unread) filed in 3.00 s (5000 a second, 0.20 ms each); 15000 stored; 15000 window events; slowest round 12 ms"
+
+    let read = Settings {
+        messages: 3,
+        chats: 1,
+        archived: 2_000,
+        read: true,
+    }
+    let line = report(read, 2_000, 3, Tracker { ui_events: 1, slowest_ms: 800 })
+    assert line == "catch-up: 3 messages in 1 chats (2000 already archived, read) filed in 2.00 s (2 a second, 666.67 ms each); 3 stored; 1 window events; slowest round 800 ms"
+}
+
+test "hundredths format with one or two fractional digits" {
+    assert format_hundredths(0) == "0.00"
+    assert format_hundredths(5) == "0.05"
+    assert format_hundredths(42) == "0.42"
+    assert format_hundredths(300) == "3.00"
+    assert format_hundredths(1234) == "12.34"
+    assert seconds_hundredths(10) == 1
+    assert seconds_hundredths(14) == 1
+    assert seconds_hundredths(15) == 2
+    assert rate_per_second(15_000, 3_000) == 5_000
+    assert rate_per_second(15_000, 0) == 0
+    assert millis_each_hundredths(15_000, 3_000) == 20
+    assert millis_each_hundredths(0, 3_000) == 0
+}

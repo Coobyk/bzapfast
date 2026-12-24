@@ -1,0 +1,270 @@
+//! Microphone capture rules, ported from the pure logic of
+//! `src/audio/microphone.rs`: the capture ring, the format tracking, the
+//! maintain/failure state machine and the open error messages.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! open devices, own an audio thread or touch the platform):
+//! - opening and closing a `fastframe_audio::Input` (`Microphone::open`,
+//!   `Input::open`, `InputOptions`, device choice, `follow_default`, the
+//!   call-stream media name and communication role);
+//! - the ring buffer itself (`rtrb::Producer`/`Consumer`) and the audio
+//!   callback (`Tap`): [`capture`] and [`next_sample`] model the same
+//!   bounded FIFO on the reader's side;
+//! - `Arc<AtomicU32>` for the configured rate and channels: [`configure`]
+//!   updates the state directly;
+//! - `Instant`/`Duration` (maintenance timing is monotonic milliseconds here),
+//!   `clock`, `device_id` and logging;
+//! - listing the machine's microphones (`microphones`), which queries the
+//!   audio backend without opening anything;
+//! - the real audio tests in `src/audio/microphone.rs`.
+
+namespace zapfast_ui.audio_microphone
+
+/// Seconds of sound the ring holds for a reader that fell behind.
+pub const RING_SECONDS: u64 = 2
+/// The ring's size before the input says its format: two seconds of 48 kHz
+/// stereo.
+pub const RING_SAMPLES: u64 = RING_SECONDS * 48_000 * 2
+/// How often reading keeps the input working.
+pub const MAINTAIN_EVERY_MS: i64 = 250
+
+/// The message when the machine offers no microphone to open.
+pub const NO_DEVICE: str = "No microphone available"
+/// The prefix of every other open failure.
+pub const OPEN_ERROR_PREFIX: str = "Could not open the microphone: "
+
+/// A stream's rate and channel count.
+@derive(Copy, Eq)
+pub struct Format {
+    pub rate: u32 = 0
+    pub channels: u16 = 0
+}
+
+/// What maintaining the input found.
+@derive(Copy, Eq)
+pub enum Maintained {
+    /// The input still records on the same device in the same format.
+    Unchanged,
+    /// The input let its device go while it was idle.
+    Released,
+    /// The input reopened, perhaps on another device.
+    Reopened,
+    /// The input could not be opened again.
+    Failed,
+}
+
+/// One error the input reported while being maintained.
+@derive(Copy, Eq)
+pub struct InputError {
+    /// A fatal error stops the recording; the rest are only reported.
+    pub fatal: bool = false,
+}
+
+/// An open microphone: the samples captured but not yet read, the stream's
+/// format as the input last configured it, and the format the reader was
+/// told. Once lost, drop it and open another.
+pub struct Microphone {
+    /// Captured samples not yet read, oldest first.
+    pub ring: Vec<f32> = []
+    /// The ring's capacity in samples.
+    pub capacity: u64 = RING_SAMPLES
+    /// The stream's rate and channel count, as the input last configured them.
+    pub live_rate: u32 = 0
+    pub live_channels: u32 = 0
+    /// The format the reader was told, which a reopen in another format no
+    /// longer matches.
+    pub opened: Format = Format {}
+    /// Whether the microphone stopped recording what its reader expects.
+    pub lost: bool = false
+    /// When reading last kept the input working, in monotonic milliseconds.
+    pub maintained_at: i64 = 0
+}
+
+/// A freshly opened microphone at `now_ms`, recording in `format`.
+pub fn open(format: Format, now_ms: i64) -> Microphone {
+    Microphone {
+        ring: [],
+        capacity: RING_SAMPLES,
+        live_rate: format.rate,
+        live_channels: format.channels.to_u32(),
+        opened: format,
+        lost: false,
+        maintained_at: now_ms,
+    }
+}
+
+/// Records the format the input says it is using now. A reopen on another
+/// device or in another format shows here first.
+pub fn configure(mut s: Microphone, sample_rate: u32, channels: u16) {
+    s.live_rate = sample_rate
+    s.live_channels = channels.to_u32()
+}
+
+/// Takes what the input captured on the audio thread. A reader that fell
+/// two seconds behind loses what does not fit, not the audio thread.
+pub fn capture(mut s: Microphone, input: [f32]) {
+    let free = s.capacity.saturating_sub(s.ring.len())
+    let room = std.num.min(free, input.len())
+    for i in 0..room {
+        s.ring.push(input[i])
+    }
+}
+
+/// The rate the reader was told.
+pub fn rate(s: Microphone) -> u32 {
+    s.opened.rate
+}
+
+/// The channel count the reader was told.
+pub fn channels(s: Microphone) -> u16 {
+    s.opened.channels
+}
+
+/// The next captured sample, or `.None` while nothing new has arrived (not
+/// the end: wait and ask again, and call [`maintain`] at the same point).
+pub fn next_sample(mut s: Microphone) -> Option<f32> {
+    if s.ring.len() == 0 {
+        return .None
+    }
+    let sample = s.ring[0]
+    s.ring = s.ring.slice(1, s.ring.len())
+    .Some(sample)
+}
+
+/// Applies what maintaining the input found. A failed reopen, a reopen in
+/// another format, or any fatal error loses the microphone. Returns whether
+/// it is lost.
+pub fn keep(mut s: Microphone, outcome: Maintained, errors: [InputError]) -> bool {
+    if outcome == .Failed {
+        s.lost = true
+    }
+    if s.live_rate != s.opened.rate || s.live_channels != s.opened.channels.to_u32() {
+        s.lost = true
+    }
+    for error in errors {
+        if error.fatal {
+            s.lost = true
+        }
+    }
+    s.lost
+}
+
+/// Whether reading should keep the input working now: at most once per
+/// [`MAINTAIN_EVERY_MS`], and never once the microphone is lost.
+pub fn should_maintain(s: Microphone, now_ms: i64) -> bool {
+    !s.lost && now_ms - s.maintained_at >= MAINTAIN_EVERY_MS
+}
+
+/// Reading keeps the input working at most once per [`MAINTAIN_EVERY_MS`];
+/// applies what maintaining found (the Rust `failed` path) and reports
+/// whether the microphone is lost.
+pub fn maintain(mut s: Microphone, now_ms: i64, outcome: Maintained, errors: [InputError]) -> bool {
+    if should_maintain(s, now_ms) {
+        s.maintained_at = now_ms
+        keep(mut s, outcome, errors)
+    }
+    s.lost
+}
+
+/// The message shown when opening fails: a missing device has its own
+/// message, anything else carries the backend's text.
+pub fn open_error(no_device: bool, message: str) -> str {
+    if no_device {
+        return NO_DEVICE.clone()
+    }
+    std.text.join([OPEN_ERROR_PREFIX.clone(), message.clone()], "")
+}
+
+test "opening records the format the reader was told" {
+    let mic = open(Format { rate: 48_000, channels: 2 }, 100)
+    assert rate(mic) == 48_000
+    assert channels(mic) == 2
+    assert mic.capacity == 192_000
+    assert mic.live_rate == 48_000
+    assert mic.live_channels == 2
+    assert mic.maintained_at == 100
+    assert !mic.lost
+}
+
+test "capture keeps a bounded FIFO and drops overflow" {
+    let mic = Microphone { capacity: 3 }
+    capture(mut mic, [1.0, 2.0, 3.0, 4.0])
+    assert mic.ring.len() == 3
+    assert next_sample(mut mic) == .Some(1.0)
+    assert next_sample(mut mic) == .Some(2.0)
+    capture(mut mic, [5.0, 6.0])
+    assert mic.ring.len() == 3
+    assert next_sample(mut mic) == .Some(3.0)
+    assert next_sample(mut mic) == .Some(5.0)
+    assert next_sample(mut mic) == .Some(6.0)
+    assert next_sample(mut mic) is .None
+    assert mic.ring.len() == 0
+}
+
+test "a same-format reopen keeps the microphone" {
+    let mic = open(Format { rate: 48_000, channels: 2 }, 0)
+    configure(mut mic, 48_000, 2)
+    assert !keep(mut mic, .Reopened, [])
+    assert !mic.lost
+}
+
+test "a reopen in another format loses the microphone" {
+    let mic = open(Format { rate: 48_000, channels: 2 }, 0)
+    configure(mut mic, 44_100, 2)
+    assert keep(mut mic, .Reopened, [])
+    assert mic.lost
+
+    let mono = open(Format { rate: 48_000, channels: 2 }, 0)
+    configure(mut mono, 48_000, 1)
+    assert keep(mut mono, .Reopened, [])
+    assert mono.lost
+}
+
+test "a failed reopen and fatal errors lose the microphone" {
+    let silent = open(Format { rate: 48_000, channels: 2 }, 0)
+    assert !keep(mut silent, .Unchanged, [])
+    assert !silent.lost
+
+    let failed = open(Format { rate: 48_000, channels: 2 }, 0)
+    assert keep(mut failed, .Failed, [])
+    assert failed.lost
+
+    let gentle = open(Format { rate: 48_000, channels: 2 }, 0)
+    assert !keep(mut gentle, .Unchanged, [InputError { fatal: false }])
+    assert !gentle.lost
+
+    let fatal = open(Format { rate: 48_000, channels: 2 }, 0)
+    assert keep(mut fatal, .Unchanged, [InputError { fatal: true }])
+    assert fatal.lost
+}
+
+test "maintaining runs at most once per interval and stops when lost" {
+    let mic = open(Format { rate: 48_000, channels: 2 }, 1_000)
+    assert !should_maintain(mic, 1_249)
+    assert !maintain(mut mic, 1_249, .Failed, [])
+    assert !mic.lost
+    assert mic.maintained_at == 1_000
+
+    assert should_maintain(mic, 1_250)
+    assert maintain(mut mic, 1_250, .Failed, [])
+    assert mic.lost
+    assert mic.maintained_at == 1_250
+
+    assert !should_maintain(mic, 5_000)
+    assert maintain(mut mic, 5_000, .Unchanged, [])
+    assert mic.maintained_at == 1_250
+}
+
+test "a lost microphone is reported without another maintain" {
+    let mic = open(Format { rate: 48_000, channels: 2 }, 0)
+    keep(mut mic, .Failed, [])
+    assert mic.lost
+    assert !should_maintain(mic, 10_000)
+    assert maintain(mut mic, 10_000, .Unchanged, [])
+    assert mic.maintained_at == 0
+}
+
+test "open errors name a missing device and carry other failures" {
+    assert open_error(true, "pipewire down") == "No microphone available"
+    assert open_error(false, "busy") == "Could not open the microphone: busy"
+}

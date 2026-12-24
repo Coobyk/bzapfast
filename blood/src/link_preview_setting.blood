@@ -1,0 +1,234 @@
+//! The phone's "Disable link previews" setting, as read before anything is
+//! fetched.
+//!
+//! Ported from the pure logic of `src/backend/worker/link_preview_setting.rs`:
+//! what a stored setting means at start, whether the phone must be asked, when
+//! a snapshot's completion may store the default, and how a phone change or an
+//! unlink moves the state.
+//!
+//! Skipped because they need the archive, the protocol or the runtime:
+//!
+//! - reading and writing the setting in the archive
+//!   (`archive.link_previews_disabled()`, `set_link_previews_disabled_at`):
+//!   [`Stored`] carries the read's outcome and [`Setting`] keeps the emitted
+//!   decision; the timestamp comparison stays in the archive;
+//! - `Worker::recover_link_previews`: spawning the `resync_app_state(Regular,
+//!   Snapshot)` task, the WA sender reply and the connected/client checks are
+//!   narrowed to the `start_read` guards passed in by the caller;
+//! - `DisableLinkPreviewsUpdate` delivery and privacy generation tracking:
+//!   the caller passes the generation and the setting value;
+//! - logging, `Event::LinkPreviewsDisabled` delivery and `on_logged_out`
+//!   teardown: [`Setting.reset`] is only the setting half of unlinking.
+
+namespace zapfast_ui.link_preview_setting
+
+/// What reading the phone's setting from the archive produced.
+@derive(Eq)
+pub enum Stored {
+    /// The archive holds the phone's answer.
+    Answered(bool),
+    /// The archive was readable and has no answer yet.
+    NeverSet,
+    /// The archive could not be read.
+    Unreadable,
+}
+
+/// What finishing a snapshot read leaves for the caller to do.
+@derive(Eq)
+pub enum ReadResult {
+    /// The completion names an older privacy generation; nothing changed.
+    Ignored,
+    /// The snapshot was unfinished; previews stay off and the phone is asked
+    /// again on the next connection.
+    Incomplete,
+    /// A snapshot replayed the setting (or it was already known); do not
+    /// overwrite it.
+    AlreadyKnown,
+    /// The snapshot finished without the setting; store `false` dated at the
+    /// epoch so any change the phone really made still wins.
+    StoreDefault,
+}
+
+/// The decision at startup: whether previews are off, and whether the phone
+/// has yet to be asked. Only a stored answer lets previews run unasked; an
+/// unreadable archive keeps them off without asking, since no answer could be
+/// kept.
+pub fn link_previews_at_start(stored: Stored) -> (bool, bool) {
+    if stored is .Answered(disabled) {
+        return (disabled, false)
+    }
+    if stored is .NeverSet {
+        return (true, true)
+    }
+    (true, false)
+}
+
+/// This account's setting as the worker holds it.
+pub struct Setting {
+    /// Previews are off.
+    pub disabled: bool = true,
+    /// The phone has not said yet, so previews stay off and it is asked.
+    pub unknown: bool = true,
+    /// A snapshot resync is in flight right now.
+    pub reading: bool = false,
+    /// The privacy generation this account is on; a completion from an older
+    /// generation is ignored.
+    pub generation: u64 = 0,
+}
+
+/// Builds the session's setting from the archive's startup read.
+pub fn setting_at_start(stored: Stored) -> Setting {
+    let decision = link_previews_at_start(stored)
+    Setting { disabled: decision.0, unknown: decision.1 }
+}
+
+/// Whether a link preview may be fetched at all: only once the phone's answer
+/// is known and it allows previews.
+pub fn Setting.allows_preview(s: Setting) -> bool {
+    !s.unknown && !s.disabled
+}
+
+/// Starts reading the phone's setting once, for an account that has not stored
+/// it. Returns whether to start a snapshot resync.
+pub fn Setting.start_read(mut s: Setting, connected: bool, has_client: bool) -> bool {
+    if !s.unknown || s.reading || !connected || !has_client {
+        return false
+    }
+    s.reading = true
+    true
+}
+
+/// The snapshot finished. A setting it replayed is stored by now; if there was
+/// none the phone never set it and the default holds. An unfinished one leaves
+/// previews off until the next connection asks again.
+pub fn Setting.finish_read(
+    mut s: Setting,
+    generation: u64,
+    complete: bool,
+) -> ReadResult {
+    // A task from an unlinked device says nothing about the next account.
+    if generation != s.generation {
+        return .Ignored
+    }
+    s.reading = false
+    if !complete {
+        return .Incomplete
+    }
+    if !s.unknown {
+        return .AlreadyKnown
+    }
+    .StoreDefault
+}
+
+/// Records that the snapshot's default was stored. Returns whether the value
+/// changed and should be emitted; a failed store leaves the setting unknown.
+pub fn Setting.default_stored(mut s: Setting, stored: bool) -> bool {
+    if !stored || !s.unknown {
+        return false
+    }
+    s.disabled = false
+    s.unknown = false
+    true
+}
+
+/// A `DisableLinkPreviewsUpdate` from the phone settles the setting.
+pub fn Setting.phone_said(mut s: Setting, disabled: bool) {
+    s.disabled = disabled
+    s.unknown = false
+}
+
+/// Unlinking forgets the answer for the next account: off and unknown again.
+pub fn Setting.reset(mut s: Setting) {
+    s.disabled = true
+    s.unknown = true
+    s.reading = false
+}
+
+test "only a stored answer lets previews run unasked" {
+    let answer = link_previews_at_start(.Answered(false))
+    assert !answer.0 && !answer.1
+    let answer = link_previews_at_start(.Answered(true))
+    assert answer.0 && !answer.1
+    // Never told: off, and the phone is asked.
+    let answer = link_previews_at_start(.NeverSet)
+    assert answer.0 && answer.1
+    let answer = link_previews_at_start(.Unreadable)
+    assert answer.0 && !answer.1
+
+    let setting = setting_at_start(.Answered(false))
+    assert setting.allows_preview()
+    let setting = setting_at_start(.NeverSet)
+    assert !setting.allows_preview()
+    assert setting.start_read(true, true)
+}
+
+test "nothing is fetched until the snapshot finishes" {
+    let s = Setting { disabled: true, unknown: true, reading: true }
+    assert !s.allows_preview()
+    // An unfinished snapshot proves nothing and is asked again.
+    assert s.finish_read(0, false) == .Incomplete
+    assert s.disabled && s.unknown && !s.reading
+    assert s.start_read(true, true)
+    assert s.finish_read(0, true) == .StoreDefault
+    assert s.default_stored(true)
+    assert !s.disabled && !s.unknown
+    assert s.allows_preview()
+}
+
+test "a complete snapshot without the setting stores the default" {
+    let s = Setting {}
+    assert s.finish_read(0, true) == .StoreDefault
+    assert s.default_stored(true)
+    assert !s.disabled && !s.unknown
+}
+
+test "a failed store leaves the setting unknown" {
+    let s = Setting {}
+    assert s.finish_read(0, true) == .StoreDefault
+    assert !s.default_stored(false)
+    assert s.disabled && s.unknown
+}
+
+test "the setting a snapshot replays is not overwritten when it ends" {
+    let s = Setting { disabled: true, unknown: true, reading: true }
+    s.phone_said(true)
+    assert !s.unknown
+    assert s.finish_read(0, true) == .AlreadyKnown
+    assert s.disabled
+    assert !s.default_stored(true)
+    assert s.disabled
+}
+
+test "a phone change after the default still wins" {
+    let s = Setting {}
+    assert s.finish_read(0, true) == .StoreDefault
+    s.default_stored(true)
+    assert !s.disabled
+    s.phone_said(true)
+    assert s.disabled && !s.unknown
+}
+
+test "unlinking forgets the answer for the next account" {
+    let s = Setting { disabled: false, unknown: false }
+    s.reset()
+    assert s.disabled && s.unknown
+    assert !s.allows_preview()
+}
+
+test "a snapshot from an unlinked device decides nothing" {
+    let s = Setting { disabled: true, unknown: true, reading: true, generation: 1 }
+    assert s.finish_read(0, true) == .Ignored
+    assert s.disabled && s.unknown
+    // The next account's own read is still running.
+    assert s.reading
+}
+
+test "a read needs a connection, a client and an unknown setting" {
+    let s = Setting {}
+    assert !s.start_read(false, true)
+    assert !s.start_read(true, false)
+    assert s.unknown
+    assert s.start_read(true, true)
+    assert s.reading
+    assert !s.start_read(true, true)
+}

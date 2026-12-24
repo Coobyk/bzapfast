@@ -1,0 +1,309 @@
+//! Output stream rules, ported from the pure logic of `src/audio/output.rs`:
+//! the shared output's lifecycle and retarget/wake rules, the mixer format
+//! and idle rules, the maintain result and the place generation check.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! open devices, touch process-wide state or own threads):
+//! - opening, resuming and maintaining a `fastframe_audio::Output` (`open`,
+//!   `open_output`, `resume`, `maintain`, `device_id`, `clock`, `format`) and
+//!   the `MixOutput`/`MixSlot`/rodio mixer plumbing;
+//! - the shared output's thread (`shared`, `run_shared`, `retarget`), its
+//!   `OnceLock`, channels and `Weak` wakers; the state machine below replaces
+//!   its flags and generation;
+//! - `Monitor` (`configure`, `rendered`): the echo canceller's tap is handed
+//!   the rendered block by the native renderer;
+//! - `Instant`/`Duration` (timeouts are monotonic milliseconds here) and
+//!   logging;
+//! - the real audio tests in `src/audio/output.rs`.
+//!
+//! Volume and mute are not in this Rust module: they live in
+//! `src/call_audio.rs`, which owns the call's voice.
+
+namespace zapfast_ui.audio_output
+
+/// How long the shared output may have nothing to play before it pauses:
+/// longer than any device's latency, so the end of the last sound has played.
+pub const IDLE_PAUSE_MS: i64 = 2_000
+/// How often the shared output is kept while it plays.
+pub const PLAYING_TICK_MS: i64 = 500
+/// How often the shared output is kept while it is paused, so its device is
+/// let go in time.
+pub const PAUSED_TICK_MS: i64 = 5_000
+/// How long an open may wait for the shared output's thread, which may be
+/// opening the device.
+pub const OPEN_WAIT_MS: i64 = 5_000
+
+/// What maintaining the output found.
+@derive(Copy, Eq)
+pub struct Kept {
+    /// What was playing no longer plays: the mixer was made again for another
+    /// format, the stream could not be opened again, or the device reported a
+    /// fatal error. Add it again.
+    pub lost: bool = false
+    /// The device was let go after a long pause; the next resume opens it
+    /// again.
+    pub released: bool = false
+}
+
+/// A stream's rate and channel count.
+@derive(Copy, Eq)
+pub struct Format {
+    pub rate: u32 = 0
+    pub channels: u16 = 0
+}
+
+/// The mixer format a stream asked for, or `.None` when either count is zero:
+/// the Rust side ignores a zero count and keeps the mixer it has.
+pub fn mixer_format(rate: u32, channels: u16) -> Option<Format> {
+    if rate == 0 || channels == 0 {
+        return .None
+    }
+    .Some(Format { rate: rate, channels: channels })
+}
+
+/// Whether configuring `rate`/`channels` makes a new mixer. A stream in the
+/// format the mixer already has keeps it, so a reopen on another device
+/// carries on from the same sample; another format makes a new mixer, and a
+/// zero count changes nothing.
+pub fn makes_new_mixer(has_source: bool, current: Format, rate: u32, channels: u16) -> bool {
+    if mixer_format(rate, channels) is .None {
+        return false
+    }
+    if has_source && current.rate == rate && current.channels == channels {
+        return false
+    }
+    true
+}
+
+/// One rendered block: what the device is handed and the mixer's idle state
+/// after it.
+pub struct Rendered {
+    pub samples: Vec<f32> = []
+    pub idle: bool = true
+}
+
+/// Renders one block from the active mixer. A source that has nothing playing
+/// or waiting ends at `.None`: silence fills those samples, and the mixer is
+/// idle after the block when its last sample found the source ended. Without
+/// a source the block is silent and keeps `was_idle`.
+pub fn render(source: [Option<f32>], was_idle: bool) -> Rendered {
+    let samples: Vec<f32> = []
+    let ended = was_idle
+    for sample in source {
+        if sample is .Some(value) {
+            samples.push(value)
+            ended = false
+        } else {
+            samples.push(0.0)
+            ended = true
+        }
+    }
+    Rendered { samples: samples, idle: ended }
+}
+
+/// Whether a place opened at `generation` no longer plays: the device failed
+/// or was reopened in another format. Drop it and open another.
+pub fn place_failed(generation: u64, current: u64) -> bool {
+    current != generation
+}
+
+/// The shared output's state across requests, without its thread.
+@derive(Eq)
+pub struct Shared {
+    /// Whether a device is open.
+    pub open: bool = false
+    /// Whether the open device is paused while nothing plays.
+    pub paused: bool = false
+    /// Whether the device was let go after a long pause.
+    pub released: bool = false
+    /// Whether a speaker change is waiting for a quiet moment.
+    pub retarget: bool = false
+    /// Bumped when holders' places no longer play.
+    pub generation: u64 = 0
+}
+
+/// Whether a speaker change can be applied now: when nothing is open, or the
+/// device is paused because nothing is connected, so no sound is cut off.
+pub fn can_retarget(s: Shared) -> bool {
+    s.released || !s.open || s.paused
+}
+
+/// How long the shared thread waits for a request: `.None` waits until one
+/// arrives (nothing open, or the device was let go); otherwise the keep tick,
+/// chosen by the device's paused state.
+pub fn wait_ms(s: Shared) -> Option<i64> {
+    if !s.open || s.released {
+        return .None
+    }
+    if s.paused {
+        return .Some(PAUSED_TICK_MS)
+    }
+    .Some(PLAYING_TICK_MS)
+}
+
+/// Applies a pending speaker change if the output is quiet. Returns whether
+/// holders must be woken: a place on the old device now reads as failed and
+/// opens again on the new one. A change with nothing open only clears the
+/// released state.
+pub fn apply_retarget(mut s: Shared) -> bool {
+    if !s.retarget || !can_retarget(s) {
+        return false
+    }
+    s.retarget = false
+    if s.open {
+        // A place held while nothing played points at the old device: it
+        // reads as failed and opens again on the new one.
+        s.open = false
+        s.paused = false
+        s.generation += 1
+        s.released = false
+        return true
+    }
+    s.released = false
+    false
+}
+
+/// Records a freshly opened output: it is neither paused nor released, and
+/// every older place now reads as failed.
+pub fn on_open(mut s: Shared) {
+    s.open = true
+    s.paused = false
+    s.released = false
+    s.generation += 1
+}
+
+/// Records that a request resumed the open output. Its device was let go if
+/// it had been released, so it is open and playing again.
+pub fn on_resume(mut s: Shared) {
+    s.released = false
+    s.paused = false
+}
+
+/// Applies what maintaining the output found. A released device is
+/// remembered so the retarget rule waits for the next request; a lost place,
+/// or a mixer replaced for another format, bumps the generation and wakes
+/// the holders by returning true.
+pub fn on_maintain(mut s: Shared, kept: Kept, mixer_replaced: bool) -> bool {
+    s.released = s.released || kept.released
+    if kept.lost || mixer_replaced {
+        s.generation += 1
+        return true
+    }
+    false
+}
+
+test "nothing open moves to a new speaker at once" {
+    assert can_retarget(Shared {})
+    assert can_retarget(Shared { released: true })
+}
+
+test "a speaker change waits while a sound plays" {
+    let playing = Shared { open: true }
+    let paused = Shared { open: true, paused: true }
+    assert !can_retarget(playing)
+    assert can_retarget(paused)
+    assert can_retarget(Shared { open: true, released: true })
+    assert can_retarget(Shared { open: true, paused: true, released: true })
+}
+
+test "the keep tick follows the open output's state" {
+    assert wait_ms(Shared {}) is .None
+    assert wait_ms(Shared { open: true, released: true }) is .None
+    assert wait_ms(Shared { open: true, paused: true }) == .Some(PAUSED_TICK_MS)
+    assert wait_ms(Shared { open: true }) == .Some(PLAYING_TICK_MS)
+}
+
+test "retargeting an open output fails its old places" {
+    let s = Shared { open: true, paused: true, retarget: true }
+    assert apply_retarget(mut s)
+    assert !s.open
+    assert !s.paused
+    assert !s.retarget
+    assert s.generation == 1
+    assert place_failed(0, s.generation)
+    assert !place_failed(s.generation, s.generation)
+}
+
+test "retargeting nothing clears the request without a new generation" {
+    let s = Shared { released: true, retarget: true }
+    assert !apply_retarget(mut s)
+    assert !s.retarget
+    assert !s.released
+    assert s.generation == 0
+}
+
+test "a playing output keeps its pending speaker change" {
+    let s = Shared { open: true, retarget: true }
+    assert !apply_retarget(mut s)
+    assert s.retarget
+    assert s.open
+    assert s.generation == 0
+}
+
+test "lost output and replaced mixers bump the generation" {
+    let s = Shared { open: true, paused: true }
+    assert !on_maintain(mut s, Kept {}, false)
+    assert s.generation == 0
+
+    let s = Shared { open: true, paused: true }
+    assert on_maintain(mut s, Kept { lost: true }, false)
+    assert s.generation == 1
+
+    let s = Shared { open: true }
+    assert on_maintain(mut s, Kept {}, true)
+    assert s.generation == 1
+}
+
+test "a released output is remembered until the next request" {
+    let s = Shared { open: true }
+    assert !on_maintain(mut s, Kept { released: true }, false)
+    assert s.released
+    on_resume(mut s)
+    assert !s.released
+    assert s.open
+    assert !s.paused
+}
+
+test "opening an output bumps the generation" {
+    let s = Shared {}
+    on_open(mut s)
+    assert s.open
+    assert !s.released
+    assert s.generation == 1
+    assert place_failed(0, s.generation)
+}
+
+test "only another format makes a new mixer" {
+    let current = Format { rate: 48_000, channels: 2 }
+    assert !makes_new_mixer(true, current, 48_000, 2)
+    assert makes_new_mixer(true, current, 44_100, 2)
+    assert makes_new_mixer(true, current, 48_000, 1)
+    assert makes_new_mixer(false, current, 48_000, 2)
+    assert !makes_new_mixer(true, current, 0, 2)
+    assert !makes_new_mixer(false, current, 48_000, 0)
+    assert mixer_format(48_000, 2) == .Some(current)
+    assert mixer_format(0, 2) is .None
+}
+
+test "the mix plays what is added and is idle once it ends" {
+    let silent = render([], true)
+    assert silent.samples.len() == 0
+    assert silent.idle
+
+    let playing = render([.Some(0.5), .Some(0.5), .None, .None], true)
+    assert playing.samples[0] == 0.5
+    assert playing.samples[1] == 0.5
+    assert playing.samples[2] == 0.0
+    assert playing.samples[3] == 0.0
+    assert playing.idle
+
+    let busy = render([.Some(0.25), .Some(0.25)], true)
+    assert !busy.idle
+    assert busy.samples[0] == 0.25
+
+    let still = render([], false)
+    assert !still.idle
+
+    let resumed = render([.Some(0.5)], true)
+    assert !resumed.idle
+}

@@ -1,0 +1,293 @@
+//! Signal sticker-pack import rules, ported from
+//! `src/backend/sticker_import.rs`: the signal.art link (pack id and key),
+//! the manifest protobuf, the bounded read budget and the unique pack
+//! directory name.
+//!
+//! Skipped because it needs network, crypto or image crates: `decrypt_blob`,
+//! the signal.art download, archive extraction, WebP/PNG re-encoding,
+//! `write_pack` and the filesystem checks.
+
+namespace zapfast_ui.sticker_import
+
+/// The most one archive entry may hold once inflated.
+pub const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024
+/// The most a whole archive may inflate to.
+pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024
+
+pub struct PackLink {
+    pub id: str = ""
+    pub key: Vec<u8> = []
+}
+
+pub struct ManifestSticker {
+    pub id: u64 = 0
+    pub emoji: Option<str> = .None
+}
+
+fn hex_digit(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u64())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u64())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u64())
+    }
+    .None
+}
+
+fn hex_bytes(hex: str) -> Option<Vec<u8>> {
+    if hex.len() != 64 {
+        return .None
+    }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < 64 {
+        let high = hex_digit(hex.byte(i)) ?? 16
+        let low = hex_digit(hex.byte(i + 1)) ?? 16
+        if high >= 16 || low >= 16 {
+            return .None
+        }
+        bytes.push((high * 16 + low).to_u8())
+        i += 2
+    }
+    .Some(bytes)
+}
+
+/// Parses a pack id and key from a signal.art URL or parameter string.
+pub fn parse_signal_url(url: str) -> Result<PackLink, str> {
+    let tail = url.clone()
+    let hash = std.text.split(url.clone(), "#")
+    if hash.len() > 0 {
+        tail = hash[hash.len() - 1].clone()
+    }
+    let normalized = ""
+    for c in tail.chars() {
+        if c == '?' || c == ';' {
+            normalized.push_scalar('&')
+        } else {
+            normalized.push_scalar(c)
+        }
+    }
+    let id = ""
+    let key = ""
+    for part in std.text.split(normalized, "&") {
+        if part.starts_with("pack_id=") {
+            id = std.text.lower(std.text.trim(part[8..].clone()))
+        }
+        if part.starts_with("pack_key=") {
+            key = std.text.lower(std.text.trim(part[9..].clone()))
+        }
+    }
+    if id.len() != 32 {
+        return .Err("Missing pack_id. Copy the full signal.art link")
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        if hex_digit(id.byte(i)) is .None {
+            return .Err("Missing pack_id. Copy the full signal.art link")
+        }
+        i += 1
+    }
+    if hex_bytes(key.clone()) is .None {
+        return .Err("Missing or invalid pack_key. Copy the full signal.art link")
+    }
+    .Ok(PackLink { id: id, key: hex_bytes(key) ?? [] })
+}
+
+/// Whether pasted text contains a complete signal.art pack link.
+pub fn looks_like_signal_url(text: str) -> bool {
+    if parse_signal_url(text) is .Ok(_) {
+        true
+    } else {
+        false
+    }
+}
+
+/// Reads one archive entry within `MAX_ENTRY_BYTES` and the remaining
+/// budget; returns the bytes and the budget left.
+pub fn read_bounded(declared: u64, budget: u64) -> (u64, u64) {
+    let limit = std.num.min(MAX_ENTRY_BYTES, budget)
+    let taken = std.num.min(declared, limit)
+    (taken, budget - taken)
+}
+
+fn read_varint(bytes: Vec<u8>, pos: u64) -> Result<(u64, u64), str> {
+    let value: u64 = 0
+    let p = pos
+    let shift: u64 = 0
+    while shift < 10 {
+        if p >= bytes.len() {
+            return .Err("The sticker manifest is incomplete")
+        }
+        let byte = bytes[p]
+        p += 1
+        value |= (byte & 0x7f).to_u64() << (shift * 7)
+        if (byte & 0x80) == 0 {
+            return .Ok((value, p))
+        }
+        shift += 1
+    }
+    .Err("The sticker manifest contains an invalid number")
+}
+
+fn read_tag(bytes: Vec<u8>, pos: u64) -> Result<(u64, u64, u64), str> {
+    let (tag, p) = read_varint(bytes, pos)?
+    .Ok((tag >> 3, tag & 7, p))
+}
+
+fn read_chunk(bytes: Vec<u8>, pos: u64) -> Result<(Vec<u8>, u64), str> {
+    let (length, p) = read_varint(bytes.clone(), pos)?
+    if length > bytes.len() || p > bytes.len() - length {
+        return .Err("The sticker manifest is incomplete")
+    }
+    let end = p + length
+    .Ok((bytes.slice(p, end), end))
+}
+
+fn skip_field(bytes: Vec<u8>, pos: u64, wire: u64) -> Result<u64, str> {
+    let p = pos
+    if wire == 0 {
+        let (_, next) = read_varint(bytes, p)?
+        p = next
+    } else if wire == 1 {
+        p += 8
+    } else if wire == 2 {
+        let (_, next) = read_chunk(bytes, p)?
+        p = next
+    } else if wire == 5 {
+        p += 4
+    } else {
+        return .Err("The sticker manifest contains an unknown field")
+    }
+    if p > bytes.len() {
+        return .Err("The sticker manifest is incomplete")
+    }
+    .Ok(p)
+}
+
+/// Reads the pack title and stickers from the small manifest protobuf.
+pub fn parse_manifest(bytes: Vec<u8>) -> Result<(str, Vec<ManifestSticker>), str> {
+    let title = ""
+    let ids: Vec<ManifestSticker> = []
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p1) = read_tag(bytes.clone(), pos)?
+        pos = p1
+        if field == 1 && wire == 2 {
+            let (chunk, p2) = read_chunk(bytes.clone(), pos)?
+            pos = p2
+            title = std.text.from_utf8_lossy(chunk.view_of())
+        } else if field == 4 && wire == 2 {
+            let (sticker, p2) = read_chunk(bytes.clone(), pos)?
+            pos = p2
+            let inner = 0
+            let id: Option<u64> = .None
+            let emoji: Option<str> = .None
+            while inner < sticker.len() {
+                let (field2, wire2, i1) = read_tag(sticker.clone(), inner)?
+                inner = i1
+                if field2 == 1 && wire2 == 0 {
+                    let (value, i2) = read_varint(sticker.clone(), inner)?
+                    inner = i2
+                    id = .Some(value)
+                } else if field2 == 2 && wire2 == 2 {
+                    let (text, i2) = read_chunk(sticker.clone(), inner)?
+                    inner = i2
+                    let cleaned = std.text.trim(std.text.from_utf8_lossy(text.view_of()))
+                    if cleaned.is_empty() {
+                        emoji = .None
+                    } else {
+                        emoji = .Some(cleaned)
+                    }
+                } else {
+                    inner = skip_field(sticker.clone(), inner, wire2)?
+                }
+            }
+            if id is .Some(value) {
+                ids.push(ManifestSticker { id: value, emoji: emoji.clone() })
+            }
+        } else {
+            pos = skip_field(bytes.clone(), pos, wire)?
+        }
+    }
+    .Ok((title, ids))
+}
+
+/// The sanitized pack folder name before uniqueness is applied.
+pub fn pack_base(title: str) -> str {
+    let clean = ""
+    let count: u64 = 0
+    for c in title.trim().chars() {
+        if count >= 60 {
+            break
+        }
+        if c < ' ' || c == 127 || c == '/' || c == '\\' || c == ':' {
+            continue
+        }
+        clean.push_scalar(c)
+        count += 1
+    }
+    let trimmed = std.text.trim(clean)
+    if trimmed.is_empty() {
+        "Stickers"
+    } else {
+        trimmed
+    }
+}
+
+/// The nth candidate directory name for a pack.
+pub fn pack_name(base: str, attempt: u64) -> str {
+    if attempt == 0 {
+        base.clone()
+    } else {
+        "${base} ${attempt + 1}"
+    }
+}
+
+test "a signal link gives up its id and key" {
+    let url = "https://signal.art/addstickers/#pack_id=0123456789abcdef0123456789abcdef&pack_key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let link = match parse_signal_url(url) {
+        .Ok(link) => link,
+        _ => PackLink {},
+    }
+    assert link.id == "0123456789abcdef0123456789abcdef"
+    assert link.key.len() == 32
+    assert link.key[0] == 0xaa
+    assert looks_like_signal_url(url)
+    assert !looks_like_signal_url("https://signal.art/addstickers/")
+    assert !looks_like_signal_url("pack_id=zz&pack_key=short")
+}
+
+test "the manifest gives its title and stickers" {
+    // field 1 (title) = "Pack", field 4 (sticker) = {1: 7, 2: "😀"}
+    let bytes: Vec<u8> = [10, 4, 80, 97, 99, 107, 34, 8, 8, 7, 18, 4, 240, 159, 152, 128]
+    let empty: Vec<ManifestSticker> = []
+    let (title, stickers) = match parse_manifest(bytes) {
+        .Ok(pair) => pair,
+        _ => ("".clone(), empty),
+    }
+    assert title == "Pack"
+    assert stickers.len() == 1
+    assert stickers[0].id == 7
+    assert stickers[0].emoji is .Some
+}
+
+test "the read budget is bounded by the entry cap" {
+    let (taken, left) = read_bounded(10, 100)
+    assert taken == 10
+    assert left == 90
+    let (taken, left) = read_bounded(MAX_ENTRY_BYTES + 100, 100)
+    assert taken == 100
+    assert left == 0
+}
+
+test "pack folders are sanitized, capped and numbered" {
+    assert pack_base("My / Pack: 1") == "My  Pack 1"
+    assert pack_base("   ") == "Stickers"
+    assert pack_base("a".repeat(80)).len() == 60
+    assert pack_name("Pack", 0) == "Pack"
+    assert pack_name("Pack", 1) == "Pack 2"
+    assert pack_name("Pack", 9) == "Pack 10"
+}

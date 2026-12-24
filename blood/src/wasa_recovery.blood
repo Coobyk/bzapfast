@@ -1,0 +1,212 @@
+//! Muse / WASA bot root secrets synced before ZapFast persisted them.
+//!
+//! Ported from the pure logic of `src/backend/worker/wasa_recovery.rs`: the
+//! guards and completion state of the one-time `regular_high` replay that
+//! recovers WASA root secrets for an upgraded archive, and the single
+//! on-demand replay for a bot reply that still fails decryption after that.
+//!
+//! Muse (`1807055946647697@bot`) encrypts 1:1 replies with a WASA root secret
+//! distributed through the phone's `regular_high` app-state collection. An
+//! account linked before the library persisted those mutations has already
+//! advanced its `regular_high` cursor past them, so incremental syncs never
+//! replay them. Rebuilding `regular_high` from a snapshot replays the roots
+//! into `session.db`. A later undecryptable bot reply gets at most one such
+//! snapshot replay per connection.
+//!
+//! Skipped, since they need the archive, the protocol or the network:
+//!
+//! - the snapshot resync itself (`Worker::spawn_wasa_roots_resync` spawns a
+//!   task on `resync_app_state(RegularHigh, Snapshot)` and reports through
+//!   `Command::WasaRootsRecovered`); [`Recovery`] keeps only its guards and
+//!   completion state;
+//! - writing the [`ROOTS_RECOVERED`] marker to the archive and the logging;
+//! - the worker's privacy generation source and the account's link status:
+//!   the caller passes `generation`, `connected` and `has_client`.
+
+namespace zapfast_ui.wasa_recovery
+
+/// Archive marker: the phone's `regular_high` collection was replayed to
+/// recover WASA root secrets.
+pub const ROOTS_RECOVERED: str = "wasa_roots_recovered_v1"
+
+/// One account's WASA root replay state.
+pub struct Recovery {
+    /// The archive has been marked as replayed.
+    pub recovered: bool = false
+    /// A snapshot replay is in flight right now.
+    pub recovering: bool = false
+    /// A bot reply failed while connecting or replaying; retry once ready.
+    pub bot_failure_pending: bool = false
+    /// This session already spent its one on-demand bot-failure replay.
+    pub bot_failure_resynced: bool = false
+    /// The privacy generation this account is on; a completion from an older
+    /// generation is ignored.
+    pub generation: u64 = 0
+}
+
+/// What completing a replay leaves for the caller to do.
+@derive(Eq)
+pub enum Finish {
+    /// The completion named an older privacy generation; nothing changed.
+    Ignored,
+    /// An unfinished replay (or a pending retry that cannot run yet) waits for
+    /// the next connection.
+    Waiting,
+    /// An unfinished replay left a pending bot-failure retry ready to start.
+    Retry,
+    /// The replay finished; set recovered and record [`ROOTS_RECOVERED`].
+    Completed,
+}
+
+/// The connect-time entry point: replays `regular_high` once for an upgraded
+/// archive, or fulfills a bot-failure replay deferred while connecting.
+/// Returns whether to start a snapshot resync.
+pub fn Recovery.recover(mut r: Recovery, connected: bool, has_client: bool) -> bool {
+    if r.recovering || !connected {
+        return false
+    }
+    if !r.recovered {
+        if !has_client {
+            return false
+        }
+        r.recovering = true
+        return true
+    }
+    if r.bot_failure_pending {
+        return r.on_bot_failure(connected, has_client)
+    }
+    false
+}
+
+/// An incoming bot reply failed decryption. Replays `regular_high` at most
+/// once per connection; while connecting, replaying, or without a client the
+/// request stays pending. Returns whether to start a snapshot resync.
+pub fn Recovery.on_bot_failure(mut r: Recovery, connected: bool, has_client: bool) -> bool {
+    if r.bot_failure_resynced {
+        return false
+    }
+    if r.recovering || !connected || !has_client {
+        r.bot_failure_pending = true
+        return false
+    }
+    r.bot_failure_pending = false
+    r.bot_failure_resynced = true
+    r.recovering = true
+    true
+}
+
+/// The snapshot replay finished. A stale generation is ignored; a failed
+/// replay leaves `recovered` unset and retries on the next connection (or
+/// right away when a bot-failure replay was pending). A finished replay is
+/// recorded once and never asked again.
+pub fn Recovery.finish(
+    mut r: Recovery,
+    generation: u64,
+    complete: bool,
+    connected: bool,
+    has_client: bool,
+) -> Finish {
+    if generation != r.generation {
+        return .Ignored
+    }
+    r.recovering = false
+    if !complete {
+        if r.bot_failure_pending && !r.bot_failure_resynced {
+            if connected && has_client {
+                r.bot_failure_pending = false
+                r.bot_failure_resynced = true
+                r.recovering = true
+                return .Retry
+            }
+        }
+        return .Waiting
+    }
+    r.recovered = true
+    r.bot_failure_pending = false
+    .Completed
+}
+
+test "unfinished replay waits for the next connection and complete persists" {
+    let r = Recovery {}
+    r.recovering = true
+
+    assert r.finish(0, false, true, true) == .Waiting
+    assert !r.recovered
+    assert !r.recovering
+
+    // The next connection asks again.
+    assert r.recover(true, true)
+    assert r.recovering
+    assert r.finish(0, true, true, true) == .Completed
+    assert r.recovered && !r.recovering
+}
+
+test "a replay without a client is not started" {
+    let r = Recovery {}
+    assert !r.recover(true, false)
+    assert !r.recovering
+    assert !r.recovered
+}
+
+test "stale generation completion is ignored" {
+    let r = Recovery { generation: 2 }
+    r.recovering = true
+    assert r.finish(1, true, true, true) == .Ignored
+    assert !r.recovered
+    assert r.recovering
+}
+
+test "bot failure while connecting or replaying stays pending" {
+    let r = Recovery {}
+    assert !r.on_bot_failure(false, true)
+    assert r.bot_failure_pending
+    assert !r.bot_failure_resynced
+    assert !r.recovering
+
+    // While a connect-time replay is running, a failure stays pending.
+    r.recovering = true
+    r.bot_failure_pending = false
+    assert !r.on_bot_failure(true, true)
+    assert r.bot_failure_pending
+    assert !r.bot_failure_resynced
+
+    // Without a client the pending flag stays set for the next connection.
+    assert r.finish(0, false, true, false) == .Waiting
+    assert r.bot_failure_pending
+    assert !r.recovering
+
+    // A finished replay clears the pending flag.
+    r.recovering = true
+    assert r.finish(0, true, true, true) == .Completed
+    assert !r.bot_failure_pending
+    assert r.recovered
+}
+
+test "a pending bot-failure replay starts once when ready" {
+    let r = Recovery { recovered: true, generation: 3 }
+    assert r.on_bot_failure(true, true)
+    assert r.recovering
+    assert !r.bot_failure_pending
+    assert r.bot_failure_resynced
+    // The session's one on-demand replay is spent.
+    assert !r.on_bot_failure(true, true)
+    assert !r.bot_failure_pending
+}
+
+test "connect-time recovery fulfills a deferred bot-failure replay" {
+    let r = Recovery { recovered: true }
+    r.bot_failure_pending = true
+    assert r.recover(true, true)
+    assert r.recovering
+    assert !r.bot_failure_pending
+    assert r.bot_failure_resynced
+}
+
+test "an unfinished replay restarts a pending bot-failure replay" {
+    let r = Recovery { recovered: true, bot_failure_pending: true }
+    r.recovering = true
+    assert r.finish(0, false, true, true) == .Retry
+    assert r.recovering
+    assert r.bot_failure_resynced
+    assert !r.bot_failure_pending
+}

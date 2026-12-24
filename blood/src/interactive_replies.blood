@@ -1,0 +1,505 @@
+//! Interactive reply resolution and validation.
+//!
+//! Ported from the pure rules in `src/backend/worker/interactive/replies.rs`:
+//! which sources may reply, which button and option slots are valid, and the
+//! choices a quick reply, template button, native flow button or single-select
+//! list expose. Reply targets keep the archived id and visible label so the
+//! worker can rebuild its stanza from the archived protobuf instead of trusting
+//! interface-supplied ids.
+//!
+//! Skipped because they are protocol or worker side (kept in Rust):
+//! - decoding and encoding `wa::Message` protobufs (`wa::Message`,
+//!   `MessageField`, `FutureProofMessage`), the reply stanzas
+//!   (`ButtonsResponseMessage`, `TemplateButtonReplyMessage`,
+//!   `ListResponseMessage`, `InteractiveResponseMessage` and
+//!   `NativeFlowResponseMessage`) and `params_json`;
+//! - building the quote context (`build_quote_context_with_info`),
+//!   `set_context_info`, ephemeral expiration and `send_outgoing`;
+//! - re-reading the archive row and raw protobuf, `classify`, the
+//!   `interactive_sending` dedupe map, `reply_interactive` send flow and its
+//!   failure handling;
+//! - the interactive card presentation pass that collected labels.
+
+namespace zapfast_ui.interactive_replies
+
+/// A resolved reply target. The variant names the stanza family the worker
+/// builds; `id` and `label` are the archived values, never interface text.
+@derive(Eq)
+pub enum Reply {
+    /// `ButtonsResponseMessage` (display text response).
+    Button { id: str, label: str },
+    /// `TemplateButtonReplyMessage`, carrying the button's selected index.
+    Template { id: str, label: str, index: u64 },
+    /// `InteractiveResponseMessage` native flow reply (`quick_reply` or
+    /// `single_select`), whose parameters hold only `{"id": id}`.
+    Native { id: str, label: str },
+    /// `ListResponseMessage` single-select row reply.
+    List { id: str, label: str, description: Option<str> },
+}
+
+/// A single-select list row before filtering.
+pub struct ListRow {
+    pub title: Option<str> = .None,
+    pub row_id: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+/// A single-select list section before filtering.
+pub struct ListSection {
+    pub title: Option<str> = .None,
+    pub rows: Vec<ListRow> = [],
+}
+
+/// A native flow button's parameters, already read out of its JSON.
+pub struct Params {
+    pub id: Option<str> = .None,
+    pub copy_code: Option<str> = .None,
+    pub sections: Vec<ListSection> = [],
+}
+
+/// A validated click: the button slot and the reply slot inside it.
+@derive(Eq)
+pub struct ReplyChoice {
+    pub button: u64 = 0,
+    pub choice: u64 = 0,
+}
+
+/// A value is present only when it is not empty after trimming.
+priv fn present(value: Option<str>) -> Option<str> {
+    if value is .Some(text) {
+        if !text.trim().is_empty() {
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the source may be answered: never our own message, an edited
+/// message, or a message without a parsed card.
+pub fn can_reply(from_me: bool, edited: bool, has_card: bool) -> bool {
+    !from_me && !edited && has_card
+}
+
+/// A plain quick reply (`ButtonsResponseMessage`) needs a present id and label.
+pub fn quick_reply(id: Option<str>, label: Option<str>) -> Option<Reply> {
+    let shown = present(label)
+    let target = present(id)
+    if shown is .Some(text) && target is .Some(value) {
+        return .Some(Reply.Button { id: value.clone(), label: text.clone() })
+    }
+    .None
+}
+
+/// A template button reply needs id, label and the selected button index.
+pub fn template_reply(
+    id: Option<str>,
+    label: Option<str>,
+    index: Option<u64>,
+) -> Option<Reply> {
+    let shown = present(label)
+    let target = present(id)
+    if shown is .Some(text) && target is .Some(value) && index is .Some(slot) {
+        return .Some(Reply.Template {
+            id: value.clone(),
+            label: text.clone(),
+            index: slot,
+        })
+    }
+    .None
+}
+
+/// The reply block based on the view's visible text; an unknown or incomplete
+/// quick reply never sends anything.
+pub fn native_quick_reply(
+    name: Option<str>,
+    label: Option<str>,
+    id: Option<str>,
+) -> Option<Reply> {
+    if name is .Some(kind) && kind == "quick_reply" {
+        let shown = present(label)
+        let target = present(id)
+        if shown is .Some(text) && target is .Some(value) {
+            return .Some(Reply.Native { id: value.clone(), label: text.clone() })
+        }
+    }
+    .None
+}
+
+/// A copy-code action is local: it returns the code to copy and sends no
+/// message.
+pub fn native_copy(name: Option<str>, copy_code: Option<str>) -> Option<str> {
+    if name is .Some(kind) && kind == "cta_copy" {
+        let code = present(copy_code)
+        if code is .Some(value) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// Collects the usable rows of a single-select native flow: rows missing a
+/// title or id are dropped, while their section title and description default
+/// to empty strings.
+pub fn native_single_select(
+    sections: Vec<ListSection>,
+) -> (Vec<zapfast_ui.model.InteractiveOption>, Vec<Reply>) {
+    let options: Vec<zapfast_ui.model.InteractiveOption> = []
+    let replies: Vec<Reply> = []
+    for section in sections {
+        let section_title = if section.title is .Some(name) { name.clone() } else { "" }
+        for row in section.rows {
+            let title = present(row.title)
+            let id = present(row.row_id)
+            if title is .Some(shown) && id is .Some(target) {
+                let description = if row.description is .Some(text) { text.clone() } else { "" }
+                options.push(zapfast_ui.model.InteractiveOption {
+                    section: section_title.clone(),
+                    title: shown.clone(),
+                    description: description.clone(),
+                })
+                replies.push(Reply.Native { id: target.clone(), label: shown.clone() })
+            }
+        }
+    }
+    (options, replies)
+}
+
+/// Classifies a native flow button's parameters into its action and the reply
+/// targets it may send. Anything unknown, incomplete or local is unavailable.
+pub fn native(
+    name: Option<str>,
+    label: Option<str>,
+    params: Params,
+) -> (zapfast_ui.model.InteractiveAction, Vec<Reply>) {
+    let empty: Vec<Reply> = []
+    if name is .Some(kind) {
+        if kind == "quick_reply" {
+            let quick = native_quick_reply(name, label, params.id)
+            if quick is .Some(target) {
+                return (.Reply, [target.clone()])
+            }
+        } else if kind == "cta_copy" {
+            let code = native_copy(name, params.copy_code)
+            if code is .Some(value) {
+                return (.Copy(value.clone()), empty)
+            }
+        } else if kind == "single_select" {
+            let (options, replies) = native_single_select(params.sections)
+            if options.len() == 0 {
+                return (.Unavailable, empty)
+            }
+            return (.Select(options), replies)
+        }
+    }
+    (.Unavailable, empty)
+}
+
+/// Lists the reply targets of a single-select list message. Other list types
+/// expose nothing.
+pub fn list(
+    single_select: bool,
+    sections: Vec<ListSection>,
+) -> (Vec<zapfast_ui.model.InteractiveOption>, Vec<Reply>) {
+    let options: Vec<zapfast_ui.model.InteractiveOption> = []
+    let replies: Vec<Reply> = []
+    if !single_select {
+        return (options, replies)
+    }
+    for section in sections {
+        let section_title = if section.title is .Some(name) { name.clone() } else { "" }
+        for row in section.rows {
+            let title = present(row.title)
+            let id = present(row.row_id)
+            if title is .Some(shown) && id is .Some(target) {
+                let description = if row.description is .Some(text) { text.clone() } else { "" }
+                options.push(zapfast_ui.model.InteractiveOption {
+                    section: section_title.clone(),
+                    title: shown.clone(),
+                    description: description.clone(),
+                })
+                replies.push(Reply.List {
+                    id: target.clone(),
+                    label: shown.clone(),
+                    description: .Some(description),
+                })
+            }
+        }
+    }
+    (options, replies)
+}
+
+/// Picks the reply slot for a button action and the interface's optional
+/// choice index: a quick reply takes none and uses slot 0; a single-select
+/// action takes a valid option index.
+pub fn choice_index(
+    action: zapfast_ui.model.InteractiveAction,
+    choice: Option<u64>,
+) -> Option<u64> {
+    match action {
+        .Reply => {
+            if choice is .None {
+                return .Some(0)
+            }
+        }
+        .Select(options) => {
+            if choice is .Some(index) {
+                if index < options.len() {
+                    return .Some(index)
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Re-resolves a click against a card, refusing missing buttons, local-only
+/// actions and out-of-range choices. The caller then indexes the archived
+/// reply list at `(button, choice)`.
+pub fn resolve(
+    card: zapfast_ui.model.InteractiveCard,
+    button: u64,
+    choice: Option<u64>,
+) -> Option<ReplyChoice> {
+    if button >= card.buttons.len() {
+        return .None
+    }
+    let action = card.buttons[button].action.clone()
+    if choice_index(action, choice) is .Some(slot) {
+        return .Some(ReplyChoice { button: button, choice: slot })
+    }
+    .None
+}
+
+test "quick replies and template replies keep ids, labels and index" {
+    let button = quick_reply(.Some("private-choice"), .Some("Continue"))
+    assert button is .Some
+    if button is .Some(value) {
+        assert value == Reply.Button { id: "private-choice", label: "Continue" }
+    } else {
+        assert false
+    }
+    assert quick_reply(.Some(""), .Some("Continue")) is .None
+    assert quick_reply(.Some("id"), .Some("   ")) is .None
+    assert quick_reply(.None, .Some("Continue")) is .None
+
+    let templated = template_reply(.Some("private-choice"), .Some("Continue"), .Some(7))
+    assert templated == .Some(Reply.Template {
+        id: "private-choice",
+        label: "Continue",
+        index: 7,
+    })
+    assert template_reply(.Some("private-choice"), .Some("Continue"), .None) is .None
+    assert template_reply(.Some("id"), .Some(" "), .Some(0)) is .None
+}
+
+test "native quick reply, copy and unknown actions" {
+    let quick = native(
+        .Some("quick_reply"),
+        .Some("Continue"),
+        Params { id: .Some("private-choice") },
+    )
+    assert quick.0 is .Reply
+    assert quick.1.len() == 1
+    assert quick.1[0] == Reply.Native { id: "private-choice", label: "Continue" }
+
+    let copy = native(
+        .Some("cta_copy"),
+        .Some("Copy code"),
+        Params { copy_code: .Some("CEDAR20") },
+    )
+    assert copy.0 is .Copy
+    if copy.0 is .Copy(code) {
+        assert code == "CEDAR20"
+    } else {
+        assert false
+    }
+    assert copy.1.len() == 0
+
+    let unknown = native(
+        .Some("unknown"),
+        .Some("Continue"),
+        Params { id: .Some("private-choice") },
+    )
+    assert unknown.0 is .Unavailable
+    assert unknown.1.len() == 0
+
+    let missing_id = native(.Some("quick_reply"), .Some("Continue"), Params {})
+    assert missing_id.0 is .Unavailable
+    assert missing_id.1.len() == 0
+
+    let no_copy = native(.Some("cta_copy"), .Some("Copy code"), Params {})
+    assert no_copy.0 is .Unavailable
+    assert no_copy.1.len() == 0
+
+    let payment = native(
+        .Some("payment_info"),
+        .Some("Pay"),
+        Params { id: .Some("private-choice") },
+    )
+    assert payment.0 is .Unavailable
+    assert payment.1.len() == 0
+}
+
+test "native single select filters rows with missing ids" {
+    let result = native(
+        .Some("single_select"),
+        .Some("Choose"),
+        Params {
+            sections: [
+                ListSection {
+                    title: .Some("Schedule"),
+                    rows: [
+                        ListRow { title: .Some("Missing id") },
+                        ListRow {
+                            title: .Some("Continue"),
+                            row_id: .Some("private-choice"),
+                            description: .Some("Morning 🎨"),
+                        },
+                    ],
+                },
+            ],
+        },
+    )
+    assert result.0 is .Select
+    if result.0 is .Select(options) {
+        assert options.len() == 1
+        assert options[0].section == "Schedule"
+        assert options[0].title == "Continue"
+        assert options[0].description == "Morning 🎨"
+    } else {
+        assert false
+    }
+    assert result.1.len() == 1
+    assert result.1[0] == Reply.Native { id: "private-choice", label: "Continue" }
+
+    let empty = native(
+        .Some("single_select"),
+        .Some("Choose"),
+        Params {
+            sections: [ListSection {
+                title: .Some("Schedule"),
+                rows: [ListRow { title: .Some("No id") }],
+            }],
+        },
+    )
+    assert empty.0 is .Unavailable
+    assert empty.1.len() == 0
+}
+
+test "list messages reply only for single select rows with ids" {
+    let sections: Vec<ListSection> = [
+        ListSection {
+            title: .Some("Schedule"),
+            rows: [
+                ListRow { title: .Some("Invalid choice") },
+                ListRow {
+                    title: .Some("Continue"),
+                    row_id: .Some("private-choice"),
+                    description: .Some("Morning 🎨"),
+                },
+                ListRow { title: .Some("Blank id"), row_id: .Some("  ") },
+            ],
+        },
+    ]
+    let result = list(true, sections.clone())
+    assert result.0.len() == 1
+    assert result.0[0].section == "Schedule"
+    assert result.0[0].title == "Continue"
+    assert result.1.len() == 1
+    assert result.1[0] == Reply.List {
+        id: "private-choice",
+        label: "Continue",
+        description: .Some("Morning 🎨"),
+    }
+
+    let not_single = list(false, sections)
+    assert not_single.0.len() == 0
+    assert not_single.1.len() == 0
+}
+
+test "local and out-of-range choices never resolve" {
+    let cards: Vec<zapfast_ui.model.InteractiveCard> = [
+        zapfast_ui.model.InteractiveCard {
+            buttons: [zapfast_ui.model.InteractiveButton { action: .Reply }],
+        },
+        zapfast_ui.model.InteractiveCard {
+            buttons: [zapfast_ui.model.InteractiveButton {
+                action: .Select([
+                    zapfast_ui.model.InteractiveOption { title: "a" },
+                    zapfast_ui.model.InteractiveOption { title: "b" },
+                ]),
+            }],
+        },
+        zapfast_ui.model.InteractiveCard {
+            buttons: [zapfast_ui.model.InteractiveButton {
+                action: .Copy("code"),
+            }],
+        },
+    ]
+    assert resolve(cards[0].clone(), 0, .None) == .Some(ReplyChoice { button: 0, choice: 0 })
+    assert resolve(cards[0].clone(), 0, .Some(0)) is .None
+    assert resolve(cards[0].clone(), 99, .None) is .None
+
+    assert resolve(cards[1].clone(), 0, .Some(1)) == .Some(ReplyChoice { button: 0, choice: 1 })
+    assert resolve(cards[1].clone(), 0, .Some(2)) is .None
+    assert resolve(cards[1].clone(), 0, .None) is .None
+
+    assert resolve(cards[2].clone(), 0, .None) is .None
+    assert resolve(cards[2].clone(), 0, .Some(0)) is .None
+}
+
+test "zero choice on quick reply and select are distinct" {
+    let reply_card = zapfast_ui.model.InteractiveCard {
+        buttons: [
+            zapfast_ui.model.InteractiveButton { action: .Reply },
+            zapfast_ui.model.InteractiveButton { action: .Unavailable },
+        ],
+    }
+    assert resolve(reply_card.clone(), 0, .None) is .Some
+    assert resolve(reply_card.clone(), 0, .Some(0)) is .None
+    assert resolve(reply_card, 1, .None) is .None
+}
+
+test "own, edited and cardless sources are refused" {
+    assert can_reply(false, false, true)
+    assert !can_reply(true, false, true)
+    assert !can_reply(false, true, true)
+    assert !can_reply(false, false, false)
+}
+
+test "mixed buttons and filtered sections keep exact choice ids" {
+    let quick = native(
+        .Some("quick_reply"),
+        .Some("First"),
+        Params { id: .Some("first") },
+    )
+    let selected = native(
+        .Some("single_select"),
+        .Some("Choose"),
+        Params {
+            sections: [
+                ListSection {
+                    title: .Some("A"),
+                    rows: [
+                        ListRow { title: .Some("Invalid") },
+                        ListRow { title: .Some("Same label"), row_id: .Some("a") },
+                    ],
+                },
+                ListSection {
+                    title: .Some("B"),
+                    rows: [
+                        ListRow { title: .Some("Same label"), row_id: .Some("b") },
+                        ListRow { title: .Some("Skip"), row_id: .Some("") },
+                        ListRow { title: .Some("Last"), row_id: .Some("c") },
+                    ],
+                },
+            ],
+        },
+    )
+    assert quick.1[0] == Reply.Native { id: "first", label: "First" }
+    assert selected.1.len() == 3
+    assert selected.1[0] == Reply.Native { id: "a", label: "Same label" }
+    assert selected.1[1] == Reply.Native { id: "b", label: "Same label" }
+    assert selected.1[2] == Reply.Native { id: "c", label: "Last" }
+}

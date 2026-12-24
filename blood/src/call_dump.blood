@@ -1,0 +1,508 @@
+//! A call's echo canceller's input and output, laid out for offline work,
+//! ported from the pure logic of `src/call_audio/dump.rs`.
+//!
+//! With `ZAPFAST_CALL_AUDIO_DUMP` set to a folder, each microphone stream of
+//! a call writes four files there, named `<time>-<stream>-…`:
+//!
+//! - `reference.wav`: the far end as the canceller was fed it;
+//! - `microphone.wav`: our microphone before any processing;
+//! - `output.wav`: what went to the engine after processing;
+//! - `order.csv`: for each 10 ms microphone chunk, how many reference chunks
+//!   were fed before it and the delay hint the canceller was given.
+//!
+//! The WAV files are mono, 16 kHz, 32-bit float, in 10 ms chunks:
+//! `microphone.wav` and `output.wav` are sample for sample the same timeline.
+//! This module holds the WAV header and chunk layout, reading a WAV's bytes
+//! back (32-bit float or 16-bit integer samples), the sibling file names and
+//! the chunk bookkeeping: order lines are written one per microphone chunk,
+//! and the headers' lengths are rewritten every [`PATCH_EVERY`] output chunks
+//! so a file cut short still opens.
+//!
+//! Skipped from the Rust module (kept in the call audio layer, which does the
+//! I/O on the microphone's reading thread): opening and writing the files,
+//! buffered writers and seeking, `AudioDump::from_environment`, the
+//! process-wide atomic stream counter, logging, and reading a file from disk
+//! (`read_wav` reads the same bytes a file would hold). [`DumpState`] is the
+//! pure bookkeeping around those writes.
+
+namespace zapfast_ui.call_dump
+
+/// The environment variable that names the folder a call's audio is dumped to.
+pub const DUMP_VARIABLE: str = "ZAPFAST_CALL_AUDIO_DUMP"
+/// The engine's audio clock: 16 kHz mono, matching `zapfast_ui.call_audio`.
+pub const RATE: u32 = 16_000
+/// How many chunks are written between rewriting the WAV headers' lengths,
+/// so a file cut short by a crash still opens: a second.
+pub const PATCH_EVERY: u32 = 100
+/// The WAV header is 44 bytes: the RIFF container, `fmt ` chunk and data start.
+pub const HEADER_BYTES: u64 = 44
+/// The order file's columns.
+pub const ORDER_HEADER: str = "reference_chunks_before,delay_hint_ms"
+/// The four files of one dump, by their own names.
+pub const REFERENCE_FILE: str = "reference.wav"
+pub const MICROPHONE_FILE: str = "microphone.wav"
+pub const OUTPUT_FILE: str = "output.wav"
+pub const ORDER_FILE: str = "order.csv"
+
+/// The largest value a `u32` holds, for saturating sample and byte counts.
+priv const MAX_U32: u64 = 4_294_967_295
+
+fn sat_u32(value: u64) -> u32 {
+    std.num.min(value, MAX_U32).to_u32()
+}
+
+/// The length of a WAV's data chunk for `samples` 32-bit float samples,
+/// saturating at the largest `u32`.
+pub fn wav_data_bytes(samples: u32) -> u32 {
+    sat_u32(samples.to_u64() * 4)
+}
+
+/// A WAV header for `samples` mono 32-bit float samples at [`RATE`].
+pub fn wav_header(samples: u32) -> Vec<u8> {
+    let data = wav_data_bytes(samples)
+    let riff = sat_u32(data.to_u64() + 36)
+    let out: Vec<u8> = []
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(riff)
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    out.push_u32_le(16)
+    // IEEE float, one channel.
+    out.push_u16_le(3)
+    out.push_u16_le(1)
+    out.push_u32_le(RATE)
+    out.push_u32_le(RATE * 4)
+    out.push_u16_le(4)
+    out.push_u16_le(32)
+    out.push_bytes(b"data")
+    out.push_u32_le(data)
+    out
+}
+
+/// One chunk's samples as they sit in a WAV file: little-endian 32-bit float.
+pub fn wav_samples(samples: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for sample in samples {
+        out.push_u32_le(std.f32.to_bits(sample))
+    }
+    out
+}
+
+/// The WAV sample count after writing `added` more samples, saturating at the
+/// largest `u32`.
+pub fn sample_count_after(current: u32, added: u64) -> u32 {
+    sat_u32(current.to_u64() + std.num.min(added, MAX_U32))
+}
+
+/// Reads a WAV file's first channel and its rate from its bytes: 32-bit float
+/// or 16-bit integer samples, so a recording edited elsewhere still replays.
+pub fn read_wav(bytes: [u8]) -> Result<(u32, Vec<f32>), str> {
+    if bytes.len() < 12 || !tag_at(bytes, 0, b"RIFF") || !tag_at(bytes, 8, b"WAVE") {
+        return .Err("not a WAV file")
+    }
+    let at: u64 = 12
+    let format: Option<(u16, u16, u32, u16)> = .None
+    while at + 8 <= bytes.len() {
+        let size = read_u32_le(bytes, at + 4).to_u64()
+        let body_start = at + 8
+        let body_end = std.num.min(body_start + size, bytes.len())
+        let body_len = if body_end > body_start { body_end - body_start } else { 0 }
+        if tag_at(bytes, at, b"fmt ") && body_len >= 16 {
+            let kind = read_u16_le(bytes, body_start)
+            let channels = std.num.max(read_u16_le(bytes, body_start + 2), 1)
+            let rate = read_u32_le(bytes, body_start + 4)
+            let bits = read_u16_le(bytes, body_start + 14)
+            format = .Some((kind, channels, rate, bits))
+        } else if tag_at(bytes, at, b"data") {
+            let .Some((kind, channels, rate, bits)) = format else {
+                return .Err("data before fmt")
+            }
+            let width = (bits / 8).to_u64()
+            let frame = width * channels.to_u64()
+            if frame == 0 {
+                return .Err("only 32-bit float and 16-bit WAV files are read")
+            }
+            let samples: Vec<f32> = []
+            let cursor: u64 = 0
+            while cursor + frame <= body_len {
+                if kind == 3 && bits == 32 {
+                    let bits_value = read_u32_le(bytes, body_start + cursor)
+                    samples.push(std.f32.from_bits(bits_value))
+                } else if kind == 1 && bits == 16 {
+                    let raw = read_u16_le(bytes, body_start + cursor).to_i16()
+                    samples.push(raw.to_f32() / 32_768.0)
+                } else {
+                    return .Err("only 32-bit float and 16-bit WAV files are read")
+                }
+                cursor += frame
+            }
+            return .Ok((rate, samples))
+        }
+        at += 8 + size + (size & 1)
+    }
+    .Err("no data in the WAV file")
+}
+
+/// The four files of one dump, by the name of its reference file: the same
+/// folder and stem with each of the four names.
+pub fn siblings(reference: str) -> Option<[str; 4]> {
+    let separator: Option<u64> = .None
+    for i in 0..reference.len() {
+        let b = reference.byte(i)
+        if b == '/' || b == '\\' {
+            separator = .Some(i)
+        }
+    }
+    let name_at = if separator is .Some(at) { at + 1 } else { 0 }
+    let name = reference[name_at..reference.len()].clone()
+    if !name.ends_with(REFERENCE_FILE) {
+        return .None
+    }
+    let stem = name[0..name.len() - REFERENCE_FILE.len()].clone()
+    let folder = reference[0..name_at].clone()
+    .Some([
+        "${folder}${stem}${REFERENCE_FILE}",
+        "${folder}${stem}${MICROPHONE_FILE}",
+        "${folder}${stem}${OUTPUT_FILE}",
+        "${folder}${stem}${ORDER_FILE}",
+    ])
+}
+
+/// The four files one dump writes, named by when the dump started and by its
+/// stream number.
+@derive(Eq)
+pub struct DumpNames {
+    pub reference: str = "",
+    pub microphone: str = "",
+    pub output: str = "",
+    pub order: str = "",
+}
+
+/// The four files of one dump in `folder`, named by the start time and the
+/// stream number.
+pub fn dump_names(folder: str, started: u64, stream: u32) -> DumpNames {
+    let base = "${started}-${stream}-"
+    DumpNames {
+        reference: std.path.join(folder, "${base}${REFERENCE_FILE}"),
+        microphone: std.path.join(folder, "${base}${MICROPHONE_FILE}"),
+        output: std.path.join(folder, "${base}${OUTPUT_FILE}"),
+        order: std.path.join(folder, "${base}${ORDER_FILE}"),
+    }
+}
+
+/// Assigns one stream number per dump, starting at 1, as the process-wide
+/// counter does.
+pub struct StreamIds {
+    pub next: u32 = 1,
+}
+
+/// Takes the next stream number, wrapping past the largest `u32`.
+pub fn StreamIds.take(mut ids: StreamIds) -> u32 {
+    let assigned = ids.next
+    ids.next = std.u32.wrapping_add(ids.next, 1)
+    assigned
+}
+
+/// One order file line: the reference chunks fed since the last microphone
+/// chunk, and the delay hint given with it.
+pub fn order_line(fed: u32, hint_ms: i32) -> str {
+    "${fed},${hint_ms}"
+}
+
+/// Whether `chunks` output chunks have reached a header-patching point.
+pub fn patch_due(chunks: u32) -> bool {
+    chunks % PATCH_EVERY == 0
+}
+
+/// One stream's dump bookkeeping: the samples each WAV holds, the output
+/// chunks counted, and the order file's lines.
+pub struct DumpState {
+    pub reference_samples: u32 = 0,
+    pub microphone_samples: u32 = 0,
+    pub output_samples: u32 = 0,
+    pub chunks: u32 = 0,
+    pub order: Vec<str> = [],
+}
+
+/// A fresh dump, with the order file's header line ready.
+pub fn DumpState.new() -> DumpState {
+    let state = DumpState {}
+    state.order.push(ORDER_HEADER.clone())
+    state
+}
+
+/// One reference chunk, as it was fed.
+pub fn DumpState.reference(mut d: DumpState, samples: u64) {
+    d.reference_samples = sample_count_after(d.reference_samples, samples)
+}
+
+/// One microphone chunk before processing, how many reference chunks came
+/// before it since the last, and the delay hint given with it.
+pub fn DumpState.microphone(mut d: DumpState, samples: u64, fed: u32, hint_ms: i32) {
+    d.microphone_samples = sample_count_after(d.microphone_samples, samples)
+    d.order.push(order_line(fed, hint_ms))
+}
+
+/// One chunk as it went to the engine. Returns whether the headers' lengths
+/// are due to be rewritten.
+pub fn DumpState.output(mut d: DumpState, samples: u64) -> bool {
+    d.output_samples = sample_count_after(d.output_samples, samples)
+    d.chunks = std.u32.wrapping_add(d.chunks, 1)
+    patch_due(d.chunks)
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn tag_at(data: [u8], at: u64, tag: [u8]) -> bool {
+    if at + tag.len() > data.len() {
+        return false
+    }
+    for i in 0..tag.len() {
+        if data[at + i] != tag[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    let value: u32 = data[at].to_u32() | (data[at + 1].to_u32() << 8)
+    value.to_u16()
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    let value: u64 = data[at].to_u64()
+        | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16)
+        | (data[at + 3].to_u64() << 24)
+    value.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "the WAV header lays out mono float samples at 16 kHz" {
+    let header = wav_header(0)
+    assert header.len() == HEADER_BYTES
+    assert tag_at(header, 0, b"RIFF")
+    assert tag_at(header, 8, b"WAVE")
+    assert tag_at(header, 12, b"fmt ")
+    assert tag_at(header, 36, b"data")
+    assert read_u32_le(header, 4) == 36
+    assert read_u32_le(header, 16) == 16
+    assert read_u16_le(header, 20) == 3
+    assert read_u16_le(header, 22) == 1
+    assert read_u32_le(header, 24) == RATE
+    assert read_u32_le(header, 28) == RATE * 4
+    assert read_u16_le(header, 32) == 4
+    assert read_u16_le(header, 34) == 32
+    assert read_u32_le(header, 40) == 0
+
+    let samples: u32 = 250 * 160
+    let full = wav_header(samples)
+    assert read_u32_le(full, 40) == samples * 4
+    assert read_u32_le(full, 4) == samples * 4 + 36
+
+    let max = wav_header(std.u32.MAX)
+    assert read_u32_le(max, 40) == std.u32.MAX
+    assert read_u32_le(max, 4) == std.u32.MAX
+}
+
+test "samples are written as little-endian 32-bit floats" {
+    let bytes = wav_samples([0.5, -0.25])
+    assert bytes.len() == 8
+    assert std.f32.from_bits(read_u32_le(bytes, 0)) == 0.5
+    assert std.f32.from_bits(read_u32_le(bytes, 4)) == -0.25
+}
+
+test "a dumped WAV reads back its rate and samples" {
+    let chunk: Vec<f32> = []
+    for i in 0..160 {
+        chunk.push(i.to_f32() / 160.0 - 0.5)
+    }
+    let data: Vec<u8> = []
+    for _ in 0..3 {
+        data.push_bytes(wav_samples(chunk))
+    }
+    let file: Vec<u8> = []
+    file.push_bytes(wav_header(160 * 3))
+    file.push_bytes(data)
+    let loaded = read_wav(file)
+    assert loaded is .Ok
+    if loaded is .Ok((rate, samples)) {
+        assert rate == RATE
+        assert samples.len() == 480
+        assert samples[1] == 1.0 / 160.0 - 0.5
+    }
+}
+
+test "a 16-bit WAV with odd-sized chunks reads its first channel" {
+    let file: Vec<u8> = []
+    file.push_bytes(b"RIFF")
+    file.push_u32_le(44)
+    file.push_bytes(b"WAVE")
+    // An odd-sized chunk is padded to an even length.
+    file.push_bytes(b"JUNK")
+    file.push_u32_le(3)
+    file.push_bytes(b"abc")
+    file.push_byte(0)
+    file.push_bytes(b"fmt ")
+    file.push_u32_le(16)
+    file.push_u16_le(1)
+    file.push_u16_le(2)
+    file.push_u32_le(8_000)
+    file.push_u32_le(32_000)
+    file.push_u16_le(4)
+    file.push_u16_le(16)
+    file.push_bytes(b"data")
+    file.push_u32_le(12)
+    file.push_u16_le(16_384)
+    file.push_u16_le(49_152)
+    file.push_u16_le(49_152)
+    file.push_u16_le(16_384)
+    file.push_u16_le(0)
+    file.push_u16_le(0)
+    let loaded = read_wav(file)
+    assert loaded is .Ok
+    if loaded is .Ok((rate, samples)) {
+        assert rate == 8_000
+        assert samples.len() == 3
+        assert samples[0] == 0.5
+        assert samples[1] == -0.5
+        assert samples[2] == 0.0
+    }
+}
+
+test "a bad WAV is refused with its reason" {
+    let empty = read_wav([])
+    assert empty is .Err
+    if empty is .Err(message) {
+        assert message == "not a WAV file"
+    }
+
+    let no_data: Vec<u8> = []
+    no_data.push_bytes(b"RIFF")
+    no_data.push_u32_le(4)
+    no_data.push_bytes(b"WAVE")
+    let missing = read_wav(no_data)
+    assert missing is .Err
+    if missing is .Err(message) {
+        assert message == "no data in the WAV file"
+    }
+
+    let early: Vec<u8> = []
+    early.push_bytes(b"RIFF")
+    early.push_u32_le(4)
+    early.push_bytes(b"WAVE")
+    early.push_bytes(b"data")
+    early.push_u32_le(0)
+    let before_fmt = read_wav(early)
+    assert before_fmt is .Err
+    if before_fmt is .Err(message) {
+        assert message == "data before fmt"
+    }
+
+    let eight_bit: Vec<u8> = []
+    eight_bit.push_bytes(b"RIFF")
+    eight_bit.push_u32_le(4)
+    eight_bit.push_bytes(b"WAVE")
+    eight_bit.push_bytes(b"fmt ")
+    eight_bit.push_u32_le(16)
+    eight_bit.push_u16_le(1)
+    eight_bit.push_u16_le(1)
+    eight_bit.push_u32_le(8_000)
+    eight_bit.push_u32_le(8_000)
+    eight_bit.push_u16_le(1)
+    eight_bit.push_u16_le(8)
+    eight_bit.push_bytes(b"data")
+    eight_bit.push_u32_le(1)
+    eight_bit.push_byte(0)
+    let unsupported = read_wav(eight_bit)
+    assert unsupported is .Err
+    if unsupported is .Err(message) {
+        assert message == "only 32-bit float and 16-bit WAV files are read"
+    }
+}
+
+test "a reference file names its four siblings" {
+    let found = siblings("/tmp/calls/1700000000-1-reference.wav")
+    assert found is .Some
+    if found is .Some(files) {
+        assert files[0] == "/tmp/calls/1700000000-1-reference.wav"
+        assert files[1] == "/tmp/calls/1700000000-1-microphone.wav"
+        assert files[2] == "/tmp/calls/1700000000-1-output.wav"
+        assert files[3] == "/tmp/calls/1700000000-1-order.csv"
+    }
+    let relative = siblings("1700000000-2-reference.wav")
+    assert relative is .Some
+    if relative is .Some(files) {
+        assert files[0] == "1700000000-2-reference.wav"
+        assert files[1] == "1700000000-2-microphone.wav"
+        assert files[2] == "1700000000-2-output.wav"
+        assert files[3] == "1700000000-2-order.csv"
+    }
+    let bare = siblings("/tmp/reference.wav")
+    assert bare is .Some
+    if bare is .Some(files) {
+        assert files[1] == "/tmp/microphone.wav"
+    }
+    assert siblings("notes.wav") is .None
+    let bare_name = siblings("reference.wav")
+    assert bare_name is .Some
+    if bare_name is .Some(files) {
+        assert files[3] == "order.csv"
+    }
+}
+
+test "a dump is named by its start time and stream" {
+    let names = dump_names("/dumps", 1760000000, 1)
+    assert names.reference == "/dumps/1760000000-1-reference.wav"
+    assert names.microphone == "/dumps/1760000000-1-microphone.wav"
+    assert names.output == "/dumps/1760000000-1-output.wav"
+    assert names.order == "/dumps/1760000000-1-order.csv"
+}
+
+test "each dump takes the next stream number" {
+    let ids = StreamIds {}
+    assert ids.take() == 1
+    assert ids.take() == 2
+    assert ids.take() == 3
+}
+
+test "dump bookkeeping counts chunks and patches headers" {
+    let dump = DumpState.new()
+    assert dump.order.len() == 1
+    assert dump.order[0] == ORDER_HEADER
+    let patched: Vec<u32> = []
+    for index in 0..250 {
+        dump.reference(160)
+        let fed: u32 = if index % 2 == 0 { 1 } else { 0 }
+        dump.microphone(160, fed, 52)
+        if dump.output(160) {
+            patched.push((index + 1).to_u32())
+        }
+    }
+    assert dump.reference_samples == 250 * 160
+    assert dump.microphone_samples == 250 * 160
+    assert dump.output_samples == 250 * 160
+    assert dump.chunks == 250
+    assert patched == [100, 200]
+    assert dump.order.len() == 251
+    assert dump.order[1] == "1,52"
+    assert dump.order[2] == "0,52"
+    assert dump.order[dump.order.len() - 1] == "0,52"
+}
+
+test "sample counts saturate at the largest u32" {
+    assert sample_count_after(0, 4) == 4
+    assert sample_count_after(std.u32.MAX - 1, 10) == std.u32.MAX
+    assert sample_count_after(std.u32.MAX, std.u64.MAX) == std.u32.MAX
+    assert wav_data_bytes(std.u32.MAX) == std.u32.MAX
+    assert patch_due(0)
+    assert !patch_due(99)
+    assert patch_due(100)
+    assert patch_due(200)
+}

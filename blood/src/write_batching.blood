@@ -1,0 +1,110 @@
+//! Archive write batching rules, ported from
+//! `src/backend/worker/write_batching.rs` and the `Worker::runtime_events`
+//! loop in `src/backend/worker.rs` (#839).
+//!
+//! Runtime events already queued commit their archive writes together: the
+//! event that woke the loop is handled first, then waiting events join the
+//! same batch until the batch holds `EVENT_BATCH` events or `EVENT_BATCH_TIME`
+//! has passed since it began. The rest wait for the next turn of the loop.
+//! A first sync brings thousands of deletions and chat changes at once, and
+//! committing each alone rewrote the same pages.
+//!
+//! Nothing here opens an archive or runs a clock. The caller passes how many
+//! events are waiting and how long the batch has run (in milliseconds), and
+//! gets back how many to handle.
+//!
+//! Skipped, because they need the archive, the SQLite connection or the
+//! tokio runtime:
+//! - `Archive::begin_batch` / `end_batch` and `archive::Batch` savepoints,
+//!   including commits, rollbacks and the `SAVEPOINT`/`RELEASE` SQL;
+//! - the per-chunk history commit (`apply_history`), per-message savepoints
+//!   that let one bad row roll back alone, and the equality of batched and
+//!   unbatched archives;
+//! - the event loop itself: receiving `RuntimeEvent`s from the unbounded
+//!   channel, opening and closing the batch, awaiting `runtime_event`;
+//! - the benchmark and its counters (`history_write_bench`, `/proc/self/io`,
+//!   synthetic protobuf history, deletion events).
+
+namespace zapfast_ui.write_batching
+
+/// The most runtime events that commit their archive writes together.
+pub const EVENT_BATCH: u64 = 500
+
+/// The longest a batch keeps the interface's commands waiting, in
+/// milliseconds (`Duration::from_millis(250)` in Rust).
+pub const EVENT_BATCH_TIME_MS: u64 = 250
+
+/// Whether a batch that has handled `handled` events and run for `elapsed_ms`
+/// takes another queued event. The first event was handled before the clock
+/// started, so even a slow first event is only ever one event.
+pub fn accepts_more(handled: u64, elapsed_ms: u64) -> bool {
+    if handled >= EVENT_BATCH {
+        return false
+    }
+    elapsed_ms < EVENT_BATCH_TIME_MS
+}
+
+/// How many of `queued` waiting events the next batch handles, starting with
+/// the event already picked up and timed by `elapsed_ms`. A batch with
+/// nothing queued handles none; otherwise it always takes at least the first
+/// event, then as many more as both limits allow.
+pub fn batch_take(queued: u64, elapsed_ms: u64) -> u64 {
+    if queued == 0 {
+        return 0
+    }
+    if elapsed_ms >= EVENT_BATCH_TIME_MS {
+        return 1
+    }
+    if queued < EVENT_BATCH {
+        queued
+    } else {
+        EVENT_BATCH
+    }
+}
+
+/// The events still waiting after a batch took `taken` of `queued`.
+pub fn left_after(queued: u64, taken: u64) -> u64 {
+    if taken >= queued {
+        0
+    } else {
+        queued - taken
+    }
+}
+
+test "a batch takes at most EVENT_BATCH events" {
+    let total = EVENT_BATCH + 10
+    let taken = batch_take(total, 0)
+    assert taken == EVENT_BATCH
+    assert left_after(total, taken) == 10
+}
+
+test "a batch handles every queued event under the limit" {
+    assert batch_take(1, 0) == 1
+    assert batch_take(7, 12) == 7
+    assert batch_take(EVENT_BATCH, 0) == EVENT_BATCH
+    assert batch_take(0, 0) == 0
+}
+
+test "a batch stops early once its time is up" {
+    assert !accepts_more(1, EVENT_BATCH_TIME_MS)
+    assert !accepts_more(1, EVENT_BATCH_TIME_MS + 1)
+    assert accepts_more(1, EVENT_BATCH_TIME_MS - 1)
+    // The first event is still handled after a slow pick-up.
+    assert batch_take(100, EVENT_BATCH_TIME_MS) == 1
+    assert batch_take(100, EVENT_BATCH_TIME_MS + 40) == 1
+}
+
+test "the event limit stops a batch before its time does" {
+    assert !accepts_more(EVENT_BATCH, 0)
+    assert accepts_more(EVENT_BATCH - 1, 0)
+    assert !accepts_more(EVENT_BATCH + 1, 0)
+}
+
+test "remaining events add up to the queue" {
+    for queued in 0..(EVENT_BATCH + 5) {
+        let taken = batch_take(queued, 0)
+        let left = left_after(queued, taken)
+        assert taken + left == queued
+        assert left_after(queued, 0) == queued
+    }
+}
