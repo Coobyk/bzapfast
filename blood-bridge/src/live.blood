@@ -643,6 +643,126 @@ fn connect_once(device: StoredDevice) -> u8
     1
 }
 
+struct LiveThread {
+    pub chat: str = ""
+    pub rows: Vec<zapfast_ui.protocol.MessageRow> = []
+}
+
+struct PendingSend {
+    pub id: str = ""
+    pub chat: str = ""
+    pub text: str = ""
+    pub message_id: str = ""
+}
+
+fn wa_device(device: StoredDevice) -> zapfast_ui.wa_live.Device {
+    zapfast_ui.wa_live.Device {
+        identity_private: array32(device.identity.clone()),
+        signed_prekey_private: array32(device.signed_prekey.clone()),
+        registration_id: device.registration_id,
+        jid: device.me.clone(),
+    }
+}
+
+fn chat_name(chat: str) -> str {
+    let head = chat.split("@")[0]
+    let user = head.split(":")[0]
+    user.clone()
+}
+
+fn ensure_chat(mut chats: Vec<zapfast_ui.protocol.ChatRow>, chat: str) -> u64 {
+    let i: u64 = 0
+    while i < chats.len() {
+        if chats[i].id == chat {
+            return i
+        }
+        i += 1
+    }
+    chats.push(zapfast_ui.protocol.ChatRow {
+        id: chat.clone(),
+        name: chat_name(chat),
+        preview: "",
+        unread: 0,
+        time: 0,
+    })
+    chats.len() - 1
+}
+
+fn record_message(
+    mut chats: Vec<zapfast_ui.protocol.ChatRow>,
+    mut threads: Vec<LiveThread>,
+    chat: str,
+    id: str,
+    from_me: bool,
+    text: str,
+    time: i64,
+) {
+    let index = ensure_chat(mut chats, chat.clone())
+    chats[index].preview = text.clone()
+    chats[index].time = time
+    if !from_me {
+        chats[index].unread += 1
+    }
+    let found = false
+    let t: u64 = 0
+    while t < threads.len() {
+        if threads[t].chat == chat {
+            threads[t].rows.push(zapfast_ui.protocol.MessageRow {
+                id: id.clone(),
+                from_me: from_me,
+                sender: if from_me { "Me".clone() } else { chat_name(chat.clone()) },
+                text: text.clone(),
+                time: time,
+            })
+            found = true
+        }
+        t += 1
+    }
+    if !found {
+        threads.push(LiveThread {
+            chat: chat.clone(),
+            rows: [zapfast_ui.protocol.MessageRow {
+                id: id.clone(),
+                from_me: from_me,
+                sender: if from_me { "Me".clone() } else { chat_name(chat.clone()) },
+                text: text.clone(),
+                time: time,
+            }],
+        })
+    }
+}
+
+fn thread_rows(threads: Vec<LiveThread>, chat: str) -> Vec<zapfast_ui.protocol.MessageRow> {
+    for thread in threads {
+        if thread.chat == chat {
+            return thread.rows.clone()
+        }
+    }
+    Vec.new<zapfast_ui.protocol.MessageRow>()
+}
+
+fn clear_chat_unread(mut chats: Vec<zapfast_ui.protocol.ChatRow>, chat: str) {
+    let i: u64 = 0
+    while i < chats.len() {
+        if chats[i].id == chat {
+            chats[i].unread = 0
+        }
+        i += 1
+    }
+}
+
+fn parse_i64(text: str) -> i64 {
+    std.num.parse_i64(text) ?? 0
+}
+
+fn parse_u8(text: str) -> u8 {
+    (std.num.parse_u32(text) ?? 2).to_u8()
+}
+
+fn now_seconds() -> i64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1_000_000_000)
+}
+
 fn serve(move c: Client, device: StoredDevice) -> u8
     needs {
         std.sys.Stdio,
@@ -656,6 +776,10 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let offset: u64 = 0
     let pair = PairCode {}
     let device_state = device.clone()
+    let chats: Vec<zapfast_ui.protocol.ChatRow> = []
+    let threads: Vec<LiveThread> = []
+    let live_state = zapfast_ui.wa_live.SessionSet {}
+    let pending: Vec<PendingSend> = []
     loop {
         if c.closed {
             c.ws.abort()
@@ -717,34 +841,219 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                             }
                         }
                     }
+                    if env.cmd == "open_chat" {
+                        clear_chat_unread(mut chats, env.chat.clone())
+                        let rows = thread_rows(threads.clone(), env.chat.clone())
+                        emit_event(zapfast_ui.protocol.messages_event(env.chat.clone(), rows))
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    }
+                    if env.cmd == "mark_read" {
+                        clear_chat_unread(mut chats, env.chat.clone())
+                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    }
+                    if env.cmd == "send_text" {
+                        let text_in = env.text.trim()
+                        if !text_in.is_empty() && !env.chat.is_empty() {
+                            let message_id = std.enc.hex_str(random_bytes(8))
+                            let stamp = now_seconds()
+                            let content = zapfast_ui.wa_proto.encode_message(
+                                zapfast_ui.wa_proto.Message { conversation: text_in.clone() },
+                            )
+                            let padded = zapfast_ui.wa_live.pad16(content.view_of())
+                            if zapfast_ui.wa_live.encrypt_session(
+                                wa_device(device_state.clone()),
+                                live_state.clone(),
+                                env.chat.clone(),
+                                padded.view_of(),
+                            ) is .Some(sent) {
+                                live_state = sent.0
+                                let stanza = zapfast_ui.wa_live.message_stanza(
+                                    env.chat.clone(),
+                                    message_id.clone(),
+                                    stamp,
+                                    sent.1,
+                                    sent.2.view_of(),
+                                )
+                                let _ = c.send_node(stanza, deadline)
+                                record_message(
+                                    mut chats,
+                                    mut threads,
+                                    env.chat.clone(),
+                                    message_id.clone(),
+                                    true,
+                                    text_in.clone(),
+                                    stamp,
+                                )
+                                emit_event(zapfast_ui.protocol.messages_event(
+                                    env.chat.clone(),
+                                    thread_rows(threads.clone(), env.chat.clone()),
+                                ))
+                                emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                            } else {
+                                let request_id = "prekey-${message_id}"
+                                let request = zapfast_ui.wa_live.prekey_request(
+                                    request_id.clone(),
+                                    env.chat.clone(),
+                                )
+                                if c.send_node(request, deadline) {
+                                    pending.push(PendingSend {
+                                        id: request_id,
+                                        chat: env.chat.clone(),
+                                        text: text_in.clone(),
+                                        message_id: message_id,
+                                    })
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         if c.recv_node(deadline) is .Some(node) {
-            let update = handle_pair_code(
-                mut c,
-                device_state.clone(),
-                pair.clone(),
-                node.clone(),
-                deadline,
-            )
-            if update.handled {
-                pair = update.pair
-                if update.event.is_empty() {
-                    if !std.bytes.eq(update.device.adv, device_state.adv) {
-                        device_state.adv = update.device.adv.clone()
-                        save_device(device_state.clone())
+            let consumed = false
+            if node.tag == "message" {
+                let from = node_attr(node.clone(), "from") ?? ""
+                let chat_key = zapfast_ui.wa_recv.non_ad(from.clone())
+                let message_id = node_attr(node.clone(), "id") ?? ""
+                let stamp = parse_i64(node_attr(node.clone(), "t") ?? "0")
+                let done = false
+                if !from.is_empty() && !message_id.is_empty() {
+                    for child in children_of(node.clone()) {
+                        if child.tag == "enc" && !done {
+                            let enc_type = node_attr(child.clone(), "type") ?? "msg"
+                            let version = parse_u8(node_attr(child.clone(), "v") ?? "2")
+                            if bytes_content(child.clone()) is .Some(ct) {
+                                let decrypted = zapfast_ui.wa_live.decrypt_incoming(
+                                    wa_device(device_state.clone()),
+                                    live_state.clone(),
+                                    from.clone(),
+                                    enc_type,
+                                    ct.view_of(),
+                                    version,
+                                    array32(random_bytes(32)),
+                                )
+                                if decrypted.1 is .Some(text) {
+                                    live_state = decrypted.0
+                                    record_message(
+                                        mut chats,
+                                        mut threads,
+                                        chat_key.clone(),
+                                        message_id.clone(),
+                                        false,
+                                        text.clone(),
+                                        stamp,
+                                    )
+                                    emit_event(zapfast_ui.protocol.messages_event(
+                                        chat_key.clone(),
+                                        thread_rows(threads.clone(), chat_key.clone()),
+                                    ))
+                                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                    let ack = zapfast_ui.wa_live.ack_receipt(
+                                        message_id.clone(),
+                                        from.clone(),
+                                    )
+                                    let _ = c.send_node(ack, deadline)
+                                    done = true
+                                }
+                            }
+                        }
                     }
-                } else {
-                    emit_event(update.event)
                 }
-            } else if handle_node(
-                mut c,
-                device_state.clone(),
-                node.clone(),
-                deadline,
-            ) is .Some(event) {
-                emit_event(event)
+                consumed = true
+            }
+            if !consumed && node.tag == "iq" && (node_attr(node.clone(), "xmlns") ?? "") == "encrypt" {
+                let request_id = node_attr(node.clone(), "id") ?? ""
+                let at: i64 = -1
+                let i: u64 = 0
+                while i < pending.len() {
+                    if pending[i].id == request_id {
+                        at = i.to_i64()
+                    }
+                    i += 1
+                }
+                if at >= 0 {
+                    let index = at.to_u64()
+                    let item = pending[index].clone()
+                    let rest: Vec<PendingSend> = []
+                    let j: u64 = 0
+                    while j < pending.len() {
+                        if j != index {
+                            rest.push(pending[j].clone())
+                        }
+                        j += 1
+                    }
+                    pending = rest
+                    if zapfast_ui.wa_live.parse_prekey_response(
+                        node.clone(),
+                        item.chat.clone(),
+                    ) is .Some(bundle) {
+                        let content = zapfast_ui.wa_proto.encode_message(
+                            zapfast_ui.wa_proto.Message { conversation: item.text.clone() },
+                        )
+                        let padded = zapfast_ui.wa_live.pad16(content.view_of())
+                        if zapfast_ui.wa_live.establish_and_encrypt(
+                            wa_device(device_state.clone()),
+                            live_state.clone(),
+                            item.chat.clone(),
+                            padded.view_of(),
+                            bundle,
+                            array32(random_bytes(32)),
+                        ) is .Some(sent) {
+                            live_state = sent.0
+                            let stamp = now_seconds()
+                            let stanza = zapfast_ui.wa_live.message_stanza(
+                                item.chat.clone(),
+                                item.message_id.clone(),
+                                stamp,
+                                sent.1,
+                                sent.2.view_of(),
+                            )
+                            let _ = c.send_node(stanza, deadline)
+                            record_message(
+                                mut chats,
+                                mut threads,
+                                item.chat.clone(),
+                                item.message_id.clone(),
+                                true,
+                                item.text.clone(),
+                                stamp,
+                            )
+                            emit_event(zapfast_ui.protocol.messages_event(
+                                item.chat.clone(),
+                                thread_rows(threads.clone(), item.chat.clone()),
+                            ))
+                            emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                        }
+                    }
+                }
+                consumed = true
+            }
+            if !consumed {
+                let update = handle_pair_code(
+                    mut c,
+                    device_state.clone(),
+                    pair.clone(),
+                    node.clone(),
+                    deadline,
+                )
+                if update.handled {
+                    pair = update.pair
+                    if update.event.is_empty() {
+                        if !std.bytes.eq(update.device.adv, device_state.adv) {
+                            device_state.adv = update.device.adv.clone()
+                            save_device(device_state.clone())
+                        }
+                    } else {
+                        emit_event(update.event)
+                    }
+                } else if handle_node(
+                    mut c,
+                    device_state.clone(),
+                    node.clone(),
+                    deadline,
+                ) is .Some(event) {
+                    emit_event(event)
+                }
             }
         }
     }

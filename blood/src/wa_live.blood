@@ -1,0 +1,727 @@
+//! Signal session handling for the live WhatsApp connection.
+//!
+//! Ties `wa_prekeys`, `signal` and `wa_recv` together for a single account:
+//! accepting an incoming `pkmsg`, decrypting a ratchet `msg`, and encrypting
+//! the first (`pkmsg`) and later (`msg`) messages of an outgoing
+//! conversation. The bridge owns the socket and storage.
+
+namespace zapfast_ui.wa_live
+
+pub struct Device {
+    pub identity_private: [u8; 32] = [0; 32]
+    pub signed_prekey_private: [u8; 32] = [0; 32]
+    pub registration_id: u32 = 0
+    pub jid: str = ""
+}
+
+pub struct Peer {
+    pub address: str = ""
+    pub identity: [u8; 32] = [0; 32]
+}
+
+pub struct SessionSet {
+    pub sessions: zapfast_ui.wa_recv.SessionStore = zapfast_ui.wa_recv.SessionStore {}
+    pub peers: Vec<Peer> = []
+}
+
+fn fixed32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+fn fixed64(bytes: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 64 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+pub fn identity_public(device: Device) -> [u8; 32] {
+    std.crypto.x25519_public(device.identity_private)
+}
+
+pub fn set_peer(state: SessionSet, address: str, identity: [u8; 32]) -> SessionSet {
+    let out = state.clone()
+    let key = zapfast_ui.wa_recv.non_ad(address.clone())
+    let replaced = false
+    let i: u64 = 0
+    while i < out.peers.len() {
+        if out.peers[i].address == key {
+            out.peers[i].identity = identity
+            replaced = true
+        }
+        i += 1
+    }
+    if !replaced {
+        out.peers.push(Peer { address: key, identity: identity })
+    }
+    out
+}
+
+pub fn peer_for(state: SessionSet, address: str) -> Option<[u8; 32]> {
+    let key = zapfast_ui.wa_recv.non_ad(address)
+    for peer in state.peers.clone() {
+        if peer.address == key {
+            return Option.Some(peer.identity)
+        }
+    }
+    Option.None
+}
+
+fn associated(sender: [u8; 32], receiver: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(sender)
+    out.push_bytes(receiver)
+    out
+}
+
+/// Pads a plaintext the way WhatsApp's `v=2` payloads are padded.
+pub fn pad16(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    let remainder = out.len() % 16
+    let pad = 16 - remainder
+    let i: u64 = 0
+    while i < pad {
+        out.push(pad.to_u8())
+        i += 1
+    }
+    out
+}
+
+fn plaintext_of(content: zapfast_ui.wa_recv.Content) -> str {
+    let out = ""
+    match content {
+        .Text { text, .. } => out = text.clone(),
+        .Image { caption, .. } => out = if caption.is_empty() { "Photo".clone() } else { caption.clone() },
+        .Video { caption, .. } => out = if caption.is_empty() { "Video".clone() } else { caption.clone() },
+        .Audio { voice_note, .. } => out = if voice_note { "Voice message".clone() } else { "Audio".clone() },
+        .Document { file_name, .. } => out = file_name.clone(),
+        .Sticker { .. } => out = "Sticker".clone(),
+        .Location { .. } => out = "Location".clone(),
+        .LiveLocation { .. } => out = "Live location".clone(),
+        .Contact { display_name, .. } => out = "Contact: ${display_name}".clone(),
+        .Contacts { .. } => out = "Contacts".clone(),
+        .Poll { question, .. } => out = "Poll: ${question}".clone(),
+        .Reaction { text, .. } => out = text.clone(),
+        .Revoked { .. } => out = "Message deleted".clone(),
+        .Call { video, missed, .. } => {
+            out = if missed { "Missed call".clone() } else if video { "Video call".clone() } else { "Call".clone() }
+        }
+        _ => out = "".clone(),
+    }
+    out.clone()
+}
+
+/// Decrypts one `<enc>` payload from `address`. Returns the advanced state and
+/// the plaintext summary, if the payload decrypted and carried text.
+pub fn decrypt_incoming(
+    device: Device,
+    state: SessionSet,
+    address: str,
+    enc_type: str,
+    ciphertext: [u8],
+    padding_version: u8,
+    next_local_private: [u8; 32],
+) -> (SessionSet, Option<str>) {
+    let our_identity = identity_public(device.clone())
+    let identity_kp = zapfast_ui.wa_prekeys.KeyPair.from_private(device.identity_private)
+    let signed_kp = zapfast_ui.wa_prekeys.KeyPair.from_private(device.signed_prekey_private)
+    let next_local = zapfast_ui.signal.DhKeyPair.from_private(next_local_private)
+    let key = zapfast_ui.wa_recv.non_ad(address.clone())
+    if enc_type == "pkmsg" {
+        if zapfast_ui.wa_recv.decode_prekey_message(ciphertext) is .Some(envelope) {
+            if envelope.identity_key.len() == 32 && envelope.base_key.len() == 32 {
+                let peer_identity = fixed32(envelope.identity_key.clone())
+                let base_key = fixed32(envelope.base_key.clone())
+                if zapfast_ui.wa_prekeys.accept_pre_key(
+                    identity_kp,
+                    device.registration_id,
+                    signed_kp,
+                    Option.None,
+                    peer_identity,
+                    base_key,
+                    0,
+                ) is .Some(secrets) {
+                    let initial_local = zapfast_ui.signal.DhKeyPair.from_private(
+                        device.signed_prekey_private,
+                    )
+                    let session = zapfast_ui.signal.respond(
+                        zapfast_ui.signal.RootKey { key: secrets.root },
+                        initial_local,
+                    )
+                    if zapfast_ui.signal.decrypt(
+                        session,
+                        envelope.message.clone(),
+                        associated(peer_identity, our_identity),
+                        next_local,
+                    ) is .Some(result) {
+                        let next_session = result.0
+                        let plaintext = result.1
+                        let next_state = set_peer(
+                            SessionSet {
+                                sessions: zapfast_ui.wa_recv.set_session(
+                                    state.sessions.clone(),
+                                    key.clone(),
+                                    next_session,
+                                ),
+                                peers: state.peers.clone(),
+                            },
+                            address.clone(),
+                            peer_identity,
+                        )
+                        if zapfast_ui.wa_recv.unpad(plaintext.view_of(), padding_version) is .Some(stripped) {
+                            if zapfast_ui.wa_recv.decode_content(stripped.view_of()) is .Some(content) {
+                                return (next_state, Option.Some(plaintext_of(content)))
+                            }
+                        }
+                        return (next_state, Option.None)
+                    }
+                }
+            }
+        }
+        return (state.clone(), Option.None)
+    }
+    if enc_type == "msg" {
+        if zapfast_ui.wa_recv.session_for(state.sessions.clone(), key.clone()) is .Some(session) {
+            if zapfast_ui.wa_recv.decode_signal_message(ciphertext) is .Some(message) {
+                let peer = peer_for(state.clone(), address.clone()) ?? [0; 32]
+                if zapfast_ui.signal.decrypt(
+                    session,
+                    message,
+                    associated(peer, our_identity),
+                    next_local,
+                ) is .Some(result) {
+                    let next_session = result.0
+                    let plaintext = result.1
+                    let next_state = SessionSet {
+                        sessions: zapfast_ui.wa_recv.set_session(
+                            state.sessions.clone(),
+                            key.clone(),
+                            next_session,
+                        ),
+                        peers: state.peers.clone(),
+                    }
+                    if zapfast_ui.wa_recv.unpad(plaintext.view_of(), padding_version) is .Some(stripped) {
+                        if zapfast_ui.wa_recv.decode_content(stripped.view_of()) is .Some(content) {
+                            return (next_state, Option.Some(plaintext_of(content)))
+                        }
+                    }
+                    return (next_state, Option.None)
+                }
+            }
+        }
+    }
+    (state.clone(), Option.None)
+}
+
+priv fn peer_key(address: str) -> str {
+    zapfast_ui.wa_recv.non_ad(address)
+}
+
+/// Encrypts a plaintext for an established session. Returns the advanced
+/// state, the `<enc>` type (`msg`) and its ciphertext.
+pub fn encrypt_session(
+    device: Device,
+    state: SessionSet,
+    address: str,
+    padded: [u8],
+) -> Option<(SessionSet, str, Vec<u8>)> {
+    let key = zapfast_ui.wa_recv.non_ad(address.clone())
+    let session = zapfast_ui.wa_recv.session_for(state.sessions.clone(), key.clone())?
+    let peer = peer_for(state.clone(), address.clone())?
+    let encrypted = zapfast_ui.signal.encrypt(
+        session,
+        padded,
+        associated(identity_public(device), peer),
+    )?
+    let next_session = encrypted.0
+    let message = encrypted.1
+    let next_state = set_peer(
+        SessionSet {
+            sessions: zapfast_ui.wa_recv.set_session(
+                state.sessions.clone(),
+                key.clone(),
+                next_session,
+            ),
+            peers: state.peers.clone(),
+        },
+        address.clone(),
+        peer,
+    )
+    Option.Some((
+        next_state,
+        "msg".clone(),
+        zapfast_ui.wa_recv.encode_signal_message(message),
+    ))
+}
+
+/// Establishes a session from a fetched bundle and encrypts the first
+/// message as a `pkmsg`. `base_private` is the fresh ephemeral key pair.
+pub fn establish_and_encrypt(
+    device: Device,
+    state: SessionSet,
+    address: str,
+    padded: [u8],
+    bundle: zapfast_ui.wa_prekeys.PreKeyBundle,
+    base_private: [u8; 32],
+) -> Option<(SessionSet, str, Vec<u8>)> {
+    let identity_kp = zapfast_ui.wa_prekeys.KeyPair.from_private(device.identity_private)
+    let base_kp = zapfast_ui.wa_prekeys.KeyPair.from_private(base_private)
+    let secrets = zapfast_ui.wa_prekeys.consume_bundle(
+        bundle.clone(),
+        identity_kp,
+        device.registration_id,
+        base_kp,
+    )?
+    let base_dh = zapfast_ui.signal.DhKeyPair.from_private(base_private)
+    let session = zapfast_ui.signal.initiate(
+        zapfast_ui.signal.RootKey { key: secrets.root },
+        base_dh,
+        bundle.signed_pre_key_public,
+    )?
+    let our_identity = identity_public(device.clone())
+    let encrypted = zapfast_ui.signal.encrypt(
+        session,
+        padded,
+        associated(our_identity, bundle.identity_key),
+    )?
+    let next_session = encrypted.0
+    let inner = encrypted.1
+    let prekey = zapfast_ui.wa_recv.encode_prekey_message(
+        base_kp.public.to_vec(),
+        our_identity.to_vec(),
+        inner,
+    )
+    let key = zapfast_ui.wa_recv.non_ad(address.clone())
+    let next_state = set_peer(
+        SessionSet {
+            sessions: zapfast_ui.wa_recv.set_session(
+                state.sessions.clone(),
+                key.clone(),
+                next_session,
+            ),
+            peers: state.peers.clone(),
+        },
+        address.clone(),
+        bundle.identity_key,
+    )
+    Option.Some((next_state, "pkmsg".clone(), prekey))
+}
+
+/// Builds the `<message>` stanza carrying one `<enc>` ciphertext.
+pub fn message_stanza(
+    address: str,
+    id: str,
+    timestamp_seconds: i64,
+    enc_type: str,
+    ciphertext: [u8],
+) -> zapfast_ui.wa_binary.Node {
+    let enc = zapfast_ui.wa_binary.Node {
+        tag: "enc",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "v", value: "2" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: enc_type.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(ciphertext.to_vec())),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "message",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: address.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "text" },
+            zapfast_ui.wa_binary.Attr { key: "t", value: "${timestamp_seconds}" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([enc])),
+    }
+}
+
+/// Acknowledges one received stanza so the server marks it delivered.
+pub fn ack_receipt(id: str, from: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "ack",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "class", value: "receipt" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "from", value: from.clone() },
+        ],
+        content: .None,
+    }
+}
+
+/// Builds the `<key>` IQ that fetches an address's prekey bundles.
+pub fn prekey_request(request_id: str, address: str) -> zapfast_ui.wa_binary.Node {
+    let user = zapfast_ui.wa_binary.Node {
+        tag: "user",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: address.clone() }],
+        content: .None,
+    }
+    let key = zapfast_ui.wa_binary.Node {
+        tag: "key",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([user])),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "encrypt" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([key])),
+    }
+}
+
+fn child_node(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn node_bytes(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return Option.Some(bytes),
+            zapfast_ui.wa_binary.NodeContent.String(text) => {
+                return Option.Some(std.bytes.of_str(text))
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn uint_of(node: zapfast_ui.wa_binary.Node) -> u32 {
+    if node_bytes(node.clone()) is .Some(bytes) {
+        if bytes.len() == 4 {
+            return bytes[0].to_u32() * 16_777_216
+                + bytes[1].to_u32() * 65_536
+                + bytes[2].to_u32() * 256
+                + bytes[3].to_u32()
+        }
+    }
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.String(text) => {
+                return std.num.parse_u32(text) ?? 0
+            }
+            _ => (),
+        }
+    }
+    0
+}
+
+/// Parses a `<list>` response from the prekey IQ into the first matching
+/// user's bundle.
+pub fn parse_prekey_response(
+    node: zapfast_ui.wa_binary.Node,
+    address: str,
+) -> Option<zapfast_ui.wa_prekeys.PreKeyBundle> {
+    let list = child_node(node, "list")?
+    let users: Vec<zapfast_ui.wa_binary.Node> = []
+    if list.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == "user" {
+                        users.push(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    for user in users {
+        let matches = false
+        for attr in user.attrs.clone() {
+            if attr.key == "jid" && zapfast_ui.wa_recv.non_ad(attr.value) == zapfast_ui.wa_recv.non_ad(address.clone()) {
+                matches = true
+            }
+        }
+        if !matches {
+            continue
+        }
+        let registration = child_node(user.clone(), "registration")
+        let identity = child_node(user.clone(), "identity")
+        let skey = child_node(user.clone(), "skey")
+        if registration is .None || identity is .None || skey is .None {
+            return Option.None
+        }
+        let registration_node = registration ?? zapfast_ui.wa_binary.Node {}
+        let identity_node = identity ?? zapfast_ui.wa_binary.Node {}
+        let skey_node = skey ?? zapfast_ui.wa_binary.Node {}
+        let registration_id = uint_of(registration_node)
+        let identity_bytes = node_bytes(identity_node) ?? []
+        let skey_id = child_node(skey_node.clone(), "id")
+        let skey_value = child_node(skey_node.clone(), "value")
+        let skey_signature = child_node(skey_node, "signature")
+        if identity_bytes.len() != 32 || skey_value is .None || skey_signature is .None {
+            return Option.None
+        }
+        let signed_id = if skey_id is .Some(id_node) {
+            uint_of(id_node.clone())
+        } else {
+            0
+        }
+        let one_time: Option<(u32, [u8; 32])> = .None
+        if child_node(user.clone(), "key") is .Some(key_node) {
+            let key_id = child_node(key_node.clone(), "id")
+            let key_value = child_node(key_node, "value")
+            if key_value is .Some(value_node) {
+                if node_bytes(value_node) is .Some(value_bytes) {
+                    if value_bytes.len() == 32 {
+                        let id = if key_id is .Some(id_node) {
+                            uint_of(id_node.clone())
+                        } else {
+                            0
+                        }
+                        one_time = .Some((id, fixed32(value_bytes)))
+                    }
+                }
+            }
+        }
+        let signature = fixed64(node_bytes(skey_signature ?? zapfast_ui.wa_binary.Node {}) ?? [])
+        return zapfast_ui.wa_prekeys.PreKeyBundle.new(
+            registration_id,
+            0,
+            one_time,
+            signed_id,
+            fixed32(node_bytes(skey_value ?? zapfast_ui.wa_binary.Node {}) ?? []),
+            signature.to_vec(),
+            fixed32(identity_bytes),
+        )
+    }
+    Option.None
+}
+
+test "two devices exchange prekey and ratchet messages" {
+    let initiator = Device {
+        identity_private: [11; 32],
+        signed_prekey_private: [12; 32],
+        registration_id: 100,
+        jid: "alice@s.whatsapp.net",
+    }
+    let responder = Device {
+        identity_private: [21; 32],
+        signed_prekey_private: [22; 32],
+        registration_id: 200,
+        jid: "bob@s.whatsapp.net",
+    }
+    let bundle = zapfast_ui.wa_prekeys.PreKeyBundle {
+        registration_id: responder.registration_id,
+        device_id: 0,
+        pre_key: .None,
+        signed_pre_key_id: 1,
+        signed_pre_key_public: std.crypto.x25519_public(responder.signed_prekey_private),
+        signed_pre_key_signature: [0u8; 64],
+        identity_key: identity_public(responder.clone()),
+    }
+    let state = SessionSet {}
+    let message = zapfast_ui.wa_proto.encode_message(
+        zapfast_ui.wa_proto.Message { conversation: "hello bob" },
+    )
+    if establish_and_encrypt(
+        initiator.clone(),
+        state.clone(),
+        "bob@s.whatsapp.net",
+        pad16(message.view_of()).view_of(),
+        bundle,
+        [31; 32],
+    ) is .Some(sent) {
+        let state = sent.0
+        let enc_type = sent.1
+        let ciphertext = sent.2
+        assert enc_type == "pkmsg"
+        let (bob_state, text) = decrypt_incoming(
+            responder.clone(),
+            SessionSet {},
+            "alice@s.whatsapp.net",
+            enc_type,
+            ciphertext.view_of(),
+            2,
+            [41; 32],
+        )
+        assert text == Option.Some("hello bob".clone())
+        let reply = zapfast_ui.wa_proto.encode_message(
+            zapfast_ui.wa_proto.Message { conversation: "hi alice" },
+        )
+        if encrypt_session(
+            responder.clone(),
+            bob_state.clone(),
+            "alice@s.whatsapp.net",
+            pad16(reply.view_of()).view_of(),
+        ) is .Some(reply_sent) {
+            let alice_state = reply_sent.0
+            let (alice_after, reply_text) = decrypt_incoming(
+                initiator.clone(),
+                state,
+                "bob@s.whatsapp.net",
+                reply_sent.1,
+                reply_sent.2.view_of(),
+                2,
+                [51; 32],
+            )
+            assert reply_text == Option.Some("hi alice".clone())
+            let _ = alice_after
+            let _ = alice_state
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "debug prekey envelope round trip" {
+    let initiator = Device {
+        identity_private: [11; 32],
+        signed_prekey_private: [12; 32],
+        registration_id: 100,
+        jid: "alice@s.whatsapp.net",
+    }
+    let responder = Device {
+        identity_private: [21; 32],
+        signed_prekey_private: [22; 32],
+        registration_id: 200,
+        jid: "bob@s.whatsapp.net",
+    }
+    let bundle = zapfast_ui.wa_prekeys.PreKeyBundle {
+        registration_id: responder.registration_id,
+        device_id: 0,
+        pre_key: .None,
+        signed_pre_key_id: 1,
+        signed_pre_key_public: std.crypto.x25519_public(responder.signed_prekey_private),
+        signed_pre_key_signature: [0u8; 64],
+        identity_key: identity_public(responder.clone()),
+    }
+    let message = zapfast_ui.wa_proto.encode_message(
+        zapfast_ui.wa_proto.Message { conversation: "hello bob" },
+    )
+    let sent = establish_and_encrypt(
+        initiator.clone(),
+        SessionSet {},
+        "bob@s.whatsapp.net",
+        pad16(message.view_of()).view_of(),
+        bundle,
+        [31; 32],
+    ) ?? (SessionSet {}, "", [])
+    let ciphertext = sent.2
+    assert ciphertext.len() > 0
+    let envelope = zapfast_ui.wa_recv.decode_prekey_message(ciphertext.view_of()) ?? zapfast_ui.wa_recv.PreKeyEnvelope {}
+    assert envelope.identity_key.len() == 32
+    assert envelope.base_key.len() == 32
+    let secrets = zapfast_ui.wa_prekeys.accept_pre_key(
+        zapfast_ui.wa_prekeys.KeyPair.from_private(responder.identity_private),
+        responder.registration_id,
+        zapfast_ui.wa_prekeys.KeyPair.from_private(responder.signed_prekey_private),
+        Option.None,
+        fixed32(envelope.identity_key),
+        fixed32(envelope.base_key),
+        0,
+    ) ?? zapfast_ui.wa_prekeys.ResponderSecrets {}
+    let next_local = zapfast_ui.signal.DhKeyPair.from_private(responder.signed_prekey_private)
+    let session = zapfast_ui.signal.respond(zapfast_ui.signal.RootKey { key: secrets.root }, next_local)
+    let decrypted = zapfast_ui.signal.decrypt(
+        session,
+        envelope.message,
+        associated(fixed32(envelope.identity_key), identity_public(responder.clone())),
+        next_local,
+    )
+    if decrypted is .Some(pair) {
+        let plain = pair.1
+        assert std.bytes.eq(plain.view_of(), pad16(message.view_of()).view_of())
+        let stripped = zapfast_ui.wa_recv.unpad(plain.view_of(), 2)
+        assert stripped.is_some()
+        assert std.bytes.eq((stripped ?? []).view_of(), message.view_of())
+        let content = zapfast_ui.wa_recv.decode_content((stripped ?? []).view_of())
+        assert content.is_some()
+    } else {
+        assert false
+    }
+}
+
+priv fn test_node(tag: str, bytes: [u8]) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: tag.clone(),
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(bytes.to_vec())),
+    }
+}
+
+priv fn test_text_node(tag: str, text: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: tag.clone(),
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.String(text.clone())),
+    }
+}
+
+priv fn test_children(tag: str, children: Vec<zapfast_ui.wa_binary.Node>) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: tag.clone(),
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(children.clone())),
+    }
+}
+
+test "prekey response parses a bundle" {
+    let identity: [u8; 32] = [5; 32]
+    let skey: [u8; 32] = [6; 32]
+    let otpk: [u8; 32] = [7; 32]
+    let signature: [u8; 64] = [8; 64]
+    let user = zapfast_ui.wa_binary.Node {
+        tag: "user",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "alice@s.whatsapp.net" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            test_node("registration", [0u8, 0u8, 0u8, 7u8].to_vec()),
+            test_node("identity", identity.to_vec()),
+            test_children("key", [
+                test_text_node("id", "11"),
+                test_node("value", otpk.to_vec()),
+            ]),
+            test_children("skey", [
+                test_text_node("id", "3"),
+                test_node("value", skey.to_vec()),
+                test_node("signature", signature.to_vec()),
+            ]),
+        ])),
+    }
+    let response = test_children("iq", [test_children("list", [user])])
+    if parse_prekey_response(response, "alice@s.whatsapp.net") is .Some(bundle) {
+        assert bundle.registration_id == 7
+        assert std.bytes.eq(bundle.identity_key, identity)
+        assert std.bytes.eq(bundle.signed_pre_key_public, skey)
+        assert bundle.signed_pre_key_id == 3
+        assert std.bytes.eq(bundle.signed_pre_key_signature, signature)
+        if bundle.pre_key is .Some(pair) {
+            assert pair.0 == 11
+            assert std.bytes.eq(pair.1, otpk)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
