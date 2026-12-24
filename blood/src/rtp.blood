@@ -1,0 +1,894 @@
+//! RTP and RTCP packet parsing and building (RFC 3550).
+//!
+//! RTP carries a fixed 12-byte header, an optional CSRC list, an optional
+//! header extension and trailing padding. RTCP carries a common 4-byte
+//! header and a body in 32-bit words; a compound datagram holds several
+//! packets back to back.
+//!
+//! Skipped: RTCP APP and XR packets, profile-specific RTCP behaviour, and
+//! message-specific feedback payload decoding (feedback FCI is kept raw).
+
+namespace zapfast_ui.rtp
+
+/// RTP and RTCP protocol version.
+pub const VERSION: u8 = 2
+
+/// RTCP packet types implemented here.
+pub const RTCP_PT_SENDER_REPORT: u8 = 200
+pub const RTCP_PT_RECEIVER_REPORT: u8 = 201
+pub const RTCP_PT_SDES: u8 = 202
+pub const RTCP_PT_BYE: u8 = 203
+pub const RTCP_PT_RTPFB: u8 = 205
+pub const RTCP_PT_PSFB: u8 = 206
+
+/// SDES item types.
+pub const SDES_END: u8 = 0
+pub const SDES_CNAME: u8 = 1
+pub const SDES_NAME: u8 = 2
+pub const SDES_EMAIL: u8 = 3
+pub const SDES_PHONE: u8 = 4
+pub const SDES_LOC: u8 = 5
+pub const SDES_TOOL: u8 = 6
+pub const SDES_NOTE: u8 = 7
+pub const SDES_PRIV: u8 = 8
+
+/// Common RTP feedback formats.
+pub const FB_NACK: u8 = 1
+pub const FB_PLI: u8 = 1
+
+/// An RTP header extension.
+@derive(Eq)
+pub struct RtpExtension {
+    pub profile: u16 = 0,
+    pub data: Vec<u8> = [],
+}
+
+/// A parsed or built RTP packet. `padding` is the trailing padding count
+/// (zero when the P bit is clear), not part of `payload`.
+@derive(Eq)
+pub struct RtpPacket {
+    pub marker: bool = false,
+    pub payload_type: u8 = 0,
+    pub sequence: u16 = 0,
+    pub timestamp: u32 = 0,
+    pub ssrc: u32 = 0,
+    pub csrc: Vec<u32> = [],
+    pub extension: Option<RtpExtension> = .None,
+    pub payload: Vec<u8> = [],
+    pub padding: u8 = 0,
+}
+
+/// One RTCP reception report block.
+@derive(Copy, Eq)
+pub struct ReportBlock {
+    pub ssrc: u32 = 0,
+    pub fraction_lost: u8 = 0,
+    /// Signed 24-bit cumulative packets lost.
+    pub cumulative_lost: i32 = 0,
+    pub extended_highest_seq: u32 = 0,
+    pub jitter: u32 = 0,
+    pub lsr: u32 = 0,
+    pub dlsr: u32 = 0,
+}
+
+/// RTCP sender report.
+@derive(Eq)
+pub struct SenderReport {
+    pub sender_ssrc: u32 = 0,
+    pub ntp_timestamp: u64 = 0,
+    pub rtp_timestamp: u32 = 0,
+    pub sender_packet_count: u32 = 0,
+    pub sender_octet_count: u32 = 0,
+    pub reports: Vec<ReportBlock> = [],
+}
+
+/// RTCP receiver report.
+@derive(Eq)
+pub struct ReceiverReport {
+    pub sender_ssrc: u32 = 0,
+    pub reports: Vec<ReportBlock> = [],
+}
+
+/// One SDES item.
+@derive(Eq)
+pub struct SdesItem {
+    pub item_type: u8 = 0,
+    pub value: Vec<u8> = [],
+}
+
+/// One SDES chunk: an SSRC and its items.
+@derive(Eq)
+pub struct SdesChunk {
+    pub ssrc: u32 = 0,
+    pub items: Vec<SdesItem> = [],
+}
+
+/// RTCP source description.
+@derive(Eq)
+pub struct Sdes {
+    pub chunks: Vec<SdesChunk> = [],
+}
+
+/// RTCP goodbye.
+@derive(Eq)
+pub struct Bye {
+    pub ssrcs: Vec<u32> = [],
+    pub reason: str = "",
+}
+
+/// RTCP transport- or payload-specific feedback (`RTPFB`/`PSFB`). The
+/// format lives in the header's count field and `fci` holds the raw FCI.
+@derive(Eq)
+pub struct Feedback {
+    pub payload_type: u8 = RTCP_PT_RTPFB,
+    pub fmt: u8 = 0,
+    pub sender_ssrc: u32 = 0,
+    pub media_ssrc: u32 = 0,
+    pub fci: Vec<u8> = [],
+}
+
+/// One RTCP packet.
+@derive(Eq)
+pub enum RtcpPacket {
+    SenderReport(SenderReport)
+    ReceiverReport(ReceiverReport)
+    Sdes(Sdes)
+    Bye(Bye)
+    Feedback(Feedback)
+}
+
+/// Parses one RTP packet.
+pub fn parse_rtp(data: [u8]) -> Option<RtpPacket> {
+    if data.len() < 12 {
+        return .None
+    }
+    let first = data[0]
+    if (first >> 6) != VERSION {
+        return .None
+    }
+    let csrc_count = (first & 0x0f).to_u64()
+    let header_len = 12 + csrc_count * 4
+    if header_len > data.len() {
+        return .None
+    }
+    let csrc: Vec<u32> = []
+    let index: u64 = 0
+    while index < csrc_count {
+        csrc.push(std.bytes.load_u32_be(data, 12 + index * 4))
+        index += 1
+    }
+    let extension: Option<RtpExtension> = .None
+    if (first & 0x10) != 0 {
+        if header_len + 4 > data.len() {
+            return .None
+        }
+        let profile = std.bytes.load_u16_be(data, header_len)
+        let words = std.bytes.load_u16_be(data, header_len + 2).to_u64()
+        let ext_start = header_len + 4
+        let ext_end = ext_start + words * 4
+        if ext_end > data.len() {
+            return .None
+        }
+        let ext_data: Vec<u8> = []
+        ext_data.push_bytes(data[ext_start..ext_end])
+        extension = .Some(RtpExtension { profile: profile, data: ext_data })
+        header_len = ext_end
+    }
+    let end = data.len()
+    let padding: u8 = 0
+    if (first & 0x20) != 0 {
+        if header_len >= end {
+            return .None
+        }
+        let pad = data[end - 1]
+        if pad == 0 || header_len + pad.to_u64() > end {
+            return .None
+        }
+        padding = pad
+        end = end - pad.to_u64()
+    }
+    let payload: Vec<u8> = []
+    payload.push_bytes(data[header_len..end])
+    .Some(RtpPacket {
+        marker: (data[1] & 0x80) != 0,
+        payload_type: data[1] & 0x7f,
+        sequence: std.bytes.load_u16_be(data, 2),
+        timestamp: std.bytes.load_u32_be(data, 4),
+        ssrc: std.bytes.load_u32_be(data, 8),
+        csrc: csrc,
+        extension: extension,
+        payload: payload,
+        padding: padding,
+    })
+}
+
+/// Builds one RTP packet. Extension data must be a whole number of 32-bit
+/// words, and no more than 15 CSRCs fit the header.
+pub fn RtpPacket.encode(p: RtpPacket) -> Option<Vec<u8>> {
+    if p.payload_type > 127 || p.csrc.len() > 15 {
+        return .None
+    }
+    let extension_flag: u8 = 0
+    let extension_bytes: Vec<u8> = []
+    if p.extension is .Some(ext) {
+        if ext.data.len() % 4 != 0 || ext.data.len() > 262_140 {
+            return .None
+        }
+        extension_flag = 0x10
+        extension_bytes.push_u16_be(ext.profile)
+        extension_bytes.push_u16_be((ext.data.len() / 4).to_u16())
+        extension_bytes.push_bytes(ext.data)
+    }
+    let first = 0x80 | p.csrc.len().to_u8() | extension_flag
+    let second = p.payload_type & 0x7f
+    if p.marker {
+        second = second | 0x80
+    }
+    if p.padding > 0 {
+        first = first | 0x20
+    }
+    let out: Vec<u8> = []
+    out.push(first)
+    out.push(second)
+    out.push_u16_be(p.sequence)
+    out.push_u32_be(p.timestamp)
+    out.push_u32_be(p.ssrc)
+    for csrc in p.csrc {
+        out.push_u32_be(csrc)
+    }
+    out.push_bytes(extension_bytes)
+    let padding = p.padding
+    out.push_bytes(p.payload)
+    if padding > 0 {
+        let zeros = padding.to_u64() - 1
+        let index: u64 = 0
+        while index < zeros {
+            out.push(0)
+            index += 1
+        }
+        out.push(padding)
+    }
+    .Some(out)
+}
+
+/// Parses a compound RTCP datagram (one or more packets).
+pub fn parse_rtcp(data: [u8]) -> Option<Vec<RtcpPacket>> {
+    if data.len() < 4 {
+        return .None
+    }
+    let packets: Vec<RtcpPacket> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return .None
+        }
+        let first = data[pos]
+        if (first >> 6) != VERSION {
+            return .None
+        }
+        let pt = data[pos + 1]
+        let words = std.bytes.load_u16_be(data, pos + 2).to_u64()
+        let size = (words + 1) * 4
+        if pos + size > data.len() {
+            return .None
+        }
+        let body_end = pos + size
+        let end = body_end
+        if (first & 0x20) != 0 {
+            if end <= pos + 4 {
+                return .None
+            }
+            let pad = data[end - 1].to_u64()
+            if pad == 0 || pos + 4 + pad > end {
+                return .None
+            }
+            end = end - pad
+        }
+        let count = (first & 0x1f).to_u64()
+        if pt == RTCP_PT_SENDER_REPORT {
+            packets.push(parse_sender_report(count, data, pos + 4, end)?)
+        } else if pt == RTCP_PT_RECEIVER_REPORT {
+            packets.push(parse_receiver_report(count, data, pos + 4, end)?)
+        } else if pt == RTCP_PT_SDES {
+            packets.push(parse_sdes(count, data, pos + 4, end)?)
+        } else if pt == RTCP_PT_BYE {
+            packets.push(parse_bye(count, data, pos + 4, end)?)
+        } else if pt == RTCP_PT_RTPFB || pt == RTCP_PT_PSFB {
+            packets.push(parse_feedback(pt, count, data, pos + 4, end)?)
+        } else {
+            return .None
+        }
+        pos += size
+    }
+    if packets.is_empty() {
+        return .None
+    }
+    .Some(packets)
+}
+
+/// Builds a compound RTCP datagram from the given packets.
+pub fn encode_rtcp(packets: Vec<RtcpPacket>) -> Option<Vec<u8>> {
+    if packets.is_empty() {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for packet in packets {
+        out.push_bytes(packet.encode()?)
+    }
+    .Some(out)
+}
+
+/// Builds one RTCP packet.
+pub fn RtcpPacket.encode(p: RtcpPacket) -> Option<Vec<u8>> {
+    match p {
+        .SenderReport(sr) => encode_sender_report(sr),
+        .ReceiverReport(rr) => encode_receiver_report(rr),
+        .Sdes(sdes) => encode_sdes(sdes),
+        .Bye(bye) => encode_bye(bye),
+        .Feedback(fb) => encode_feedback(fb),
+    }
+}
+
+priv fn parse_report_block(data: [u8], at: u64) -> Option<ReportBlock> {
+    if at + 24 > data.len() {
+        return .None
+    }
+    let raw_lost = (data[at + 5].to_u32() << 16)
+        | (data[at + 6].to_u32() << 8)
+        | data[at + 7].to_u32()
+    let cumulative_lost: i32 = if raw_lost >= 0x80_0000 {
+        (raw_lost.to_i64() - 0x100_0000).to_i32()
+    } else {
+        raw_lost.to_i32()
+    }
+    .Some(ReportBlock {
+        ssrc: std.bytes.load_u32_be(data, at),
+        fraction_lost: data[at + 4],
+        cumulative_lost: cumulative_lost,
+        extended_highest_seq: std.bytes.load_u32_be(data, at + 8),
+        jitter: std.bytes.load_u32_be(data, at + 12),
+        lsr: std.bytes.load_u32_be(data, at + 16),
+        dlsr: std.bytes.load_u32_be(data, at + 20),
+    })
+}
+
+priv fn encode_report_block(mut out: Vec<u8>, b: ReportBlock) -> bool {
+    if b.cumulative_lost < -8_388_608 || b.cumulative_lost > 8_388_607 {
+        return false
+    }
+    let raw: u32 = if b.cumulative_lost < 0 {
+        0x100_0000 - (0i64 - b.cumulative_lost.to_i64()).to_u32()
+    } else {
+        b.cumulative_lost.to_u32()
+    }
+    out.push_u32_be(b.ssrc)
+    out.push(b.fraction_lost)
+    out.push(((raw >> 16) & 0xff).to_u8())
+    out.push(((raw >> 8) & 0xff).to_u8())
+    out.push((raw & 0xff).to_u8())
+    out.push_u32_be(b.extended_highest_seq)
+    out.push_u32_be(b.jitter)
+    out.push_u32_be(b.lsr)
+    out.push_u32_be(b.dlsr)
+    true
+}
+
+priv fn parse_sender_report(
+    count: u64,
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Option<RtcpPacket> {
+    if start + 24 > end {
+        return .None
+    }
+    let ntp_high = std.bytes.load_u32_be(data, start + 4)
+    let ntp_low = std.bytes.load_u32_be(data, start + 8)
+    let reports: Vec<ReportBlock> = []
+    let at = start + 24
+    let index: u64 = 0
+    while index < count {
+        if at + 24 > end {
+            return .None
+        }
+        reports.push(parse_report_block(data, at)?)
+        at += 24
+        index += 1
+    }
+    if at != end {
+        return .None
+    }
+    .Some(.SenderReport(SenderReport {
+        sender_ssrc: std.bytes.load_u32_be(data, start),
+        ntp_timestamp: (ntp_high.to_u64() << 32) | ntp_low.to_u64(),
+        rtp_timestamp: std.bytes.load_u32_be(data, start + 12),
+        sender_packet_count: std.bytes.load_u32_be(data, start + 16),
+        sender_octet_count: std.bytes.load_u32_be(data, start + 20),
+        reports: reports,
+    }))
+}
+
+priv fn parse_receiver_report(
+    count: u64,
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Option<RtcpPacket> {
+    if start + 4 > end {
+        return .None
+    }
+    let reports: Vec<ReportBlock> = []
+    let at = start + 4
+    let index: u64 = 0
+    while index < count {
+        if at + 24 > end {
+            return .None
+        }
+        reports.push(parse_report_block(data, at)?)
+        at += 24
+        index += 1
+    }
+    if at != end {
+        return .None
+    }
+    .Some(.ReceiverReport(ReceiverReport {
+        sender_ssrc: std.bytes.load_u32_be(data, start),
+        reports: reports,
+    }))
+}
+
+priv fn parse_sdes(count: u64, data: [u8], start: u64, end: u64) -> Option<RtcpPacket> {
+    let chunks: Vec<SdesChunk> = []
+    let at = start
+    let chunk_index: u64 = 0
+    while chunk_index < count {
+        if at + 4 > end {
+            return .None
+        }
+        let chunk_start = at
+        let ssrc = std.bytes.load_u32_be(data, at)
+        at += 4
+        let items: Vec<SdesItem> = []
+        let done = false
+        while !done {
+            if at >= end {
+                return .None
+            }
+            let item_type = data[at]
+            at += 1
+            if item_type == SDES_END {
+                while (at - chunk_start) % 4 != 0 {
+                    if at >= end {
+                        return .None
+                    }
+                    at += 1
+                }
+                done = true
+            } else {
+                if at >= end {
+                    return .None
+                }
+                let len = data[at].to_u64()
+                at += 1
+                if at + len > end {
+                    return .None
+                }
+                let value: Vec<u8> = []
+                value.push_bytes(data[at..at + len])
+                items.push(SdesItem { item_type: item_type, value: value })
+                at += len
+            }
+        }
+        chunks.push(SdesChunk { ssrc: ssrc, items: items })
+        chunk_index += 1
+    }
+    if at != end {
+        return .None
+    }
+    .Some(.Sdes(Sdes { chunks: chunks }))
+}
+
+priv fn parse_bye(count: u64, data: [u8], start: u64, end: u64) -> Option<RtcpPacket> {
+    if start + count * 4 > end {
+        return .None
+    }
+    let ssrcs: Vec<u32> = []
+    let at = start
+    let index: u64 = 0
+    while index < count {
+        ssrcs.push(std.bytes.load_u32_be(data, at))
+        at += 4
+        index += 1
+    }
+    let reason = ""
+    if at < end {
+        let len = data[at].to_u64()
+        at += 1
+        if at + len > end || end - (at + len) > 3 {
+            return .None
+        }
+        let reason_bytes: Vec<u8> = []
+        reason_bytes.push_bytes(data[at..at + len])
+        let decoded: Option<str> = try {
+            Option.Some(std.text.from_utf8(reason_bytes)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(text) = decoded else { return .None }
+        reason = text
+        at += len
+    }
+    .Some(.Bye(Bye { ssrcs: ssrcs, reason: reason }))
+}
+
+priv fn parse_feedback(
+    pt: u8,
+    fmt: u64,
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Option<RtcpPacket> {
+    if start + 8 > end {
+        return .None
+    }
+    if (end - (start + 8)) % 4 != 0 {
+        return .None
+    }
+    let fci: Vec<u8> = []
+    fci.push_bytes(data[start + 8..end])
+    .Some(.Feedback(Feedback {
+        payload_type: pt,
+        fmt: fmt.to_u8(),
+        sender_ssrc: std.bytes.load_u32_be(data, start),
+        media_ssrc: std.bytes.load_u32_be(data, start + 4),
+        fci: fci,
+    }))
+}
+
+priv fn rtcp_header(count: u8, pt: u8, body_len: u64) -> Option<Vec<u8>> {
+    let total = 4 + body_len
+    if total % 4 != 0 {
+        return .None
+    }
+    let words = total / 4 - 1
+    if words > 65_535 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push(0x80 | (count & 0x1f))
+    out.push(pt)
+    out.push_u16_be(words.to_u16())
+    .Some(out)
+}
+
+priv fn encode_sender_report(sr: SenderReport) -> Option<Vec<u8>> {
+    let count = sr.reports.len()
+    if count > 31 {
+        return .None
+    }
+    let body: Vec<u8> = []
+    body.push_u32_be(sr.sender_ssrc)
+    body.push_u32_be((sr.ntp_timestamp >> 32).to_u32())
+    body.push_u32_be((sr.ntp_timestamp & 0xffff_ffff).to_u32())
+    body.push_u32_be(sr.rtp_timestamp)
+    body.push_u32_be(sr.sender_packet_count)
+    body.push_u32_be(sr.sender_octet_count)
+    for block in sr.reports {
+        if !encode_report_block(mut body, block) {
+            return .None
+        }
+    }
+    let out = rtcp_header(count.to_u8(), RTCP_PT_SENDER_REPORT, body.len())?
+    out.push_bytes(body)
+    .Some(out)
+}
+
+priv fn encode_receiver_report(rr: ReceiverReport) -> Option<Vec<u8>> {
+    let count = rr.reports.len()
+    if count > 31 {
+        return .None
+    }
+    let body: Vec<u8> = []
+    body.push_u32_be(rr.sender_ssrc)
+    for block in rr.reports {
+        if !encode_report_block(mut body, block) {
+            return .None
+        }
+    }
+    let out = rtcp_header(count.to_u8(), RTCP_PT_RECEIVER_REPORT, body.len())?
+    out.push_bytes(body)
+    .Some(out)
+}
+
+priv fn encode_sdes(sdes: Sdes) -> Option<Vec<u8>> {
+    let count = sdes.chunks.len()
+    if count > 31 {
+        return .None
+    }
+    let body: Vec<u8> = []
+    for chunk in sdes.chunks {
+        let chunk_start = body.len()
+        body.push_u32_be(chunk.ssrc)
+        for item in chunk.items {
+            if item.item_type == SDES_END || item.value.len() > 255 {
+                return .None
+            }
+            body.push(item.item_type)
+            body.push(item.value.len().to_u8())
+            body.push_bytes(item.value)
+        }
+        body.push(SDES_END)
+        while (body.len() - chunk_start) % 4 != 0 {
+            body.push(0)
+        }
+    }
+    let out = rtcp_header(count.to_u8(), RTCP_PT_SDES, body.len())?
+    out.push_bytes(body)
+    .Some(out)
+}
+
+priv fn encode_bye(bye: Bye) -> Option<Vec<u8>> {
+    let count = bye.ssrcs.len()
+    if count > 31 {
+        return .None
+    }
+    let body: Vec<u8> = []
+    for ssrc in bye.ssrcs {
+        body.push_u32_be(ssrc)
+    }
+    let reason = std.bytes.of_str(bye.reason)
+    if reason.len() > 255 {
+        return .None
+    }
+    if reason.len() > 0 {
+        body.push(reason.len().to_u8())
+        body.push_bytes(reason)
+        while body.len() % 4 != 0 {
+            body.push(0)
+        }
+    }
+    let out = rtcp_header(count.to_u8(), RTCP_PT_BYE, body.len())?
+    out.push_bytes(body)
+    .Some(out)
+}
+
+priv fn encode_feedback(fb: Feedback) -> Option<Vec<u8>> {
+    if fb.payload_type != RTCP_PT_RTPFB && fb.payload_type != RTCP_PT_PSFB {
+        return .None
+    }
+    if fb.fmt > 31 || fb.fci.len() % 4 != 0 {
+        return .None
+    }
+    let body: Vec<u8> = []
+    body.push_u32_be(fb.sender_ssrc)
+    body.push_u32_be(fb.media_ssrc)
+    body.push_bytes(fb.fci)
+    let out = rtcp_header(fb.fmt, fb.payload_type, body.len())?
+    out.push_bytes(body)
+    .Some(out)
+}
+
+test "RTP header with CSRC, extension and padding round-trips" {
+    let original = RtpPacket {
+        marker: true,
+        payload_type: 111,
+        sequence: 0x1234,
+        timestamp: 0x1122_3344,
+        ssrc: 0x5566_7788,
+        csrc: [0x0102_0304, 0x0506_0708],
+        extension: .Some(RtpExtension { profile: 0xbede, data: [1, 2, 3, 4] }),
+        payload: [0xaa, 0xbb, 0xcc],
+        padding: 4,
+    }
+    let encoded = original.encode() ?? []
+    assert encoded.len() == 35
+    assert encoded[0] == 0xb2
+    assert encoded[1] == 0xef
+    let parsed = parse_rtp(encoded) ?? RtpPacket {}
+    assert parsed == original
+}
+
+test "RTP parses fixed fields and rejects malformed packets" {
+    let bytes = std.enc.hex_decode_vec(
+        "b1e01234112233445566778801020304bede0001aabbccdd2a000003",
+    )?
+    let packet = parse_rtp(bytes) ?? RtpPacket {}
+    assert packet.marker
+    assert packet.payload_type == 96
+    assert packet.sequence == 0x1234
+    assert packet.timestamp == 0x1122_3344
+    assert packet.ssrc == 0x5566_7788
+    assert packet.csrc.len() == 1
+    assert packet.csrc[0] == 0x0102_0304
+    let ext = packet.extension ?? RtpExtension {}
+    assert ext.profile == 0xbede
+    assert std.bytes.eq(ext.data, [0xaa, 0xbb, 0xcc, 0xdd])
+    assert std.bytes.eq(packet.payload, [0x2a])
+    assert packet.padding == 3
+    assert parse_rtp(std.enc.hex_decode_vec("400000010000000000000001")?) is .None
+    assert parse_rtp(std.enc.hex_decode_vec("80000001")?) is .None
+    assert parse_rtp(std.enc.hex_decode_vec("90000001000000000000000100000001")?) is .None
+    assert parse_rtp(std.enc.hex_decode_vec("a0000001000000000000000103")?) is .None
+    assert parse_rtp(std.enc.hex_decode_vec("a0000001000000000000000100")?) is .None
+}
+
+test "RTP encoder rejects unaligned extensions and too many CSRCs" {
+    let bad_ext = RtpPacket {
+        extension: .Some(RtpExtension { profile: 1, data: [1, 2, 3] }),
+    }
+    assert bad_ext.encode() is .None
+    let csrc: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert RtpPacket { csrc: csrc }.encode() is .None
+}
+
+test "RTCP sender report round-trips" {
+    let original: RtcpPacket = .SenderReport(SenderReport {
+        sender_ssrc: 0x0102_0304,
+        ntp_timestamp: 0x1234_5678_9abc_def0,
+        rtp_timestamp: 0x1122_3344,
+        sender_packet_count: 100,
+        sender_octet_count: 20_000,
+        reports: [
+            ReportBlock {
+                ssrc: 0x0506_0708,
+                fraction_lost: 25,
+                cumulative_lost: 300,
+                extended_highest_seq: 0x0001_0002,
+                jitter: 10,
+                lsr: 0x1234,
+                dlsr: 0x5678,
+            },
+        ],
+    })
+    let encoded = original.encode() ?? []
+    assert encoded.len() == 52
+    assert encoded[0] == 0x81
+    assert encoded[1] == RTCP_PT_SENDER_REPORT
+    assert std.bytes.load_u16_be(encoded, 2) == 12
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed.len() == 1
+    assert parsed[0] == original
+}
+
+test "RTCP receiver report handles negative cumulative loss" {
+    let original: RtcpPacket = .ReceiverReport(ReceiverReport {
+        sender_ssrc: 0x0a0b_0c0d,
+        reports: [
+            ReportBlock {
+                ssrc: 1,
+                fraction_lost: 255,
+                cumulative_lost: -8_388_608,
+                extended_highest_seq: 0xffff_ffff,
+            },
+            ReportBlock {
+                ssrc: 2,
+                fraction_lost: 0,
+                cumulative_lost: 8_388_607,
+            },
+        ],
+    })
+    let encoded = original.encode() ?? []
+    assert encoded[0] == 0x82
+    assert encoded[1] == RTCP_PT_RECEIVER_REPORT
+    assert encoded[12] == 255
+    assert encoded[13] == 0x80
+    assert encoded[14] == 0x00
+    assert encoded[15] == 0x00
+    assert encoded[37] == 0x7f
+    assert encoded[38] == 0xff
+    assert encoded[39] == 0xff
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed[0] == original
+}
+
+test "RTCP SDES round-trips with chunk padding" {
+    let original: RtcpPacket = .Sdes(Sdes {
+        chunks: [
+            SdesChunk {
+                ssrc: 0x0102_0304,
+                items: [
+                    SdesItem { item_type: SDES_CNAME, value: std.bytes.of_str("alice@host") },
+                    SdesItem { item_type: SDES_TOOL, value: std.bytes.of_str("zapfast") },
+                ],
+            },
+            SdesChunk {
+                ssrc: 0x0506_0708,
+                items: [
+                    SdesItem { item_type: SDES_NAME, value: std.bytes.of_str("ab") },
+                ],
+            },
+        ],
+    })
+    let encoded = original.encode() ?? []
+    assert encoded.len() % 4 == 0
+    assert encoded[0] == 0x82
+    assert encoded[1] == RTCP_PT_SDES
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed[0] == original
+}
+
+test "RTCP BYE round-trips with and without a reason" {
+    let with_reason: RtcpPacket = .Bye(Bye {
+        ssrcs: [1, 2],
+        reason: "leaving",
+    })
+    let encoded = with_reason.encode() ?? []
+    assert encoded.len() % 4 == 0
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed[0] == with_reason
+    let without_reason: RtcpPacket = .Bye(Bye {
+        ssrcs: [3],
+        reason: "",
+    })
+    let encoded = without_reason.encode() ?? []
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed[0] == without_reason
+}
+
+test "RTCP feedback round-trips NACK and PLI" {
+    let nack: RtcpPacket = .Feedback(Feedback {
+        payload_type: RTCP_PT_RTPFB,
+        fmt: FB_NACK,
+        sender_ssrc: 0x0102_0304,
+        media_ssrc: 0x0506_0708,
+        fci: [0x00, 0x10, 0x00, 0x03],
+    })
+    let encoded = nack.encode() ?? []
+    assert encoded[0] == 0x81
+    assert encoded[1] == RTCP_PT_RTPFB
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed[0] == nack
+    let pli: RtcpPacket = .Feedback(Feedback {
+        payload_type: RTCP_PT_PSFB,
+        fmt: FB_PLI,
+        sender_ssrc: 1,
+        media_ssrc: 2,
+    })
+    let encoded = pli.encode() ?? []
+    assert encoded[0] == 0x81
+    assert encoded[1] == RTCP_PT_PSFB
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed[0] == pli
+    let unaligned: RtcpPacket = .Feedback(Feedback {
+        payload_type: RTCP_PT_RTPFB,
+        fmt: FB_NACK,
+        fci: [0, 1, 2],
+    })
+    assert unaligned.encode() is .None
+}
+
+test "RTCP compound packet parses in order" {
+    let sr: RtcpPacket = .SenderReport(SenderReport {
+        sender_ssrc: 1,
+        ntp_timestamp: 2,
+        rtp_timestamp: 3,
+        sender_packet_count: 4,
+        sender_octet_count: 5,
+    })
+    let sdes: RtcpPacket = .Sdes(Sdes {
+        chunks: [
+            SdesChunk {
+                ssrc: 1,
+                items: [SdesItem { item_type: SDES_CNAME, value: std.bytes.of_str("zapfast") }],
+            },
+        ],
+    })
+    let bye: RtcpPacket = .Bye(Bye { ssrcs: [1] })
+    let encoded = encode_rtcp([sr.clone(), sdes.clone(), bye.clone()]) ?? []
+    let parsed = parse_rtcp(encoded) ?? []
+    assert parsed.len() == 3
+    assert parsed[0] == sr
+    assert parsed[1] == sdes
+    assert parsed[2] == bye
+}
+
+test "RTCP rejects unknown types, truncation and bad padding" {
+    assert parse_rtcp(std.enc.hex_decode_vec("80cc0000")?) is .None
+    assert parse_rtcp(std.enc.hex_decode_vec("81c80000")?) is .None
+    assert parse_rtcp(std.enc.hex_decode_vec("80c80001")?) is .None
+    assert parse_rtcp(std.enc.hex_decode_vec("80")?) is .None
+    assert parse_rtcp(std.enc.hex_decode_vec("a0c80000")?) is .None
+    assert parse_rtcp(std.enc.hex_decode_vec("80c8000f00")?) is .None
+    let empty: Vec<RtcpPacket> = []
+    assert encode_rtcp(empty) is .None
+}

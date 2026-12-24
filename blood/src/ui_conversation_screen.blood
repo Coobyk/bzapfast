@@ -1,0 +1,615 @@
+//! The conversation screen drawn with `pkg/ui`: the open chat's transcript
+//! with each message's sender, text and time, message selection, the composer
+//! and its send button, and the scroll helpers that keep a wanted message in
+//! view.
+//!
+//! The screen keeps its own `State` and `Msg`, so the shell can route a
+//! message into [`apply`] and receive the `zapfast_ui.model.Action` the
+//! worker understands. Drawing is read-only and never mutates the state,
+//! matching the shell/view split in `view.blood`.
+//!
+//! Skipped, since they need media decoding, the archive, the platform or the
+//! worker:
+//!
+//! - attachments, voice notes, stickers, polls, replies, reactions and link
+//!   previews: the transcript draws text bubbles only;
+//! - sender pictures, avatars, date and unread dividers, pinned-message
+//!   banners, edits and delivery ticks;
+//! - uploads, typing receipts (`Composing`), media downloads and the
+//!   transcript's scroll position: the screen records the scroll intent and
+//!   offers a jump to the latest message, and the shell moves the scroll view;
+//! - translated catalogs: strings here are English source strings.
+
+namespace zapfast_ui.ui_conversation_screen
+
+/// Source strings, translated by the caller.
+pub const NO_CHAT: str = "Select a chat to see its messages"
+pub const NO_MESSAGES: str = "No messages yet"
+pub const COMPOSER_LABEL: str = "Type a message"
+pub const SEND: str = "Send"
+pub const SELECT: str = "Select"
+pub const DESELECT: str = "Deselect"
+pub const CLEAR_SELECTION: str = "Clear"
+pub const JUMP_TO_LATEST: str = "Latest"
+pub const SELECTION_UNIT: str = "selected"
+pub const YOU: str = "You"
+pub const APP_NAME: str = "ZapFast"
+
+/// The room between transcript bubbles.
+pub const TRANSCRIPT_GAP: f32 = 6.0
+/// The room inside one bubble.
+pub const BUBBLE_PAD: f32 = 10.0
+/// A bubble's corners.
+pub const BUBBLE_RADIUS: f32 = 12.0
+/// The gap between a bubble and its selection control.
+pub const ROW_GAP: f32 = 6.0
+/// The room around the header, selection bar and composer.
+pub const PAD: f32 = 8.0
+/// The height of the composer field.
+pub const FIELD_HEIGHT: f32 = 36.0
+
+/// What a clicked control asks the screen to do.
+@derive(Eq)
+pub enum Msg {
+    ComposerChanged(str),
+    Send,
+    ToggleSelected(str),
+    ClearSelection,
+    ScrollToLatest,
+}
+
+/// The conversation screen's state.
+pub struct State {
+    /// The open chat's id; empty when no chat is open.
+    pub chat: str = ""
+    pub title: str = ""
+    pub messages: Vec<zapfast_ui.state.Message> = []
+    pub composer: str = ""
+    /// The ids of the messages ticked in the open chat.
+    pub selected: Vec<str> = []
+    pub twelve_hour: bool = false
+    /// Whether the transcript shows its newest message. The shell clears it
+    /// when the person scrolls up, and [`Msg.ScrollToLatest`] sets it again.
+    pub at_latest: bool = true,
+}
+
+pub fn has_chat(s: State) -> bool {
+    !s.chat.is_empty()
+}
+
+/// The heading the screen draws for the open chat.
+pub fn conversation_title(s: State) -> str {
+    if !s.title.is_empty() {
+        return s.title.clone()
+    }
+    if !s.chat.is_empty() {
+        return s.chat.clone()
+    }
+    APP_NAME
+}
+
+/// How many messages are ticked.
+pub fn selected_count(s: State) -> u64 {
+    s.selected.len()
+}
+
+/// Whether a message is ticked.
+pub fn is_selected(s: State, id: str) -> bool {
+    for chosen in s.selected.clone() {
+        if chosen == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The selection bar's count label: empty when nothing is ticked.
+pub fn selection_label(count: u64) -> str {
+    if count == 0 {
+        return ""
+    }
+    "${count} ${SELECTION_UNIT}"
+}
+
+/// The control label that toggles a message's tick.
+pub fn select_label(selected: bool) -> str {
+    if selected {
+        DESELECT
+    } else {
+        SELECT
+    }
+}
+
+/// The sender a bubble names: ourselves for our messages, the message's own
+/// sender otherwise (which is empty for a person's chat).
+pub fn bubble_sender(message: zapfast_ui.state.Message) -> str {
+    if message.from_me {
+        return YOU
+    }
+    message.sender.clone()
+}
+
+/// A message's time as "HH:MM".
+pub fn bubble_time(message: zapfast_ui.state.Message, twelve_hour: bool) -> str {
+    zapfast_ui.state.time_label(message.time, twelve_hour)
+}
+
+/// A message's text with its markup resolved to plain text.
+pub fn bubble_body(message: zapfast_ui.state.Message) -> str {
+    zapfast_ui.state.preview_text(message.text.clone())
+}
+
+/// The line a bubble shows above its text: sender and time, or just the time
+/// when the message names no sender.
+pub fn bubble_header(message: zapfast_ui.state.Message, twelve_hour: bool) -> str {
+    let sender = bubble_sender(message.clone())
+    let time = bubble_time(message.clone(), twelve_hour)
+    if sender.is_empty() {
+        time
+    } else {
+        "${sender}  ${time}"
+    }
+}
+
+/// A bubble's whole text as the transcript would hand it to a plain label.
+pub fn bubble_text(message: zapfast_ui.state.Message, twelve_hour: bool) -> str {
+    "${bubble_header(message.clone(), twelve_hour)}\n${bubble_body(message.clone())}"
+}
+
+/// The scroll offset that puts the newest of `rows` messages at the bottom of
+/// a viewport showing `visible` rows of `row_height`.
+pub fn latest_offset(rows: u64, visible: u64, row_height: f32) -> f32 {
+    if rows <= visible {
+        return 0.0
+    }
+    (rows - visible).to_f32() * row_height
+}
+
+/// The scroll offset that brings the selected message into view, moving as
+/// little as it can from `offset` (see `ui_conversation.reveal_row`).
+pub fn reveal_offset(s: State, id: str, visible: u64, row_height: f32, offset: f32) -> f32 {
+    let index: u64 = 0
+    for message in s.messages.clone() {
+        if message.id == id {
+            return zapfast_ui.ui_conversation.reveal_row(index, visible, row_height, offset)
+        }
+        index += 1
+    }
+    offset
+}
+
+/// Applies a screen message, updating the screen's copy and returning the
+/// action the worker should receive when one crosses out of the screen.
+pub fn apply(mut s: State, msg: Msg) -> Option<zapfast_ui.model.Action> {
+    match msg {
+        .ComposerChanged(text) => {
+            s.composer = text.clone()
+            .None
+        }
+        .Send => {
+            let text = s.composer.trim()
+            if s.chat.is_empty() || text.is_empty() {
+                return .None
+            }
+            s.composer = ""
+            s.at_latest = true
+            .Some(zapfast_ui.model.Action.SendText {
+                chat: s.chat.clone(),
+                text: text.clone(),
+                quoting: .None,
+            })
+        }
+        .ToggleSelected(id) => {
+            let already = is_selected(s.clone(), id.clone())
+            if already {
+                let kept: Vec<str> = []
+                for chosen in s.selected.clone() {
+                    if chosen != id {
+                        kept.push(chosen.clone())
+                    }
+                }
+                s.selected = kept
+                if s.selected.len() == 0 {
+                    .Some(zapfast_ui.model.Action.CancelSelection)
+                } else {
+                    .Some(zapfast_ui.model.Action.ToggleSelected(id.clone()))
+                }
+            } else {
+                s.selected.push(id.clone())
+                if s.selected.len() == 1 {
+                    .Some(zapfast_ui.model.Action.SelectMessage(id.clone()))
+                } else {
+                    .Some(zapfast_ui.model.Action.ToggleSelected(id.clone()))
+                }
+            }
+        }
+        .ClearSelection => {
+            s.selected.clear()
+            .Some(zapfast_ui.model.Action.CancelSelection)
+        }
+        .ScrollToLatest => {
+            s.at_latest = true
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(17.0),
+        pad: ui.Insets { left: PAD, top: PAD, right: PAD, bottom: PAD },
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(13.0),
+        pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 4.0 },
+    })
+}
+
+fn action_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.panel)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(12.0),
+        radius: 6.0,
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 },
+    })
+}
+
+fn bubble_style(
+    p: zapfast_ui.theme.Palette,
+    from_me: bool,
+    selected: bool,
+    mut v: ui.View<Msg>,
+) -> ui.StyleId {
+    let fill = if from_me { p.bubble_out } else { p.bubble_in }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        color: .Some(srgb(p.text)),
+        border: if selected { .Some(srgb(p.accent)) } else { .None },
+        border_w: if selected { 2.0 } else { 0.0 },
+        radius: BUBBLE_RADIUS,
+        pad: ui.Insets {
+            left: BUBBLE_PAD,
+            top: 8.0,
+            right: BUBBLE_PAD,
+            bottom: 8.0,
+        },
+    })
+}
+
+fn sender_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(12.0),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn meta_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(11.0),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn body_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.regular(14.0),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn header(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let action = action_style(p.clone(), mut v)
+    v.row("conversation-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.label_styled(conversation_title(s.clone()), title)
+        if !s.at_latest && s.messages.len() > 0 {
+            v.button_styled("conversation-latest", JUMP_TO_LATEST, action, Msg.ScrollToLatest)
+        }
+    }
+}
+
+fn selection_bar(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    if s.selected.len() == 0 {
+        return
+    }
+    let muted = muted_style(p.clone(), mut v)
+    let action = action_style(p.clone(), mut v)
+    v.row("conversation-selection", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.label_styled(selection_label(selected_count(s.clone())), muted)
+        v.button_styled("conversation-clear-selection", CLEAR_SELECTION, action, Msg.ClearSelection)
+    }
+}
+
+fn bubble(message: zapfast_ui.state.Message, s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let selected = is_selected(s.clone(), message.id.clone())
+    let bubble = bubble_style(p.clone(), message.from_me, selected, mut v)
+    let sender = sender_style(p.clone(), mut v)
+    let meta = meta_style(p.clone(), mut v)
+    let body = body_style(p.clone(), mut v)
+    let action = action_style(p.clone(), mut v)
+    let sender_name = bubble_sender(message.clone())
+    let time = bubble_time(message.clone(), s.twelve_hour)
+    let text = bubble_body(message.clone())
+    let justify = if message.from_me { ui.Justify.End } else { ui.Justify.Start }
+    v.row(
+        "transcript-row-${message.id}",
+        ui.Box { w: .Fill, h: .Hug, gap: ROW_GAP, align: .Center, justify: justify },
+    ) { mut v =>
+        if !message.from_me {
+            v.button_styled(
+                "transcript-select-${message.id}",
+                select_label(selected),
+                action,
+                Msg.ToggleSelected(message.id.clone()),
+            )
+        }
+        v.col("bubble-${message.id}", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: bubble }) { mut v =>
+            v.row("bubble-head-${message.id}", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if !sender_name.is_empty() {
+                    v.label_styled(sender_name.clone(), sender)
+                }
+                v.label_styled(time.clone(), meta)
+            }
+            v.label_styled(text.clone(), body)
+        }
+        if message.from_me {
+            v.button_styled(
+                "transcript-select-${message.id}",
+                select_label(selected),
+                action,
+                Msg.ToggleSelected(message.id.clone()),
+            )
+        }
+    }
+}
+
+fn transcript(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let muted = muted_style(p.clone(), mut v)
+    v.scroll("conversation-transcript", ui.Box { w: .Fill, h: .Fill, gap: TRANSCRIPT_GAP }) { mut v =>
+        if s.messages.len() == 0 {
+            v.label_styled(NO_MESSAGES, muted)
+        }
+        for message in s.messages.clone() {
+            bubble(message, s.clone(), p.clone(), mut v)
+        }
+    }
+}
+
+fn composer(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let action = action_style(p.clone(), mut v)
+    v.row("conversation-composer", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.field(
+            "conversation-composer-field",
+            COMPOSER_LABEL,
+            s.composer,
+            ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed { pt: FIELD_HEIGHT },
+                font: .None,
+                style: ui.StyleId.none(),
+            },
+            { move value => Msg.ComposerChanged(move value) },
+        )
+        v.button_styled("conversation-send", SEND, action, Msg.Send)
+    }
+}
+
+/// Draws the conversation screen: the chat's heading, selection bar, scrollable
+/// transcript and composer.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = zapfast_ui.theme.Palette.dark()
+    let muted = muted_style(p.clone(), mut v)
+    v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        header(s.clone(), p.clone(), mut v)
+        selection_bar(s.clone(), p.clone(), mut v)
+        if !has_chat(s.clone()) {
+            v.label_styled(NO_CHAT, muted)
+        } else {
+            transcript(s.clone(), p.clone(), mut v)
+            composer(s.clone(), p.clone(), mut v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "bubbles carry their sender, time and plain text" {
+    let theirs = zapfast_ui.state.Message {
+        id: "m1",
+        from_me: false,
+        sender: "Alice",
+        text: "*hi* there",
+        time: 3_600 + 25 * 60,
+    }
+    assert bubble_sender(theirs.clone()) == "Alice"
+    assert bubble_body(theirs.clone()) == "hi there"
+    assert bubble_time(theirs.clone(), false) == "01:25"
+    assert bubble_time(theirs.clone(), true) == "1:25 AM"
+    assert bubble_header(theirs.clone(), false) == "Alice  01:25"
+    assert bubble_text(theirs.clone(), false) == "Alice  01:25\nhi there"
+
+    let ours = zapfast_ui.state.Message { id: "m2", from_me: true, text: "hello", time: 0 }
+    assert bubble_sender(ours.clone()) == YOU
+    assert bubble_header(ours, false) == "You  00:00"
+
+    let anonymous = zapfast_ui.state.Message { id: "m3", sender: "", text: "hola", time: 0 }
+    assert bubble_header(anonymous, false) == "00:00"
+}
+
+test "send trims the composer and ignores an empty or closed chat" {
+    let s = State { chat: "alice".clone(), composer: " hi ".clone() }
+    let sent = apply(mut s, Msg.Send)
+    if sent is .Some(action) {
+        match action {
+            .SendText { chat, text, quoting } => {
+                assert chat == "alice"
+                assert text == "hi"
+                assert quoting is .None
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s.composer.is_empty()
+
+    let blank = State { chat: "alice".clone(), composer: "   ".clone() }
+    assert apply(mut blank, Msg.Send) is .None
+    assert blank.composer == "   "
+
+    let closed = State { composer: "hi".clone() }
+    assert apply(mut closed, Msg.Send) is .None
+    assert closed.composer == "hi"
+
+    let typed = State { chat: "alice".clone() }
+    assert apply(mut typed, Msg.ComposerChanged("hey".clone())) is .None
+    assert typed.composer == "hey"
+}
+
+test "selection toggles a message and clears with the bar" {
+    let s = State {
+        chat: "alice".clone(),
+        messages: [
+            zapfast_ui.state.Message { id: "m1", sender: "Alice", text: "hi", time: 0 },
+            zapfast_ui.state.Message { id: "m2", from_me: true, text: "yo", time: 60 },
+        ],
+    }
+    assert selection_label(selected_count(s.clone())) == ""
+    assert select_label(false) == SELECT
+
+    let first = apply(mut s, Msg.ToggleSelected("m1".clone()))
+    if first is .Some(action) {
+        match action {
+            .SelectMessage(id) => assert id == "m1",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert is_selected(s.clone(), "m1".clone())
+    assert selection_label(selected_count(s.clone())) == "1 selected"
+    assert select_label(true) == DESELECT
+
+    let second = apply(mut s, Msg.ToggleSelected("m2".clone()))
+    if second is .Some(action) {
+        match action {
+            .ToggleSelected(id) => assert id == "m2",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert selected_count(s.clone()) == 2
+
+    let one = apply(mut s, Msg.ToggleSelected("m2".clone()))
+    if one is .Some(action) {
+        match action {
+            .ToggleSelected(id) => assert id == "m2",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert !is_selected(s.clone(), "m2".clone())
+    assert selected_count(s.clone()) == 1
+
+    let cleared = apply(mut s, Msg.ClearSelection)
+    if cleared is .Some(action) {
+        match action {
+            .CancelSelection => {}
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert selected_count(s.clone()) == 0
+
+    apply(mut s, Msg.ToggleSelected("m1".clone()))
+    let last = apply(mut s, Msg.ToggleSelected("m1".clone()))
+    if last is .Some(action) {
+        match action {
+            .CancelSelection => {}
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert selected_count(s.clone()) == 0
+}
+
+test "latest and reveal scroll offsets keep the wanted message in view" {
+    assert latest_offset(0, 5, 20.0) == 0.0
+    assert latest_offset(5, 5, 20.0) == 0.0
+    assert latest_offset(10, 4, 20.0) == 120.0
+
+    let s = State {
+        messages: [
+            zapfast_ui.state.Message { id: "m1", text: "one" },
+            zapfast_ui.state.Message { id: "m2", text: "two" },
+            zapfast_ui.state.Message { id: "m3", text: "three" },
+        ],
+    }
+    assert reveal_offset(s.clone(), "m3", 2, 20.0, 0.0) == 20.0
+    assert reveal_offset(s.clone(), "m1", 2, 20.0, 20.0) == 0.0
+    assert reveal_offset(s, "missing", 2, 20.0, 12.0) == 12.0
+
+    let s = State { chat: "alice".clone(), at_latest: false }
+    assert apply(mut s, Msg.ScrollToLatest) is .None
+    assert s.at_latest
+}
+
+test "draws the empty and filled conversation without trapping" {
+    let empty = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(State {}, mut empty)
+    assert empty.node_count() > 0
+
+    let filled = State {
+        chat: "alice".clone(),
+        title: "Alice".clone(),
+        twelve_hour: true,
+        at_latest: false,
+        messages: [
+            zapfast_ui.state.Message {
+                id: "m1",
+                sender: "Alice",
+                text: "hola",
+                time: 3_600,
+            },
+            zapfast_ui.state.Message {
+                id: "m2",
+                from_me: true,
+                text: "hello",
+                time: 3_660,
+            },
+        ],
+        selected: ["m2".clone()],
+    }
+    let view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(filled, mut view)
+    assert view.node_count() > 0
+
+    let open_empty = State { chat: "alice".clone(), title: "Alice".clone() }
+    let empty_chat = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(open_empty, mut empty_chat)
+    assert empty_chat.node_count() > 0
+}

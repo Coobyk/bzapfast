@@ -1,0 +1,577 @@
+//! The archive's local store: schema, the chats, messages and contacts
+//! tables, their upsert/query helpers and transaction batches.
+//!
+//! Ported from the archive layer of `src/archive.rs`. No `bsqlite` package is
+//! declared in `package.blood`, so this slice keeps the same interface against
+//! an in-memory store: `SCHEMA` is the SQLite schema to run when that package
+//! is wired in, and each table is a map keyed the way its primary key is.
+//! `begin_batch`, `end_batch`, `in_batch` and `rollback_batch` mirror the
+//! SQLite savepoint API on snapshots.
+//!
+//! Skipped, because they need SQLite, files, the keyring or the worker:
+//! - opening, migrating, checkpointing and rekeying the encrypted archive,
+//!   SQLCipher keys and the keyring entry;
+//! - the SQL statements themselves: the upsert conflict clauses are kept as
+//!   the same merge rules in memory, and `SCHEMA` is kept as the SQL text;
+//! - raw protobuf blobs, attachment paths, search keys, deletion barriers,
+//!   pending removals, receipt bookkeeping, statuses, stickers, polls and the
+//!   other archive tables outside chats, messages and contacts;
+//! - JSON encode/decode: message content and reactions stay opaque strings;
+//! - the clock and the worker: callers supply timestamps, and upserts return
+//!   nothing (a failed write cannot happen in memory).
+
+namespace zapfast_ui.archive_store
+
+/// The SQLite schema for the archive's three base tables, with the indexes
+/// the transcript and chat list read.
+pub const SCHEMA: str = "CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, last_activity INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, muted_until INTEGER, locked INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS messages (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, sender_name TEXT, from_me INTEGER NOT NULL, timestamp INTEGER NOT NULL, content TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '[]', edited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, id)); CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, timestamp); CREATE TABLE IF NOT EXISTS contacts (id TEXT PRIMARY KEY, full_name TEXT, first_name TEXT, push_name TEXT, saved INTEGER NOT NULL DEFAULT 0);"
+
+/// One row of the `chats` table.
+@derive(Eq)
+pub struct ChatRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub last_activity: i64 = 0
+    pub unread: u64 = 0
+    pub archived: bool = false
+    pub pinned: bool = false
+    pub muted_until: Option<i64> = .None
+    pub locked: bool = false
+}
+
+/// One row of the `messages` table. `rowid` stands in for the SQLite rowid,
+/// ordering messages that share a timestamp.
+@derive(Eq)
+pub struct MessageRow {
+    pub chat: str = ""
+    pub id: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None
+    pub from_me: bool = false
+    pub timestamp: i64 = 0
+    /// The serialized content, kept opaque here.
+    pub content: str = ""
+    /// Delivery state rank; only moves forward.
+    pub status: u64 = 0
+    /// The serialized reactions list; `"[]"` means none arrived.
+    pub reactions: str = "[]"
+    pub edited: bool = false
+    /// Insertion order, set by the store and kept across upserts.
+    pub rowid: u64 = 0
+}
+
+/// One row of the `contacts` table.
+@derive(Eq)
+pub struct ContactRow {
+    pub id: str = ""
+    pub full_name: Option<str> = .None
+    pub first_name: Option<str> = .None
+    pub push_name: Option<str> = .None
+    pub saved: bool = false
+}
+
+/// The tables as they were when a batch opened, for rollback.
+@derive(Eq)
+pub struct Snapshot {
+    pub chats: Map<str, ChatRow> = Map.new()
+    pub messages: Map<str, Map<str, MessageRow>> = Map.new()
+    pub contacts: Map<str, ContactRow> = Map.new()
+    pub next_rowid: u64 = 1
+}
+
+/// The in-memory archive tables. Messages are filed by chat, then by message
+/// id, matching the `messages(chat, id)` primary key.
+pub struct Store {
+    pub chats: Map<str, ChatRow> = Map.new()
+    pub messages: Map<str, Map<str, MessageRow>> = Map.new()
+    pub contacts: Map<str, ContactRow> = Map.new()
+    /// Open transaction batches, innermost last.
+    pub batches: Vec<Snapshot> = []
+    pub next_rowid: u64 = 1
+}
+
+pub fn new() -> Store {
+    Store {}
+}
+
+/// Stores a chat. An existing row keeps its kind and furthest activity; the
+/// rest comes from the snapshot, as the archive's upsert does.
+pub fn upsert_chat(mut s: Store, chat: ChatRow) {
+    let existing = s.chats.lookup(chat.id.clone())
+    if existing is .Some(old) {
+        let last_activity = if chat.last_activity > old.last_activity {
+            chat.last_activity
+        } else {
+            old.last_activity
+        }
+        let merged = ChatRow {
+            id: chat.id.clone(),
+            name: chat.name.clone(),
+            kind: old.kind.clone(),
+            last_activity: last_activity,
+            unread: chat.unread,
+            archived: chat.archived,
+            pinned: chat.pinned,
+            muted_until: chat.muted_until.clone(),
+            locked: chat.locked,
+        }
+        let _ = s.chats.put(merged.id.clone(), merged)
+    } else {
+        let _ = s.chats.put(chat.id.clone(), chat.clone())
+    }
+}
+
+/// A chat by id.
+pub fn chat(s: Store, id: str) -> Option<ChatRow> {
+    s.chats.lookup(id)
+}
+
+/// Every chat, newest activity first. Ties keep the map's order.
+pub fn chats(s: Store) -> Vec<ChatRow> {
+    let out: Vec<ChatRow> = []
+    for id in s.chats.keys() {
+        if s.chats.lookup(id.clone()) is .Some(row) {
+            out.push(row.clone())
+        }
+    }
+    out.sort_by { a, b => b.last_activity.cmp(a.last_activity) }
+    out
+}
+
+/// Moves a chat's activity forward to `timestamp`, never back.
+fn touch_chat(mut s: Store, id: str, timestamp: i64) {
+    if s.chats.lookup(id.clone()) is .Some(row) {
+        if timestamp > row.last_activity {
+            let touched = ChatRow {
+                id: row.id.clone(),
+                name: row.name.clone(),
+                kind: row.kind.clone(),
+                last_activity: timestamp,
+                unread: row.unread,
+                archived: row.archived,
+                pinned: row.pinned,
+                muted_until: row.muted_until.clone(),
+                locked: row.locked,
+            }
+            let _ = s.chats.put(id.clone(), touched)
+        }
+    }
+}
+
+/// Applies the archive's message upsert merge: the furthest delivery state and
+/// any stored reactions survive a poorer row, while content follows the new
+/// one. An incoming `"[]"` reactions list never clears stored reactions, and a
+/// missing sender name never clears the stored one.
+fn merge_message(old: MessageRow, new: MessageRow) -> MessageRow {
+    let status = if new.status > old.status {
+        new.status
+    } else {
+        old.status
+    }
+    let sender_name = if new.sender_name.clone() is .Some(name) {
+        Option.Some(name.clone())
+    } else {
+        old.sender_name.clone()
+    }
+    let reactions = if new.reactions == "[]" {
+        old.reactions.clone()
+    } else {
+        new.reactions.clone()
+    }
+    MessageRow {
+        chat: old.chat.clone(),
+        id: new.id.clone(),
+        sender: new.sender.clone(),
+        sender_name: sender_name,
+        from_me: new.from_me,
+        timestamp: new.timestamp,
+        content: new.content.clone(),
+        status: status,
+        reactions: reactions,
+        edited: new.edited,
+        rowid: old.rowid,
+    }
+}
+
+/// Inserts or updates a message, keeping the furthest delivery state and
+/// stored reactions, and moves its chat's activity forward.
+pub fn insert_message(mut s: Store, message: MessageRow) {
+    let chat_id = message.chat.clone()
+    let message_id = message.id.clone()
+    let timestamp = message.timestamp
+    let by_id: Map<str, MessageRow> = Map.new()
+    if s.messages.lookup(chat_id.clone()) is .Some(existing) {
+        by_id = existing.clone()
+    }
+    if by_id.lookup(message_id.clone()) is .Some(old) {
+        by_id.put(message_id.clone(), merge_message(old, message))
+    } else {
+        let stored = message.clone()
+        stored.rowid = s.next_rowid
+        by_id.put(message_id.clone(), stored)
+        s.next_rowid = s.next_rowid + 1
+    }
+    s.messages.put(chat_id.clone(), by_id)
+    touch_chat(mut s, chat_id, timestamp)
+}
+
+/// A message by chat and id.
+pub fn message(s: Store, chat: str, id: str) -> Option<MessageRow> {
+    if s.messages.lookup(chat) is .Some(by_id) {
+        return by_id.lookup(id)
+    }
+    .None
+}
+
+/// Removes one message. `false` when there was no such row.
+pub fn delete_message(mut s: Store, chat: str, id: str) -> bool {
+    if s.messages.lookup(chat.clone()) is .Some(by_id) {
+        if by_id.lookup(id.clone()) is .Some(_) {
+            let kept: Map<str, MessageRow> = Map.new()
+            for key in by_id.keys() {
+                if key != id {
+                    if by_id.lookup(key.clone()) is .Some(row) {
+                        kept.put(key.clone(), row.clone())
+                    }
+                }
+            }
+            let _ = s.messages.put(chat.clone(), kept)
+            return true
+        }
+    }
+    false
+}
+
+/// One chat's messages in ascending time order, matching `Archive::messages`.
+/// `before` is the (timestamp, id) cursor of the oldest row already shown;
+/// only rows strictly older than it are returned. `limit` bounds the rows
+/// taken from the newest end before reversing.
+pub fn messages(s: Store, chat: str, before: Option<(i64, str)>, limit: u64) -> Vec<MessageRow> {
+    let out: Vec<MessageRow> = []
+    if limit == 0 {
+        return out
+    }
+    if s.messages.lookup(chat) is .Some(by_id) {
+        let has_cursor = before is .Some(_)
+        let cursor_time = 0i64
+        let cursor_rowid = 0u64
+        if before is .Some(cursor) {
+            cursor_time = cursor.0
+            if by_id.lookup(cursor.1.clone()) is .Some(anchor) {
+                cursor_rowid = anchor.rowid
+            }
+        }
+        for id in by_id.keys() {
+            let row = by_id.lookup(id.clone()) ?? MessageRow {}
+            let include = true
+            if has_cursor {
+                if row.timestamp > cursor_time {
+                    include = false
+                } else if row.timestamp == cursor_time && row.rowid >= cursor_rowid {
+                    include = false
+                }
+            }
+            if include {
+                out.push(row.clone())
+            }
+        }
+        out.sort_by { a, b =>
+            match b.timestamp.cmp(a.timestamp) {
+                .Equal => b.rowid.cmp(a.rowid),
+                other => other,
+            }
+        }
+        if out.len() > limit {
+            out.truncate(limit)
+        }
+        out.reverse()
+    }
+    out
+}
+
+/// How many messages a chat holds.
+pub fn message_count(s: Store, chat: str) -> u64 {
+    if s.messages.lookup(chat) is .Some(by_id) {
+        return by_id.len()
+    }
+    0
+}
+
+/// Stores a contact, following the archive's coalescing upsert: a missing new
+/// name keeps the stored one, `saved` only moves from false to true, and a
+/// full name replaces the first name.
+pub fn upsert_contact(mut s: Store, contact: ContactRow) {
+    if s.contacts.lookup(contact.id.clone()) is .Some(old) {
+        let full_name = if contact.full_name.clone() is .Some(_) {
+            contact.full_name.clone()
+        } else {
+            old.full_name.clone()
+        }
+        let first_name = if contact.full_name is .Some(_) {
+            contact.first_name.clone()
+        } else {
+            old.first_name.clone()
+        }
+        let push_name = if contact.push_name.clone() is .Some(_) {
+            contact.push_name.clone()
+        } else {
+            old.push_name.clone()
+        }
+        let merged = ContactRow {
+            id: contact.id.clone(),
+            full_name: full_name,
+            first_name: first_name,
+            push_name: push_name,
+            saved: old.saved || contact.saved,
+        }
+        let _ = s.contacts.put(merged.id.clone(), merged)
+    } else {
+        let _ = s.contacts.put(contact.id.clone(), contact.clone())
+    }
+}
+
+/// A contact by id.
+pub fn contact(s: Store, id: str) -> Option<ContactRow> {
+    s.contacts.lookup(id)
+}
+
+/// Every contact, in the map's order.
+pub fn contacts(s: Store) -> Vec<ContactRow> {
+    let out: Vec<ContactRow> = []
+    for id in s.contacts.keys() {
+        if s.contacts.lookup(id.clone()) is .Some(row) {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Records whether the phone's address book has a contact saved.
+pub fn set_contact_saved(mut s: Store, id: str, saved: bool) {
+    if s.contacts.lookup(id.clone()) is .Some(row) {
+        let updated = row.clone()
+        updated.saved = saved
+        let _ = s.contacts.put(id.clone(), updated)
+    }
+}
+
+/// Starts writes that commit together at `end_batch`. Batches nest; callers
+/// pair each `begin_batch` with one `end_batch` or `rollback_batch`.
+pub fn begin_batch(mut s: Store) {
+    s.batches.push(Snapshot {
+        chats: s.chats.clone(),
+        messages: s.messages.clone(),
+        contacts: s.contacts.clone(),
+        next_rowid: s.next_rowid,
+    })
+}
+
+/// Commits the writes since the innermost open batch.
+pub fn end_batch(mut s: Store) {
+    let _ = s.batches.try_pop()
+}
+
+/// Whether writes made now may still roll back with an open batch.
+pub fn in_batch(s: Store) -> bool {
+    s.batches.len() > 0
+}
+
+/// Rolls back the writes since the innermost open batch and closes it.
+pub fn rollback_batch(mut s: Store) {
+    let snapshot = s.batches.try_pop()
+    if snapshot is .Some(saved) {
+        s.chats = saved.chats.clone()
+        s.messages = saved.messages.clone()
+        s.contacts = saved.contacts.clone()
+        s.next_rowid = saved.next_rowid
+    }
+}
+
+test "chats upsert keeps the kind and the furthest activity, newest first" {
+    let s = new()
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice",
+        kind: "dm",
+        last_activity: 100,
+        unread: 1,
+        pinned: true,
+    })
+    upsert_chat(mut s, ChatRow {
+        id: "bob",
+        name: "Bob",
+        kind: "group",
+        last_activity: 200,
+    })
+    assert chats(s.clone()).len() == 2
+    assert chats(s.clone())[0].id == "bob"
+    upsert_chat(mut s, ChatRow {
+        id: "alice",
+        name: "Alice Renamed",
+        kind: "unexpected",
+        last_activity: 50,
+        unread: 0,
+        archived: true,
+    })
+    let alice = chat(s.clone(), "alice") ?? ChatRow {}
+    assert alice.name == "Alice Renamed"
+    assert alice.kind == "dm"
+    assert alice.last_activity == 100
+    assert alice.archived
+    assert !alice.pinned
+    assert chat(s, "missing") is .None
+}
+
+test "message upsert keeps the furthest delivery state and stored reactions" {
+    let s = new()
+    upsert_chat(mut s, ChatRow { id: "alice", name: "Alice", last_activity: 10 })
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        sender: "alice",
+        sender_name: .Some("Alice"),
+        timestamp: 100,
+        content: "{\"kind\":\"text\",\"text\":\"hi\"}",
+        status: 2,
+        reactions: "[]",
+    })
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        sender: "alice",
+        timestamp: 100,
+        content: "{\"kind\":\"text\",\"text\":\"edited\"}",
+        status: 1,
+        reactions: "[\"x\"]",
+    })
+    let row = message(s.clone(), "alice", "m1") ?? MessageRow {}
+    assert row.content == "{\"kind\":\"text\",\"text\":\"edited\"}"
+    assert row.status == 2
+    assert row.reactions == "[\"x\"]"
+    assert row.sender_name is .Some
+    insert_message(mut s, MessageRow {
+        chat: "alice",
+        id: "m1",
+        sender: "alice",
+        timestamp: 100,
+        content: "{\"kind\":\"text\",\"text\":\"again\"}",
+        status: 4,
+    })
+    let harder = message(s.clone(), "alice", "m1") ?? MessageRow {}
+    assert harder.status == 4
+    assert harder.rowid == row.rowid
+    // An incoming empty reactions list never clears stored reactions.
+    assert harder.reactions == "[\"x\"]"
+    assert message_count(s, "alice") == 1
+}
+
+test "a message moves its chat's activity forward" {
+    let s = new()
+    upsert_chat(mut s, ChatRow { id: "alice", name: "Alice", last_activity: 10 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m1", timestamp: 50 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m2", timestamp: 20 })
+    let alice = chat(s, "alice") ?? ChatRow {}
+    assert alice.last_activity == 50
+}
+
+test "messages page in ascending order with a before cursor" {
+    let s = new()
+    insert_message(mut s, MessageRow { chat: "alice", id: "m1", timestamp: 10 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m2", timestamp: 20 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m3", timestamp: 30 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m4", timestamp: 40 })
+    let newest = messages(s.clone(), "alice", .None, 2)
+    assert newest.len() == 2
+    assert newest[0].id == "m3"
+    assert newest[1].id == "m4"
+    let older = messages(s.clone(), "alice", .Some((30, "m3")), 2)
+    assert older.len() == 2
+    assert older[0].id == "m1"
+    assert older[1].id == "m2"
+    assert messages(s.clone(), "alice", .None, 0).len() == 0
+    assert messages(s, "bob", .None, 5).len() == 0
+}
+
+test "deleting a message leaves the others in place" {
+    let s = new()
+    insert_message(mut s, MessageRow { chat: "alice", id: "m1", timestamp: 10 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m2", timestamp: 20 })
+    assert delete_message(mut s, "alice", "m1")
+    assert !delete_message(mut s, "alice", "m1")
+    assert message(s.clone(), "alice", "m1") is .None
+    assert message(s, "alice", "m2") is .Some
+}
+
+test "contacts upsert coalesces names and only raises saved" {
+    let s = new()
+    upsert_contact(mut s, ContactRow {
+        id: "15550002222@s.whatsapp.net",
+        full_name: .Some("Ada Lovelace"),
+        first_name: .Some("Ada"),
+        push_name: .Some("ada"),
+        saved: true,
+    })
+    upsert_contact(mut s, ContactRow {
+        id: "15550002222@s.whatsapp.net",
+        push_name: .Some("ada2"),
+        saved: false,
+    })
+    let row = contact(s.clone(), "15550002222@s.whatsapp.net") ?? ContactRow {}
+    assert row.full_name == .Some("Ada Lovelace")
+    assert row.first_name == .Some("Ada")
+    assert row.push_name == .Some("ada2")
+    assert row.saved
+    set_contact_saved(mut s, "15550002222@s.whatsapp.net", false)
+    let cleared = contact(s.clone(), "15550002222@s.whatsapp.net") ?? ContactRow {}
+    assert !cleared.saved
+    assert contacts(s.clone()).len() == 1
+    assert contact(s, "missing") is .None
+}
+
+test "a batch commits together and rollback restores every table" {
+    let s = new()
+    upsert_chat(mut s, ChatRow { id: "alice", name: "Alice", last_activity: 1 })
+    begin_batch(mut s)
+    assert in_batch(s.clone())
+    upsert_chat(mut s, ChatRow { id: "bob", name: "Bob", last_activity: 2 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m1", timestamp: 10 })
+    upsert_contact(mut s, ContactRow { id: "c1", full_name: .Some("C") })
+    rollback_batch(mut s)
+    assert !in_batch(s.clone())
+    assert chat(s.clone(), "bob") is .None
+    assert message_count(s.clone(), "alice") == 0
+    assert contact(s.clone(), "c1") is .None
+    assert chat(s.clone(), "alice") is .Some
+
+    begin_batch(mut s)
+    upsert_chat(mut s, ChatRow { id: "bob", name: "Bob", last_activity: 2 })
+    insert_message(mut s, MessageRow { chat: "alice", id: "m1", timestamp: 10 })
+    end_batch(mut s)
+    assert !in_batch(s.clone())
+    assert chat(s.clone(), "bob") is .Some
+    assert message_count(s, "alice") == 1
+}
+
+test "nested batches roll back only their own level" {
+    let s = new()
+    begin_batch(mut s)
+    upsert_chat(mut s, ChatRow { id: "outer", name: "Outer", last_activity: 1 })
+    begin_batch(mut s)
+    upsert_chat(mut s, ChatRow { id: "inner", name: "Inner", last_activity: 2 })
+    insert_message(mut s, MessageRow { chat: "outer", id: "m1", timestamp: 5 })
+    rollback_batch(mut s)
+    assert chat(s.clone(), "outer") is .Some
+    assert chat(s.clone(), "inner") is .None
+    assert message_count(s.clone(), "outer") == 0
+    end_batch(mut s)
+    assert chat(s.clone(), "outer") is .Some
+    assert chat(s, "inner") is .None
+}
+
+test "the schema declares the base archive tables" {
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS chats")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS messages")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS contacts")
+    assert SCHEMA.contains("PRIMARY KEY (chat, id)")
+}

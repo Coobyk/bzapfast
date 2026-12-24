@@ -1,0 +1,1068 @@
+//! The dialog overlay screen, drawn with `pkg/ui` from the ported dialog
+//! rules in `zapfast_ui.ui_dialogs`, `zapfast_ui.dialogs_extra` and
+//! `zapfast_ui.ui_blocking`.
+//!
+//! A modal overlay covers the window with a scrim, centres a panel sized by
+//! `ui_dialogs.dialog_width`, and draws either a confirmation (block, delete,
+//! clear, leave, unlink, remove, reset, join, lock or start over) or the
+//! forward picker. The screen keeps its own small `State` and `Msg`, so the
+//! app can route messages into [`apply`] and receive the worker's `Action`s.
+//!
+//! Skipped, since they need the archive, the protocol, media or the platform:
+//!
+//! - the non-confirmation dialogs (`About`, `Shortcuts`, `NewChat`,
+//!   `NewContact`, `PairWithPhone`, `UnlockLockedChats`, `BlockedContacts`,
+//!   `Labels`, `StickerPack`, `StickerMaker`, `JoinGroup`, `ExportChat`,
+//!   `CreatePoll`, `SendLocation`, `PollResults`, `InteractiveList`,
+//!   `MessageInfo`, `AddGroupMembers`);
+//! - entering text in the unlock, pair-with-phone, new-contact and search
+//!   dialogs, and the keyboard focus and scrolling that egui did in Rust;
+//! - the `leave and archive` choice keeps its own button here;
+//! - translated catalogs and the app's own name lookups: strings here are
+//!   the English source strings and the caller supplies the display names.
+
+namespace zapfast_ui.ui_dialogs_screen
+
+/// The scrim over the window behind a modal.
+pub const SCRIM_ALPHA: f32 = 0.56
+/// The room around a modal's contents.
+pub const PANEL_PAD: f32 = 20.0
+/// The gap between a modal's sections.
+pub const GAP: f32 = 10.0
+/// The height of the forward picker's search field.
+pub const FIELD_HEIGHT: f32 = 32.0
+/// The height of a forward destination row.
+pub const ROW_HEIGHT: f32 = 44.0
+/// The corner radius of a modal panel.
+pub const PANEL_RADIUS: f32 = 12.0
+
+/// What the confirmation dialog's text says.
+@derive(Eq)
+pub struct Confirm {
+    pub title: str = ""
+    pub body: Vec<str> = []
+    pub primary: str = ""
+    /// The leave dialog's optional "leave and archive" choice.
+    pub alternate: Option<str> = .None
+    pub enabled: bool = true
+}
+
+/// What a clicked control asks the screen to do.
+@derive(Eq)
+pub enum Msg {
+    Close,
+    Confirm,
+    ConfirmAlternate,
+    ForwardSearch(str),
+    ToggleRecipient(str),
+    Primary,
+    Back,
+}
+
+/// The dialog screen's state: the open dialog, the forward picker, the chats
+/// and names it needs to draw, and the forward picker's own choices.
+pub struct State {
+    pub dialog: Option<zapfast_ui.model.Dialog> = .None,
+    pub forward: zapfast_ui.ui_dialogs.Forward = zapfast_ui.ui_dialogs.Forward {}
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+    pub blocked: Set<str> = Set.new<str>()
+    /// Resolved chat titles for the forward list and confirmation copy.
+    pub titles: Map<str, str> = Map.new()
+    /// Display names for ids that appear in dialog payloads.
+    pub names: Map<str, str> = Map.new()
+    pub connected: bool = true
+    pub blocklist_editable: bool = true
+    /// Whether the lock dialog also opens the locked folder to choose a code.
+    pub needs_lock_code: bool = false
+    pub window_width: f32 = 1000.0
+    pub window_height: f32 = 700.0
+}
+
+/// The display name for an id, falling back to the raw id.
+fn display_name(s: State, id: str) -> str {
+    if s.names.lookup(id.clone()) is .Some(found) {
+        found.clone()
+    } else {
+        id.clone()
+    }
+}
+
+fn chat_of(s: State, id: str) -> Option<zapfast_ui.model.Chat> {
+    for chat in s.chats.clone() {
+        if chat.id == id {
+            return .Some(chat.clone())
+        }
+    }
+    .None
+}
+
+fn chat_writable(s: State, id: str) -> bool {
+    if chat_of(s.clone(), id.clone()) is .Some(chat) {
+        return zapfast_ui.ui_dialogs.forwardable(chat.clone())
+    }
+    true
+}
+
+/// The forward picker's destination ids for the current search.
+pub fn State.destinations(s: State) -> Vec<str> {
+    let needle = zapfast_ui.util.search_key(s.forward.search.trim())
+    zapfast_ui.ui_dialogs.forward_destinations(
+        s.chats.clone(),
+        s.blocked.clone(),
+        needle,
+        s.titles.clone(),
+    )
+}
+
+/// The title a forward destination is drawn with.
+pub fn State.forward_title(s: State, id: str) -> str {
+    if s.titles.lookup(id.clone()) is .Some(found) {
+        return found.clone()
+    }
+    if chat_of(s.clone(), id.clone()) is .Some(chat) {
+        if !chat.name.is_empty() {
+            return chat.name.clone()
+        }
+    }
+    id.clone()
+}
+
+/// The confirmation shown for `dialog`, or `None` when it is not one of the
+/// confirmation dialogs.
+pub fn confirm_view(s: State, dialog: zapfast_ui.model.Dialog) -> Option<Confirm> {
+    match dialog {
+        .ConfirmUnlink => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.UNLINK_TITLE.clone()
+            body: [zapfast_ui.ui_dialogs.CONFIRM_UNLINK_BODY.clone()]
+            primary: zapfast_ui.ui_dialogs.UNLINK.clone()
+        }),
+        .ConfirmRemoveAccount(_) => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.REMOVE_ACCOUNT_TITLE.clone()
+            body: [zapfast_ui.ui_dialogs.CONFIRM_REMOVE_BODY.clone()]
+            primary: zapfast_ui.ui_dialogs.REMOVE.clone()
+        }),
+        .ConfirmClearMediaCache(id) => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.CLEAR_MEDIA_TITLE.clone()
+            body: zapfast_ui.dialogs_extra.clear_media_paragraphs(display_name(s, id.as_str()))
+            primary: zapfast_ui.ui_dialogs.CLEAR.clone()
+        }),
+        .ConfirmLeaveGroup(chat) => {
+            let found = chat_of(s.clone(), chat.clone())
+            let channel = if found is .Some(found_chat) {
+                found_chat.is_channel()
+            } else {
+                false
+            }
+            let archived = if found is .Some(found_chat) {
+                found_chat.archived
+            } else {
+                false
+            }
+            let alternate: Option<str> = .None
+            if zapfast_ui.ui_dialogs.leave_shows_archive(archived) {
+                alternate = .Some(zapfast_ui.ui_dialogs.leave_label(channel, true))
+            }
+            .Some(Confirm {
+                title: zapfast_ui.ui_dialogs.leave_question(channel)
+                body: [zapfast_ui.ui_dialogs.CONFIRM_LEAVE_BODY.clone()]
+                primary: zapfast_ui.ui_dialogs.leave_label(channel, false)
+                alternate: alternate
+            })
+        }
+        .ConfirmLockChat(_) => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.LOCK_TITLE.clone()
+            body: [zapfast_ui.ui_dialogs.CONFIRM_LOCK_BODY.clone()]
+            primary: zapfast_ui.ui_dialogs.LOCK_ACTION.clone()
+        }),
+        .ConfirmDeleteChat(chat) => .Some(Confirm {
+            title: zapfast_ui.dialogs_extra.DELETE_CHAT_TITLE.clone()
+            body: [zapfast_ui.dialogs_extra.delete_chat_body(.Some(display_name(s, chat.clone())))]
+            primary: zapfast_ui.ui_dialogs.DELETE.clone()
+        }),
+        .ConfirmClearChat(chat) => .Some(Confirm {
+            title: zapfast_ui.dialogs_extra.CLEAR_CHAT_TITLE.clone()
+            body: [zapfast_ui.dialogs_extra.clear_chat_body(.Some(display_name(s, chat.clone())))]
+            primary: zapfast_ui.dialogs_extra.CLEAR_CHAT_ACTION.clone()
+        }),
+        .ConfirmBlock { chat, blocked, .. } => {
+            let title = if blocked {
+                zapfast_ui.ui_blocking.BLOCK_TITLE.clone()
+            } else {
+                zapfast_ui.ui_blocking.UNBLOCK_TITLE.clone()
+            }
+            let template = if blocked {
+                zapfast_ui.ui_blocking.BLOCK_BODY.clone()
+            } else {
+                zapfast_ui.ui_blocking.UNBLOCK_BODY.clone()
+            }
+            let label = if blocked {
+                zapfast_ui.ui_blocking.BLOCK.clone()
+            } else {
+                zapfast_ui.ui_blocking.UNBLOCK.clone()
+            }
+            let enabled = zapfast_ui.ui_dialogs.confirm_enabled(
+                true,
+                s.connected,
+                s.blocklist_editable,
+            )
+            .Some(Confirm {
+                title: title
+                body: [template.replace("{name}", display_name(s, chat.clone()))]
+                primary: label
+                enabled: enabled
+            })
+        }
+        .ConfirmDeleteMessage { for_everyone, .. } => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.delete_heading(for_everyone)
+            body: [zapfast_ui.ui_dialogs.deletion_body(for_everyone, .None)]
+            primary: zapfast_ui.ui_dialogs.DELETE.clone()
+        }),
+        .ConfirmDeleteSelection { messages, for_everyone, .. } => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.delete_heading(for_everyone)
+            body: zapfast_ui.dialogs_extra.delete_paragraphs(
+                for_everyone,
+                messages.len(),
+                true,
+            )
+            primary: zapfast_ui.ui_dialogs.DELETE.clone()
+        }),
+        .ConfirmRemoveStickerPack { name, .. } => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.REMOVE_STICKER_PACK_TITLE.clone()
+            body: [zapfast_ui.dialogs_extra.remove_sticker_pack_body(name.clone())]
+            primary: zapfast_ui.ui_dialogs.REMOVE.clone()
+        }),
+        .ConfirmStartOver => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.START_OVER_TITLE.clone()
+            body: zapfast_ui.dialogs_extra.start_over_paragraphs()
+            primary: zapfast_ui.ui_dialogs.START_OVER.clone()
+        }),
+        .ConfirmResetInviteLink(_) => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.RESET_INVITE_TITLE.clone()
+            body: [zapfast_ui.ui_dialogs.CONFIRM_RESET_INVITE_BODY.clone()]
+            primary: zapfast_ui.ui_dialogs.RESET_LINK.clone()
+        }),
+        .ConfirmRemoveMember { chat, member } => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.REMOVE_MEMBER_TITLE.clone()
+            body: [zapfast_ui.dialogs_extra.remove_member_body(
+                display_name(s.clone(), member.clone()),
+                display_name(s, chat.clone()),
+            )]
+            primary: zapfast_ui.ui_dialogs.REMOVE.clone()
+        }),
+        .ConfirmJoinCallLink { video, .. } => .Some(Confirm {
+            title: zapfast_ui.ui_dialogs.JOIN_CALL_TITLE.clone()
+            body: [zapfast_ui.dialogs_extra.join_call_body(video)]
+            primary: zapfast_ui.ui_dialogs.JOIN_CALL.clone()
+        }),
+        _ => .None,
+    }
+}
+
+/// The actions a confirmation queues. `alternate` selects the optional
+/// "leave and archive" choice instead of the primary action.
+pub fn confirm_actions(
+    s: State,
+    dialog: zapfast_ui.model.Dialog,
+    alternate: bool,
+) -> Vec<zapfast_ui.model.Action> {
+    match dialog {
+        .ConfirmUnlink => [
+            zapfast_ui.model.Action.Unlink,
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmRemoveAccount(id) => [
+            zapfast_ui.model.Action.RemoveAccount(id.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmClearMediaCache(id) => [
+            zapfast_ui.model.Action.ClearMediaCache(id.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmLeaveGroup(chat) => [
+            zapfast_ui.dialogs_extra.leave_action(chat.clone(), alternate),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmLockChat(chat) => {
+            zapfast_ui.dialogs_extra.lock_chat_actions(chat.clone(), s.needs_lock_code)
+        }
+        .ConfirmDeleteChat(chat) => [
+            zapfast_ui.dialogs_extra.delete_chat_action(chat.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmClearChat(chat) => [
+            zapfast_ui.dialogs_extra.clear_chat_action(chat.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmBlock { chat, blocked, .. } => [
+            zapfast_ui.model.Action.SetBlocked {
+                chat: chat.clone(),
+                blocked: blocked,
+            },
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmDeleteMessage {
+            chat,
+            message,
+            for_everyone,
+        } => {
+            let actions = zapfast_ui.dialogs_extra.delete_actions(
+                chat.clone(),
+                [message.clone()],
+                for_everyone,
+                false,
+            )
+            actions.push(zapfast_ui.model.Action.CloseDialog)
+            actions
+        }
+        .ConfirmDeleteSelection {
+            chat,
+            messages,
+            for_everyone,
+        } => {
+            let actions = zapfast_ui.dialogs_extra.delete_actions(
+                chat.clone(),
+                messages.clone(),
+                for_everyone,
+                true,
+            )
+            actions.push(zapfast_ui.model.Action.CloseDialog)
+            actions
+        }
+        .ConfirmRemoveStickerPack { dir, .. } => [
+            zapfast_ui.model.Action.DeleteStickerPack(dir.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmStartOver => [
+            zapfast_ui.dialogs_extra.start_over_action(),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmResetInviteLink(chat) => [
+            zapfast_ui.dialogs_extra.reset_invite_action(chat.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmRemoveMember { chat, member } => [
+            zapfast_ui.dialogs_extra.remove_member_action(chat.clone(), member.clone()),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        .ConfirmJoinCallLink { token, video } => [
+            zapfast_ui.dialogs_extra.join_call_action(token.clone(), video),
+            zapfast_ui.model.Action.CloseDialog,
+        ]
+        _ => []
+    }
+}
+
+/// Whether the dialog can be confirmed now.
+fn can_confirm(s: State, dialog: zapfast_ui.model.Dialog) -> bool {
+    if confirm_view(s, dialog) is .Some(view) {
+        return view.enabled
+    }
+    false
+}
+
+/// Applies a screen message, returning the worker actions it queues.
+pub fn apply(mut s: State, msg: Msg) -> Vec<zapfast_ui.model.Action> {
+    match msg {
+        .Close => {
+            s.dialog = .None
+            s.forward = zapfast_ui.ui_dialogs.Forward {}
+            [zapfast_ui.model.Action.CloseDialog]
+        }
+        .Confirm => {
+            let current = s.dialog.clone()
+            if current is .Some(dialog) {
+                if !can_confirm(s.clone(), dialog.clone()) {
+                    return []
+                }
+                s.dialog = .None
+                return confirm_actions(s.clone(), dialog.clone(), false)
+            }
+            []
+        }
+        .ConfirmAlternate => {
+            let current = s.dialog.clone()
+            if current is .Some(dialog) {
+                s.dialog = .None
+                return confirm_actions(s.clone(), dialog.clone(), true)
+            }
+            []
+        }
+        .ForwardSearch(value) => {
+            s.forward.search = value.clone()
+            []
+        }
+        .ToggleRecipient(id) => {
+            let blocked = s.blocked.contains(id.clone())
+            let writable = chat_writable(s.clone(), id.clone())
+            let can_add = s.forward.selected(id.clone())
+                || s.forward.limit == 1
+                || !s.forward.full()
+            if !s.forward.reviewing && !blocked && writable && can_add {
+                s.forward.toggle(id.clone(), writable, blocked)
+                return [zapfast_ui.model.Action.ToggleForwardRecipient(id.clone())]
+            }
+            []
+        }
+        .Primary => {
+            let current = s.dialog.clone()
+            if current is .Some(dialog) {
+                if dialog is .Forward { messages, .. } {
+                    if s.forward.confirm_ready(messages.len()) {
+                        s.dialog = .None
+                        s.forward = zapfast_ui.ui_dialogs.Forward {}
+                        return [zapfast_ui.model.Action.ConfirmForward]
+                    }
+                    if s.forward.recipients.len() > 1 && !s.forward.reviewing {
+                        s.forward.review()
+                        return [zapfast_ui.model.Action.ReviewForward]
+                    }
+                }
+            }
+            []
+        }
+        .Back => {
+            s.forward.back()
+            [zapfast_ui.model.Action.BackToForwardSelection]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(17.0),
+    })
+}
+
+fn body_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.regular(13.5),
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(13.0),
+    })
+}
+
+fn secondary_button_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.surface))
+        hover_bg: .Some(srgb(p.surface_hover))
+        color: .Some(srgb(p.text))
+        radius: 16.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+}
+
+fn primary_button_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.accent))
+        hover_bg: .Some(srgb(p.accent_hover))
+        color: .Some(srgb(p.on_accent))
+        radius: 16.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+}
+
+fn danger_button_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.danger))
+        hover_bg: .Some(srgb(p.danger))
+        color: .Some(srgb(p.on_accent))
+        radius: 16.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+}
+
+fn disabled_button_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.surface))
+        hover_bg: .Some(srgb(p.surface))
+        color: .Some(srgb(p.secondary))
+        radius: 16.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+}
+
+fn row_style(selected: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if selected { p.surface_active } else { p.panel }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill))
+        hover_bg: .Some(srgb(p.surface_hover))
+        color: .Some(srgb(p.text))
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Confirmation dialogs
+// ---------------------------------------------------------------------------
+
+fn confirm_dialog(
+    s: State,
+    dialog: zapfast_ui.model.Dialog,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let content = confirm_view(s.clone(), dialog.clone())
+    if content is .None {
+        return
+    }
+    let .Some(view) = content else { return }
+    let width = zapfast_ui.ui_dialogs.dialog_width(dialog.clone(), s.window_width, false)
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, SCRIM_ALPHA)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    v.stack("confirm-modal", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        let backdrop_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.rect("confirm-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.Close)
+        v.decorative()
+        v.col("confirm-center", ui.Box.fill()) { mut v =>
+            v.spacer("confirm-top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("confirm-middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("confirm-left", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(srgb(p.panel))
+                    border_w: 1.0
+                    border: .Some(srgb(p.outline))
+                    radius: PANEL_RADIUS
+                    pad: ui.Insets.all(PANEL_PAD)
+                })
+                v.col("confirm-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: GAP }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, Msg.Close)
+                    let heading = title_style(p.clone(), mut v)
+                    if !view.title.is_empty() {
+                        v.label_styled(view.title.clone(), heading)
+                    }
+                    let text = body_style(p.clone(), mut v)
+                    let muted = muted_style(p.clone(), mut v)
+                    let index: u64 = 0
+                    for paragraph in view.body.clone() {
+                        if index == 0 {
+                            v.label_styled(paragraph.clone(), text)
+                        } else {
+                            v.label_styled(paragraph.clone(), muted)
+                        }
+                        index += 1
+                    }
+                    v.spacer("confirm-gap", .Fill, .Fixed { pt: 4.0 })
+                    v.row("confirm-buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        let cancel_style = secondary_button_style(p.clone(), mut v)
+                        v.button_styled(
+                            "confirm-cancel",
+                            zapfast_ui.ui_dialogs.CANCEL.clone(),
+                            cancel_style,
+                            Msg.Close,
+                        )
+                        v.spacer("confirm-push", .Fill, .Fixed { pt: 0.0 })
+                        if view.alternate is .Some(label) {
+                            let alternate_style = secondary_button_style(p.clone(), mut v)
+                            v.button_styled(
+                                "confirm-alternate",
+                                label.clone(),
+                                alternate_style,
+                                Msg.ConfirmAlternate,
+                            )
+                        }
+                        let primary_style = if view.enabled {
+                            danger_button_style(p.clone(), mut v)
+                        } else {
+                            disabled_button_style(p.clone(), mut v)
+                        }
+                        v.button_styled(
+                            "confirm-primary",
+                            view.primary.clone(),
+                            primary_style,
+                            Msg.Confirm,
+                        )
+                    }
+                }
+                v.spacer("confirm-right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("confirm-bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forward picker
+// ---------------------------------------------------------------------------
+
+fn destination_row(
+    id: str,
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let selected = s.forward.selected(id.clone())
+    let title = s.forward_title(id.clone())
+    let label = if selected { "${title}  ✓" } else { title.clone() }
+    let style = row_style(selected, p.clone(), mut v)
+    v.button_styled(
+        "forward-row-${id}",
+        label,
+        style,
+        Msg.ToggleRecipient(id.clone()),
+    )
+}
+
+fn forward_search(
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    v.field(
+        "forward-search",
+        zapfast_ui.ui_dialogs.SEARCH_CHATS.clone(),
+        s.forward.search.clone(),
+        ui.FieldSpec {
+            w: .Fill,
+            h: .Fixed { pt: FIELD_HEIGHT },
+            font: .None,
+            style: ui.StyleId.none(),
+        },
+        { move value => Msg.ForwardSearch(move value) },
+    )
+    let destinations = s.destinations()
+    v.scroll("forward-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        if destinations.is_empty() {
+            let muted = muted_style(p.clone(), mut v)
+            v.label_styled("No chats", muted)
+        }
+        for id in destinations {
+            destination_row(id, s.clone(), p.clone(), mut v)
+        }
+    }
+}
+
+fn forward_review(
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let muted = muted_style(p.clone(), mut v)
+    let body = body_style(p.clone(), mut v)
+    v.label_styled(zapfast_ui.ui_dialogs.FORWARD_REVIEWING.clone(), muted)
+    v.scroll("forward-review", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        for id in s.forward.recipients.clone() {
+            v.label_styled(s.forward_title(id.clone()), body)
+        }
+    }
+}
+
+fn forward_footer(
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let cancel_style = secondary_button_style(p.clone(), mut v)
+    v.row("forward-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.button_styled(
+            "forward-cancel",
+            zapfast_ui.ui_dialogs.CANCEL.clone(),
+            cancel_style,
+            Msg.Close,
+        )
+        v.spacer("forward-push", .Fill, .Fixed { pt: 0.0 })
+        if s.forward.reviewing {
+            let back_style = secondary_button_style(p.clone(), mut v)
+            v.button_styled(
+                "forward-back",
+                zapfast_ui.ui_dialogs.BACK.clone(),
+                back_style,
+                Msg.Back,
+            )
+            let go_style = primary_button_style(p.clone(), mut v)
+            v.button_styled(
+                "forward-go",
+                zapfast_ui.ui_dialogs.FORWARD.clone(),
+                go_style,
+                Msg.Primary,
+            )
+            return
+        }
+        if s.forward.primary_action() is .Some(_) {
+            let go_style = primary_button_style(p.clone(), mut v)
+            v.button_styled(
+                "forward-go",
+                s.forward.primary_label(),
+                go_style,
+                Msg.Primary,
+            )
+        }
+    }
+}
+
+fn forward_dialog(
+    s: State,
+    dialog: zapfast_ui.model.Dialog,
+    message_count: u64,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let width = zapfast_ui.ui_dialogs.dialog_width(dialog.clone(), s.window_width, false)
+    let heading = zapfast_ui.ui_dialogs.forward_heading(message_count)
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, SCRIM_ALPHA)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    v.stack("forward-modal", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        let backdrop_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.rect("forward-backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.Close)
+        v.decorative()
+        v.col("forward-center", ui.Box.fill()) { mut v =>
+            v.spacer("forward-top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("forward-middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("forward-left", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(srgb(p.panel))
+                    border_w: 1.0
+                    border: .Some(srgb(p.outline))
+                    radius: PANEL_RADIUS
+                    pad: ui.Insets.all(PANEL_PAD)
+                })
+                v.col("forward-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: GAP }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, Msg.Close)
+                    let title_st = title_style(p.clone(), mut v)
+                    v.label_styled(heading.clone(), title_st)
+                    if s.forward.reviewing {
+                        forward_review(s.clone(), p.clone(), mut v)
+                    } else {
+                        forward_search(s.clone(), p.clone(), mut v)
+                    }
+                    if s.forward.limit_note() is .Some(note) {
+                        let muted = muted_style(p.clone(), mut v)
+                        v.label_styled(note.clone(), muted)
+                    }
+                    if !s.forward.reviewing {
+                        let muted = muted_style(p.clone(), mut v)
+                        v.label_styled(
+                            zapfast_ui.ui_dialogs.recipients_label(s.forward.recipients.len()),
+                            muted,
+                        )
+                    }
+                    forward_footer(s.clone(), p.clone(), mut v)
+                }
+                v.spacer("forward-right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("forward-bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Draws the open dialog, if any, over the rest of the window.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let current = s.dialog.clone()
+    if current is .None {
+        return
+    }
+    let .Some(dialog) = current else { return }
+    let p = zapfast_ui.theme.Palette.dark()
+    if dialog is .Forward { messages, .. } {
+        forward_dialog(s.clone(), dialog.clone(), messages.len(), p, mut v)
+    } else {
+        confirm_dialog(s.clone(), dialog.clone(), p, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn forward_dialog_state() -> State {
+    State {
+        dialog: .Some(zapfast_ui.model.Dialog.Forward {
+            chat: "ada@s.whatsapp.net"
+            messages: ["m1".clone(), "m2".clone()]
+        })
+        chats: [
+            zapfast_ui.model.Chat.new("ada@s.whatsapp.net", "Ada")
+            zapfast_ui.model.Chat.new("grace@s.whatsapp.net", "Grace")
+        ]
+        titles: {
+            let titles: Map<str, str> = Map.new()
+            titles.insert("ada@s.whatsapp.net", "Ada")
+            titles.insert("grace@s.whatsapp.net", "Grace")
+            titles
+        }
+    }
+}
+
+test "confirm dialogs carry the ported copy and actions" {
+    let s = State {
+        chats: [zapfast_ui.model.Chat {
+            id: "chat@s.whatsapp.net"
+            name: "Team"
+            kind: .Group
+        }]
+        names: {
+            let names: Map<str, str> = Map.new()
+            names.insert("chat@s.whatsapp.net", "Team")
+            names.insert("ada@s.whatsapp.net", "Ada")
+            names
+        }
+    }
+    let delete = confirm_view(
+        s.clone(),
+        zapfast_ui.model.Dialog.ConfirmDeleteMessage {
+            chat: "chat@s.whatsapp.net"
+            message: "m1"
+            for_everyone: false
+        },
+    )
+    if delete is .Some(view) {
+        assert view.title == zapfast_ui.ui_dialogs.DELETE_FOR_ME_TITLE
+        assert view.primary == zapfast_ui.ui_dialogs.DELETE
+        assert view.body == [zapfast_ui.ui_dialogs.DELETE_FOR_ME_BODY]
+    } else {
+        assert false
+    }
+    let selection = confirm_view(
+        s.clone(),
+        zapfast_ui.model.Dialog.ConfirmDeleteSelection {
+            chat: "chat@s.whatsapp.net"
+            messages: ["m1".clone(), "m2".clone()]
+            for_everyone: true
+        },
+    )
+    if selection is .Some(view) {
+        assert view.body.len() == 2
+        assert view.body[0] == "2 selected messages"
+    } else {
+        assert false
+    }
+    let leave = confirm_view(
+        s.clone(),
+        zapfast_ui.model.Dialog.ConfirmLeaveGroup("chat@s.whatsapp.net".clone()),
+    )
+    if leave is .Some(view) {
+        assert view.title == zapfast_ui.ui_dialogs.LEAVE_GROUP_QUESTION
+        assert view.alternate == .Some(zapfast_ui.ui_dialogs.LEAVE_GROUP_ARCHIVE)
+    } else {
+        assert false
+    }
+    let member = confirm_view(
+        s.clone(),
+        zapfast_ui.model.Dialog.ConfirmRemoveMember {
+            chat: "chat@s.whatsapp.net"
+            member: "ada@s.whatsapp.net"
+        },
+    )
+    if member is .Some(view) {
+        assert view.title == zapfast_ui.ui_dialogs.REMOVE_MEMBER_TITLE
+        assert view.body[0].contains("Ada")
+        assert view.body[0].contains("Team")
+    } else {
+        assert false
+    }
+    let block = confirm_view(
+        s.clone(),
+        zapfast_ui.model.Dialog.ConfirmBlock {
+            chat: "ada@s.whatsapp.net"
+            blocked: true
+            from_list: false
+        },
+    )
+    if block is .Some(view) {
+        assert view.enabled
+        assert view.primary == zapfast_ui.ui_blocking.BLOCK
+    } else {
+        assert false
+    }
+    let disconnected = State {
+        connected: false
+        blocklist_editable: true
+        names: s.names.clone()
+    }
+    let off = confirm_view(
+        disconnected,
+        zapfast_ui.model.Dialog.ConfirmBlock {
+            chat: "ada@s.whatsapp.net"
+            blocked: true
+            from_list: false
+        },
+    )
+    if off is .Some(view) {
+        assert !view.enabled
+    } else {
+        assert false
+    }
+    assert confirm_view(s, zapfast_ui.model.Dialog.About) is .None
+}
+
+test "confirming a dialog queues its actions and closes it" {
+    let s = State {
+        dialog: .Some(zapfast_ui.model.Dialog.ConfirmDeleteMessage {
+            chat: "chat@s.whatsapp.net"
+            message: "m1"
+            for_everyone: true
+        })
+    }
+    let actions = apply(mut s, Msg.Confirm)
+    assert actions.len() == 2
+    assert s.dialog is .None
+    match actions[0] {
+        .DeleteForEveryone { chat, id } => {
+            assert chat == "chat@s.whatsapp.net"
+            assert id == "m1"
+        }
+        _ => assert false
+    }
+    match actions[1] {
+        .CloseDialog => {}
+        _ => assert false
+    }
+
+    let selection = State {
+        dialog: .Some(zapfast_ui.model.Dialog.ConfirmDeleteSelection {
+            chat: "chat@s.whatsapp.net"
+            messages: ["m1".clone(), "m2".clone()]
+            for_everyone: false
+        })
+    }
+    let deleted = apply(mut selection, Msg.Confirm)
+    assert deleted.len() == 4
+    assert selection.dialog is .None
+    match deleted[2] {
+        .CancelSelection => {}
+        _ => assert false
+    }
+
+    let locked = State {
+        dialog: .Some(zapfast_ui.model.Dialog.ConfirmLockChat("chat@s.whatsapp.net".clone()))
+        needs_lock_code: true
+    }
+    let lock_actions = apply(mut locked, Msg.Confirm)
+    assert lock_actions.len() == 3
+
+    let leave = State {
+        dialog: .Some(zapfast_ui.model.Dialog.ConfirmLeaveGroup("chat@s.whatsapp.net".clone()))
+    }
+    let archived = apply(mut leave, Msg.ConfirmAlternate)
+    match archived[0] {
+        .LeaveGroup { chat, archive } => {
+            assert chat == "chat@s.whatsapp.net"
+            assert archive
+        }
+        _ => assert false
+    }
+}
+
+test "forward picker toggles, reviews and confirms recipients" {
+    let s = forward_dialog_state()
+    assert s.destinations().len() == 2
+    let toggled = apply(mut s, Msg.ToggleRecipient("ada@s.whatsapp.net".clone()))
+    assert toggled.len() == 1
+    assert s.forward.recipients == ["ada@s.whatsapp.net"]
+    apply(mut s, Msg.ToggleRecipient("grace@s.whatsapp.net".clone()))
+    assert s.forward.recipients.len() == 2
+
+    let review = apply(mut s, Msg.Primary)
+    assert s.forward.reviewing
+    assert review.len() == 1
+    match review[0] {
+        .ReviewForward => {}
+        _ => assert false
+    }
+    let back = apply(mut s, Msg.Back)
+    assert !s.forward.reviewing
+    assert back.len() == 1
+    match back[0] {
+        .BackToForwardSelection => {}
+        _ => assert false
+    }
+    apply(mut s, Msg.Primary)
+    let confirmed = apply(mut s, Msg.Primary)
+    assert confirmed.len() == 1
+    match confirmed[0] {
+        .ConfirmForward => {}
+        _ => assert false
+    }
+    assert s.dialog is .None
+
+    let one = forward_dialog_state()
+    apply(mut one, Msg.ToggleRecipient("ada@s.whatsapp.net".clone()))
+    assert one.forward.recipients.len() == 1
+    let direct = apply(mut one, Msg.Primary)
+    assert direct.len() == 1
+    match direct[0] {
+        .ConfirmForward => {}
+        _ => assert false
+    }
+
+    // A blocked chat never joins the list.
+    let blocked = forward_dialog_state()
+    blocked.blocked.insert("ada@s.whatsapp.net")
+    assert apply(mut blocked, Msg.ToggleRecipient("ada@s.whatsapp.net".clone())).is_empty()
+    assert blocked.destinations().len() == 1
+}
+
+test "draws the confirm and forward dialog overlays without trapping" {
+    let confirm = ui.View.new<Msg>(256, 900.0, 700.0)
+    draw(
+        State {
+            dialog: .Some(zapfast_ui.model.Dialog.ConfirmDeleteSelection {
+                chat: "chat@s.whatsapp.net"
+                messages: ["m1".clone(), "m2".clone(), "m3".clone()]
+                for_everyone: true
+            })
+            window_width: 900.0
+            window_height: 700.0
+        },
+        mut confirm,
+    )
+    assert confirm.node_count() > 0
+
+    let forward = ui.View.new<Msg>(256, 900.0, 700.0)
+    let state = forward_dialog_state()
+    apply(mut state, Msg.ToggleRecipient("ada@s.whatsapp.net".clone()))
+    draw(state.clone(), mut forward)
+    assert forward.node_count() > 0
+
+    let reviewing = ui.View.new<Msg>(256, 900.0, 700.0)
+    apply(mut state, Msg.ToggleRecipient("grace@s.whatsapp.net".clone()))
+    apply(mut state, Msg.Primary)
+    assert state.forward.reviewing
+    draw(state, mut reviewing)
+    assert reviewing.node_count() > 0
+
+    let empty = ui.View.new<Msg>(256, 900.0, 700.0)
+    draw(State {}, mut empty)
+    assert empty.node_count() == 0
+}

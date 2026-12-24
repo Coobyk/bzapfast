@@ -1,0 +1,1376 @@
+//! Window and shell state for the Blood frontend: the OS window's geometry
+//! and lifecycle, chrome metrics, the rail's allocation, keyboard focus and
+//! transcript scrolling, theme resolution, and remembering the window size,
+//! position and maximized state between runs.
+//!
+//! This is pure state and arithmetic. The native window (creating it,
+//! showing it, moving it, reading the desktop's appearance and applying a
+//! palette) stays outside; the caller feeds observations in and reads the
+//! decisions back.
+//!
+//! Skipped, since it needs the windowing system, graphics, filesystem or a
+//! timer:
+//!
+//! - creating the viewport and sending maximize, visibility and focus
+//!   commands to it;
+//! - reading the window manager's live rect, scale factor and maximized or
+//!   minimized state;
+//! - loading and writing the settings file, and the debounce around saves;
+//! - applying a resolved palette or a cached custom palette to egui;
+//! - waiting for a freshly shown window to report its maximized state (the
+//!   rules are [`PendingMaximize`] and [`MaximizeStep`]).
+
+namespace zapfast_ui.window_shell
+
+/// The default window size in logical pixels.
+pub const DEFAULT_WIDTH: f32 = 1280.0
+pub const DEFAULT_HEIGHT: f32 = 800.0
+/// The smallest window the shell lets the user make.
+pub const MIN_WIDTH: f32 = 760.0
+pub const MIN_HEIGHT: f32 = 520.0
+/// The largest size a restored window may take.
+pub const MAX_WIDTH: f32 = 8192.0
+pub const MAX_HEIGHT: f32 = 8192.0
+/// Below this width the rail and chat list fold away.
+pub const NARROW_WIDTH: f32 = 720.0
+/// The width of the navigation rail and the room around its plates, in
+/// f32 for the window metrics (the rail's own module counts in f64).
+pub const RAIL_WIDTH: f32 = 52.0
+pub const RAIL_GAP: f32 = 8.0
+/// Height of the chat list's and the conversation's headers.
+pub const HEADER_HEIGHT: f32 = zapfast_ui.theme.TOP_BAR_HEIGHT
+/// Height of the row of caption buttons ZapFast draws itself.
+pub const CAPTION_HEIGHT: f32 = 32.0
+/// The traffic lights' default clearance on macOS, in logical pixels.
+pub const TRAFFIC_LIGHT_INSET: f32 = 80.0
+/// The width of the chat list beside the rail unless the caller says
+/// otherwise.
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 300.0
+
+/// The platform whose window chrome applies.
+@derive(Copy, Eq)
+pub enum Platform {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+/// The usable rectangle of a monitor, in logical pixels.
+@derive(Copy)
+pub struct WorkArea {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0
+    pub width: f32 = DEFAULT_WIDTH
+    pub height: f32 = DEFAULT_HEIGHT
+}
+
+/// Clamps one dimension to the shell's window bounds.
+fn clamp_dimension(value: f32, low: f32, high: f32) -> f32 {
+    std.f32.clamp(value, low, high)
+}
+
+/// The live state of the one window. Positions and sizes are in logical
+/// pixels, before the window's scale factor is applied.
+pub struct WindowState {
+    pub width: f32 = DEFAULT_WIDTH
+    pub height: f32 = DEFAULT_HEIGHT
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// False on Wayland or before the window manager ever placed the window.
+    pub position_known: bool = false
+    pub maximized: bool = false
+    pub minimized: bool = false
+    pub visible: bool = true
+    pub focused: bool = true
+    pub fullscreen: bool = false
+    pub scale_factor: f32 = 1.0
+}
+
+/// A new, shown, focused window at the default size.
+pub fn new_window() -> WindowState {
+    WindowState {}
+}
+
+/// Resizes the window, keeping a small or enormous report within the
+/// shell's bounds.
+pub fn WindowState.resize(mut w: WindowState, width: f32, height: f32) {
+    w.width = clamp_dimension(width, MIN_WIDTH, MAX_WIDTH)
+    w.height = clamp_dimension(height, MIN_HEIGHT, MAX_HEIGHT)
+}
+
+/// Records where the window manager placed the window.
+pub fn WindowState.move_to(mut w: WindowState, x: f32, y: f32) {
+    w.x = x
+    w.y = y
+    w.position_known = true
+}
+
+/// Forgets the window's position, as a Wayland session does.
+pub fn WindowState.forget_position(mut w: WindowState) {
+    w.position_known = false
+}
+
+pub fn WindowState.maximize(mut w: WindowState) {
+    w.maximized = true
+}
+
+pub fn WindowState.unmaximize(mut w: WindowState) {
+    w.maximized = false
+}
+
+pub fn WindowState.toggle_maximized(mut w: WindowState) {
+    w.maximized = !w.maximized
+}
+
+pub fn WindowState.minimize(mut w: WindowState) {
+    w.minimized = true
+}
+
+pub fn WindowState.restore(mut w: WindowState) {
+    w.minimized = false
+}
+
+pub fn WindowState.show(mut w: WindowState) {
+    w.visible = true
+    w.minimized = false
+}
+
+pub fn WindowState.hide(mut w: WindowState) {
+    w.visible = false
+}
+
+pub fn WindowState.set_focus(mut w: WindowState, focused: bool) {
+    w.focused = focused
+}
+
+/// Whether the window is on screen and not folded into the taskbar.
+pub fn WindowState.is_shown(w: WindowState) -> bool {
+    w.visible && !w.minimized
+}
+
+/// The geometry to remember for the next run.
+pub fn WindowState.geometry(w: WindowState) -> zapfast_ui.settings.WindowGeometry {
+    let position: Option<[f32; 2]> = .None
+    if w.position_known {
+        position = .Some([w.x, w.y])
+    }
+    zapfast_ui.settings.WindowGeometry {
+        size: .Some([w.width, w.height]),
+        position: position,
+        maximized: w.maximized,
+    }
+}
+
+/// Keeps a saved window wholly inside `work`: its size is bounded by the
+/// window limits and the monitor, and its position is pulled in from an
+/// edge where a disconnected monitor might have left it.
+pub fn clamp_position(x: f32, y: f32, width: f32, height: f32, work: WorkArea) -> [f32; 2] {
+    let room_x = std.f32.max(work.width - width, 0.0)
+    let room_y = std.f32.max(work.height - height, 0.0)
+    [
+        std.f32.clamp(x, work.x, work.x + room_x),
+        std.f32.clamp(y, work.y, work.y + room_y),
+    ]
+}
+
+/// Restores a remembered window, fitting it onto `work`. A missing size
+/// uses the defaults; a missing position lets the window manager place it.
+pub fn restore_window(
+    saved: zapfast_ui.settings.WindowGeometry,
+    work: WorkArea,
+) -> WindowState {
+    let w = WindowState {}
+    let width = if saved.size is .Some(size) {
+        size[0]
+    } else {
+        w.width
+    }
+    let height = if saved.size is .Some(size) {
+        size[1]
+    } else {
+        w.height
+    }
+    let work_max_width = std.f32.max(work.width, MIN_WIDTH)
+    let work_max_height = std.f32.max(work.height, MIN_HEIGHT)
+    w.width = clamp_dimension(width, MIN_WIDTH, std.f32.min(MAX_WIDTH, work_max_width))
+    w.height = clamp_dimension(height, MIN_HEIGHT, std.f32.min(MAX_HEIGHT, work_max_height))
+    if saved.position is .Some(position) {
+        let placed = clamp_position(position[0], position[1], w.width, w.height, work)
+        w.x = placed[0]
+        w.y = placed[1]
+        w.position_known = true
+    }
+    w.maximized = saved.maximized
+    w.visible = true
+    w.minimized = false
+    w.focused = true
+    w
+}
+
+/// The window's geometry as the settings file stores it.
+@derive(std.Json)
+pub struct SavedWindow {
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
+    pub x: Option<f32> = .None
+    pub y: Option<f32> = .None
+    pub maximized: bool = false
+}
+
+/// Encodes a window for persistence.
+pub fn encode_window(w: WindowState) -> str {
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    if w.position_known {
+        x = .Some(w.x)
+        y = .Some(w.y)
+    }
+    std.json.encode(SavedWindow {
+        width: .Some(w.width),
+        height: .Some(w.height),
+        x: x,
+        y: y,
+        maximized: w.maximized,
+    })
+}
+
+/// Decodes a persisted window, or returns `None` for a malformed file.
+pub fn decode_window(text: str) -> Option<SavedWindow> {
+    let parsed: Option<SavedWindow> = try {
+        Option.Some(std.json.decode<SavedWindow>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    parsed
+}
+
+/// Converts a persisted window back to the settings geometry that
+/// [`restore_window`] takes. A size or position counts only when both of
+/// its values are there.
+pub fn SavedWindow.geometry(saved: SavedWindow) -> zapfast_ui.settings.WindowGeometry {
+    let size: Option<[f32; 2]> = .None
+    if saved.width is .Some(width) {
+        if saved.height is .Some(height) {
+            size = .Some([width, height])
+        }
+    }
+    let position: Option<[f32; 2]> = .None
+    if saved.x is .Some(x) {
+        if saved.y is .Some(y) {
+            position = .Some([x, y])
+        }
+    }
+    zapfast_ui.settings.WindowGeometry {
+        size: size,
+        position: position,
+        maximized: saved.maximized,
+    }
+}
+
+/// Loads a persisted window onto `work`, or returns `None` if the text is
+/// unusable.
+pub fn load_window(text: str, work: WorkArea) -> Option<WindowState> {
+    let decoded = decode_window(text)
+    if decoded is .Some(saved) {
+        return .Some(restore_window(saved.geometry(), work))
+    }
+    .None
+}
+
+fn optional_size_equal(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
+    if a is .Some(left) {
+        if b is .Some(right) {
+            return std.f32.abs(left[0] - right[0]) < 0.5
+                && std.f32.abs(left[1] - right[1]) < 0.5
+        }
+        return false
+    }
+    b is .None
+}
+
+fn same_geometry(
+    a: zapfast_ui.settings.WindowGeometry,
+    b: zapfast_ui.settings.WindowGeometry,
+) -> bool {
+    optional_size_equal(a.size, b.size)
+        && optional_size_equal(a.position, b.position)
+        && a.maximized == b.maximized
+}
+
+/// Tracks whether the window has moved since it was last written out, so
+/// the shell saves only on a real change and not every frame.
+pub struct WindowPersistence {
+    pub saved: zapfast_ui.settings.WindowGeometry = .{}
+    pub has_saved: bool = false
+    pub dirty: bool = false
+}
+
+/// Records the window's current geometry. Returns true when it changed.
+pub fn WindowPersistence.capture(mut p: WindowPersistence, w: WindowState) -> bool {
+    let geometry = w.geometry()
+    if p.has_saved {
+        if same_geometry(p.saved, geometry) {
+            return false
+        }
+    }
+    p.saved = geometry
+    p.has_saved = true
+    p.dirty = true
+    true
+}
+
+/// Takes the geometry to write, or `None` when nothing changed.
+pub fn WindowPersistence.take(mut p: WindowPersistence) -> Option<zapfast_ui.settings.WindowGeometry> {
+    if !p.dirty {
+        return .None
+    }
+    p.dirty = false
+    .Some(p.saved)
+}
+
+/// A new window's remembered maximized state, until the window shows it.
+/// The builder asks once before the window exists, but some window managers
+/// ignore a maximize request for a window they have not mapped yet (#1206).
+pub struct PendingMaximize {
+    /// When the window was first polled, in milliseconds.
+    pub since_ms: i64 = 0
+    /// When the maximize request was last sent, if any.
+    pub asked_ms: Option<i64> = .None
+}
+
+/// What [`PendingMaximize.step`] wants done this frame.
+@derive(Copy, Eq)
+pub enum MaximizeStep {
+    /// The window shows its state, or will not: remember it from now on.
+    Done,
+    /// Ask the window manager to maximize the window.
+    Ask,
+    /// Look again after this many milliseconds, remembering nothing yet.
+    Wait(i64),
+}
+
+/// How long a new window gets to show itself maximized.
+pub const MAXIMIZE_SETTLE_MS: i64 = 2000
+/// How often the request is repeated meanwhile.
+pub const MAXIMIZE_RETRY_MS: i64 = 250
+
+pub fn new_pending_maximize(now_ms: i64) -> PendingMaximize {
+    PendingMaximize { since_ms: now_ms }
+}
+
+/// One frame: `maximized` as the window reports it, `shown` once its first
+/// frame was drawn.
+pub fn PendingMaximize.step(
+    mut p: PendingMaximize,
+    maximized: Option<bool>,
+    shown: bool,
+    now_ms: i64,
+) -> MaximizeStep {
+    let elapsed = now_ms - p.since_ms
+    if maximized != .Some(false) || elapsed >= MAXIMIZE_SETTLE_MS {
+        return .Done
+    }
+    if !shown {
+        return .Wait(0)
+    }
+    if p.asked_ms is .Some(asked) {
+        if now_ms - asked < MAXIMIZE_RETRY_MS {
+            return .Wait(MAXIMIZE_RETRY_MS - (now_ms - asked))
+        }
+    }
+    p.asked_ms = .Some(now_ms)
+    .Ask
+}
+
+/// The window-level inputs to chrome layout.
+@derive(Copy)
+pub struct Chrome {
+    pub platform: Platform = .Linux
+    pub width: f32 = DEFAULT_WIDTH
+    pub height: f32 = DEFAULT_HEIGHT
+    /// Whether the chat list beside the rail is visible.
+    pub sidebar_visible: bool = true
+    pub sidebar_width: f32 = DEFAULT_SIDEBAR_WIDTH
+    pub fullscreen: bool = false
+    /// Windows and Linux: ZapFast draws its own title bar and buttons.
+    pub custom_titlebar: bool = false,
+    /// macOS's traffic lights, in logical pixels from the window's edge.
+    pub traffic_light_inset: f32 = TRAFFIC_LIGHT_INSET,
+    /// The room drawn caption buttons take at each end of the top edge.
+    pub caption_left: f32 = 0.0
+    pub caption_right: f32 = 0.0
+    pub caption_height: f32 = CAPTION_HEIGHT,
+}
+
+/// Computed chrome and pane metrics for one window size.
+@derive(Copy, Eq)
+pub struct ChromeMetrics {
+    /// Height of the chat list's and the conversation's headers.
+    pub header_height: f32 = HEADER_HEIGHT
+    /// Height of the strip above the headers holding window buttons, when
+    /// the headers do not share it.
+    pub titlebar_height: f32 = 0.0
+    /// Vertical origin of the headers.
+    pub header_top: f32 = 0.0
+    /// Whether the headers run to the window's top edge and share it with
+    /// the window buttons.
+    pub chrome_in_headers: bool = false
+    /// Whether ZapFast draws the title bar itself.
+    pub drawn_titlebar: bool = false
+    /// Clearance for window buttons at the left and right ends.
+    pub left_inset: f32 = 0.0
+    pub right_inset: f32 = 0.0
+    pub narrow: bool = false
+    pub rail_visible: bool = true
+    pub rail_width: f32 = RAIL_WIDTH
+    pub list_visible: bool = true
+    pub list_width: f32 = DEFAULT_SIDEBAR_WIDTH
+    /// The rail's top strip shared with the window buttons.
+    pub rail_buttons_row: f32 = 0.0
+    /// Where the rail's first plate starts.
+    pub rail_first_plate_top: f32 = RAIL_GAP
+    /// Horizontal origin and width left to the conversation.
+    pub conversation_x: f32 = 352.0
+    pub conversation_width: f32 = 0.0
+}
+
+/// Whether the headers share the window's top edge with its buttons.
+pub fn chrome_in_headers(chrome: Chrome) -> bool {
+    if chrome.fullscreen {
+        return false
+    }
+    chrome.platform is .MacOs || chrome.custom_titlebar
+}
+
+/// Whether ZapFast draws the title bar itself.
+pub fn drawn_titlebar(chrome: Chrome) -> bool {
+    !chrome.fullscreen && chrome.platform != .MacOs && chrome.custom_titlebar
+}
+
+/// Room to leave clear on the left of a header for window buttons.
+pub fn left_inset(chrome: Chrome) -> f32 {
+    if chrome.fullscreen {
+        return 0.0
+    }
+    if chrome.platform is .MacOs {
+        return chrome.traffic_light_inset
+    }
+    if chrome.custom_titlebar {
+        return chrome.caption_left
+    }
+    0.0
+}
+
+/// Room to leave clear on the right of a header for window buttons.
+pub fn right_inset(chrome: Chrome) -> f32 {
+    if !drawn_titlebar(chrome) {
+        return 0.0
+    }
+    chrome.caption_right
+}
+
+/// Whether a window of this width still shows the rail.
+pub fn rail_visible(chrome: Chrome) -> bool {
+    chrome.width >= NARROW_WIDTH
+}
+
+/// The height of the row of window buttons over the rail's top. When the
+/// list is hidden, macOS's lights have a strip of their own above the rail,
+/// and the drawn caption buttons have their own row.
+pub fn rail_buttons_row(chrome: Chrome) -> f32 {
+    let macos = chrome.platform is .MacOs
+    let hidden = !chrome.sidebar_visible
+    let strip = macos && !chrome.fullscreen && hidden
+    zapfast_ui.ui_rail.buttons_row(
+        HEADER_HEIGHT.to_f64(),
+        left_inset(chrome).to_f64(),
+        macos,
+        chrome.caption_height.to_f64(),
+        hidden,
+        strip,
+    ).to_f32()
+}
+
+/// Computes every chrome metric for `chrome`.
+pub fn metrics(chrome: Chrome) -> ChromeMetrics {
+    let narrow = chrome.width < NARROW_WIDTH
+    let rail_shown = rail_visible(chrome)
+    let list_shown = chrome.sidebar_visible && !narrow
+    let drawn = drawn_titlebar(chrome)
+    let in_headers = chrome_in_headers(chrome)
+    let buttons_row = rail_buttons_row(chrome)
+    let rail_width = if rail_shown { RAIL_WIDTH } else { 0.0 }
+    let list_width = if rail_shown && list_shown { chrome.sidebar_width } else { 0.0 }
+    let conversation_x = rail_width + list_width
+    ChromeMetrics {
+        header_height: HEADER_HEIGHT,
+        titlebar_height: if in_headers { HEADER_HEIGHT } else { 0.0 },
+        header_top: 0.0,
+        chrome_in_headers: in_headers,
+        drawn_titlebar: drawn,
+        left_inset: left_inset(chrome),
+        right_inset: right_inset(chrome),
+        narrow: narrow,
+        rail_visible: rail_shown,
+        rail_width: rail_width,
+        list_visible: list_shown,
+        list_width: list_width,
+        rail_buttons_row: buttons_row,
+        rail_first_plate_top: zapfast_ui.ui_rail.first_plate_top(buttons_row.to_f64()).to_f32(),
+        conversation_x: conversation_x,
+        conversation_width: std.f32.max(chrome.width - conversation_x, 0.0),
+    }
+}
+
+/// The rail's box and the list column beside it for one window.
+@derive(Copy)
+pub struct RailLayout {
+    pub visible: bool = true
+    pub width: f32 = RAIL_WIDTH
+    pub height: f32 = 0.0
+    pub first_plate_top: f32 = RAIL_GAP
+    /// Whether the window is too short for the rail and it must scroll.
+    pub scrolls: bool = false
+    pub list_x: f32 = RAIL_WIDTH
+    pub list_width: f32 = DEFAULT_SIDEBAR_WIDTH
+    pub content_height: f32 = 0.0
+}
+
+/// Allocates the rail and list column for `chrome`, given how many bottom
+/// destinations the rail shows.
+pub fn rail_layout(chrome: Chrome, bottom_count: u64) -> RailLayout {
+    let m = metrics(chrome)
+    let hidden_list = !chrome.sidebar_visible
+    let content_height = zapfast_ui.ui_rail.height(
+        chrome.height.to_f64(),
+        bottom_count,
+        hidden_list,
+    ).to_f32()
+    let scrolls = !zapfast_ui.ui_rail.fits(chrome.height.to_f64(), bottom_count, hidden_list)
+    let list_x = m.rail_width
+    let list_width = if m.list_visible { m.list_width } else { 0.0 }
+    RailLayout {
+        visible: m.rail_visible,
+        width: m.rail_width,
+        height: if m.rail_visible { content_height } else { 0.0 },
+        first_plate_top: m.rail_first_plate_top,
+        scrolls: scrolls,
+        list_x: list_x,
+        list_width: list_width,
+        content_height: content_height,
+    }
+}
+
+/// A place the keyboard's Tab order can land in the main view.
+@derive(Copy, Eq)
+pub enum Focus {
+    Unfocused,
+    Rail,
+    ChatList,
+    Conversation,
+    Search,
+    Composer,
+}
+
+/// The focus state for the main view. Focus moves only where the current
+/// layout offers a target, and every move remembers where it came from.
+@derive(Copy, Eq)
+pub struct FocusState {
+    pub current: Focus = .Unfocused
+    pub previous: Focus = .Unfocused
+    pub rail_visible: bool = true
+    pub list_visible: bool = true
+    pub conversation_open: bool = false
+    pub search_open: bool = false
+}
+
+/// Whether the current layout offers `target` as a focus stop.
+fn available(f: FocusState, target: Focus) -> bool {
+    match target {
+        .Unfocused => true,
+        .Rail => f.rail_visible,
+        .ChatList => f.list_visible,
+        .Conversation => f.conversation_open,
+        .Composer => f.conversation_open,
+        .Search => f.search_open && f.conversation_open,
+    }
+}
+
+/// The focus stops in Tab order for the current layout.
+pub fn focus_order(f: FocusState) -> Vec<Focus> {
+    let order: Vec<Focus> = []
+    if f.rail_visible {
+        order.push(.Rail)
+    }
+    if f.list_visible {
+        order.push(.ChatList)
+    }
+    if f.conversation_open {
+        order.push(.Conversation)
+        if f.search_open {
+            order.push(.Search)
+        }
+        order.push(.Composer)
+    }
+    order
+}
+
+/// Moves focus to `target` when the layout offers it.
+pub fn FocusState.focus(mut f: FocusState, target: Focus) -> Focus {
+    if !available(f, target) {
+        return f.current
+    }
+    if target != f.current {
+        f.previous = f.current
+        f.current = target
+    }
+    f.current
+}
+
+/// Clears focus, remembering the place that had it.
+pub fn FocusState.blur(mut f: FocusState) -> Focus {
+    f.previous = f.current
+    f.current = .Unfocused
+    .Unfocused
+}
+
+/// Moves `steps` stops through the live Tab order, wrapping around.
+pub fn FocusState.advance(mut f: FocusState, steps: i32) -> Focus {
+    let order = focus_order(f)
+    let len = order.len().to_i64()
+    if len == 0 {
+        return f.blur()
+    }
+    let found: i64 = -1
+    let index: i64 = 0
+    while index < len {
+        if order[index.to_u64()] == f.current {
+            found = index
+            break
+        }
+        index += 1
+    }
+    let next: i64 = if found >= 0 {
+        let shifted = (found + steps.to_i64()) % len
+        if shifted < 0 {
+            shifted + len
+        } else {
+            shifted
+        }
+    } else if steps < 0 {
+        len - 1
+    } else {
+        0
+    }
+    f.focus(order[next.to_u64()].clone())
+}
+
+/// Escape: close search first, then step back toward the list one layer at
+/// a time, ending at the page's background.
+pub fn FocusState.escape(mut f: FocusState) -> Focus {
+    if f.search_open {
+        f.search_open = false
+        if f.conversation_open {
+            return f.focus(.Composer)
+        }
+        return f.focus(.Conversation)
+    }
+    match f.current {
+        .Composer => {
+            if f.conversation_open {
+                return f.focus(.Conversation)
+            }
+            f.blur()
+        }
+        .Conversation => {
+            if f.list_visible {
+                return f.focus(.ChatList)
+            }
+            f.blur()
+        }
+        .ChatList => {
+            if f.rail_visible {
+                return f.focus(.Rail)
+            }
+            f.blur()
+        }
+        _ => f.blur(),
+    }
+}
+
+/// Opens or closes the search field, moving focus into it while open.
+pub fn FocusState.toggle_search(mut f: FocusState, open: bool) -> Focus {
+    f.search_open = open && f.conversation_open
+    if f.search_open {
+        return f.focus(.Search)
+    }
+    if f.current is .Search {
+        return f.focus(.Composer)
+    }
+    f.current
+}
+
+/// Closes the open conversation and returns focus to the list or rail.
+pub fn FocusState.close_conversation(mut f: FocusState) -> Focus {
+    f.conversation_open = false
+    f.search_open = false
+    if f.list_visible {
+        return f.focus(.ChatList)
+    }
+    if f.rail_visible {
+        return f.focus(.Rail)
+    }
+    f.blur()
+}
+
+/// Updates the layout flags and repairs focus when its stop disappeared.
+pub fn FocusState.sync_layout(
+    mut f: FocusState,
+    rail_visible: bool,
+    list_visible: bool,
+    conversation_open: bool,
+) -> Focus {
+    f.rail_visible = rail_visible
+    f.list_visible = list_visible
+    f.conversation_open = conversation_open
+    if !conversation_open {
+        f.search_open = false
+    }
+    if available(f, f.current) {
+        return f.current
+    }
+    if conversation_open {
+        return f.focus(.Conversation)
+    }
+    if list_visible {
+        return f.focus(.ChatList)
+    }
+    if rail_visible {
+        return f.focus(.Rail)
+    }
+    f.blur()
+}
+
+/// A scroll target for a transcript or chat list.
+@derive(Copy)
+pub enum ScrollCommand {
+    Top,
+    Bottom,
+    Offset(f32),
+    By(f32),
+}
+
+/// The furthest a transcript can scroll.
+pub fn max_scroll(content_height: f32, viewport_height: f32) -> f32 {
+    std.f32.max(content_height - viewport_height, 0.0)
+}
+
+/// Keeps a scroll offset within the content.
+pub fn clamp_scroll(offset: f32, content_height: f32, viewport_height: f32) -> f32 {
+    std.f32.clamp(offset, 0.0, max_scroll(content_height, viewport_height))
+}
+
+/// How close to the bottom still counts as following the newest message.
+pub const SCROLL_EPSILON: f32 = 0.5
+
+/// A transcript's scroll position and whether it follows new messages.
+pub struct ScrollState {
+    pub offset: f32 = 0.0
+    pub content_height: f32 = 0.0
+    pub viewport_height: f32 = 0.0
+    pub pinned_bottom: bool = true
+    pub unread_while_away: u64 = 0
+    pub pending: Option<ScrollCommand> = .None
+    pub revision: u64 = 0
+}
+
+/// The furthest scroll offset for this state.
+pub fn ScrollState.maximum(s: ScrollState) -> f32 {
+    max_scroll(s.content_height, s.viewport_height)
+}
+
+/// Whether the view sits at the newest end.
+pub fn ScrollState.at_bottom(s: ScrollState) -> bool {
+    s.offset + s.viewport_height >= s.content_height - SCROLL_EPSILON
+}
+
+/// Applies a new content and viewport height. A view that was following the
+/// bottom stays there; one the user scrolled away stays put within bounds.
+pub fn ScrollState.resize(mut s: ScrollState, content_height: f32, viewport_height: f32) {
+    s.content_height = std.f32.max(content_height, 0.0)
+    s.viewport_height = std.f32.max(viewport_height, 0.0)
+    if s.pinned_bottom {
+        s.offset = s.maximum()
+        s.unread_while_away = 0
+    } else {
+        s.offset = clamp_scroll(s.offset, s.content_height, s.viewport_height)
+        if s.at_bottom() {
+            s.pinned_bottom = true
+            s.unread_while_away = 0
+        }
+    }
+}
+
+/// Queues a scroll command to be resolved after the next layout pass.
+pub fn ScrollState.request(mut s: ScrollState, command: ScrollCommand) {
+    s.pending = .Some(command)
+}
+
+/// Applies the queued scroll command, returning the resulting offset.
+pub fn ScrollState.resolve(mut s: ScrollState) -> f32 {
+    if s.pending is .Some(command) {
+        let target = match command {
+            .Top => 0.0,
+            .Bottom => max_scroll(s.content_height, s.viewport_height),
+            .Offset(offset) => offset,
+            .By(delta) => s.offset + delta,
+        }
+        s.offset = clamp_scroll(target, s.content_height, s.viewport_height)
+        if s.at_bottom() {
+            s.pinned_bottom = true
+            s.unread_while_away = 0
+        } else {
+            s.pinned_bottom = false
+        }
+        s.pending = .None
+        s.revision += 1
+    }
+    s.offset
+}
+
+/// A direct scroll, as a wheel or scrollbar produces.
+pub fn ScrollState.scroll_to(mut s: ScrollState, offset: f32) -> f32 {
+    s.offset = clamp_scroll(offset, s.content_height, s.viewport_height)
+    s.pinned_bottom = s.at_bottom()
+    if s.pinned_bottom {
+        s.unread_while_away = 0
+    }
+    s.revision += 1
+    s.offset
+}
+
+/// A scroll by a relative amount.
+pub fn ScrollState.scroll_by(mut s: ScrollState, delta: f32) -> f32 {
+    s.scroll_to(s.offset + delta)
+}
+
+/// Records new messages. Returns true when the view followed them to the
+/// bottom, or false when they wait above for the reader.
+pub fn ScrollState.new_messages(mut s: ScrollState, count: u64) -> bool {
+    if count == 0 {
+        return s.pinned_bottom
+    }
+    if s.pinned_bottom {
+        s.offset = s.maximum()
+        true
+    } else {
+        s.unread_while_away += count
+        false
+    }
+}
+
+/// Starts a new transcript at its newest end.
+pub fn ScrollState.reset(mut s: ScrollState, content_height: f32, viewport_height: f32) {
+    s.content_height = std.f32.max(content_height, 0.0)
+    s.viewport_height = std.f32.max(viewport_height, 0.0)
+    s.pinned_bottom = true
+    s.offset = s.maximum()
+    s.unread_while_away = 0
+    s.pending = .None
+    s.revision += 1
+}
+
+/// The theme choice, the desktop's answer and the palette it resolves to.
+@derive(Copy)
+pub struct ThemeState {
+    pub choice: zapfast_ui.appearance.ThemeChoice = .System
+    /// The desktop's preference, unknown until it answers.
+    pub system_dark: Option<bool> = .None
+    /// A cached custom palette's own dark or light, which decides first.
+    pub cached_palette_dark: Option<bool> = .None
+    /// Dark used while the desktop has not answered.
+    pub fallback_dark: bool = false
+    pub dark: bool = false
+    /// Incremented whenever the resolved appearance changes.
+    pub revision: u64 = 0
+}
+
+/// A theme state for a choice and the current system answers.
+pub fn new_theme(
+    choice: zapfast_ui.appearance.ThemeChoice,
+    system_dark: Option<bool>,
+    cached_palette_dark: Option<bool>,
+    fallback_dark: bool,
+) -> ThemeState {
+    let t = ThemeState {
+        choice: choice,
+        system_dark: system_dark,
+        cached_palette_dark: cached_palette_dark,
+        fallback_dark: fallback_dark,
+    }
+    t.refresh()
+    t
+}
+
+/// Recomputes dark or light. Returns true when it changed and the window
+/// needs its palette applied again.
+pub fn ThemeState.refresh(mut t: ThemeState) -> bool {
+    let dark = zapfast_ui.appearance.resolve(
+        t.choice,
+        t.cached_palette_dark,
+        t.system_dark,
+        t.fallback_dark,
+    )
+    if dark != t.dark {
+        t.dark = dark
+        t.revision += 1
+        return true
+    }
+    false
+}
+
+/// Picks a theme choice.
+pub fn ThemeState.set_choice(
+    mut t: ThemeState,
+    choice: zapfast_ui.appearance.ThemeChoice,
+) -> bool {
+    if t.choice == choice {
+        return false
+    }
+    t.choice = choice
+    t.refresh()
+}
+
+/// Takes the desktop's new preference.
+pub fn ThemeState.system_changed(mut t: ThemeState, system_dark: Option<bool>) -> bool {
+    if t.system_dark == system_dark {
+        return false
+    }
+    t.system_dark = system_dark
+    t.refresh()
+}
+
+/// Takes a cached custom palette's own appearance, or clears it.
+pub fn ThemeState.cached_palette(mut t: ThemeState, dark: Option<bool>) -> bool {
+    if t.cached_palette_dark == dark {
+        return false
+    }
+    t.cached_palette_dark = dark
+    t.refresh()
+}
+
+/// Moves to the next choice in Settings' order, returning the new one.
+pub fn ThemeState.cycle(mut t: ThemeState) -> zapfast_ui.appearance.ThemeChoice {
+    let choices = zapfast_ui.appearance.theme_choices()
+    let len = choices.len()
+    let found: u64 = 0
+    let index: u64 = 0
+    while index < len {
+        if choices[index] == t.choice {
+            found = index
+            break
+        }
+        index += 1
+    }
+    let next = (found + 1) % len
+    t.choice = choices[next].clone()
+    t.refresh()
+    t.choice
+}
+
+/// The built-in palette for the resolved theme. A custom palette cached on
+/// disk is the caller's to build; the choice alone falls back here.
+pub fn ThemeState.palette(t: ThemeState) -> zapfast_ui.theme.Palette {
+    if t.choice is .Messages {
+        if t.dark {
+            return zapfast_ui.theme.Palette.messages()
+        }
+        return zapfast_ui.theme.Palette.messages_light()
+    }
+    if t.dark {
+        zapfast_ui.theme.Palette.dark()
+    } else {
+        zapfast_ui.theme.Palette.light()
+    }
+}
+
+/// Whether the theme resolves to a dark appearance.
+pub fn ThemeState.is_dark(t: ThemeState) -> bool {
+    t.dark
+}
+
+test "window resizing clamps and visibility follows the shell" {
+    let w = new_window()
+    assert w.width == DEFAULT_WIDTH
+    assert w.height == DEFAULT_HEIGHT
+    assert w.is_shown()
+    w.resize(100.0, 100.0)
+    assert w.width == MIN_WIDTH
+    assert w.height == MIN_HEIGHT
+    w.resize(9999.0, 9999.0)
+    assert w.width == MAX_WIDTH
+    assert w.height == MAX_HEIGHT
+    w.minimize()
+    assert !w.is_shown()
+    w.show()
+    assert w.is_shown()
+    w.hide()
+    assert !w.is_shown()
+    w.show()
+    w.maximize()
+    assert w.maximized
+    w.toggle_maximized()
+    assert !w.maximized
+    w.set_focus(false)
+    assert !w.focused
+    w.move_to(12.0, 34.0)
+    assert w.position_known
+    w.forget_position()
+    assert !w.position_known
+}
+
+test "restored windows fit onto the work area" {
+    let work = WorkArea { width: 1920.0, height: 1080.0 }
+    let saved = zapfast_ui.settings.WindowGeometry {
+        size: .Some([1000.0, 700.0]),
+        position: .Some([5000.0, 5000.0]),
+        maximized: true,
+    }
+    let w = restore_window(saved, work)
+    assert w.width == 1000.0
+    assert w.height == 700.0
+    assert w.x == 920.0
+    assert w.y == 380.0
+    assert w.position_known
+    assert w.maximized
+    assert w.is_shown()
+
+    let tiny = restore_window(
+        zapfast_ui.settings.WindowGeometry { size: .Some([100.0, 100.0]) },
+        work,
+    )
+    assert tiny.width == MIN_WIDTH
+    assert tiny.height == MIN_HEIGHT
+    assert !tiny.position_known
+
+    let huge = restore_window(
+        zapfast_ui.settings.WindowGeometry {
+            size: .Some([5000.0, 5000.0]),
+            position: .Some([-5000.0, -5000.0]),
+        },
+        work,
+    )
+    assert huge.width == 1920.0
+    assert huge.height == 1080.0
+    assert huge.x == 0.0
+    assert huge.y == 0.0
+}
+
+test "window geometry encodes, decodes and loads back" {
+    let w = WindowState {}
+    w.resize(1100.0, 700.0)
+    w.move_to(40.0, 60.0)
+    w.maximize()
+    let text = encode_window(w)
+    let decoded = decode_window(text)
+    assert decoded is .Some(_)
+    if decoded is .Some(saved) {
+        assert saved.width == .Some(1100.0)
+        assert saved.height == .Some(700.0)
+        assert saved.x == .Some(40.0)
+        assert saved.y == .Some(60.0)
+        assert saved.maximized
+        let geometry = saved.geometry()
+        assert geometry.size == .Some([1100.0, 700.0])
+        assert geometry.position == .Some([40.0, 60.0])
+    }
+
+    let loaded = load_window(text, WorkArea { width: 1920.0, height: 1080.0 })
+    if loaded is .Some(back) {
+        assert back.width == 1100.0
+        assert back.height == 700.0
+        assert back.x == 40.0
+        assert back.y == 60.0
+        assert back.maximized
+    }
+
+    assert decode_window("not json") is .None
+    let fresh_load = load_window("{}", WorkArea {})
+    if fresh_load is .Some(fresh) {
+        assert fresh.width == DEFAULT_WIDTH
+    }
+}
+
+test "window persistence saves only real changes" {
+    let p = WindowPersistence {}
+    let w = new_window()
+    assert p.capture(w)
+    assert p.dirty
+    assert !p.capture(w)
+    let saved = p.take()
+    assert saved is .Some(_)
+    if saved is .Some(geometry) {
+        assert geometry.size == .Some([DEFAULT_WIDTH, DEFAULT_HEIGHT])
+    }
+    assert !p.dirty
+    assert p.take() is .None
+    w.move_to(10.0, 20.0)
+    assert p.capture(w)
+    assert p.dirty
+}
+
+test "chrome metrics follow platform, title bar and width" {
+    let linux = metrics(Chrome {})
+    assert !linux.narrow
+    assert linux.rail_visible
+    assert linux.rail_width == RAIL_WIDTH
+    assert linux.list_visible
+    assert linux.list_width == DEFAULT_SIDEBAR_WIDTH
+    assert linux.conversation_x == RAIL_WIDTH + DEFAULT_SIDEBAR_WIDTH
+    assert linux.conversation_width == DEFAULT_WIDTH - linux.conversation_x
+    assert !linux.chrome_in_headers
+    assert !linux.drawn_titlebar
+    assert linux.left_inset == 0.0
+    assert linux.right_inset == 0.0
+    assert linux.rail_first_plate_top == RAIL_GAP
+
+    let mac = metrics(Chrome { platform: .MacOs, traffic_light_inset: 80.0 })
+    assert mac.chrome_in_headers
+    assert !mac.drawn_titlebar
+    assert mac.left_inset == 80.0
+    assert mac.right_inset == 0.0
+    assert mac.rail_buttons_row == HEADER_HEIGHT
+    assert mac.rail_first_plate_top == HEADER_HEIGHT + RAIL_GAP
+
+    let custom = metrics(Chrome {
+        caption_left: 120.0,
+        caption_right: 100.0,
+        custom_titlebar: true,
+    })
+    assert custom.chrome_in_headers
+    assert custom.drawn_titlebar
+    assert custom.left_inset == 120.0
+    assert custom.right_inset == 100.0
+    assert custom.rail_buttons_row == HEADER_HEIGHT
+
+    let hiding = metrics(Chrome {
+        custom_titlebar: true,
+        caption_left: 120.0,
+        sidebar_visible: false,
+    })
+    assert !hiding.list_visible
+    assert hiding.list_width == 0.0
+    assert hiding.rail_buttons_row == CAPTION_HEIGHT
+    assert hiding.rail_width == RAIL_WIDTH
+
+    let narrow = metrics(Chrome { width: 700.0 })
+    assert narrow.narrow
+    assert !narrow.rail_visible
+    assert !narrow.list_visible
+    assert narrow.rail_width == 0.0
+    assert narrow.conversation_x == 0.0
+    assert narrow.conversation_width == 700.0
+
+    let fullscreen = metrics(Chrome {
+        platform: .MacOs,
+        fullscreen: true,
+        traffic_light_inset: 80.0,
+    })
+    assert !fullscreen.chrome_in_headers
+    assert fullscreen.left_inset == 0.0
+    assert fullscreen.rail_buttons_row == 0.0
+}
+
+test "rail geometry follows the window and scrolls when short" {
+    let chrome = Chrome {}
+    let layout = rail_layout(chrome, 5)
+    assert layout.visible
+    assert layout.width == RAIL_WIDTH
+    assert layout.list_x == RAIL_WIDTH
+    assert layout.list_width == DEFAULT_SIDEBAR_WIDTH
+    assert layout.first_plate_top == RAIL_GAP
+    assert !layout.scrolls
+    assert layout.height == DEFAULT_HEIGHT
+    assert layout.content_height == DEFAULT_HEIGHT
+
+    let short = rail_layout(Chrome { height: 100.0 }, 5)
+    assert short.scrolls
+    assert short.height > 100.0
+    assert short.height == zapfast_ui.ui_rail.minimum_height(5, false).to_f32()
+
+    let narrow = rail_layout(Chrome { width: 600.0 }, 5)
+    assert !narrow.visible
+    assert narrow.width == 0.0
+    assert narrow.list_x == 0.0
+    assert narrow.list_width == 0.0
+    assert narrow.height == 0.0
+
+    let hidden_list = rail_layout(Chrome { sidebar_visible: false }, 5)
+    assert hidden_list.visible
+    assert hidden_list.width == RAIL_WIDTH
+    assert hidden_list.list_width == 0.0
+    assert hidden_list.content_height
+        == zapfast_ui.ui_rail.height(DEFAULT_HEIGHT.to_f64(), 5, true).to_f32()
+}
+
+test "focus cycles through live stops and skips hidden ones" {
+    let f = FocusState { conversation_open: true }
+    assert focus_order(f.clone()).len() == 4
+    assert f.focus(.Composer) == .Composer
+    assert f.previous == .Unfocused
+    assert f.advance(1) == .Rail
+    assert f.advance(1) == .ChatList
+    assert f.advance(1) == .Conversation
+    assert f.advance(-1) == .ChatList
+    assert f.focus(.Search) == .ChatList
+
+    let narrow = FocusState {
+        conversation_open: true,
+        rail_visible: false,
+        list_visible: false,
+    }
+    assert narrow.focus(.ChatList) == .Unfocused
+    assert narrow.focus(.Conversation) == .Conversation
+    assert narrow.advance(1) == .Composer
+    assert narrow.focus(.Rail) == .Composer
+}
+
+test "escape closes search and steps back through layers" {
+    let f = FocusState { conversation_open: true }
+    assert f.focus(.Composer) == .Composer
+    assert f.toggle_search(true) == .Search
+    assert f.search_open
+    assert f.escape() == .Composer
+    assert !f.search_open
+    assert f.focus(.Composer) == .Composer
+    assert f.escape() == .Conversation
+    assert f.escape() == .ChatList
+    assert f.escape() == .Rail
+    assert f.escape() == .Unfocused
+
+    f.focus(.ChatList)
+    f.toggle_search(true)
+    assert f.current == .Search
+    assert f.search_open
+
+    let closed = FocusState {}
+    closed.focus(.Rail)
+    closed.toggle_search(true)
+    assert closed.current == .Rail
+    assert !closed.search_open
+
+    let closing = FocusState { conversation_open: true }
+    closing.focus(.Search)
+    closing.sync_layout(true, true, true)
+    closing.toggle_search(true)
+    assert closing.current == .Search
+    assert closing.close_conversation() == .ChatList
+    assert !closing.conversation_open
+    assert !closing.search_open
+
+    let became_narrow = FocusState { conversation_open: true }
+    became_narrow.focus(.ChatList)
+    assert became_narrow.sync_layout(false, false, true) == .Conversation
+    assert became_narrow.sync_layout(false, false, false) == .Unfocused
+}
+
+test "scroll pins to the bottom or remembers where the reader left" {
+    let s = ScrollState {}
+    s.resize(1000.0, 400.0)
+    assert s.maximum() == 600.0
+    assert s.offset == 600.0
+    assert s.at_bottom()
+    assert s.pinned_bottom
+
+    assert s.scroll_to(200.0) == 200.0
+    assert !s.pinned_bottom
+    assert !s.new_messages(3)
+    assert s.unread_while_away == 3
+    assert s.offset == 200.0
+
+    s.request(.Bottom)
+    assert s.pending is .Some(_)
+    assert s.resolve() == 600.0
+    assert s.pinned_bottom
+    assert s.unread_while_away == 0
+    assert s.pending is .None
+    assert s.new_messages(2)
+
+    assert s.scroll_by(-250.0) == 350.0
+    s.resize(1200.0, 400.0)
+    assert s.offset == 350.0
+    assert !s.pinned_bottom
+
+    s.request(.Top)
+    assert s.resolve() == 0.0
+    assert !s.pinned_bottom
+    s.request(.By(9999.0))
+    assert s.resolve() == 800.0
+    assert s.pinned_bottom
+
+    s.scroll_to(-100.0)
+    assert s.offset == 0.0
+    s.reset(200.0, 400.0)
+    assert s.offset == 0.0
+    assert s.at_bottom()
+    assert s.maximum() == 0.0
+    assert s.new_messages(5)
+}
+
+test "theme choices resolve dark or light" {
+    let t = new_theme(.System, .None, .None, false)
+    assert !t.is_dark()
+    assert t.palette().dark == false
+    assert t.system_changed(.Some(true))
+    assert t.is_dark()
+    assert t.revision == 1
+    assert !t.system_changed(.Some(true))
+
+    assert t.set_choice(.Light)
+    assert !t.is_dark()
+    assert !t.set_choice(.Light)
+    assert t.set_choice(.Dark)
+    assert t.is_dark()
+
+    let cached = new_theme(.Light, .Some(false), .Some(true), false)
+    assert cached.is_dark()
+    assert cached.cached_palette(.Some(false))
+    assert !cached.is_dark()
+    assert !cached.cached_palette(.None)
+    assert cached.cached_palette(.Some(true))
+    assert cached.is_dark()
+
+    let messages = ThemeState {
+        choice: .Messages,
+        system_dark: .Some(true),
+        dark: true,
+    }
+    let dark_palette = messages.palette()
+    assert dark_palette.dark
+    assert dark_palette.bubbles == zapfast_ui.theme.BubbleStyle.Messages
+    let light_messages = ThemeState { choice: .Messages }
+    let light_palette = light_messages.palette()
+    assert !light_palette.dark
+    assert light_palette.bubbles == zapfast_ui.theme.BubbleStyle.Messages
+}
+
+test "cycling the theme chooses each option in order" {
+    let t = new_theme(.System, .None, .None, false)
+    assert t.cycle() == .Light
+    assert t.cycle() == .Dark
+    assert t.cycle() == .Messages
+    assert t.cycle() == .System
+}
+
+test "a new maximized window is asked again until it settles" {
+    let p = new_pending_maximize(0)
+    assert p.step(.Some(false), false, 50) == .Wait(0)
+    assert p.step(.Some(false), true, 100) == .Ask
+    assert p.asked_ms == .Some(100)
+    assert p.step(.Some(false), true, 150) == .Wait(200)
+    assert p.step(.Some(false), true, 300) == .Wait(50)
+    assert p.step(.Some(false), true, 350) == .Ask
+    assert p.asked_ms == .Some(350)
+    assert p.step(.Some(true), true, 375) == .Done
+    assert p.step(.Some(false), true, 2001) == .Done
+}
