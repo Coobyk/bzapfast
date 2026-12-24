@@ -401,9 +401,6 @@ priv fn read_huffman_code(mut r: LBitReader, alphabet_size: u64) -> Option<Huffm
                 symbol += repeat
             }
         }
-        if symbol < alphabet_size {
-            return .None
-        }
     }
     build_huffman(lengths)
 }
@@ -746,7 +743,7 @@ priv fn select_predictor(a: u32, b: u32, c: u32) -> u32 {
 
 priv fn predictor(mode: u64, left: u32, top: u32, top_right: u32, top_left: u32) -> u32 {
     if mode == 0 {
-        return 0
+        return 0xff000000
     }
     if mode == 1 {
         return left
@@ -809,7 +806,7 @@ priv fn inverse_predictor(input: Vec<u32>, t: Transform) -> Option<Vec<u32>> {
         while x < width {
             let at = y * width + x
             if y == 0 && x == 0 {
-                out[at] = input[at]
+                out[at] = add_pixels(input[at], 0xff000000)
             } else if y == 0 {
                 out[at] = add_pixels(input[at], out[at - 1])
             } else if x == 0 {
@@ -1059,9 +1056,1734 @@ pub fn decode_alpha(data: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
 // VP8 lossy (key frames)
 // ---------------------------------------------------------------------------
 
-/// Decodes a VP8 key frame chunk to opaque RGB (alpha is 255).
+// RFC 6386 section 13.5: default coefficient probabilities and update
+// probabilities, flattened as [type][band][context][entry].
+
+priv const COEFF_PROBA_DEFAULT: [u8; 1056] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128,
+    189, 129, 242, 255, 227, 213, 255, 219, 128, 128, 128, 106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128,
+    1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128, 181, 133, 238, 254, 221, 234, 255, 154, 128, 128, 128,
+    78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128, 1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128,
+    184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128, 77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128,
+    1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128, 170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128,
+    37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128, 1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128,
+    207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128, 102, 103, 231, 255, 211, 171, 128, 128, 128, 128, 128,
+    1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128, 177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128,
+    80, 129, 211, 255, 194, 224, 128, 128, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    246, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    198, 35, 237, 223, 193, 187, 162, 160, 145, 155, 62, 131, 45, 198, 221, 172, 176, 220, 157, 252, 221, 1,
+    68, 47, 146, 208, 149, 167, 221, 162, 255, 223, 128, 1, 149, 241, 255, 221, 224, 255, 255, 128, 128, 128,
+    184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128, 81, 99, 181, 242, 176, 190, 249, 202, 255, 255, 128,
+    1, 129, 232, 253, 214, 197, 242, 196, 255, 255, 128, 99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128,
+    23, 91, 163, 242, 170, 187, 247, 210, 255, 255, 128, 1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128,
+    109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128, 44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128,
+    1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128, 94, 136, 225, 251, 218, 190, 255, 255, 128, 128, 128,
+    22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128, 1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128,
+    124, 143, 241, 255, 227, 234, 128, 128, 128, 128, 128, 35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128,
+    1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128, 121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128,
+    45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128, 1, 1, 251, 255, 213, 255, 128, 128, 128, 128, 128,
+    203, 1, 248, 255, 255, 128, 128, 128, 128, 128, 128, 137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128,
+    253, 9, 248, 251, 207, 208, 255, 192, 128, 128, 128, 175, 13, 224, 243, 193, 185, 249, 198, 255, 255, 128,
+    73, 17, 171, 221, 161, 179, 236, 167, 255, 234, 128, 1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128,
+    239, 90, 244, 250, 211, 209, 255, 255, 128, 128, 128, 155, 77, 195, 248, 188, 195, 255, 255, 128, 128, 128,
+    1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128, 201, 51, 219, 255, 196, 186, 128, 128, 128, 128, 128,
+    69, 46, 190, 239, 201, 218, 255, 228, 128, 128, 128, 1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128,
+    223, 165, 249, 255, 213, 255, 128, 128, 128, 128, 128, 141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+    1, 16, 248, 255, 255, 128, 128, 128, 128, 128, 128, 190, 36, 230, 255, 236, 255, 128, 128, 128, 128, 128,
+    149, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128, 240, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128, 213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128,
+    55, 93, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    202, 24, 213, 235, 186, 191, 220, 160, 240, 175, 255, 126, 38, 182, 232, 169, 184, 228, 174, 255, 187, 128,
+    61, 46, 138, 219, 151, 178, 240, 170, 255, 216, 128, 1, 112, 230, 250, 199, 191, 247, 159, 255, 255, 128,
+    166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128, 39, 77, 162, 232, 172, 180, 245, 178, 255, 255, 128,
+    1, 52, 220, 246, 198, 199, 249, 220, 255, 255, 128, 124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128,
+    24, 71, 130, 219, 154, 170, 243, 182, 255, 255, 128, 1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128,
+    149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128, 28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128,
+    1, 81, 230, 252, 204, 203, 255, 192, 128, 128, 128, 123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128,
+    20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128, 1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128,
+    168, 175, 246, 252, 235, 205, 255, 255, 128, 128, 128, 47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128,
+    1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128, 141, 84, 213, 252, 201, 202, 255, 219, 128, 128, 128,
+    42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    244, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+]
+
+
+priv const COEFF_UPDATE_PROBA: [u8; 1056] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 241, 252, 255, 255, 255, 255, 255, 255, 255, 255, 249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255, 250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    217, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255,
+    234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238, 253, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    247, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234, 251, 244, 254, 255, 255, 255, 255, 255, 255, 255,
+    251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255,
+    248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 252, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    249, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+
+priv const B_MODE_PROBA: [u8; 900] = [
+    231, 120, 48, 89, 115, 113, 120, 152, 112, 152, 179, 64, 126, 170, 118, 46, 70, 95, 175, 69, 143, 80,
+    85, 82, 72, 155, 103, 56, 58, 10, 171, 218, 189, 17, 13, 152, 114, 26, 17, 163, 44, 195, 21, 10,
+    173, 121, 24, 80, 195, 26, 62, 44, 64, 85, 144, 71, 10, 38, 171, 213, 144, 34, 26, 170, 46, 55,
+    19, 136, 160, 33, 206, 71, 63, 20, 8, 114, 114, 208, 12, 9, 226, 81, 40, 11, 96, 182, 84, 29,
+    16, 36, 134, 183, 89, 137, 98, 101, 106, 165, 148, 72, 187, 100, 130, 157, 111, 32, 75, 80, 66, 102,
+    167, 99, 74, 62, 40, 234, 128, 41, 53, 9, 178, 241, 141, 26, 8, 107, 74, 43, 26, 146, 73, 166,
+    49, 23, 157, 65, 38, 105, 160, 51, 52, 31, 115, 128, 104, 79, 12, 27, 217, 255, 87, 17, 7, 87,
+    68, 71, 44, 114, 51, 15, 186, 23, 47, 41, 14, 110, 182, 183, 21, 17, 194, 66, 45, 25, 102, 197,
+    189, 23, 18, 22, 88, 88, 147, 150, 42, 46, 45, 196, 205, 43, 97, 183, 117, 85, 38, 35, 179, 61,
+    39, 53, 200, 87, 26, 21, 43, 232, 171, 56, 34, 51, 104, 114, 102, 29, 93, 77, 39, 28, 85, 171,
+    58, 165, 90, 98, 64, 34, 22, 116, 206, 23, 34, 43, 166, 73, 107, 54, 32, 26, 51, 1, 81, 43,
+    31, 68, 25, 106, 22, 64, 171, 36, 225, 114, 34, 19, 21, 102, 132, 188, 16, 76, 124, 62, 18, 78,
+    95, 85, 57, 50, 48, 51, 193, 101, 35, 159, 215, 111, 89, 46, 111, 60, 148, 31, 172, 219, 228, 21,
+    18, 111, 112, 113, 77, 85, 179, 255, 38, 120, 114, 40, 42, 1, 196, 245, 209, 10, 25, 109, 88, 43,
+    29, 140, 166, 213, 37, 43, 154, 61, 63, 30, 155, 67, 45, 68, 1, 209, 100, 80, 8, 43, 154, 1,
+    51, 26, 71, 142, 78, 78, 16, 255, 128, 34, 197, 171, 41, 40, 5, 102, 211, 183, 4, 1, 221, 51,
+    50, 17, 168, 209, 192, 23, 25, 82, 138, 31, 36, 171, 27, 166, 38, 44, 229, 67, 87, 58, 169, 82,
+    115, 26, 59, 179, 63, 59, 90, 180, 59, 166, 93, 73, 154, 40, 40, 21, 116, 143, 209, 34, 39, 175,
+    47, 15, 16, 183, 34, 223, 49, 45, 183, 46, 17, 33, 183, 6, 98, 15, 32, 183, 57, 46, 22, 24,
+    128, 1, 54, 17, 37, 65, 32, 73, 115, 28, 128, 23, 128, 205, 40, 3, 9, 115, 51, 192, 18, 6,
+    223, 87, 37, 9, 115, 59, 77, 64, 21, 47, 104, 55, 44, 218, 9, 54, 53, 130, 226, 64, 90, 70,
+    205, 40, 41, 23, 26, 57, 54, 57, 112, 184, 5, 41, 38, 166, 213, 30, 34, 26, 133, 152, 116, 10,
+    32, 134, 39, 19, 53, 221, 26, 114, 32, 73, 255, 31, 9, 65, 234, 2, 15, 1, 118, 73, 75, 32,
+    12, 51, 192, 255, 160, 43, 51, 88, 31, 35, 67, 102, 85, 55, 186, 85, 56, 21, 23, 111, 59, 205,
+    45, 37, 192, 55, 38, 70, 124, 73, 102, 1, 34, 98, 125, 98, 42, 88, 104, 85, 117, 175, 82, 95,
+    84, 53, 89, 128, 100, 113, 101, 45, 75, 79, 123, 47, 51, 128, 81, 171, 1, 57, 17, 5, 71, 102,
+    57, 53, 41, 49, 38, 33, 13, 121, 57, 73, 26, 1, 85, 41, 10, 67, 138, 77, 110, 90, 47, 114,
+    115, 21, 2, 10, 102, 255, 166, 23, 6, 101, 29, 16, 10, 85, 128, 101, 196, 26, 57, 18, 10, 102,
+    102, 213, 34, 20, 43, 117, 20, 15, 36, 163, 128, 68, 1, 26, 102, 61, 71, 37, 34, 53, 31, 243,
+    192, 69, 60, 71, 38, 73, 119, 28, 222, 37, 68, 45, 128, 34, 1, 47, 11, 245, 171, 62, 17, 19,
+    70, 146, 85, 55, 62, 70, 37, 43, 37, 154, 100, 163, 85, 160, 1, 63, 9, 92, 136, 28, 64, 32,
+    201, 85, 75, 15, 9, 9, 64, 255, 184, 119, 16, 86, 6, 28, 5, 64, 255, 25, 248, 1, 56, 8,
+    17, 132, 137, 255, 55, 116, 128, 58, 15, 20, 82, 135, 57, 26, 121, 40, 164, 50, 31, 137, 154, 133,
+    25, 35, 218, 51, 103, 44, 131, 131, 123, 31, 6, 158, 86, 40, 64, 135, 148, 224, 45, 183, 128, 22,
+    26, 17, 131, 240, 154, 14, 1, 209, 45, 16, 21, 91, 64, 222, 7, 1, 197, 56, 21, 39, 155, 60,
+    138, 23, 102, 213, 83, 12, 13, 54, 192, 255, 68, 47, 28, 85, 26, 85, 85, 128, 128, 32, 146, 171,
+    18, 11, 7, 63, 144, 171, 4, 4, 246, 35, 27, 10, 146, 174, 171, 12, 26, 128, 190, 80, 35, 99,
+    180, 80, 126, 54, 45, 85, 126, 47, 87, 176, 51, 41, 20, 32, 101, 75, 128, 139, 118, 146, 116, 128,
+    85, 56, 41, 15, 176, 236, 85, 37, 9, 62, 71, 30, 17, 119, 118, 255, 17, 18, 138, 101, 38, 60,
+    138, 55, 70, 43, 26, 142, 146, 36, 19, 30, 171, 255, 97, 27, 20, 138, 45, 61, 62, 219, 1, 81,
+    188, 64, 32, 41, 20, 117, 151, 142, 20, 21, 163, 112, 19, 12, 61, 195, 128, 48, 4, 24,
+]
+
+
+priv const VP8_BANDS: [u64; 16] = [
+    0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7,
+]
+
+priv const VP8_ZIGZAG: [u64; 16] = [
+    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
+]
+
+priv const VP8_DC_TABLE: [u64; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17,
+    18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+    75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    91, 93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114,
+    116, 118, 122, 124, 126, 128, 130, 132, 134, 136, 138, 140, 143,
+    145, 148, 151, 154, 157,
+]
+
+priv const VP8_AC_TABLE: [i64; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+    36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76,
+    78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106,
+    108, 110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140,
+    143, 146, 149, 152, 155, 158, 161, 164, 167, 170, 173, 177, 181,
+    185, 189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 234,
+    239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+]
+
+priv struct BoolReader {
+    pub data: Vec<u8> = [],
+    pub pos: u64 = 0,
+    pub range: u32 = 255,
+    pub value: u32 = 0,
+    pub bit_count: u64 = 0,
+}
+
+priv fn BoolReader.new(bytes: [u8]) -> BoolReader {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    if data.len() < 2 {
+        return BoolReader {
+            data: [],
+            pos: 0,
+            range: 255,
+            value: 0,
+            bit_count: 0,
+        }
+    }
+    let value = (data[0].to_u32() << 8) | data[1].to_u32()
+    BoolReader {
+        data: data,
+        pos: 2,
+        range: 255,
+        value: value,
+        bit_count: 0,
+    }
+}
+
+priv fn BoolReader.get(mut r: BoolReader, probability: u8) -> u64 {
+    let split = 1u32 + (((r.range - 1) * probability.to_u32()) >> 8)
+    let split_shifted = split << 8
+    let bit: u64 = 0
+    if r.value >= split_shifted {
+        bit = 1
+        r.range -= split
+        r.value -= split_shifted
+    } else {
+        r.range = split
+    }
+    while r.range < 128 {
+        r.value <<= 1
+        r.range <<= 1
+        r.bit_count += 1
+        if r.bit_count == 8 {
+            r.bit_count = 0
+            if r.pos < r.data.len() {
+                r.value |= r.data[r.pos].to_u32()
+                r.pos += 1
+            }
+        }
+    }
+    bit
+}
+
+priv fn BoolReader.get_bool(mut r: BoolReader) -> u64 {
+    r.get(128)
+}
+
+priv fn BoolReader.get_uint(mut r: BoolReader, count: u64) -> u64 {
+    let value: u64 = 0
+    let left = count
+    while left > 0 {
+        left -= 1
+        value |= r.get(128) << left
+    }
+    value
+}
+
+priv fn BoolReader.get_signed_value(mut r: BoolReader, count: u64) -> i64 {
+    let magnitude = r.get_uint(count).to_i64()
+    if r.get(128) == 1 { -magnitude } else { magnitude }
+}
+
+priv fn BoolReader.get_optional_signed(mut r: BoolReader, count: u64) -> i64 {
+    if r.get(128) == 1 {
+        r.get_signed_value(count)
+    } else {
+        0
+    }
+}
+
+priv fn BoolReader.coeff_sign(mut r: BoolReader, magnitude: i64) -> i64 {
+    if r.get(128) == 1 { -magnitude } else { magnitude }
+}
+
+priv struct QuantMatrix {
+    pub y1_dc: i64 = 0,
+    pub y1_ac: i64 = 0,
+    pub y2_dc: i64 = 0,
+    pub y2_ac: i64 = 0,
+    pub uv_dc: i64 = 0,
+    pub uv_ac: i64 = 0,
+}
+
+priv fn quant_matrix(
+    q: i64,
+    absolute_delta: bool,
+    use_segment: bool,
+    dqy1_dc: i64,
+    dqy2_dc: i64,
+    dqy2_ac: i64,
+    dquv_dc: i64,
+    dquv_ac: i64,
+) -> QuantMatrix {
+    let matrix = QuantMatrix {}
+    let y1_dc = clip_q(q + dqy1_dc, 127)
+    let y1_ac = clip_q(q, 127)
+    let y2_dc = clip_q(q + dqy2_dc, 127)
+    let y2_ac = clip_q(q + dqy2_ac, 127)
+    let uv_dc = clip_q(q + dquv_dc, 117)
+    let uv_ac = clip_q(q + dquv_ac, 127)
+    matrix.y1_dc = VP8_DC_TABLE[y1_dc].to_i64()
+    matrix.y1_ac = VP8_AC_TABLE[y1_ac]
+    matrix.y2_dc = VP8_DC_TABLE[y2_dc].to_i64() * 2
+    let ac = (VP8_AC_TABLE[y2_ac] * 101581) >> 16
+    matrix.y2_ac = if ac < 8 { 8 } else { ac }
+    matrix.uv_dc = VP8_DC_TABLE[uv_dc].to_i64()
+    matrix.uv_ac = VP8_AC_TABLE[uv_ac]
+    matrix
+}
+
+priv fn clip_q(value: i64, limit: i64) -> u64 {
+    if value < 0 {
+        return 0
+    }
+    if value > limit {
+        return limit.to_u64()
+    }
+    value.to_u64()
+}
+
+priv struct CoeffBlock {
+    pub nz: u64 = 0,
+    pub values: [i16; 16] = [0; 16],
+}
+
+priv fn coeff_prob(probs: view Vec<u8>, t: u64, pos: u64, ctx: u64, entry: u64) -> u8 {
+    let band = VP8_BANDS[pos]
+    let index = (((t * 8 + band) * 3 + ctx) * 11 + entry)
+    if index < probs.len() {
+        probs[index]
+    } else {
+        128
+    }
+}
+
+priv fn get_large_value(
+    mut tr: BoolReader,
+    probs: view Vec<u8>,
+    t: u64,
+    pos: u64,
+    ctx: u64,
+) -> Option<u64> {
+    if tr.get(coeff_prob(probs, t, pos, ctx, 3)) == 0 {
+        if tr.get(coeff_prob(probs, t, pos, ctx, 4)) == 0 {
+            return .Some(2)
+        }
+        return .Some(3 + tr.get(coeff_prob(probs, t, pos, ctx, 5)))
+    }
+    if tr.get(coeff_prob(probs, t, pos, ctx, 6)) == 0 {
+        if tr.get(coeff_prob(probs, t, pos, ctx, 7)) == 0 {
+            return .Some(5 + tr.get(159))
+        }
+        return .Some(7 + 2 * tr.get(165) + tr.get(145))
+    }
+    let bit1 = tr.get(coeff_prob(probs, t, pos, ctx, 8))
+    let bit0 = tr.get(coeff_prob(probs, t, pos, ctx, 9 + bit1))
+    let cat = 2 * bit1 + bit0
+    let table: [u64; 12] = if cat == 0 {
+        [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    } else if cat == 1 {
+        [176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0]
+    } else if cat == 2 {
+        [180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0]
+    } else {
+        [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0]
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 12 && table[i] != 0 {
+        v = v * 2 + tr.get(table[i].to_u8())
+        i += 1
+    }
+    .Some(v + 3 + (8 << cat))
+}
+
+priv fn get_coeffs(
+    mut tr: BoolReader,
+    probs: view Vec<u8>,
+    t: u64,
+    ctx_start: u64,
+    q_dc: i64,
+    q_ac: i64,
+    n_start: u64,
+) -> Option<CoeffBlock> {
+    let block = CoeffBlock {}
+    let n = n_start
+    let ctx = ctx_start
+    while n < 16 {
+        if tr.get(coeff_prob(probs, t, n, ctx, 0)) == 0 {
+            block.nz = n
+            return .Some(block)
+        }
+        while tr.get(coeff_prob(probs, t, n, ctx, 1)) == 0 {
+            n += 1
+            if n >= 16 {
+                block.nz = 16
+                return .Some(block)
+            }
+            ctx = 0
+        }
+        let large = tr.get(coeff_prob(probs, t, n, ctx, 2)) != 0
+        let magnitude: i64 = 0
+        let next_ctx: u64 = 0
+        if large {
+            magnitude = get_large_value(mut tr, probs, t, n, ctx)?.to_i64()
+            next_ctx = 2
+        } else {
+            magnitude = 1
+            next_ctx = 1
+        }
+        let signed = tr.coeff_sign(magnitude)
+        let quant = if n > 0 { q_ac } else { q_dc }
+        block.values[VP8_ZIGZAG[n]] = (signed * quant).to_i16()
+        n += 1
+        ctx = next_ctx
+    }
+    block.nz = 16
+    .Some(block)
+}
+
+priv struct MbInfo {
+    pub segment: u64 = 0,
+    pub skip: bool = false,
+    pub is_i4x4: bool = false,
+    pub y_modes: [u8; 16] = [0; 16],
+    pub uv_mode: u8 = 0,
+}
+
+priv fn mb_info() -> MbInfo {
+    MbInfo {
+        segment: 0,
+        skip: false,
+        is_i4x4: false,
+        y_modes: [0; 16],
+        uv_mode: 0,
+    }
+}
+
+priv struct Residuals {
+    pub y: Vec<i16> = [],
+    pub u: Vec<i16> = [],
+    pub v: Vec<i16> = [],
+    pub top_nz: u8 = 0,
+    pub top_dc: u8 = 0,
+    pub left_nz: u8 = 0,
+    pub left_dc: u8 = 0,
+    pub non_zero: bool = false,
+}
+
+priv fn zero_coeffs(count: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+priv fn nz_code_bits(nz_coeffs: u64, nz: u64, dc_nz: bool) -> u64 {
+    let value = nz_coeffs << 2
+    if nz > 3 {
+        value | 3
+    } else if nz > 1 {
+        value | 2
+    } else if dc_nz {
+        value | 1
+    } else {
+        value
+    }
+}
+
+priv struct FilterStrength {
+    pub limit: i64 = 0,
+    pub ilevel: i64 = 0,
+    pub hev: i64 = 0,
+}
+
+priv fn filter_strength(level_in: i64, sharpness: i64) -> FilterStrength {
+    let level = if level_in < 0 { 0 } else if level_in > 63 { 63 } else { level_in }
+    let out = FilterStrength {}
+    if level > 0 {
+        let ilevel_in = if sharpness > 4 { level >> 2 } else if sharpness > 0 { level >> 1 } else { level }
+        let cap = 9 - sharpness
+        let ilevel = if ilevel_in > cap { cap } else { ilevel_in }
+        out.ilevel = if ilevel < 1 { 1 } else { ilevel }
+        out.limit = 2 * level + out.ilevel
+        out.hev = if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+    } else {
+        out.limit = 0
+    }
+    out
+}
+
+
+priv fn fill_plane(stride: u64, rows: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let total = stride * rows
+    while out.len() < total {
+        out.push(value)
+    }
+    out
+}
+
+priv fn pget(plane: view Vec<u8>, stride: u64, x: i64, y: i64) -> i64 {
+    let col = (x + 1).to_u64()
+    let row = (y + 1).to_u64()
+    plane[row * stride + col].to_i64()
+}
+
+priv fn pset(mut plane: Vec<u8>, stride: u64, x: i64, y: i64, value: i64) {
+    let col = (x + 1).to_u64()
+    let row = (y + 1).to_u64()
+    plane[row * stride + col] = clip_u8(value)
+}
+
+priv fn clip_u8(value: i64) -> u8 {
+    if value < 0 {
+        0
+    } else if value > 255 {
+        255
+    } else {
+        value.to_u8()
+    }
+}
+
+priv fn predict_block(
+    mut plane: Vec<u8>,
+    stride: u64,
+    x0: i64,
+    y0: i64,
+    size: u64,
+    mode: u8,
+    has_top: bool,
+    has_left: bool,
+) {
+    if mode == 1 {
+        let i: u64 = 0
+        while i < size {
+            let value = pget(plane, stride, x0 + i.to_i64(), y0 - 1)
+            let y: u64 = 0
+            while y < size {
+                pset(mut plane, stride, x0 + i.to_i64(), y0 + y.to_i64(), value)
+                y += 1
+            }
+            i += 1
+        }
+        return
+    }
+    if mode == 2 {
+        let i: u64 = 0
+        while i < size {
+            let value = pget(plane, stride, x0 - 1, y0 + i.to_i64())
+            let x: u64 = 0
+            while x < size {
+                pset(mut plane, stride, x0 + x.to_i64(), y0 + i.to_i64(), value)
+                x += 1
+            }
+            i += 1
+        }
+        return
+    }
+    if mode == 3 {
+        let top_left = pget(plane, stride, x0 - 1, y0 - 1)
+        let y: u64 = 0
+        while y < size {
+            let left = pget(plane, stride, x0 - 1, y0 + y.to_i64())
+            let x: u64 = 0
+            while x < size {
+                let top = pget(plane, stride, x0 + x.to_i64(), y0 - 1)
+                pset(mut plane, stride, x0 + x.to_i64(), y0 + y.to_i64(), clip_u8(left + top - top_left).to_i64())
+                x += 1
+            }
+            y += 1
+        }
+        return
+    }
+    let dc: i64 = 0
+    if has_top && has_left {
+        let sum: i64 = 0
+        let i: u64 = 0
+        while i < size {
+            sum += pget(plane, stride, x0 + i.to_i64(), y0 - 1)
+            sum += pget(plane, stride, x0 - 1, y0 + i.to_i64())
+            i += 1
+        }
+        dc = (size.to_i64() + sum) >> (if size == 16 { 5 } else { 4 })
+    } else if has_top {
+        let sum: i64 = 0
+        let i: u64 = 0
+        while i < size {
+            sum += pget(plane, stride, x0 + i.to_i64(), y0 - 1)
+            i += 1
+        }
+        dc = ((size / 2).to_i64() + sum) >> (if size == 16 { 4 } else { 3 })
+    } else if has_left {
+        let sum: i64 = 0
+        let i: u64 = 0
+        while i < size {
+            sum += pget(plane, stride, x0 - 1, y0 + i.to_i64())
+            i += 1
+        }
+        dc = ((size / 2).to_i64() + sum) >> (if size == 16 { 4 } else { 3 })
+    } else {
+        dc = 128
+    }
+    let y: u64 = 0
+    while y < size {
+        let x: u64 = 0
+        while x < size {
+            pset(mut plane, stride, x0 + x.to_i64(), y0 + y.to_i64(), dc)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn avg2(a: i64, b: i64) -> i64 {
+    (a + b + 1) >> 1
+}
+
+priv fn avg3(a: i64, b: i64, c: i64) -> i64 {
+    (a + 2 * b + c + 2) >> 2
+}
+
+priv fn predict_4x4(
+    mut plane: Vec<u8>,
+    stride: u64,
+    x0: i64,
+    y0: i64,
+    mode: u8,
+) {
+    let top: [i64; 8] = [0; 8]
+    let left: [i64; 4] = [0; 4]
+    let i: u64 = 0
+    while i < 8 {
+        top[i] = pget(plane, stride, x0 + i.to_i64(), y0 - 1)
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        left[i] = pget(plane, stride, x0 - 1, y0 + i.to_i64())
+        i += 1
+    }
+    let x = pget(plane, stride, x0 - 1, y0 - 1)
+    let out: [i64; 16] = [0; 16]
+    if mode == 0 {
+        let sum: i64 = 4
+        i = 0
+        while i < 4 {
+            sum += top[i] + left[i]
+            i += 1
+        }
+        let dc = sum >> 3
+        i = 0
+        while i < 16 {
+            out[i] = dc
+            i += 1
+        }
+    } else if mode == 1 {
+        let yy: u64 = 0
+        while yy < 4 {
+            let xx: u64 = 0
+            while xx < 4 {
+                out[yy * 4 + xx] = clip_u8(left[yy] + top[xx] - x).to_i64()
+                xx += 1
+            }
+            yy += 1
+        }
+    } else if mode == 2 {
+        let vals: [i64; 4] = [
+            avg3(x, top[0], top[1]),
+            avg3(top[0], top[1], top[2]),
+            avg3(top[1], top[2], top[3]),
+            avg3(top[2], top[3], top[4]),
+        ]
+        let yy: u64 = 0
+        while yy < 4 {
+            let xx: u64 = 0
+            while xx < 4 {
+                out[yy * 4 + xx] = vals[xx]
+                xx += 1
+            }
+            yy += 1
+        }
+    } else if mode == 3 {
+        let rows: [i64; 4] = [
+            avg3(x, left[0], left[1]),
+            avg3(left[0], left[1], left[2]),
+            avg3(left[1], left[2], left[3]),
+            avg3(left[2], left[3], left[3]),
+        ]
+        let yy: u64 = 0
+        while yy < 4 {
+            let xx: u64 = 0
+            while xx < 4 {
+                out[yy * 4 + xx] = rows[yy]
+                xx += 1
+            }
+            yy += 1
+        }
+    } else if mode == 4 {
+        out[12] = avg3(left[1], left[2], left[3])
+        out[13] = avg3(left[0], left[1], left[2])
+        out[8] = out[13]
+        out[14] = avg3(x, left[0], left[1])
+        out[9] = out[14]
+        out[4] = out[14]
+        out[15] = avg3(top[0], x, left[0])
+        out[10] = out[15]
+        out[5] = out[15]
+        out[0] = out[15]
+        out[11] = avg3(top[1], top[0], x)
+        out[6] = out[11]
+        out[1] = out[11]
+        out[7] = avg3(top[2], top[1], top[0])
+        out[2] = out[7]
+        out[3] = avg3(top[3], top[2], top[1])
+    } else if mode == 5 {
+        out[0] = avg2(x, top[0])
+        out[9] = out[0]
+        out[1] = avg2(top[0], top[1])
+        out[10] = out[1]
+        out[2] = avg2(top[1], top[2])
+        out[11] = out[2]
+        out[3] = avg2(top[2], top[3])
+        out[12] = avg3(left[2], left[1], left[0])
+        out[8] = avg3(left[1], left[0], x)
+        out[4] = avg3(left[0], x, top[0])
+        out[13] = out[4]
+        out[5] = avg3(x, top[0], top[1])
+        out[14] = out[5]
+        out[6] = avg3(top[0], top[1], top[2])
+        out[15] = out[6]
+        out[7] = avg3(top[1], top[2], top[3])
+    } else if mode == 6 {
+        out[0] = avg3(top[0], top[1], top[2])
+        out[1] = avg3(top[1], top[2], top[3])
+        out[4] = out[1]
+        out[2] = avg3(top[2], top[3], top[4])
+        out[5] = out[2]
+        out[8] = out[2]
+        out[3] = avg3(top[3], top[4], top[5])
+        out[6] = out[3]
+        out[9] = out[3]
+        out[12] = out[3]
+        out[7] = avg3(top[4], top[5], top[6])
+        out[10] = out[7]
+        out[13] = out[7]
+        out[11] = avg3(top[5], top[6], top[7])
+        out[14] = out[11]
+        out[15] = avg3(top[6], top[7], top[7])
+    } else if mode == 7 {
+        out[0] = avg2(top[0], top[1])
+        out[1] = avg2(top[1], top[2])
+        out[8] = out[1]
+        out[2] = avg2(top[2], top[3])
+        out[9] = out[2]
+        out[3] = avg2(top[3], top[4])
+        out[10] = out[3]
+        out[4] = avg3(top[0], top[1], top[2])
+        out[5] = avg3(top[1], top[2], top[3])
+        out[12] = out[5]
+        out[6] = avg3(top[2], top[3], top[4])
+        out[13] = out[6]
+        out[7] = avg3(top[3], top[4], top[5])
+        out[14] = out[7]
+        out[11] = avg3(top[4], top[5], top[6])
+        out[15] = avg3(top[5], top[6], top[7])
+    } else if mode == 8 {
+        out[0] = avg2(left[0], x)
+        out[6] = out[0]
+        out[4] = avg2(left[1], left[0])
+        out[10] = out[4]
+        out[8] = avg2(left[2], left[1])
+        out[14] = out[8]
+        out[12] = avg2(left[3], left[2])
+        out[3] = avg3(top[0], top[1], top[2])
+        out[2] = avg3(x, top[0], top[1])
+        out[1] = avg3(left[0], x, top[0])
+        out[7] = out[1]
+        out[5] = avg3(left[1], left[0], x)
+        out[11] = out[5]
+        out[9] = avg3(left[2], left[1], left[0])
+        out[15] = out[9]
+        out[13] = avg3(left[3], left[2], left[1])
+    } else {
+        out[0] = avg2(left[0], left[1])
+        out[2] = avg2(left[1], left[2])
+        out[4] = out[2]
+        out[6] = avg2(left[2], left[3])
+        out[8] = out[6]
+        out[1] = avg3(left[0], left[1], left[2])
+        out[3] = avg3(left[1], left[2], left[3])
+        out[5] = out[3]
+        out[7] = avg3(left[2], left[3], left[3])
+        out[9] = out[7]
+        out[10] = left[3]
+        out[11] = left[3]
+        out[12] = left[3]
+        out[13] = left[3]
+        out[14] = left[3]
+        out[15] = left[3]
+    }
+    let yy: u64 = 0
+    while yy < 4 {
+        let xx: u64 = 0
+        while xx < 4 {
+            pset(mut plane, stride, x0 + xx.to_i64(), y0 + yy.to_i64(), out[yy * 4 + xx])
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+priv fn dct_mul1(a: i64) -> i64 {
+    ((a * 20091) >> 16) + a
+}
+
+priv fn dct_mul2(a: i64) -> i64 {
+    (a * 35468) >> 16
+}
+
+priv fn add_dct_block(
+    mut plane: Vec<u8>,
+    stride: u64,
+    x0: i64,
+    y0: i64,
+    coeffs: [i16; 16],
+) {
+    let tmp: [i64; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 4 {
+        let a = coeffs[i].to_i64() + coeffs[8 + i].to_i64()
+        let b = coeffs[i].to_i64() - coeffs[8 + i].to_i64()
+        let c = dct_mul2(coeffs[4 + i].to_i64()) - dct_mul1(coeffs[12 + i].to_i64())
+        let d = dct_mul1(coeffs[4 + i].to_i64()) + dct_mul2(coeffs[12 + i].to_i64())
+        tmp[i * 4] = a + d
+        tmp[i * 4 + 1] = b + c
+        tmp[i * 4 + 2] = b - c
+        tmp[i * 4 + 3] = a - d
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        let dc = tmp[i] + 4
+        let a = dc + tmp[8 + i]
+        let b = dc - tmp[8 + i]
+        let c = dct_mul2(tmp[4 + i]) - dct_mul1(tmp[12 + i])
+        let d = dct_mul1(tmp[4 + i]) + dct_mul2(tmp[12 + i])
+        let out: [i64; 4] = [a + d, b + c, b - c, a - d]
+        let col: u64 = 0
+        while col < 4 {
+            let py = y0 + i.to_i64()
+            let px = x0 + col.to_i64()
+            let existing = pget(plane, stride, px, py)
+            pset(mut plane, stride, px, py, existing + (out[col] >> 3))
+            col += 1
+        }
+        i += 1
+    }
+}
+
+priv fn wht_transform(input: [i16; 16]) -> [i16; 16] {
+    let tmp: [i64; 16] = [0; 16]
+    let out: [i16; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 4 {
+        let a0 = input[i].to_i64() + input[12 + i].to_i64()
+        let a1 = input[4 + i].to_i64() + input[8 + i].to_i64()
+        let a2 = input[4 + i].to_i64() - input[8 + i].to_i64()
+        let a3 = input[i].to_i64() - input[12 + i].to_i64()
+        tmp[i] = a0 + a1
+        tmp[8 + i] = a0 - a1
+        tmp[4 + i] = a3 + a2
+        tmp[12 + i] = a3 - a2
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        let base = i * 4
+        let dc = tmp[base] + 3
+        let a0 = dc + tmp[base + 3]
+        let a1 = tmp[base + 1] + tmp[base + 2]
+        let a2 = tmp[base + 1] - tmp[base + 2]
+        let a3 = dc - tmp[base + 3]
+        out[base] = ((a0 + a1) >> 3).to_i16()
+        out[base + 1] = ((a3 + a2) >> 3).to_i16()
+        out[base + 2] = ((a0 - a1) >> 3).to_i16()
+        out[base + 3] = ((a3 - a2) >> 3).to_i16()
+        i += 1
+    }
+    out
+}
+
+priv fn decode_residuals(
+    mut tr: BoolReader,
+    info: MbInfo,
+    q: QuantMatrix,
+    probs: view Vec<u8>,
+    top_nz: u8,
+    top_dc: u8,
+    left_nz: u8,
+    left_dc: u8,
+) -> Option<Residuals> {
+    let res = Residuals {
+        y: zero_coeffs(256),
+        u: zero_coeffs(64),
+        v: zero_coeffs(64),
+        top_nz: top_nz,
+        top_dc: top_dc,
+        left_nz: left_nz,
+        left_dc: left_dc,
+        non_zero: false,
+    }
+    if info.skip {
+        res.top_nz = 0
+        res.left_nz = 0
+        if !info.is_i4x4 {
+            res.top_dc = 0
+            res.left_dc = 0
+        }
+        return .Some(res)
+    }
+    let first: u64 = if info.is_i4x4 { 0 } else { 1 }
+    let ac_type: u64 = if info.is_i4x4 { 3 } else { 0 }
+    if !info.is_i4x4 {
+        let ctx = top_dc.to_u64() + left_dc.to_u64()
+        let block = get_coeffs(mut tr, probs, 1, ctx, q.y2_dc, q.y2_ac, 0)?
+        let dc_flag = if block.nz > 0 { 1u8 } else { 0u8 }
+        res.top_dc = dc_flag
+        res.left_dc = dc_flag
+        if block.nz > 1 {
+            let wht = wht_transform(block.values)
+            let i: u64 = 0
+            while i < 16 {
+                res.y[i * 16] = wht[i]
+                i += 1
+            }
+        } else if block.nz == 1 {
+            let dc0 = ((block.values[0].to_i64() + 3) >> 3).to_i16()
+            let i: u64 = 0
+            while i < 16 {
+                res.y[i * 16] = dc0
+                i += 1
+            }
+        }
+    }
+    let tnz = (top_nz & 0x0f).to_u64()
+    let lnz = (left_nz & 0x0f).to_u64()
+    let non_zero_y: u64 = 0
+    let y_block: u64 = 0
+    while y_block < 4 {
+        let l = lnz & 1
+        let nz_coeffs: u64 = 0
+        let x_block: u64 = 0
+        while x_block < 4 {
+            let ctx = l + (tnz & 1)
+            let block = get_coeffs(mut tr, probs, ac_type, ctx, q.y1_dc, q.y1_ac, first)?
+            let base = (y_block * 4 + x_block) * 16
+            let k: u64 = first
+            while k < 16 {
+                res.y[base + k] = block.values[k]
+                k += 1
+            }
+            l = if block.nz > first { 1 } else { 0 }
+            tnz = (tnz >> 1) | (l << 7)
+            nz_coeffs = nz_code_bits(nz_coeffs, block.nz, res.y[base] != 0)
+            x_block += 1
+        }
+        tnz >>= 4
+        lnz = (lnz >> 1) | (l << 7)
+        non_zero_y = (non_zero_y << 8) | nz_coeffs
+        y_block += 1
+    }
+    let out_t_nz = tnz
+    let out_l_nz = lnz >> 4
+    let non_zero_uv: u64 = 0
+    let ch: u64 = 0
+    while ch < 4 {
+        let ctnz = (top_nz.to_u64() >> (4 + ch)) & 0xff
+        let clnz = (left_nz.to_u64() >> (4 + ch)) & 0xff
+        let nz_coeffs: u64 = 0
+        let cy: u64 = 0
+        while cy < 2 {
+            let l = clnz & 1
+            let cx: u64 = 0
+            while cx < 2 {
+                let ctx = l + (ctnz & 1)
+                let block = get_coeffs(mut tr, probs, 2, ctx, q.uv_dc, q.uv_ac, 0)?
+                let base = (cy * 2 + cx) * 16
+                let k: u64 = 0
+                while k < 16 {
+                    if ch == 0 {
+                        res.u[base + k] = block.values[k]
+                    } else {
+                        res.v[base + k] = block.values[k]
+                    }
+                    k += 1
+                }
+                l = if block.nz > 0 { 1 } else { 0 }
+                ctnz = (ctnz >> 1) | (l << 3)
+                nz_coeffs = nz_code_bits(nz_coeffs, block.nz, block.values[0] != 0)
+                cx += 1
+            }
+            ctnz >>= 2
+            clnz = (clnz >> 1) | (l << 5)
+            cy += 1
+        }
+        non_zero_uv |= nz_coeffs << (4 * ch)
+        out_t_nz |= (ctnz << 4) << ch
+        out_l_nz |= (clnz & 0xf0) << ch
+        ch += 2
+    }
+    res.top_nz = out_t_nz.to_u8()
+    res.left_nz = out_l_nz.to_u8()
+    res.non_zero = (non_zero_y | non_zero_uv) != 0
+    .Some(res)
+}
+
+priv fn zero_bytes(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+priv fn token_partitions(data: [u8], start: u64, count: u64) -> Option<Vec<BoolReader>> {
+    if count == 0 {
+        return .None
+    }
+    let table_bytes = (count - 1) * 3
+    if start + table_bytes > data.len() {
+        return .None
+    }
+    let pos = start + table_bytes
+    let readers: Vec<BoolReader> = []
+    let i: u64 = 0
+    while i + 1 < count {
+        let size = read_u24_le(data, start + i * 3)
+        if pos + size > data.len() {
+            return .None
+        }
+        readers.push(BoolReader.new(data[pos..pos + size]))
+        pos += size
+        i += 1
+    }
+    readers.push(BoolReader.new(data[pos..data.len()]))
+    .Some(readers)
+}
+
+priv fn coeff_block_from_vec(values: view Vec<i16>, at: u64) -> [i16; 16] {
+    let out: [i16; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && at + i < values.len() {
+        out[i] = values[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn clip_yuv(value: i64) -> u8 {
+    if value < 0 {
+        return 0
+    }
+    if value > 16383 {
+        return 255
+    }
+    (value >> 6).to_u8()
+}
+
+priv fn yuv_rgba(y: i64, u: i64, v: i64) -> (u8, u8, u8) {
+    let yy = (y * 19077) >> 8
+    let r = clip_yuv(yy + ((v * 26149) >> 8) - 14234)
+    let g = clip_yuv(yy - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708)
+    let b = clip_yuv(yy + ((u * 33050) >> 8) - 17685)
+    (r, g, b)
+}
+
+priv fn write_rgba(
+    mut out: Vec<u8>,
+    width: u64,
+    x: u64,
+    y: u64,
+    y_plane: view Vec<u8>,
+    y_stride: u64,
+    u_sample: i64,
+    v_sample: i64,
+) {
+    let luma = y_plane[(y + 1) * y_stride + (x + 1)].to_i64()
+    let (r, g, b) = yuv_rgba(luma, u_sample, v_sample)
+    let at = (y * width + x) * 4
+    out[at] = r
+    out[at + 1] = g
+    out[at + 2] = b
+    out[at + 3] = 255
+}
+
+priv fn emit_upsampled_row_pair(
+    mut out: Vec<u8>,
+    width: u64,
+    row: u64,
+    has_bottom: bool,
+    y_plane: view Vec<u8>,
+    y_stride: u64,
+    u_plane: view Vec<u8>,
+    v_plane: view Vec<u8>,
+    uv_stride: u64,
+    top_c: u64,
+    cur_c: u64,
+) {
+    let cw = (width + 1) / 2
+    let tl_u = u_plane[(top_c + 1) * uv_stride + 1].to_i64()
+    let l_u = u_plane[(cur_c + 1) * uv_stride + 1].to_i64()
+    let tl_v = v_plane[(top_c + 1) * uv_stride + 1].to_i64()
+    let l_v = v_plane[(cur_c + 1) * uv_stride + 1].to_i64()
+    write_rgba(mut out, width, 0, row, y_plane, y_stride, (3 * tl_u + l_u + 2) >> 2, (3 * tl_v + l_v + 2) >> 2)
+    if has_bottom {
+        write_rgba(mut out, width, 0, row + 1, y_plane, y_stride, (3 * l_u + tl_u + 2) >> 2, (3 * l_v + tl_v + 2) >> 2)
+    }
+    let c: u64 = 1
+    while c < cw {
+        let t_u = u_plane[(top_c + 1) * uv_stride + 1 + c].to_i64()
+        let cur_u = u_plane[(cur_c + 1) * uv_stride + 1 + c].to_i64()
+        let t_v = v_plane[(top_c + 1) * uv_stride + 1 + c].to_i64()
+        let cur_v = v_plane[(cur_c + 1) * uv_stride + 1 + c].to_i64()
+        let avg_u = tl_u + t_u + l_u + cur_u + 8
+        let avg_v = tl_v + t_v + l_v + cur_v + 8
+        let diag12_u = (avg_u + 2 * (t_u + l_u)) >> 3
+        let diag03_u = (avg_u + 2 * (tl_u + cur_u)) >> 3
+        let diag12_v = (avg_v + 2 * (t_v + l_v)) >> 3
+        let diag03_v = (avg_v + 2 * (tl_v + cur_v)) >> 3
+        let left_x = 2 * c - 1
+        let right_x = 2 * c
+        write_rgba(mut out, width, left_x, row, y_plane, y_stride, (diag12_u + tl_u) >> 1, (diag12_v + tl_v) >> 1)
+        if right_x < width {
+            write_rgba(mut out, width, right_x, row, y_plane, y_stride, (diag03_u + t_u) >> 1, (diag03_v + t_v) >> 1)
+        }
+        if has_bottom {
+            write_rgba(mut out, width, left_x, row + 1, y_plane, y_stride, (diag03_u + l_u) >> 1, (diag03_v + l_v) >> 1)
+            if right_x < width {
+                write_rgba(mut out, width, right_x, row + 1, y_plane, y_stride, (diag12_u + cur_u) >> 1, (diag12_v + cur_v) >> 1)
+            }
+        }
+        tl_u = t_u
+        l_u = cur_u
+        tl_v = t_v
+        l_v = cur_v
+        c += 1
+    }
+    if width % 2 == 0 && width > 0 {
+        let u_last = (3 * tl_u + l_u + 2) >> 2
+        let v_last = (3 * tl_v + l_v + 2) >> 2
+        write_rgba(mut out, width, width - 1, row, y_plane, y_stride, u_last, v_last)
+        if has_bottom {
+            write_rgba(mut out, width, width - 1, row + 1, y_plane, y_stride, (3 * l_u + tl_u + 2) >> 2, (3 * l_v + tl_v + 2) >> 2)
+        }
+    }
+}
+
+priv fn yuv_to_rgba(
+    y_plane: view Vec<u8>,
+    u_plane: view Vec<u8>,
+    v_plane: view Vec<u8>,
+    y_stride: u64,
+    uv_stride: u64,
+    width: u64,
+    height: u64,
+    uv_width: u64,
+    uv_height: u64,
+) -> Vec<u8> {
+    let out = zero_bytes(width * height * 4)
+    if height == 0 || width == 0 {
+        return out
+    }
+    emit_upsampled_row_pair(mut out, width, 0, false, y_plane, y_stride, u_plane, v_plane, uv_stride, 0, 0)
+    let row: u64 = 1
+    while row < height {
+        let has_bottom = row + 1 < height
+        let top_c = row / 2
+        let cur_c = if has_bottom && top_c + 1 < uv_height { top_c + 1 } else { top_c }
+        emit_upsampled_row_pair(mut out, width, row, has_bottom, y_plane, y_stride, u_plane, v_plane, uv_stride, top_c, cur_c)
+        row += 2
+    }
+    out
+}
+
+priv fn sclip1(value: i64) -> i64 {
+    if value < -128 { -128 } else if value > 127 { 127 } else { value }
+}
+
+priv fn sclip2(value: i64) -> i64 {
+    if value < -16 { -16 } else if value > 15 { 15 } else { value }
+}
+
+priv fn abs_i64(value: i64) -> i64 {
+    if value < 0 { -value } else { value }
+}
+
+priv fn needs_filter(plane: view Vec<u8>, idx: u64, step: u64, thresh: i64) -> bool {
+    let p1 = plane[idx - 2 * step].to_i64()
+    let p0 = plane[idx - step].to_i64()
+    let q0 = plane[idx].to_i64()
+    let q1 = plane[idx + step].to_i64()
+    4 * abs_i64(p0 - q0) + abs_i64(p1 - q1) <= thresh
+}
+
+priv fn needs_filter2(plane: view Vec<u8>, idx: u64, step: u64, thresh: i64, inner: i64) -> bool {
+    let p3 = plane[idx - 4 * step].to_i64()
+    let p2 = plane[idx - 3 * step].to_i64()
+    let p1 = plane[idx - 2 * step].to_i64()
+    let p0 = plane[idx - step].to_i64()
+    let q0 = plane[idx].to_i64()
+    let q1 = plane[idx + step].to_i64()
+    let q2 = plane[idx + 2 * step].to_i64()
+    let q3 = plane[idx + 3 * step].to_i64()
+    if 4 * abs_i64(p0 - q0) + abs_i64(p1 - q1) > thresh {
+        return false
+    }
+    abs_i64(p3 - p2) <= inner
+        && abs_i64(p2 - p1) <= inner
+        && abs_i64(p1 - p0) <= inner
+        && abs_i64(q3 - q2) <= inner
+        && abs_i64(q2 - q1) <= inner
+        && abs_i64(q1 - q0) <= inner
+}
+
+priv fn hev_pixel(plane: view Vec<u8>, idx: u64, step: u64, thresh: i64) -> bool {
+    let p1 = plane[idx - 2 * step].to_i64()
+    let p0 = plane[idx - step].to_i64()
+    let q0 = plane[idx].to_i64()
+    let q1 = plane[idx + step].to_i64()
+    abs_i64(p1 - p0) > thresh || abs_i64(q1 - q0) > thresh
+}
+
+priv fn do_filter2(mut plane: Vec<u8>, idx: u64, step: u64) {
+    let p1 = plane[idx - 2 * step].to_i64()
+    let p0 = plane[idx - step].to_i64()
+    let q0 = plane[idx].to_i64()
+    let q1 = plane[idx + step].to_i64()
+    let a = 3 * (q0 - p0) + sclip1(p1 - q1)
+    let a1 = sclip2((a + 4) >> 3)
+    let a2 = sclip2((a + 3) >> 3)
+    plane[idx - step] = clip_u8(p0 + a2)
+    plane[idx] = clip_u8(q0 - a1)
+}
+
+priv fn do_filter4(mut plane: Vec<u8>, idx: u64, step: u64) {
+    let p1 = plane[idx - 2 * step].to_i64()
+    let p0 = plane[idx - step].to_i64()
+    let q0 = plane[idx].to_i64()
+    let q1 = plane[idx + step].to_i64()
+    let a = 3 * (q0 - p0)
+    let a1 = sclip2((a + 4) >> 3)
+    let a2 = sclip2((a + 3) >> 3)
+    let a3 = (a1 + 1) >> 1
+    plane[idx - 2 * step] = clip_u8(p1 + a3)
+    plane[idx - step] = clip_u8(p0 + a2)
+    plane[idx] = clip_u8(q0 - a1)
+    plane[idx + step] = clip_u8(q1 - a3)
+}
+
+priv fn do_filter6(mut plane: Vec<u8>, idx: u64, step: u64) {
+    let p2 = plane[idx - 3 * step].to_i64()
+    let p1 = plane[idx - 2 * step].to_i64()
+    let p0 = plane[idx - step].to_i64()
+    let q0 = plane[idx].to_i64()
+    let q1 = plane[idx + step].to_i64()
+    let q2 = plane[idx + 2 * step].to_i64()
+    let a = sclip1(3 * (q0 - p0) + sclip1(p1 - q1))
+    let a1 = (27 * a + 63) >> 7
+    let a2 = (18 * a + 63) >> 7
+    let a3 = (9 * a + 63) >> 7
+    plane[idx - 3 * step] = clip_u8(p2 + a3)
+    plane[idx - 2 * step] = clip_u8(p1 + a2)
+    plane[idx - step] = clip_u8(p0 + a1)
+    plane[idx] = clip_u8(q0 - a1)
+    plane[idx + step] = clip_u8(q1 - a2)
+    plane[idx + 2 * step] = clip_u8(q2 - a3)
+}
+
+priv fn filter_edge(
+    mut plane: Vec<u8>,
+    stride: u64,
+    x: u64,
+    y: u64,
+    count: u64,
+    horizontal_edge: bool,
+    thresh2: i64,
+    inner: i64,
+    hev_thresh: i64,
+    simple: bool,
+    edge_mode: bool,
+) {
+    let i: u64 = 0
+    while i < count {
+        let idx = if horizontal_edge {
+            (y + 1) * stride + (x + 1 + i)
+        } else {
+            (y + 1 + i) * stride + (x + 1)
+        }
+        let step = if horizontal_edge { stride } else { 1 }
+        if simple {
+            if needs_filter(plane, idx, step, thresh2) {
+                do_filter2(mut plane, idx, step)
+            }
+        } else if needs_filter2(plane, idx, step, thresh2, inner) {
+            if hev_pixel(plane, idx, step, hev_thresh) {
+                do_filter2(mut plane, idx, step)
+            } else if edge_mode {
+                do_filter6(mut plane, idx, step)
+            } else {
+                do_filter4(mut plane, idx, step)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn apply_mb_filter(
+    mut y_plane: Vec<u8>,
+    y_stride: u64,
+    mut u_plane: Vec<u8>,
+    mut v_plane: Vec<u8>,
+    uv_stride: u64,
+    x: u64,
+    y: u64,
+    info: MbInfo,
+    strengths: view Vec<FilterStrength>,
+    filter_type: u8,
+) {
+    let si = info.segment * 2 + (if info.is_i4x4 { 1 } else { 0 })
+    if si >= strengths.len() {
+        return
+    }
+    let f = strengths[si]
+    if f.limit == 0 {
+        return
+    }
+    let inner = info.is_i4x4 || !info.skip
+    let simple = filter_type == 1
+    let mx = x * 16
+    let my = y * 16
+    let cx = x * 8
+    let cy = y * 8
+    let edge_thresh = 2 * (f.limit + 4) + 1
+    let inner_thresh = 2 * f.limit + 1
+    if x > 0 {
+        filter_edge(mut y_plane, y_stride, mx, my, 16, false, edge_thresh, f.ilevel, f.hev, simple, true)
+        if !simple {
+            filter_edge(mut u_plane, uv_stride, cx, cy, 8, false, edge_thresh, f.ilevel, f.hev, false, true)
+            filter_edge(mut v_plane, uv_stride, cx, cy, 8, false, edge_thresh, f.ilevel, f.hev, false, true)
+        }
+    }
+    if inner {
+        let k: u64 = 1
+        while k < 4 {
+            filter_edge(mut y_plane, y_stride, mx + k * 4, my, 16, false, inner_thresh, f.ilevel, f.hev, simple, false)
+            k += 1
+        }
+        if !simple {
+            filter_edge(mut u_plane, uv_stride, cx + 4, cy, 8, false, inner_thresh, f.ilevel, f.hev, false, false)
+            filter_edge(mut v_plane, uv_stride, cx + 4, cy, 8, false, inner_thresh, f.ilevel, f.hev, false, false)
+        }
+    }
+    if y > 0 {
+        filter_edge(mut y_plane, y_stride, mx, my, 16, true, edge_thresh, f.ilevel, f.hev, simple, true)
+        if !simple {
+            filter_edge(mut u_plane, uv_stride, cx, cy, 8, true, edge_thresh, f.ilevel, f.hev, false, true)
+            filter_edge(mut v_plane, uv_stride, cx, cy, 8, true, edge_thresh, f.ilevel, f.hev, false, true)
+        }
+    }
+    if inner {
+        let k: u64 = 1
+        while k < 4 {
+            filter_edge(mut y_plane, y_stride, mx, my + k * 4, 16, true, inner_thresh, f.ilevel, f.hev, simple, false)
+            k += 1
+        }
+        if !simple {
+            filter_edge(mut u_plane, uv_stride, cx, cy + 4, 8, true, inner_thresh, f.ilevel, f.hev, false, false)
+            filter_edge(mut v_plane, uv_stride, cx, cy + 4, 8, true, inner_thresh, f.ilevel, f.hev, false, false)
+        }
+    }
+}
+
 pub fn decode_vp8(data: [u8]) -> Option<Image> {
-    .None
+    if data.len() < 10 {
+        return .None
+    }
+    let frame_tag = data[0].to_u64() | (data[1].to_u64() << 8) | (data[2].to_u64() << 16)
+    if (frame_tag & 1) != 0 || ((frame_tag >> 4) & 1) == 0 || ((frame_tag >> 1) & 7) > 3 {
+        return .None
+    }
+    let p0_len = frame_tag >> 5
+    if p0_len == 0 || 10 + p0_len > data.len() {
+        return .None
+    }
+    if data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
+        return .None
+    }
+    let width = (std.bytes.load_u16_le(data, 6) & 0x3fff).to_u64()
+    let height = (std.bytes.load_u16_le(data, 8) & 0x3fff).to_u64()
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return .None
+    }
+    let mb_w = (width + 15) >> 4
+    let mb_h = (height + 15) >> 4
+    let br = BoolReader.new(data[10..10 + p0_len])
+    br.get_bool()
+    br.get_bool()
+
+    let use_segment = br.get_bool() != 0
+    let update_map = false
+    let absolute_delta = true
+    let seg_quant: [i64; 4] = [0; 4]
+    let seg_filter: [i64; 4] = [0; 4]
+    let seg_probs: [u8; 3] = [255; 3]
+    if use_segment {
+        update_map = br.get_bool() != 0
+        if br.get_bool() != 0 {
+            absolute_delta = br.get_bool() != 0
+            let s: u64 = 0
+            while s < 4 {
+                if br.get_bool() != 0 {
+                    seg_quant[s] = br.get_signed_value(7)
+                }
+                s += 1
+            }
+            s = 0
+            while s < 4 {
+                if br.get_bool() != 0 {
+                    seg_filter[s] = br.get_signed_value(6)
+                }
+                s += 1
+            }
+        }
+        if update_map {
+            let s: u64 = 0
+            while s < 3 {
+                if br.get_bool() != 0 {
+                    seg_probs[s] = br.get_uint(8).to_u8()
+                }
+                s += 1
+            }
+        }
+    }
+
+    let filter_simple = br.get_bool() != 0
+    let filter_level = br.get_uint(6).to_i64()
+    let filter_sharpness = br.get_uint(3).to_i64()
+    let use_lf_delta = br.get_bool() != 0
+    let ref_lf_delta: [i64; 4] = [0; 4]
+    let mode_lf_delta: [i64; 2] = [0; 2]
+    if use_lf_delta && br.get_bool() != 0 {
+        let i: u64 = 0
+        while i < 4 {
+            if br.get_bool() != 0 {
+                ref_lf_delta[i] = br.get_signed_value(6)
+            }
+            i += 1
+        }
+        i = 0
+        while i < 2 {
+            if br.get_bool() != 0 {
+                mode_lf_delta[i] = br.get_signed_value(6)
+            }
+            i += 1
+        }
+    }
+    let filter_type: u8 = if filter_level == 0 { 0 } else if filter_simple { 1 } else { 2 }
+    let num_parts = 1u64 << br.get_uint(2)
+
+    let base_q0 = br.get_uint(7).to_i64()
+    let dqy1_dc = br.get_optional_signed(4)
+    let dqy2_dc = br.get_optional_signed(4)
+    let dqy2_ac = br.get_optional_signed(4)
+    let dquv_dc = br.get_optional_signed(4)
+    let dquv_ac = br.get_optional_signed(4)
+
+    let qmats: Vec<QuantMatrix> = []
+    let s: u64 = 0
+    while s < 4 {
+        let q: i64 = 0
+        if use_segment {
+            q = seg_quant[s]
+            if !absolute_delta {
+                q += base_q0
+            }
+        } else if s > 0 {
+            qmats.push(qmats[0].clone())
+            s += 1
+            continue
+        } else {
+            q = base_q0
+        }
+        qmats.push(quant_matrix(q, absolute_delta, use_segment, dqy1_dc, dqy2_dc, dqy2_ac, dquv_dc, dquv_ac))
+        s += 1
+    }
+
+    br.get_bool()
+    let probs: Vec<u8> = []
+    for value in COEFF_PROBA_DEFAULT {
+        probs.push(value)
+    }
+    let pi: u64 = 0
+    while pi < 1056 {
+        if br.get(COEFF_UPDATE_PROBA[pi]) != 0 {
+            probs[pi] = br.get_uint(8).to_u8()
+        }
+        pi += 1
+    }
+    let use_skip_proba = br.get_bool() != 0
+    let skip_prob = if use_skip_proba { br.get_uint(8).to_u8() } else { 0 }
+
+    let parts = token_partitions(data, 10 + p0_len, num_parts)?
+    let y_stride = mb_w * 16 + 16
+    let y_rows = mb_h * 16 + 2
+    let uv_stride = mb_w * 8 + 16
+    let uv_rows = mb_h * 8 + 2
+    let y_plane = fill_plane(y_stride, y_rows, 127)
+    let u_plane = fill_plane(uv_stride, uv_rows, 127)
+    let v_plane = fill_plane(uv_stride, uv_rows, 127)
+    let li: u64 = 0
+    while li < mb_h * 16 {
+        y_plane[(li + 1) * y_stride] = 129
+        li += 1
+    }
+    li = 0
+    while li < mb_h * 8 {
+        u_plane[(li + 1) * uv_stride] = 129
+        v_plane[(li + 1) * uv_stride] = 129
+        li += 1
+    }
+    let top_intra = zero_bytes(mb_w * 4)
+    let top_nz = zero_bytes(mb_w)
+    let top_dc = zero_bytes(mb_w)
+
+    let strengths: Vec<FilterStrength> = []
+    let ss: u64 = 0
+    while ss < 4 {
+        let base_level: i64 = if use_segment {
+            let l = seg_filter[ss]
+            if absolute_delta { l } else { l + filter_level }
+        } else {
+            filter_level
+        }
+        let i4: u64 = 0
+        while i4 <= 1 {
+            let level = base_level + (if use_lf_delta { ref_lf_delta[0] } else { 0 }) + (if use_lf_delta && i4 == 1 { mode_lf_delta[0] } else { 0 })
+            strengths.push(filter_strength(level, filter_sharpness))
+            i4 += 1
+        }
+        ss += 1
+    }
+
+    let row: u64 = 0
+    while row < mb_h {
+        let left_modes: [u8; 4] = [0; 4]
+        let row_infos: Vec<MbInfo> = []
+        let x: u64 = 0
+        while x < mb_w {
+            let info = mb_info()
+            if update_map {
+                if br.get(seg_probs[0]) == 0 {
+                    info.segment = br.get(seg_probs[1])
+                } else {
+                    info.segment = br.get(seg_probs[2]) + 2
+                }
+            }
+            info.skip = if use_skip_proba { br.get(skip_prob) != 0 } else { false }
+            info.is_i4x4 = br.get(145) == 0
+            if !info.is_i4x4 {
+                let ymode: u8 = if br.get(156) != 0 {
+                    if br.get(128) != 0 { 3 } else { 2 }
+                } else {
+                    if br.get(163) != 0 { 1 } else { 0 }
+                }
+                let k: u64 = 0
+                while k < 16 {
+                    info.y_modes[k] = ymode
+                    k += 1
+                }
+                k = 0
+                while k < 4 {
+                    top_intra[x * 4 + k] = ymode
+                    left_modes[k] = ymode
+                    k += 1
+                }
+            } else {
+                let by: u64 = 0
+                while by < 4 {
+                    let ymode = left_modes[by]
+                    let bx: u64 = 0
+                    while bx < 4 {
+                        let pbase = (top_intra[x * 4 + bx].to_u64() * 10 + ymode.to_u64()) * 9
+                        let new_mode: u8 = if br.get(B_MODE_PROBA[pbase]) == 0 {
+                            0
+                        } else if br.get(B_MODE_PROBA[pbase + 1]) == 0 {
+                            1
+                        } else if br.get(B_MODE_PROBA[pbase + 2]) == 0 {
+                            2
+                        } else if br.get(B_MODE_PROBA[pbase + 3]) == 0 {
+                            if br.get(B_MODE_PROBA[pbase + 4]) == 0 {
+                                3
+                            } else if br.get(B_MODE_PROBA[pbase + 5]) == 0 {
+                                4
+                            } else {
+                                5
+                            }
+                        } else if br.get(B_MODE_PROBA[pbase + 6]) == 0 {
+                            6
+                        } else if br.get(B_MODE_PROBA[pbase + 7]) == 0 {
+                            7
+                        } else if br.get(B_MODE_PROBA[pbase + 8]) == 0 {
+                            8
+                        } else {
+                            9
+                        }
+                        ymode = new_mode
+                        info.y_modes[by * 4 + bx] = ymode
+                        top_intra[x * 4 + bx] = ymode
+                        bx += 1
+                    }
+                    left_modes[by] = ymode
+                    by += 1
+                }
+            }
+            if br.get(142) == 0 {
+                info.uv_mode = 0
+            } else if br.get(114) == 0 {
+                info.uv_mode = 1
+            } else if br.get(183) != 0 {
+                info.uv_mode = 3
+            } else {
+                info.uv_mode = 2
+            }
+            row_infos.push(info)
+            x += 1
+        }
+
+        let token_index = row % num_parts
+        let token = parts[token_index].clone()
+        let left_nz: u8 = 0
+        let left_dc: u8 = 0
+        x = 0
+        while x < mb_w {
+            let info = row_infos[x]
+            let q = qmats[info.segment].clone()
+            let res = decode_residuals(mut token, info, q, probs, top_nz[x], top_dc[x], left_nz, left_dc)?
+            top_nz[x] = res.top_nz
+            top_dc[x] = res.top_dc
+            left_nz = res.left_nz
+            left_dc = res.left_dc
+            let mx = x * 16
+            let my = row * 16
+            let has_top = row > 0
+            let has_left = x > 0
+            if !info.is_i4x4 {
+                predict_block(mut y_plane, y_stride, mx.to_i64(), my.to_i64(), 16, info.y_modes[0], has_top, has_left)
+                let by: u64 = 0
+                while by < 4 {
+                    let bx: u64 = 0
+                    while bx < 4 {
+                        let coeffs = coeff_block_from_vec(res.y, (by * 4 + bx) * 16)
+                        add_dct_block(mut y_plane, y_stride, (mx + bx * 4).to_i64(), (my + by * 4).to_i64(), coeffs)
+                        bx += 1
+                    }
+                    by += 1
+                }
+            } else {
+                let by: u64 = 0
+                while by < 4 {
+                    let bx: u64 = 0
+                    while bx < 4 {
+                        let px = mx + bx * 4
+                        let py = my + by * 4
+                        predict_4x4(mut y_plane, y_stride, px.to_i64(), py.to_i64(), info.y_modes[by * 4 + bx])
+                        let coeffs = coeff_block_from_vec(res.y, (by * 4 + bx) * 16)
+                        add_dct_block(mut y_plane, y_stride, px.to_i64(), py.to_i64(), coeffs)
+                        bx += 1
+                    }
+                    by += 1
+                }
+            }
+            let cx = mx / 2
+            let cy = my / 2
+            predict_block(mut u_plane, uv_stride, cx.to_i64(), cy.to_i64(), 8, info.uv_mode, has_top, has_left)
+            let by: u64 = 0
+            while by < 2 {
+                let bx: u64 = 0
+                while bx < 2 {
+                    let coeffs = coeff_block_from_vec(res.u, (by * 2 + bx) * 16)
+                    add_dct_block(mut u_plane, uv_stride, (cx + bx * 4).to_i64(), (cy + by * 4).to_i64(), coeffs)
+                    bx += 1
+                }
+                by += 1
+            }
+            predict_block(mut v_plane, uv_stride, cx.to_i64(), cy.to_i64(), 8, info.uv_mode, has_top, has_left)
+            by = 0
+            while by < 2 {
+                let bx: u64 = 0
+                while bx < 2 {
+                    let coeffs = coeff_block_from_vec(res.v, (by * 2 + bx) * 16)
+                    add_dct_block(mut v_plane, uv_stride, (cx + bx * 4).to_i64(), (cy + by * 4).to_i64(), coeffs)
+                    bx += 1
+                }
+                by += 1
+            }
+            if filter_type > 0 {
+                apply_mb_filter(
+                    mut y_plane, y_stride,
+                    mut u_plane, mut v_plane, uv_stride,
+                    x, row, info, strengths, filter_type,
+                )
+            }
+            x += 1
+        }
+        parts[token_index] = token
+        row += 1
+    }
+
+    let rgba = yuv_to_rgba(y_plane, u_plane, v_plane, y_stride, uv_stride, width, height, mb_w * 8, mb_h * 8)
+    .Some(Image {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        rgba: rgba,
+        has_alpha: false,
+    })
 }
 
 priv fn ceil_div(value: u64, shift: u64) -> u64 {
@@ -1096,3 +2818,39 @@ test "alpha unfilters horizontal, vertical and gradient" {
     assert gradient == [1, 2, 3, 2, 4, 6]
 }
 
+
+test "decodes a lossless gradient with transforms and backward references" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRjQAAABXRUJQVlA4TCgAAAAvD8ADEIkKRPQ/FoWI6H8YiLRt0ATMv+DB04cg2za07QRvQffzvNxc", std.enc.Base64.Standard) ?? []
+    let expected: Vec<u8> = std.enc.base64_decode_vec("AAAA/xEFB/oiCg71Mw8V8EQUHOtVGSPmZh4q4XcjMdyIKDjXmS0/0qoyRs27N03IzDxUw91BW77uRmK5/0tptAMRDfoUFhT1JRsb8DYgIutHJSnmWCow4WkvN9x6ND7XizlF0pw+TM2tQ1PIvkhaw89NYb7gUmi58VdvtAJcdq8GIhr1Fych8CgsKOs5MS/mSjY24Vs7PdxsQETXfUVL0o5KUs2fT1nIsFRgw8FZZ77SXm6542N1tPRofK8FbYOqCTMn8Bo4LusrPTXmPEI84U1HQ9xeTErXb1FR0oBWWM2RW1/IomBmw7Nlbb7EanS51W97tOZ0gq/3eYmqCH6QpQxENOsdSTvmLk5C4T9TSdxQWFDXYV1X0nJiXs2DZ2XIlGxsw6Vxc762dnq5x3uBtNiAiK/phY+q+oqWpQuPnaAPVUHmIFpI4TFfT9xCZFbXU2ld0mRuZM11c2vIhnhyw5d9eb6ogoC5uYeHtMqMjq/bkZWq7Jacpf2bo6AOoKqbEmZO4SNrVdw0cFzXRXVj0lZ6as1nf3HIeIR4w4mJf76ajoa5q5ONtLyYlK/NnZuq3qKipe+nqaAArLCbEbG3lhV3W9wmfGLXN4Fp0kiGcM1Zi3fIapB+w3uVhb6Mmoy5nZ+TtK6kmq+/qaGq0K6opeGzr6DyuLabA729lhTCxJEYiGjXKY1v0jqSds1Ll33IXJyEw22hi75+ppK5j6uZtKCwoK+xtaeqwrqupdO/taDkxLyb9cnDlgbOypEX09GMG5l10iyefM09o4PITqiKw1+tkb5wspi5gbeftJK8pq+jwa2qtMa0pcXLu6DW0MKb59XJlvja0JEJ39eMGuTehx6qgs0vr4nIQLSQw1G5l75ivp65c8OltITIrK+VzbOqptK6pbfXwaDI3Mib2eHPlurm1pH7692MDPDkhx3164Ihu4/IMsCWw0PFnb5UyqS5Zc+rtHbUsq+H2bmqmN7Apanjx6C66M6by+3Vltzy3JHt9+OM/vzqhw8B8YIgBvh9JMycwzXRo75G1qq5V9uxtGjguK955b+qiurGpZvvzaCs9NSbvfnbls7+4pHfA+mM8AjwhwEN94ISEv59IxcFeCfdqb444rC5See3tFrsvq9r8cWqfPbMpY3706CeANqbrwXhlsAK6JHRD++M4hT2h/MZ/YIEHgR9FSMLeCYoEnMq7ra5O/O9tEz4xK9d/cuqbgLSpX8H2aCQDOCboRHnlrIW7pHDG/WM1CD8h+UlA4L2Kgp9By8ReBg0GHMpOR9uLf/DtD4Eyq9PCdGqYA7YpXET36CCGOabkx3tlqQi9JG1J/uMxiwCh9cxCYLoNhB9+TsXeApAHnMbRSVuLEosaQ==", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.width == 16
+    assert image.height == 16
+    assert image.rgba == expected
+}
+
+test "decodes a vp8 key frame" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoCAAIAAUAmJaQAAudZtgAA/vZ//5wOIS38q//7Rj88te91eiYeAAAA", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.width == 2
+    assert image.height == 2
+    assert image.rgba == [83, 83, 83, 255, 155, 155, 155, 255, 30, 30, 30, 255, 255, 255, 255, 255]
+}
+
+test "decodes a multi-macroblock vp8 key frame" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRqgAAABXRUJQVlA4IJwAAADQAgCdASoQABAAAgA0JbACdDBDvKAuwCgAJIZJkaQAAP78z6SSI2aqFPhoRIa5as057q6uqVNKuO9shJ41J5YJ3bwGg80VrCLZT4r5qyWrWhB3FgCJ8pKO45eP6PkVEnHq1qNuI9K+7H+/+MUhtSdvv/+uwnHmUM1/5z3/EhfDIQw/u//4h8Eu/096cP6YpDak0fC1zP379Q/QAAA=", std.enc.Base64.Standard) ?? []
+    let expected: Vec<u8> = std.enc.base64_decode_vec("AAcA/woMBP8cEQ7/LBMV/0IYH/9UGSb/ZR4w/3EjNv9+MkL/izZH/6M5T/+2O07/xTtD/85IUf/CVGf/w194/wYTCP8QGQ//IR4Y/zIgH/9JJCr/WiYx/20qOv93MD//gz9L/5FDUP+oRVn/vEhY/85NVP/RXGT/xXGA/3EvQf8MJRb/Fisd/ycwJv84Mi3/TzY4/2A4P/9xPUj/e0NN/4hSWf+VVl7/sFdn/8RYav/VYmj/umBl/6uMkv9VVFv/CzUg/xc6J/8oPzH/OUE4/1BFQv9hR0n/ck1S/35SV/+MYGP/mWRo/7FmdP/DaHf/3HeA/8mBh/+gnKT/RmRs/w1ILf8YTjX/KlI9/zxVRv9RWlD/YlxX/3VgYP+CZGX/l3Bv/6J0dv+yeoT/w3yJ/92Cjv/RjZ3/rKm8/1RwhP8PWDn/Gl9B/yxiSf8/Z1L/VWtd/2VuZP94cm3/h3Vy/52AfP+phYP/tYuQ/8SOmf/hk6L/2KO0/6S6zv9EgZX/FGlG/x9wTv8wdVf/Qnhf/1l8av9qfnH/e4R6/4qHf/+gkof/rpWQ/7ybn//Lnqj/3p+t/8u0w/8/i5b/Lauy/xR6Vf8igV//M4Vn/0SFbf9biXf/a4t8/32Rg/+MlYb/oqCO/7Gjlf/Ap6f/z6my/+Oxvf/Nzdj/L6Cl/xe/wf8Ujmn/IpNx/zWUev9KlYP/YZqL/3Gdjv+BpJP/kKiS/6a0mP+3tp//y7iv/9i7vP/fvMP/xtji/y2wtv8U0dP/Fp53/yOifv83pIj/TaeP/2armP92rpv/hLac/5K7n/+pxKn/useu/9DJuf/dzMT/4s7O/8vl8f9Fvtr/Ltf8/xutgf8os4n/PbeS/1K5mP9nvp//eMKg/4fJo/+Vzar/qdbA/7vXxf/R28j/4N/N/+jj1f/X7v3/ab7//1jK//8iu5D/MMKY/z/Imv9QyZv/Z82k/3vOq/+R0bT/o9DD/7vX3f/O1+b/5trq//Pe7//56P7/9fn//wAmfP8AOaH/Jb+b/zPOo/9D3qX/T9+j/23gsP+F173/rNfd/8XN7v/s2f///9X////I//+LQKL/iU67/zcUef8lJ23/AxVP/y7Grv87z7T/XubK/3Di0P+T4OT/sNb2/8nF//9dNZD/cjKV/5E4n/+mL5X/sTyk/6BPuP8pAE7/HhE6/yIlOf9G1cv/Xdfg/3fJ9P+jxv//PzGl/14ruf96K8z/hyXB/5krsP+2NJn/1jl1/7kpR/+eTVb/ORUR/y4tJP8cKyH/WOPh/wBQa/8HPIz/NzKz/1sfzP92Ft3/lyPy/6Uk5P+3Mcf/tB6B/9IeRv/XOzT/rFkz/0MnAP87QR//KT8l/w==", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.width == 16
+    assert image.height == 16
+    assert image.rgba == expected
+}
+
+test "decodes a lossy webp with an alph alpha chunk" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRpwAAABXRUJQVlA4WAoAAAAQAAAABwAABwAAQUxQSBcAAAABmYzof4BI22ZseP7tnt1AxARMALVzAwBWUDggXgAAANABAJ0BKggACAACADQlsAJ0APSsUrDAAP729D2Sxz/SMQ3SRxPL+p90Lm4Vv7CYFOxQHzuPWCJYMcb+Sehjn/9HJll/X8g/LJ/zspk9CID0Iu3HE1+z7DXv4NaQAAA=", std.enc.Base64.Standard) ?? []
+    let expected: Vec<u8> = std.enc.base64_decode_vec("eYKBABYREwc/ICYOXykwFXk1NRyRPjYjrVBAKr9cRjELHBQRKS0nGEMsLx9jNz0mgkhKLZtTTTS6YVQ7zWxbQh8+JiItQC4pW1JTMHFXXzeHaWw+oHFvRcl7cUzhhnlTJlo0MzRbPjpdZ11BfXZ0SIqAek+kiH9WzZSFXeSciWQkcUVEPoBXS2SIbFJ/kHhZl52EYLuylWfRtJNu6cGfdSiQW1VEnm5cZaN6Y4WohmqkrZNxxL6seNfOwX/v5dqGMa90Zkm4gG1qvYh0ksGde8TAvYLVxNyJ2+H/kJWn3Jc7xIZ3Us6SfnbVnIWd0KyM3dXdk1xIc5pXZauhETGGqA==", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.width == 8
+    assert image.height == 8
+    assert image.has_alpha
+    assert image.rgba == expected
+}
