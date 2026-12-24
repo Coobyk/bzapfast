@@ -28,6 +28,9 @@ struct StoredDevice {
     pub registration_id: u32 = 0
     pub signed_prekey_id: u32 = 0
     pub signed_prekey: Vec<u8> = []
+    pub signed_prekey_signature: Vec<u8> = []
+    pub me: str = ""
+    pub lc: u32 = 0
 }
 
 fn dir() -> str needs { std.sys.Env } {
@@ -137,6 +140,13 @@ fn new_device() -> StoredDevice needs { std.sys.Random } {
         + reg[1].to_u32() * 65_536
         + reg[2].to_u32() * 256
         + reg[3].to_u32()
+    let identity_key = array32(identity.clone())
+    let prekey_public = std.crypto.x25519_public(array32(prekey.clone()))
+    let signature = zapfast_ui.xeddsa.sign(
+        identity_key,
+        prekey_public.to_vec(),
+        random_bytes(64),
+    ) ?? [0u8; 64]
     StoredDevice {
         identity: identity,
         noise: noise,
@@ -144,6 +154,9 @@ fn new_device() -> StoredDevice needs { std.sys.Random } {
         registration_id: registration_id,
         signed_prekey_id: 1,
         signed_prekey: prekey,
+        signed_prekey_signature: signature.to_vec(),
+        me: "",
+        lc: 1,
     }
 }
 
@@ -179,7 +192,7 @@ fn load_device() -> StoredDevice needs { std.sys.Env, std.sys.Fs, std.sys.Random
     fresh
 }
 
-fn client_payload(device: StoredDevice) -> Vec<u8> needs { std.sys.Random } {
+fn client_payload(device: StoredDevice) -> Vec<u8> {
     let version = zapfast_ui.wa_register.AppVersion {
         primary: APP_VERSION_PRIMARY,
         secondary: APP_VERSION_SECONDARY,
@@ -204,20 +217,36 @@ fn client_payload(device: StoredDevice) -> Vec<u8> needs { std.sys.Random } {
     let prekey = zapfast_ui.wa_handshake.KeyPair.from_private(
         array32(device.signed_prekey.clone()),
     )
-    let prekey_signature = zapfast_ui.xeddsa.sign(
-        identity_private,
-        prekey.public.to_vec(),
-        random_bytes(64),
-    ) ?? [0u8; 64]
+    let prekey_signature = if device.signed_prekey_signature.len() == 64 {
+        device.signed_prekey_signature.clone()
+    } else {
+        [0u8; 64].to_vec()
+    }
     let registration = zapfast_ui.wa_register.RegistrationData {
         registration_id: device.registration_id,
         key_type: 5,
         identity_key: identity.public.to_vec(),
         signed_pre_key_id: device.signed_prekey_id,
         signed_pre_key: prekey.public.to_vec(),
-        signed_pre_key_signature: prekey_signature.to_vec(),
+        signed_pre_key_signature: prekey_signature,
         build_hash: zapfast_ui.wa_register.build_hash(version.clone()),
         device_props: zapfast_ui.wa_register.default_device_props(),
+    }
+    if !device.me.is_empty() {
+        let login = zapfast_ui.wa_register.ClientPayload {
+            user_agent: agent.clone(),
+            web_info: .Some(zapfast_ui.wa_register.WebInfo { web_sub_platform: .WebBrowser }),
+            connect_type: zapfast_ui.wa_register.CONNECT_TYPE_WIFI_UNKNOWN,
+            connect_reason: zapfast_ui.wa_register.CONNECT_REASON_USER_ACTIVATED,
+            passive: false,
+            pull: true,
+            push_name: "",
+            username: .Some(login_user(device.me.clone())),
+            device: .Some(login_device(device.me.clone())),
+            lc: .Some(device.lc),
+            registration: .None,
+        }
+        return zapfast_ui.wa_register.encode_client_payload(login)
     }
     let payload = zapfast_ui.wa_register.registration_payload(
         agent,
@@ -226,6 +255,27 @@ fn client_payload(device: StoredDevice) -> Vec<u8> needs { std.sys.Random } {
         "",
     )
     zapfast_ui.wa_register.encode_client_payload(payload)
+}
+
+fn login_user(jid: str) -> u64 {
+    let head = jid.split("@")[0]
+    let digits = head.split(":")[0]
+    let user = ""
+    for c in digits.chars() {
+        if c.to_u64() >= 48 && c.to_u64() <= 57 {
+            user.push_byte(c.to_u64().to_u8())
+        }
+    }
+    std.num.parse_u64(user) ?? 0
+}
+
+fn login_device(jid: str) -> u32 {
+    let head = jid.split("@")[0]
+    let parts = head.split(":")
+    if parts.len() >= 2 {
+        return (std.num.parse_u32(parts[1]) ?? 0)
+    }
+    0
 }
 
 fn dial() -> Option<http.WsConn>
@@ -263,6 +313,7 @@ struct Client {
     pub read: zapfast_ui.wa_handshake.NoiseCipher = zapfast_ui.wa_handshake.NoiseCipher {}
     pub write_counter: u32 = 0
     pub read_counter: u32 = 0
+    pub closed: bool = false
 }
 
 fn Client.new(move ws: http.WsConn) -> Client {
@@ -273,6 +324,7 @@ fn Client.new(move ws: http.WsConn) -> Client {
         read: zapfast_ui.wa_handshake.NoiseCipher {},
         write_counter: 0,
         read_counter: 0,
+        closed: false,
     }
 }
 
@@ -312,6 +364,7 @@ fn Client.recv_raw(mut c: Client, deadline: u64) -> Option<Vec<u8>>
                 }
                 http.WsEvent.Closed(reason) => {
                     std.sys.Stdio.eprintln("zapfast-bridge: closed ${reason}")
+                    c.closed = true
                     return Option.None
                 }
                 other => {
@@ -458,7 +511,10 @@ fn handle_node(
     node: zapfast_ui.wa_binary.Node,
     deadline: u64,
 ) -> Option<str>
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if node.tag == "success" {
+        return Option.Some(zapfast_ui.protocol.link_event("connected"))
+    }
     let children = children_of(node.clone())
     for child in children {
         if child.tag == "pair-device" {
@@ -483,6 +539,11 @@ fn handle_node(
                     jid = value
                 }
             }
+            if !jid.is_empty() {
+                let updated = device.clone()
+                updated.me = jid.clone()
+                save_device(updated)
+            }
             return Option.Some(zapfast_ui.protocol.login_event("linked", jid))
         } else if child.tag == "failure" {
             let reason = node_attr(child.clone(), "reason") ?? "pair-failure"
@@ -502,7 +563,8 @@ struct PairCode {
 }
 
 /// Runs the live bridge: connect, handshake, show the QR login and keep
-/// reading commands until shutdown.
+/// reading commands until shutdown. Reconnects with the login payload once a
+/// pairing completed.
 pub fn run() -> u8
     needs {
         std.sys.Stdio,
@@ -520,7 +582,28 @@ pub fn run() -> u8
     }
     emit_event(zapfast_ui.protocol.link_event("starting"))
     emit_event(zapfast_ui.protocol.login_event("waiting", ""))
-    let device = load_device()
+    loop {
+        let device = load_device()
+        if connect_once(device) == 0 {
+            return 0
+        }
+        emit_event(zapfast_ui.protocol.link_event("disconnected"))
+        std.time.sleep(std.time.millis(1_000))
+    }
+}
+
+fn connect_once(device: StoredDevice) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+    } {
     let static_key = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
     let ephemeral = zapfast_ui.wa_handshake.KeyPair.from_private(array32(random_bytes(32)))
     let payload = client_payload(device.clone())
@@ -538,21 +621,15 @@ pub fn run() -> u8
     ) ?? []
     if dial() is .Some(ws) {
         let client = Client.new(ws)
-        std.sys.Stdio.eprintln("zapfast-bridge: dialed")
         let started = next_deadline(20_000)
         if client.send_frame(hello_frame, started) {
-            std.sys.Stdio.eprintln("zapfast-bridge: sent hello ${hello_frame.len()}")
             if client.recv_raw(started) is .Some(server_hello) {
-                std.sys.Stdio.eprintln("zapfast-bridge: got reply ${server_hello.len()}")
                 if handshake.read_server_hello(server_hello) is .Some(pair) {
-                    std.sys.Stdio.eprintln("zapfast-bridge: read server hello")
                     let next_hs = pair.0
                     let finish = pair.1
                     if zapfast_ui.wa_handshake.encode_frame(finish, Option.None) is .Some(finish_frame) {
                         let _ = client.send_frame(finish_frame, next_deadline(20_000))
-                        std.sys.Stdio.eprintln("zapfast-bridge: sent finish")
                         if next_hs.finish() is .Some(result) {
-                            std.sys.Stdio.eprintln("zapfast-bridge: handshake split")
                             client.write = result.write
                             client.read = result.read
                             return serve(client, device)
@@ -562,10 +639,7 @@ pub fn run() -> u8
             }
         }
         client.ws.abort()
-    } else {
-        std.sys.Stdio.eprintln("zapfast-bridge: dial returned none")
     }
-    emit_event(zapfast_ui.protocol.login_event("failed", "handshake"))
     1
 }
 
@@ -583,6 +657,10 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let pair = PairCode {}
     let device_state = device.clone()
     loop {
+        if c.closed {
+            c.ws.abort()
+            return 1
+        }
         let deadline = next_deadline(50)
         let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
         if bytes.len() > offset {
@@ -754,4 +832,33 @@ fn handle_pair_code(
         }
     }
     PairUpdate {}
+}
+
+test "a linked device builds the login payload from its JID" {
+    let device = StoredDevice {
+        identity: [1u8; 32].to_vec(),
+        noise: [2u8; 32].to_vec(),
+        adv: [3u8; 32].to_vec(),
+        registration_id: 99,
+        signed_prekey_id: 1,
+        signed_prekey: [4u8; 32].to_vec(),
+        signed_prekey_signature: [0u8; 64].to_vec(),
+        me: "4917000000000:23@s.whatsapp.net",
+        lc: 7,
+    }
+    let decoded = zapfast_ui.wa_register.decode_client_payload(
+        client_payload(device).view_of(),
+    )
+    if decoded is .Some(payload) {
+        assert payload.username == Option.Some(4917000000000u64)
+        assert payload.device == Option.Some(23u32)
+        assert payload.lc == Option.Some(7u32)
+        assert payload.pull
+        assert !payload.passive
+    } else {
+        assert false
+    }
+    assert login_user("4917000000000:23@s.whatsapp.net") == 4917000000000u64
+    assert login_device("4917000000000:23@s.whatsapp.net") == 23u32
+    assert login_device("4917000000000@s.whatsapp.net") == 0u32
 }
