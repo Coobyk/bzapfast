@@ -1,0 +1,580 @@
+//! The rest of the pure logic of the Rust `src/ui/widgets.rs`: text wrapping
+//! and truncation, badge and chip geometry, bubble-tail geometry and the
+//! accessible labels that are not already in `zapfast_ui.ui_widgets`.
+//!
+//! Skipped, since they draw egui widgets, lay out galleys or touch the egui
+//! context:
+//!
+//! - `Line` (`size`, `paint`, `show`), `paragraph`, `line`, `rtl_line`,
+//!   `rich_text`, `selectable_rich_text` and `scrolling_text`: egui galley
+//!   layout, colour emoji placement, bidi reordering, text selection,
+//!   clipping and painting; their pure choices are [`first_line`],
+//!   [`needs_rtl_truncation`], [`line_wrap`], [`label_wrap`], [`rtl_ends`],
+//!   [`rtl_candidates`] and [`rtl_truncate`];
+//! - `file_image`, `scaled_image`, `avatar`, `clickable_avatar`,
+//!   `paint_avatar` and `paint_disappearing_badge`: images, textures and
+//!   painting (the badge's geometry is [`disappearing_badge_size`] and
+//!   [`disappearing_badge_rect`]);
+//! - `ticks`, `ticks_in`, `badge`, `mention_badge`, `unread_dot`,
+//!   `unread_indicator`, `icon_badge`, `chip`, `filter_chip`, `unread_chip`
+//!   and `dotted_chip`: painting and allocation; their sizes, positions and
+//!   labels are [`badge_width`], [`icon_badge`], [`unread_mark`],
+//!   [`chip_layout`], [`filter_chip_label`] and [`unread_chats_label`];
+//! - `scroll_offset_later`, `take_scroll_offset` and `pending_offset_id`:
+//!   egui memory ids;
+//! - `submenu`, `menu_item*`, `menu_separator`, `raised`, `menu_frame`,
+//!   `empty_state`, `switch`, `credit`, `setting_row`, the fades, the shadow
+//!   and highlight painters, `round_check`, `chip_scroll_row` and
+//!   `search_field`: widgets, egui layout, painting and input (the label room
+//!   and setting column width stay here as [`menu_label_width`],
+//!   [`submenu_label_width`] and [`setting_label_width`]);
+//! - `ink_middle`, `search_galley_id` and the scroll-memory helpers: egui
+//!   galleys and ids;
+//! - `bubble_shape`, `soft_triangle` and `shadow_mesh`: colour and egui
+//!   shapes; the bubble tail's points stay here as [`bubble_tail`].
+
+namespace zapfast_ui.widgets_extra
+
+/// The ellipsis character used to mark text cut at its room (U+2026).
+pub const ELLIPSIS: u32 = 0x2026
+
+/// A point in window points.
+@derive(Copy)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// A rectangle in window points.
+@derive(Copy)
+pub struct Rect {
+    pub min: Point = Point {}
+    pub max: Point = Point {}
+}
+
+/// The first line of `text`, matching Rust's `str::lines().next()`: the text
+/// up to the first newline, with a trailing carriage return removed.
+pub fn first_line(text: str) -> str {
+    let end = text.len()
+    for (at, character) in text.char_indices() {
+        if character == 10 {
+            end = at
+            break
+        }
+    }
+    let line = text[0..end]
+    if line.ends_with("\r") {
+        line[0..line.len() - 1].clone()
+    } else {
+        line.clone()
+    }
+}
+
+/// Whether `text` takes `line`'s single-row right-to-left path: `max_rows` is
+/// one and the first line contains a strong right-to-left character.
+pub fn needs_rtl_truncation(text: str, max_rows: u64) -> bool {
+    if max_rows != 1 {
+        return false
+    }
+    for character in first_line(text).chars() {
+        if zapfast_ui.bidi.is_strong_rtl(character) {
+            return true
+        }
+    }
+    false
+}
+
+/// How a text line wraps: the row limit, whether it may break anywhere, and
+/// the overflow glyph that marks the cut.
+@derive(Copy, Eq)
+pub struct LineWrap {
+    pub max_rows: u64 = 1
+    pub break_anywhere: bool = false
+    pub overflow: u32 = ELLIPSIS
+}
+
+/// How `line` wraps text in `max_rows`: a single row breaks anywhere and
+/// ends in an ellipsis, several rows wrap at words and still end in one.
+pub fn line_wrap(max_rows: u64) -> LineWrap {
+    LineWrap {
+        max_rows: max_rows,
+        break_anywhere: max_rows == 1,
+        overflow: ELLIPSIS,
+    }
+}
+
+/// How a single-line menu or submenu label wraps: one row, broken anywhere,
+/// ending in an ellipsis.
+pub fn label_wrap() -> LineWrap {
+    LineWrap {
+        max_rows: 1,
+        break_anywhere: true,
+        overflow: ELLIPSIS,
+    }
+}
+
+/// The byte ends `rtl_line` considers: every character's end offset after
+/// the first, then the whole string's end (a lone `0` for an empty string).
+pub fn rtl_ends(single: str) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let first = true
+    for (at, character) in single.char_indices() {
+        if first {
+            first = false
+        } else {
+            ends.push(at)
+        }
+    }
+    ends.push(single.len())
+    ends
+}
+
+/// One right-to-left truncation candidate: the prefix of `single` up to byte
+/// `end`, trailing spaces removed, followed by an ellipsis.
+pub fn rtl_prefix(single: str, end: u64) -> str {
+    let kept = single[0..end].trim_end()
+    let out = std.text.with_capacity(kept.len() + 3)
+    out.push(kept.clone())
+    out.push_char(std.text.Char(ELLIPSIS))
+    out
+}
+
+/// Every candidate `rtl_line` measures, longest last: one per character, with
+/// trailing spaces trimmed from the prefix before the ellipsis.
+pub fn rtl_candidates(single: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for end in rtl_ends(single) {
+        out.push(rtl_prefix(single, end.clone()))
+    }
+    out
+}
+
+/// The longest candidate from [`rtl_candidates`] whose measured width is at
+/// most `width`, chosen by binary search, or the bare ellipsis when none
+/// fits. `widths` holds each candidate's measured width, in the same order.
+pub fn rtl_truncate(single: str, widths: [f32], width: f32) -> str {
+    let ends = rtl_ends(single)
+    let low: u64 = 0
+    let high = ends.len()
+    let best = "…"
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if widths[middle - 1] <= width {
+            best = rtl_prefix(single, ends[middle - 1].clone())
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    best
+}
+
+/// Height of a chat-row unread badge.
+pub const BADGE_HEIGHT: f32 = 20.0
+/// The padding a chat-row badge adds to its text, left and right together.
+pub const BADGE_PAD: f32 = 12.0
+/// The narrowest a chat-row badge may be.
+pub const BADGE_MIN_WIDTH: f32 = 20.0
+
+/// The width a chat-row unread badge takes for text `label_width` points
+/// wide: the label plus padding, at least 20 points.
+pub fn badge_width(label_width: f32) -> f32 {
+    std.f32.max(label_width + BADGE_PAD, BADGE_MIN_WIDTH)
+}
+
+/// A count badge on an icon's top-right corner.
+@derive(Copy)
+pub struct IconBadge {
+    /// The badge pill, without its ring.
+    pub rect: Rect = Rect {}
+    /// The pill grown by `ICON_BADGE_RING`, the ring's outer room.
+    pub outer: Rect = Rect {}
+}
+
+/// Lays a count badge on an icon's top-right corner, given the measured width
+/// of its label and the icon's top-right corner. `max_right` keeps a wide
+/// count ("99+") from sticking past the icon's room.
+pub fn icon_badge(
+    label_width: f32,
+    icon_right: f32,
+    icon_top: f32,
+    max_right: f32,
+) -> IconBadge {
+    let height = zapfast_ui.ui_widgets.ICON_BADGE_HEIGHT
+    let ring = zapfast_ui.ui_widgets.ICON_BADGE_RING
+    let width = std.f32.max(label_width + 8.0, height)
+    let center_x = std.f32.min(icon_right, max_right - ring - width / 2.0)
+    let center_y = icon_top - 1.0
+    let rect = Rect {
+        min: Point { x: center_x - width / 2.0, y: center_y - height / 2.0 },
+        max: Point { x: center_x + width / 2.0, y: center_y + height / 2.0 },
+    }
+    IconBadge {
+        rect: rect,
+        outer: Rect {
+            min: Point { x: rect.min.x - ring, y: rect.min.y - ring },
+            max: Point { x: rect.max.x + ring, y: rect.max.y + ring },
+        },
+    }
+}
+
+/// The size of the "@" mention badge.
+pub const MENTION_BADGE_SIZE: f32 = 20.0
+/// The radius of the empty unread dot.
+pub const UNREAD_DOT_RADIUS: f32 = 5.0
+/// The box returned for an empty unread dot.
+pub const UNREAD_DOT_SIZE: f32 = 10.0
+
+/// What an unread indicator shows beside a chat.
+@derive(Copy, Eq)
+pub enum UnreadMark {
+    None,
+    Badge,
+    Dot,
+}
+
+/// A numbered badge while messages are pending, an empty dot for a chat
+/// marked unread by hand, nothing otherwise.
+pub fn unread_mark(count: u64, marked: bool) -> UnreadMark {
+    if count > 0 {
+        .Badge
+    } else if marked {
+        .Dot
+    } else {
+        .None
+    }
+}
+
+/// Height of a filter chip.
+pub const CHIP_HEIGHT: f32 = 28.0
+/// The room a filter chip leaves around its content, left and right together.
+pub const CHIP_PAD: f32 = 18.0
+/// The gap between a chip's dot, label and count.
+pub const CHIP_GAP: f32 = 5.0
+/// The diameter of a chip's coloured dot.
+pub const CHIP_DOT: f32 = 8.0
+/// The distance of a chip's dot centre from its left edge.
+pub const CHIP_DOT_X: f32 = 13.0
+
+/// Where a filter chip's dot, label and count sit, and how wide the chip is.
+@derive(Copy)
+pub struct ChipLayout {
+    pub width: f32 = 0.0
+    pub dot_width: f32 = 0.0
+    pub dot_x: f32 = 0.0
+    pub text_x: f32 = 0.0
+    pub number_x: f32 = 0.0
+}
+
+/// Lays out a chip's contents from the measured widths of its label and count
+/// (`number_width` is ignored when `has_number` is false). The x values are
+/// relative to the chip's left edge; `width` is the full width, padding
+/// included.
+pub fn chip_layout(
+    label_width: f32,
+    number_width: f32,
+    has_number: bool,
+    dot: bool,
+) -> ChipLayout {
+    let dot_width = if dot { CHIP_DOT + CHIP_GAP } else { 0.0 }
+    let number_room = if has_number { CHIP_GAP + number_width } else { 0.0 }
+    let text_x = 9.0 + dot_width
+    ChipLayout {
+        width: dot_width + label_width + number_room + CHIP_PAD,
+        dot_width: dot_width,
+        dot_x: if dot { CHIP_DOT_X } else { 0.0 },
+        text_x: text_x,
+        number_x: text_x + label_width + CHIP_GAP,
+    }
+}
+
+/// What a screen reader hears for a chip that counts items: its label, then
+/// its count after a comma when the count is not zero.
+pub fn filter_chip_label(label: str, count: u64) -> str {
+    if count == 0 {
+        return label.clone()
+    }
+    let out = std.text.with_capacity(label.len() + 12)
+    out.push(label.clone())
+    out.push(", ")
+    out.push(std.text.show(count))
+    out
+}
+
+/// What a screen reader reads for a chip that counts unread chats: its name,
+/// then how many chats under it are unread, in this language's own plural
+/// form. The number counts chats, not the messages inside them.
+pub fn unread_chats_label(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    label: str,
+    count: u64,
+) -> str {
+    if count == 0 {
+        return label.clone()
+    }
+    let unread = zapfast_ui.i18n.ngettext(
+        catalog,
+        locale,
+        "{} unread chat",
+        "{} unread chats",
+        count,
+    )
+    let phrase = unread.replace("{}", std.text.show(count))
+    let out = std.text.with_capacity(label.len() + 2 + phrase.len())
+    out.push(label.clone())
+    out.push(", ")
+    out.push(phrase)
+    out
+}
+
+/// How far a bubble's tail overlaps the bubble, so no seam shows.
+pub const TAIL_OVERLAP: f32 = 3.0
+
+/// The tail's three points for a bubble with `left`, `right` and `top` edges:
+/// its two joins on the bubble and its tip, in draw order. Mirrors
+/// `bubble_shape`'s tail geometry.
+pub fn bubble_tail(
+    side: zapfast_ui.ui_widgets.Side,
+    left: f32,
+    right: f32,
+    top: f32,
+) -> Vec<Point> {
+    let width = zapfast_ui.ui_widgets.TAIL_WIDTH
+    let edge = if side == .Left { left } else { right }
+    let out = if side == .Left { -width } else { width }
+    let into = if side == .Left { TAIL_OVERLAP } else { -TAIL_OVERLAP }
+    let reach = zapfast_ui.ui_widgets.TAIL_HEIGHT
+        * (width + std.f32.abs(into))
+        / width
+    let points: Vec<Point> = []
+    if side == .Left {
+        points.push(Point { x: edge + into, y: top })
+        points.push(Point { x: edge + into, y: top + reach })
+        points.push(Point { x: edge + out, y: top })
+    } else {
+        // Clockwise winding either way: the mirrored order.
+        points.push(Point { x: edge + out, y: top })
+        points.push(Point { x: edge + into, y: top + reach })
+        points.push(Point { x: edge + into, y: top })
+    }
+    points
+}
+
+/// The size of the disappearing-message timer badge on an avatar: 38% of the
+/// avatar's width, clamped to 14..18 points.
+pub fn disappearing_badge_size(avatar_width: f32) -> f32 {
+    std.f32.min(std.f32.max(avatar_width * 0.38, 14.0), 18.0)
+}
+
+/// The disappearing-message badge's rectangle at the bottom-right of an
+/// avatar of `avatar_width` whose right and bottom edges are `right` and
+/// `bottom`: its centre sits `0.15` of its size inside the corner.
+pub fn disappearing_badge_rect(avatar_width: f32, right: f32, bottom: f32) -> Rect {
+    let size = disappearing_badge_size(avatar_width)
+    let center_x = right - size * 0.15
+    let center_y = bottom - size * 0.15
+    Rect {
+        min: Point { x: center_x - size / 2.0, y: center_y - size / 2.0 },
+        max: Point { x: center_x + size / 2.0, y: center_y + size / 2.0 },
+    }
+}
+
+/// How wide a scrolling line's edge fade is in a room `width` points wide:
+/// the full `SCROLL_FADE` unless the room is narrower than three fades.
+pub fn scroll_fade_width(width: f32) -> f32 {
+    std.f32.min(zapfast_ui.ui_widgets.SCROLL_FADE, width / 3.0)
+}
+
+/// The room a submenu row's label has between its 36-point start and the
+/// chevron plus its 6-point gap.
+pub fn submenu_label_width(row_width: f32) -> f32 {
+    std.f32.max(row_width - 65.0, 0.0)
+}
+
+/// The room a menu row's label has after its 10-point padding and, when an
+/// icon is shown, the icon's 26-point slot.
+pub fn menu_label_width(row_width: f32, icon: bool) -> f32 {
+    let start = if icon { 36.0 } else { 10.0 }
+    std.f32.max(row_width - 10.0 - start, 0.0)
+}
+
+/// The width of a setting row's label column: the row's width less 260 points
+/// for its control, at least 120 points.
+pub fn setting_label_width(available_width: f32) -> f32 {
+    std.f32.max(available_width - 260.0, 120.0)
+}
+
+test "first line stops at a line break and drops a carriage return" {
+    assert first_line("one\ntwo") == "one"
+    assert first_line("one\r\ntwo") == "one"
+    assert first_line("one\rtwo") == "one\rtwo"
+    assert first_line("") == ""
+    assert first_line("only") == "only"
+}
+
+test "only single rows of right-to-left text truncate by the logical end" {
+    assert needs_rtl_truncation("مرحبا", 1)
+    assert !needs_rtl_truncation("hello", 1)
+    assert !needs_rtl_truncation("مرحبا", 2)
+    assert !needs_rtl_truncation("hello\nمرحبا", 1)
+    assert needs_rtl_truncation("hello مرحبا", 1)
+}
+
+test "line wrapping breaks anywhere only for single rows" {
+    let single = line_wrap(1)
+    assert single.max_rows == 1
+    assert single.break_anywhere
+    assert single.overflow == ELLIPSIS
+
+    let many = line_wrap(3)
+    assert many.max_rows == 3
+    assert !many.break_anywhere
+    assert many.overflow == ELLIPSIS
+
+    let total = line_wrap(1000)
+    assert !total.break_anywhere
+
+    let label = label_wrap()
+    assert label.max_rows == 1
+    assert label.break_anywhere
+    assert label.overflow == ELLIPSIS
+}
+
+test "right-to-left truncation picks the longest prefix that fits" {
+    let ends = rtl_ends("مرحبا")
+    assert ends.len() == 5
+    assert ends[0] == 2
+    assert ends[4] == 10
+    assert rtl_ends("").len() == 1
+    assert rtl_ends("")[0] == 0
+
+    let candidates = rtl_candidates("abc")
+    assert candidates.len() == 3
+    assert candidates[0] == "a…"
+    assert candidates[1] == "ab…"
+    assert candidates[2] == "abc…"
+
+    // Trailing spaces are trimmed before the ellipsis.
+    let spaced = rtl_candidates("a b")
+    assert spaced.len() == 3
+    assert spaced[0] == "a…"
+    assert spaced[1] == "a…"
+    assert spaced[2] == "a b…"
+
+    // Widths measured for "a…", "ab…", "abc…": only the first two fit.
+    assert rtl_truncate("abc", [5.0, 10.0, 20.0], 12.0) == "ab…"
+    assert rtl_truncate("abc", [5.0, 10.0, 20.0], 4.0) == "…"
+    assert rtl_truncate("abc", [5.0, 10.0, 20.0], 100.0) == "abc…"
+    assert rtl_truncate("", [5.0], 4.0) == "…"
+    assert rtl_truncate("", [5.0], 5.0) == "…"
+}
+
+test "badge widths grow with the label and never drop below the pill" {
+    assert badge_width(5.0) == 20.0
+    assert badge_width(8.0) == 20.0
+    assert badge_width(30.0) == 42.0
+    assert BADGE_HEIGHT == 20.0
+}
+
+test "an icon badge sits on the icon corner and stays inside max_right" {
+    let plain = icon_badge(6.0, 100.0, 50.0, 200.0)
+    // Width and height are both 14, centred at (100, 49).
+    assert std.f32.abs(plain.rect.min.x - 93.0) < 0.001
+    assert std.f32.abs(plain.rect.max.x - 107.0) < 0.001
+    assert std.f32.abs(plain.rect.min.y - 42.0) < 0.001
+    assert std.f32.abs(plain.rect.max.y - 56.0) < 0.001
+    assert std.f32.abs(plain.outer.min.x - 91.5) < 0.001
+    assert std.f32.abs(plain.outer.max.x - 108.5) < 0.001
+
+    // A wide "99+" is pushed left so it does not pass max_right.
+    let wide = icon_badge(22.0, 100.0, 50.0, 108.0)
+    // Width = 30, centre x = min(100, 108 - 1.5 - 15) = 91.5.
+    assert std.f32.abs(wide.rect.min.x - 76.5) < 0.001
+    assert std.f32.abs(wide.rect.max.x - 106.5) < 0.001
+    assert wide.outer.max.x <= 108.0001
+}
+
+test "unread indicators pick a badge, a dot or nothing" {
+    assert unread_mark(3, false) == .Badge
+    assert unread_mark(3, true) == .Badge
+    assert unread_mark(0, true) == .Dot
+    assert unread_mark(0, false) == .None
+    assert MENTION_BADGE_SIZE == 20.0
+    assert UNREAD_DOT_RADIUS * 2.0 == UNREAD_DOT_SIZE
+}
+
+test "a chip lays its dot, label and count out from measured widths" {
+    let bare = chip_layout(40.0, 0.0, false, false)
+    assert bare.width == 58.0
+    assert bare.text_x == 9.0
+    assert bare.dot_width == 0.0
+    assert bare.dot_x == 0.0
+
+    let dotted = chip_layout(40.0, 12.0, true, true)
+    // Dot 8+5=13, label 40, gap+count 5+12=17: content 70, width 88.
+    assert dotted.dot_width == 13.0
+    assert dotted.dot_x == 13.0
+    assert dotted.width == 88.0
+    assert dotted.text_x == 22.0
+    assert dotted.number_x == 67.0
+    assert CHIP_HEIGHT == 28.0
+}
+
+test "chip labels name their count and unread chats in plural" {
+    assert filter_chip_label("Links", 0) == "Links"
+    assert filter_chip_label("Links", 12) == "Links, 12"
+
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert unread_chats_label(catalog, .English, "All", 0) == "All"
+    assert unread_chats_label(catalog, .English, "Unread", 1) == "Unread, 1 unread chat"
+    assert unread_chats_label(catalog, .English, "Unread", 3) == "Unread, 3 unread chats"
+    assert unread_chats_label(catalog, .English, "Unread", 2) == "Unread, 2 unread chats"
+}
+
+test "a bubble tail points toward the sender and overlaps the bubble" {
+    let tail = bubble_tail(.Left, 10.0, 110.0, 20.0)
+    assert tail.len() == 3
+    assert tail[0].x == 13.0
+    assert tail[0].y == 20.0
+    assert tail[1].x == 13.0
+    assert std.f32.abs(tail[1].y - (20.0 + 11.0 * 11.0 / 8.0)) < 0.001
+    assert tail[2].x == 2.0
+    assert tail[2].y == 20.0
+
+    let right = bubble_tail(.Right, 10.0, 110.0, 20.0)
+    assert right[0].x == 118.0
+    assert right[0].y == 20.0
+    assert right[1].x == 107.0
+    assert std.f32.abs(right[1].y - tail[1].y) < 0.001
+    assert right[2].x == 107.0
+    assert right[2].y == 20.0
+}
+
+test "the disappearing badge scales with the avatar inside its bounds" {
+    assert disappearing_badge_size(20.0) == 14.0
+    assert disappearing_badge_size(100.0) == 18.0
+    assert std.f32.abs(disappearing_badge_size(40.0) - 15.2) < 0.001
+
+    let rect = disappearing_badge_rect(40.0, 100.0, 100.0)
+    // Size 15.2, centre (97.72, 97.72).
+    assert std.f32.abs((rect.max.x - rect.min.x) - 15.2) < 0.001
+    assert std.f32.abs((rect.max.y - rect.min.y) - 15.2) < 0.001
+    assert std.f32.abs(rect.min.x - 90.12) < 0.001
+    assert std.f32.abs(rect.max.y - 105.32) < 0.001
+}
+
+test "label rooms and scroll fades follow their containers" {
+    assert scroll_fade_width(300.0) == 24.0
+    assert scroll_fade_width(72.0) == 24.0
+    assert std.f32.abs(scroll_fade_width(30.0) - 10.0) < 0.001
+
+    assert menu_label_width(200.0, false) == 180.0
+    assert menu_label_width(200.0, true) == 154.0
+    assert menu_label_width(30.0, true) == 0.0
+    assert submenu_label_width(200.0) == 135.0
+    assert submenu_label_width(40.0) == 0.0
+
+    assert setting_label_width(500.0) == 240.0
+    assert setting_label_width(200.0) == 120.0
+}

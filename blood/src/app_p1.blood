@@ -1,0 +1,2028 @@
+//! Pure application rules from the first 8,000 lines of `src/app.rs`.
+//!
+//! This slice owns the conversation transcript state, selection sweeps, the
+//! composer's attachment and preview state, chat-list filtering and ordering,
+//! tray/account choices, message-edit/revoke windows, typing expiry, and the
+//! pure parts of sending composer text and attachments.
+//!
+//! Skipped, because they need egui, graphics, the platform, the runtime, the
+//! worker, the localization catalog or the filesystem:
+//! - `CallTexture`, `ScrollRoute`, `PendingFollow`, `CallTexture`'s frame
+//!   management and the `App` window struct and frame loop;
+//! - `App::new`, `App::headless*`, `App::attach`, `Shell` callbacks, tray and
+//!   dock creation/events, `App::tick`, file writers, wallpapers, portals and
+//!   the settings persistence and account lifecycle methods;
+//! - backend command sending and event application (`stage`, `prepare_staged`,
+//!   `handle_events`, `apply_backend_event`, `handle_link`, `handle_media`,
+//!   `send_pending`, `ensure_loaded`, `load_older`, `fetch_older`, and all
+//!   worker requests and playback/recording commands);
+//! - localized text (`download_notice`, `contact_failure_message`, display
+//!   labels and notification strings) and the translation catalog;
+//! - display-name formatting through `crate::util::phone`, which needs the
+//!   libphonenumber formatter, and `mime_guess2` (the attachment helpers here
+//!   cover the explicit image and view-once extensions used by ZapFast);
+//! - message-list row layout, scroll routing and `row_starts`, which belong
+//!   to egui and the conversation view.
+//!
+//! Timestamps are caller-supplied Unix seconds and monotonic milliseconds;
+//! `KeyScroll` times are in the caller's frame clock. Vectors are used in
+//! place of Rust slices and hash maps where order matters for determinism.
+
+namespace zapfast_ui.app_p1
+
+/// Initial and incremental message-page size.
+pub const PAGE: u64 = 60
+/// Minimum delay between phone history requests, in seconds.
+pub const PHONE_COOLDOWN_SECS: i64 = 6
+/// WhatsApp message-edit window, in seconds.
+pub const EDIT_WINDOW_SECS: i64 = 15 * 60
+/// WhatsApp revoke-for-everyone window, in seconds.
+pub const REVOKE_WINDOW_SECS: i64 = 2 * 24 * 60 * 60
+/// Pause after which a trackpad gesture ends, in seconds.
+pub const SCROLL_GESTURE_GAP: f64 = 0.15
+/// How long a finished call's outcome stays on screen, in milliseconds.
+pub const CALL_FAREWELL_MS: i64 = 1500
+/// Delay after the last keystroke before clearing typing state, in seconds.
+pub const COMPOSING_TIMEOUT_SECS: i64 = 4
+/// How long an info toast stays, including its fade, in milliseconds.
+pub const INFO_TOAST_LIFETIME_MS: i64 = 3200
+/// Error toasts kept on screen at once.
+pub const MAX_ERROR_TOASTS: u64 = 3
+/// Typing-state timeout when no stop event arrives, in seconds.
+pub const TYPING_TIMEOUT_SECS: i64 = 12
+/// How fresh a message must be for its second to end an older typing state.
+pub const PROMPT_SECS: f64 = 10.0
+/// Delay before the chat list's search scans the archive, in milliseconds.
+pub const SEARCH_DELAY_MS: i64 = 250
+/// Maximum hold on other apps' media while a voice message downloads.
+pub const VOICE_FETCH_HOLD_SECS: i64 = 10
+/// How often remembered profile pictures are checked, in seconds.
+pub const PICTURE_CHECK_SECS: i64 = 5
+/// How long the composer's text rests before its link is previewed.
+pub const PREVIEW_PAUSE: f64 = 0.5
+/// Minimum time between wheel account switches, in milliseconds.
+pub const ACCOUNT_WHEEL_REST_MS: i64 = 250
+/// How long a hidden start waits for a panel to show the tray item.
+pub const TRAY_WAIT_SECS: i64 = 30
+/// How long changed settings wait before they are saved, in seconds.
+pub const SETTINGS_SAVE_DELAY_SECS: i64 = 2
+/// How long quitting waits for accounts to finish, in seconds.
+pub const QUIT_WAIT_SECS: i64 = 10
+/// Grace after focus loss for a Windows tray click, in milliseconds.
+pub const TRAY_FOCUS_GRACE_MS: i64 = 600
+/// Windows double-click suppression window, in milliseconds.
+pub const TRAY_DOUBLE_CLICK_MS: i64 = 500
+/// How often the panel's colour is read, in seconds.
+pub const TRAY_COLOUR_EVERY_SECS: i64 = 3
+/// The largest picture side kept for a preview.
+pub const PREVIEW_SIDE: u64 = 1024
+/// `COALESCE(history_order, i64::MAX)`.
+pub const MAX_HISTORY_ORDER: i64 = 9223372036854775807
+
+/// A pane that scrolls on its own.
+@derive(Copy, Eq)
+pub enum ScrollPane {
+    Chats,
+    Messages,
+}
+
+/// Whether a message can join a selection, matching `Worker::forward_job`.
+pub fn can_select(content: zapfast_ui.model.Content) -> bool {
+    match content {
+        .Revoked
+        | .PhoneOnly { .. }
+        | .Unsupported { .. }
+        | .Poll { .. }
+        | .Interactive { .. }
+        | .Call { .. }
+        | .DisappearingTimer { .. } => false,
+        _ => true,
+    }
+}
+
+/// Adds messages from `anchor` to `to` in either direction, keeping chat order.
+pub fn add_range(
+    messages: Vec<zapfast_ui.model.Message>,
+    ids: Vec<str>,
+    anchor: str,
+    to: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        out.push(id.clone())
+    }
+    let from = message_position(messages.clone(), anchor)
+    let to_at = message_position(messages.clone(), to)
+    if from is .Some(from_at) {
+        if to_at is .Some(to_index) {
+            let low = if from_at <= to_index { from_at } else { to_index }
+            let high = if from_at <= to_index { to_index } else { from_at }
+            let i = low
+            while i <= high {
+                let message = messages[i].clone()
+                if can_select(message.content.clone()) && !out.contains(message.id.clone()) {
+                    out.push(message.id)
+                }
+                i += 1
+            }
+            out.sort_by { a, b =>
+                message_position(messages.clone(), a.clone())
+                    .cmp(message_position(messages.clone(), b.clone()))
+            }
+        }
+    }
+    out
+}
+
+priv fn message_position(messages: Vec<zapfast_ui.model.Message>, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for message in messages {
+        if message.id == id {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Loaded chat history and paging state.
+pub struct Conversation {
+    pub messages: Vec<zapfast_ui.model.Message> = []
+    /// Whether the local archive has no earlier messages.
+    pub complete: bool = false
+    pub loading_older: bool = false
+    /// Whether the initial page was requested.
+    pub requested: bool = false
+    /// Whether a phone history request is active.
+    pub fetching_phone: bool = false
+    /// Whether the active phone request is the reader's own.
+    pub phone_explicit: bool = false
+    /// Whether phone history is exhausted or unavailable.
+    pub phone_exhausted: bool = false
+    /// Monotonic milliseconds of the last phone response.
+    pub phone_answered: Option<i64> = .None
+    /// Consecutive empty phone responses used for backoff.
+    pub phone_misses: u32 = 0
+    /// Whether messages arrived after the latest phone request.
+    pub phone_delivered: bool = false
+    pub key_scroll: Option<KeyScroll> = .None
+    /// The message first before older history was asked for.
+    pub keep_place: Option<str> = .None
+    /// Whether the reader moved the transcript themselves.
+    pub reader_moved: bool = false
+}
+
+/// A keyboard scroll eased through, one instant step per frame.
+@derive(Copy, Eq)
+pub struct KeyScroll {
+    pub kind: zapfast_ui.model.Scroll = .PageDown
+    /// Signed distance still to cover.
+    pub remaining: f32 = 0.0
+    pub start: f64 = 0.0
+    pub duration: f32 = 0.0
+    /// Eased progress already applied, from 0 to 1.
+    pub progress: f32 = 0.0
+}
+
+pub fn KeyScroll.new(
+    kind: zapfast_ui.model.Scroll,
+    remaining: f32,
+    start: f64,
+    duration: f32,
+) -> KeyScroll {
+    KeyScroll {
+        kind: kind,
+        remaining: remaining,
+        start: start,
+        duration: duration,
+        progress: 0.0,
+    }
+}
+
+/// Advances the easing to `now`; returns the share of the distance to move.
+pub fn KeyScroll.advance(mut scroll: KeyScroll, now: f64) -> f32 {
+    let raw = (now - scroll.start) / scroll.duration.to_f64()
+    let t = std.f64.clamp(raw, 0.0, 1.0).to_f32()
+    if t >= 1.0 || scroll.progress >= 1.0 {
+        scroll.progress = 1.0
+        return 1.0
+    }
+    let inverse = 1.0 - t
+    let eased = 1.0 - inverse * inverse * inverse
+    let fraction = (eased - scroll.progress) / (1.0 - scroll.progress)
+    scroll.progress = eased
+    fraction
+}
+
+pub fn KeyScroll.done(scroll: KeyScroll) -> bool {
+    scroll.progress >= 1.0
+}
+
+/// A transcript row's height as last laid out or estimated.
+@derive(Copy, Eq)
+pub struct RowHeight {
+    pub height: f32 = 0.0
+    pub pass: Option<u64> = .None
+}
+
+/// Prepends older rows and refreshes duplicates, keeping downloaded media.
+pub fn Conversation.merge(mut conversation: Conversation, incoming: Vec<zapfast_ui.model.Message>, older: bool) {
+    let old_len = conversation.messages.len()
+    for message in incoming {
+        if message_position(conversation.messages.clone(), message.id.clone()) is .Some(at) {
+            let existing = conversation.messages[at].clone()
+            let previous = zapfast_ui.model.Content.media(existing.content.clone())
+            let next = message.clone()
+            if previous is .Some(media) {
+                let fresh = zapfast_ui.model.Content.media(next.content.clone())
+                if fresh is .Some(latest) {
+                    if latest.path is .None {
+                        let kept = zapfast_ui.model.Media {
+                            path: media.path.clone(),
+                            state: media.state.clone(),
+                            ..latest
+                        }
+                        next.content = with_media(next.content.clone(), kept)
+                    }
+                }
+            }
+            conversation.messages[at] = next
+        } else {
+            conversation.messages.push(message.clone())
+        }
+    }
+    if older {
+        let added = conversation.messages.len() - old_len
+        if added > 0 {
+            let rotated: Vec<zapfast_ui.model.Message> = []
+            let start = conversation.messages.len() - added
+            for message in conversation.messages[start..conversation.messages.len()] {
+                rotated.push(message.clone())
+            }
+            for message in conversation.messages[0..start] {
+                rotated.push(message.clone())
+            }
+            conversation.messages = rotated
+        }
+    }
+    Conversation.sort(mut conversation)
+}
+
+pub fn Conversation.sort(mut conversation: Conversation) {
+    conversation.messages.sort_by { a, b =>
+        let history_a = a.history_order ?? MAX_HISTORY_ORDER
+        let history_b = b.history_order ?? MAX_HISTORY_ORDER
+        if a.timestamp != b.timestamp {
+            a.timestamp.cmp(b.timestamp)
+        } else {
+            history_a.cmp(history_b)
+        }
+    }
+}
+
+pub fn Conversation.message(conversation: Conversation, id: str) -> Option<zapfast_ui.model.Message> {
+    for message in conversation.messages {
+        if message.id == id {
+            return .Some(message.clone())
+        }
+    }
+    .None
+}
+
+pub fn Conversation.message_mut(mut conversation: Conversation, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for message in conversation.messages {
+        if message.id == id {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn with_media(content: zapfast_ui.model.Content, media: zapfast_ui.model.Media) -> zapfast_ui.model.Content {
+    let owned = content.clone()
+    let media = media.clone()
+    match owned {
+        .Image { caption, motion, .. } => .Image {
+            caption: caption,
+            media: media,
+            motion: motion,
+        },
+        .Video { caption, seconds, gif, note, .. } => .Video {
+            caption: caption,
+            media: media,
+            seconds: seconds,
+            gif: gif,
+            note: note,
+        },
+        .Audio { seconds, voice_note, waveform, .. } => .Audio {
+            media: media,
+            seconds: seconds,
+            voice_note: voice_note,
+            waveform: waveform,
+        },
+        .Document { file_name, caption, pages, .. } => .Document {
+            media: media,
+            file_name: file_name,
+            caption: caption,
+            pages: pages,
+        },
+        .Sticker { animated, audio, .. } => .Sticker {
+            media: media,
+            animated: animated,
+            audio: audio,
+        },
+        _ => content,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Presence {
+    pub online: bool = false
+    pub last_seen: Option<i64> = .None
+}
+
+/// Messages swept by dragging over them.
+pub struct Sweep {
+    pub chat: str = ""
+    pub anchor: str = ""
+    /// The row under the pointer when the sweep last moved.
+    pub to: str = ""
+    pub base: Vec<str> = []
+}
+
+/// The info panel control the keyboard moves to after a view change.
+@derive(Copy, Eq)
+pub enum InfoFocus {
+    Back,
+    MediaRow,
+    MembersRow,
+    CommonGroup(u64),
+}
+
+/// The info overview's sections shown in full.
+@derive(Copy, Eq)
+pub struct InfoExpanded {
+    pub description: bool = false
+    pub common_groups: bool = false
+}
+
+/// The "unread messages" divider of the open chat.
+pub struct UnreadDivider {
+    pub chat: str = ""
+    pub count: u32 = 0
+    pub placed: bool = false
+}
+
+/// The link preview for the message being written.
+pub enum LinkPreviewState {
+    Loading,
+    Ready(zapfast_ui.model.ComposedPreview),
+    Dismissed,
+}
+
+pub struct ComposerPreview {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub chat: str = ""
+    pub url: str = ""
+    pub state: LinkPreviewState = .Loading
+}
+
+pub fn ComposerPreview.ready(preview: ComposerPreview) -> Option<zapfast_ui.model.ComposedPreview> {
+    match preview.state.clone() {
+        .Ready(ready) => .Some(ready),
+        .Loading | .Dismissed => .None,
+    }
+}
+
+/// The composer's link that a preview would be made for.
+pub fn composer_link(text: str) -> Option<str> {
+    if zapfast_ui.safety.first_link(text) is .Some(url) {
+        if zapfast_ui.safety.preview_url(url.clone()) is .Some {
+            return .Some(url)
+        }
+    }
+    .None
+}
+
+/// One chat in the list of every account's unread chats.
+pub struct UnreadRow {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub account_me: str = ""
+    pub account_name: str = ""
+    pub account_picture: Option<str> = .None
+    pub chat: str = ""
+    pub title: str = ""
+    pub picture: Option<str> = .None
+    pub preview: str = ""
+    pub last_activity: i64 = 0
+    pub unread: u32 = 0
+    pub marked_unread: bool = false
+    pub muted: bool = false
+    pub mention: bool = false
+    pub open: bool = false
+}
+
+/// A message that flashes after a jump to it.
+pub struct JumpHighlight {
+    pub chat: str = ""
+    pub message: str = ""
+    pub since: Option<f64> = .None
+}
+
+pub fn JumpHighlight.new(chat: str, message: str) -> JumpHighlight {
+    JumpHighlight {
+        chat: chat.clone(),
+        message: message.clone(),
+        since: .None,
+    }
+}
+
+/// How long the jump flash lasts, in seconds.
+pub const JUMP_HIGHLIGHT_DURATION: f64 = 2.0
+
+/// The flash's strength `elapsed` seconds after it came into view.
+pub fn JumpHighlight.strength(elapsed: f64) -> f32 {
+    let rise = 0.15
+    let hold = 0.9
+    let strength = if elapsed < 0.0 {
+        0.0
+    } else if elapsed < rise {
+        elapsed / rise
+    } else if elapsed < hold {
+        1.0
+    } else {
+        1.0 - (elapsed - hold) / (JUMP_HIGHLIGHT_DURATION - hold)
+    }
+    std.f64.clamp(strength, 0.0, 1.0).to_f32()
+}
+
+/// An attachment pending in the composer.
+pub enum Pending {
+    Picture {
+        width: u64,
+        height: u64,
+        rgba: Vec<u8>,
+    }
+    File(str)
+    Document(str)
+}
+
+/// One attachment in the strip, with the identity it keeps while staged.
+pub struct Staged {
+    pub id: u64 = 0
+    pub item: Pending = Pending.File("")
+    pub preview: bool = false
+}
+
+/// Attachments and their quote belong to one chat in one account.
+pub struct AttachmentDraft {
+    pub pending: Vec<Staged> = []
+    pub view_once: bool = false
+    pub quoting: Option<zapfast_ui.model.ReplyTarget> = .None
+}
+
+/// A display-name mention selected in the composer.
+pub struct ComposerMention {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// The MIME type `mime_guess2` gives a path's common image extensions.
+priv fn image_mime(path: str) -> str {
+    let ext = std.text.ascii_lower_str(zapfast_ui.model.file_extension(path))
+    if ext == "jpg" || ext == "jpeg" || ext == "jpe" {
+        "image/jpeg"
+    } else if ext == "png" {
+        "image/png"
+    } else if ext == "gif" {
+        "image/gif"
+    } else if ext == "webp" {
+        "image/webp"
+    } else if ext == "bmp" {
+        "image/bmp"
+    } else if ext == "tif" || ext == "tiff" {
+        "image/tiff"
+    } else if ext == "svg" || ext == "svgz" {
+        "image/svg+xml"
+    } else if ext == "ico" {
+        "image/x-icon"
+    } else if ext == "heic" {
+        "image/heic"
+    } else if ext == "heif" {
+        "image/heif"
+    } else if ext == "avif" {
+        "image/avif"
+    } else if ext == "jxl" {
+        "image/jxl"
+    } else {
+        ""
+    }
+}
+
+pub fn Pending.is_picture_file(path: str) -> bool {
+    !image_mime(path).is_empty()
+}
+
+pub fn Pending.is_view_once_photo_file(path: str) -> bool {
+    let mime = image_mime(path)
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/webp"
+}
+
+/// Whether exactly one staged photo can be sent view-once.
+pub fn pending_supports_view_once(pending: Vec<Staged>) -> bool {
+    if pending.len() != 1 {
+        return false
+    }
+    match pending[0].item.clone() {
+        .Picture { .. } => true,
+        .File(path) => Pending.is_view_once_photo_file(path),
+        .Document(_) => false,
+    }
+}
+
+/// Whether a staged picture needs a downscaled preview first.
+pub fn needs_picture_preview(width: u64, height: u64) -> bool {
+    width > PREVIEW_SIDE || height > PREVIEW_SIDE
+}
+
+/// Removes ids that are neither in the composer nor in any chat draft.
+pub fn forget_unstaged_pictures(
+    picture_origins: Vec<u64>,
+    picture_applying: Vec<u64>,
+    live: Vec<u64>,
+) -> (Vec<u64>, Vec<u64>) {
+    let origins: Vec<u64> = []
+    for id in picture_origins {
+        if live.contains(id.clone()) {
+            origins.push(id)
+        }
+    }
+    let applying: Vec<u64> = []
+    for id in picture_applying {
+        if live.contains(id.clone()) {
+            applying.push(id)
+        }
+    }
+    (origins, applying)
+}
+
+/// A batch of composer attachments sent together.
+pub enum AttachmentBatch {
+    Picture {
+        width: u64,
+        height: u64,
+        rgba: Vec<u8>,
+    }
+    Files {
+        documents: bool,
+        paths: Vec<str>,
+    }
+}
+
+/// Splits staged attachments into sends, merging consecutive files of a kind.
+pub fn group_pending(staged: Vec<Staged>) -> Vec<AttachmentBatch> {
+    let sends: Vec<AttachmentBatch> = []
+    for item in staged {
+        match item.item.clone() {
+            .Picture { width, height, rgba } => {
+                sends.push(.Picture { width: width, height: height, rgba: rgba.clone() })
+            }
+            .File(path) => push_batch(mut sends, false, path),
+            .Document(path) => push_batch(mut sends, true, path),
+        }
+    }
+    sends
+}
+
+priv fn push_batch(mut sends: Vec<AttachmentBatch>, documents: bool, path: str) {
+    let last = sends.len()
+    if last > 0 {
+        match sends[last - 1].clone() {
+            .Files { documents: kind, paths } if kind == documents => {
+                let paths = paths
+                paths.push(path.clone())
+                sends[last - 1] = .Files { documents: kind, paths: paths }
+                return
+            }
+            _ => {}
+        }
+    }
+    sends.push(.Files {
+        documents: documents,
+        paths: [path.clone()],
+    })
+}
+
+/// The event a tray reports, in the subset the app handles.
+pub enum TrayEvent {
+    Show,
+    Toggle,
+    MenuShow,
+    MenuLock,
+    MenuQuit,
+    Other,
+}
+
+/// How a panel draws the tray icon.
+@derive(Copy, Eq)
+pub enum TrayColour {
+    White,
+    Black,
+    Original,
+}
+
+pub fn tray_action(event: TrayEvent, window_hidden: bool) -> Option<zapfast_ui.model.Action> {
+    .Some(match event {
+        .Show => .ShowWindow,
+        .Toggle | .MenuShow if window_hidden => .ShowWindow,
+        .Toggle | .MenuShow => .HideWindow,
+        .MenuLock => .LockApp,
+        .MenuQuit => .Quit,
+        _ => return .None,
+    })
+}
+
+pub fn tray_colour(panel_dark: Option<bool>) -> TrayColour {
+    if panel_dark is .Some(true) {
+        .White
+    } else if panel_dark is .Some(false) {
+        .Black
+    } else {
+        .Original
+    }
+}
+
+/// Whether the tray item should be made now.
+pub fn wants_tray_item(allowed: bool, keep_running: bool, exists: bool) -> bool {
+    allowed && keep_running && !exists
+}
+
+/// Whether closing the window keeps ZapFast running.
+pub fn closing_keeps_running(dock: bool, tray_shown: bool, keep_running: bool) -> bool {
+    dock || (tray_shown && keep_running)
+}
+
+/// The index `step` along from `active` among `len` accounts.
+pub fn cycled(active: u64, len: u64, step: i8) -> Option<u64> {
+    if len <= 1 {
+        return .None
+    }
+    if step > 0 {
+        return .Some((active + 1) % len)
+    }
+    if step < 0 {
+        return .Some((active + len - 1) % len)
+    }
+    .Some(active % len)
+}
+
+/// What a click on the Windows tray icon asks for.
+pub fn tray_click_action(
+    now_ms: i64,
+    clicked_ms: Option<i64>,
+    focus_left_ms: Option<i64>,
+    window_hidden: bool,
+    has_focus: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if clicked_ms is .Some(clicked) {
+        if now_ms - clicked < TRAY_DOUBLE_CLICK_MS {
+            return .None
+        }
+    }
+    let lost_focus = focus_left_ms is .Some(left) && now_ms - left < TRAY_FOCUS_GRACE_MS
+    .Some(
+        if !window_hidden && (has_focus || lost_focus) {
+            .HideWindow
+        } else {
+            .ShowWindow
+        },
+    )
+}
+
+pub fn is_untouched_prefill(
+    prefilled: Option<(str, str)>,
+    chat: str,
+    text: str,
+) -> bool {
+    if prefilled is .Some((prefilled_chat, prefilled_text)) {
+        return prefilled_chat == chat && prefilled_text == text
+    }
+    false
+}
+
+/// Whether a message sent at `sent_at` can end a typing state.
+pub fn message_ends_typing(ago: f64, wall: f64, sent_at: i64) -> bool {
+    let age = wall - sent_at.to_f64()
+    ago > age || age < PROMPT_SECS
+}
+
+/// Whether an outgoing message is still editable.
+pub fn can_edit(message: zapfast_ui.model.Message, now: i64) -> bool {
+    if !message.from_me {
+        return false
+    }
+    let is_text = match message.content.clone() {
+        .Text { .. } => true,
+        _ => false,
+    }
+    is_text && now - message.timestamp <= EDIT_WINDOW_SECS
+}
+
+/// Whether an outgoing message can still be revoked for everyone.
+pub fn can_revoke(message: zapfast_ui.model.Message, now: i64) -> bool {
+    if !message.from_me {
+        return false
+    }
+    let revoked = match message.content {
+        .Revoked => true,
+        _ => false,
+    }
+    !revoked && now - message.timestamp <= REVOKE_WINDOW_SECS
+}
+
+/// A person never written to, left out unless kept.
+pub fn unlisted_stranger(chat: zapfast_ui.model.Chat, has_draft: bool) -> bool {
+    chat.kind == .Direct
+        && chat.never_messaged()
+        && !chat.pinned
+        && !chat.favorite
+        && !chat.looks_unread()
+        && chat.labels.is_empty()
+        && !chat.locked
+        && !has_draft
+}
+
+/// Whether the chat list keeps the phone's favorites order.
+pub fn favorites_order(
+    label_filter: Option<str>,
+    chat_filter: zapfast_ui.model.ChatFilter,
+    show_archived: bool,
+    search: str,
+    locked_folder_open: bool,
+) -> bool {
+    label_filter is .None
+        && chat_filter == .Favorites
+        && !show_archived
+        && zapfast_ui.util.search_key(search).is_empty()
+        && !locked_folder_open
+}
+
+pub fn archived_unread(chats: Vec<zapfast_ui.model.Chat>) -> u64 {
+    let count: u64 = 0
+    for chat in chats {
+        if chat.archived && !chat.locked && chat.unread > 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn archived_count(chats: Vec<zapfast_ui.model.Chat>, drafts: Vec<str>, attachment_drafts: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for chat in chats {
+        let has_draft = drafts.contains(chat.id.clone()) || attachment_drafts.contains(chat.id.clone())
+        if chat.archived && !chat.locked && !unlisted_stranger(chat.clone(), has_draft) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Unarchived chats with unread messages that a filter would list.
+pub fn unread_chats(
+    chats: Vec<zapfast_ui.model.Chat>,
+    filter: zapfast_ui.model.ChatFilter,
+) -> u64 {
+    let count: u64 = 0
+    for chat in chats {
+        if !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat.clone()) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// A chat's unsent text on one line, or its first staged attachment.
+pub fn draft_preview(
+    drafts: Vec<(str, str)>,
+    attachment_drafts: Vec<AttachmentDraft>,
+    open_chat: Option<str>,
+    chat: str,
+    image_label: str,
+) -> Option<str> {
+    if open_chat is .Some(open) {
+        if open == chat {
+            return .None
+        }
+    }
+    for (draft_chat, text) in drafts.clone() {
+        if draft_chat == chat {
+            let line = collapse_whitespace(text)
+            if !line.is_empty() {
+                return .Some(line)
+            }
+        }
+    }
+    for draft in attachment_drafts {
+        let first = draft.pending
+        if first.len() > 0 {
+            if first[0].item is .Picture { .. } {
+                return .Some(image_label.clone())
+            }
+            let path = match first[0].item.clone() {
+                .File(path) => path,
+                .Document(path) => path,
+                .Picture { .. } => "",
+            }
+            let name = zapfast_ui.model.file_name_of(path)
+            if name.is_empty() {
+                return .Some("📎")
+            }
+            return .Some(collapse_whitespace(name))
+        }
+    }
+    .None
+}
+
+priv fn collapse_whitespace(text: str) -> str {
+    let out = ""
+    let started = false
+    let pending_space = false
+    for character in text.chars() {
+        if std.text.is_whitespace(character) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_scalar(' ')
+                pending_space = false
+            }
+            out.push_scalar(character)
+            started = true
+        }
+    }
+    out
+}
+
+/// Replaces selected display-name mentions with WhatsApp's `@user` tokens.
+pub fn encode_composer_mentions(
+    participants: Vec<str>,
+    selected: Vec<ComposerMention>,
+    text: str,
+    can_mention_everyone: bool,
+    everyone_alias: str,
+) -> (str, Vec<str>) {
+    let out = text.clone()
+    let mentions: Vec<str> = []
+    for mention in selected {
+        if !participants.contains(mention.id.clone()) {
+            continue
+        }
+        let parts = mention.id.split("@")
+        let user = if parts.len() > 0 { parts[0].clone() } else { "" }
+        if user.is_empty() {
+            continue
+        }
+        let shown = "@${mention.name}"
+        if zapfast_ui.app.find_named_mention(out.clone(), shown.clone()) is .Some(at) {
+            let end = at + shown.len()
+            out = "${out[0..at]}@${user}${out[end..out.len()]}"
+            if !mentions.contains(mention.id.clone()) {
+                mentions.push(mention.id.clone())
+            }
+        }
+    }
+    for id in participants {
+        let parts = id.split("@")
+        let user = if parts.len() > 0 { parts[0].clone() } else { "" }
+        if !user.is_empty() {
+            if zapfast_ui.app.contains_mention_token(out.clone(), user)
+                && !mentions.contains(id.clone())
+            {
+                mentions.push(id.clone())
+            }
+        }
+    }
+    if can_mention_everyone {
+        let _ = zapfast_ui.mentions.rewrite_alias(mut out, everyone_alias)
+    }
+    (out, mentions)
+}
+
+/// Localized labels used by the pure name and chat-list rules.
+pub struct NameLabels {
+    pub you: str = "You"
+    pub unknown: str = "Unknown"
+    pub group: str = "Group"
+    pub ai_assistant: str = "AI assistant"
+    pub announcements: str = "Announcements"
+    pub message_yourself: str = "Message yourself"
+    pub self_with_name: str = "{name} (You)"
+}
+
+/// The account data needed to resolve display names.
+pub struct NameDirectory {
+    pub me: Option<str> = .None
+    pub me_name: Option<str> = .None
+    pub contacts: Vec<zapfast_ui.model.Contact> = []
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+    pub communities: Vec<zapfast_ui.model.CommunityInfo> = []
+    pub labels: NameLabels = NameLabels {}
+}
+
+pub fn NameDirectory.contact(dir: NameDirectory, id: str) -> Option<zapfast_ui.model.Contact> {
+    for contact in dir.contacts {
+        if contact.id == id {
+            return .Some(contact.clone())
+        }
+    }
+    .None
+}
+
+pub fn NameDirectory.chat(dir: NameDirectory, id: str) -> Option<zapfast_ui.model.Chat> {
+    for chat in dir.chats {
+        if chat.id == id {
+            return .Some(chat.clone())
+        }
+    }
+    .None
+}
+
+pub fn NameDirectory.community(dir: NameDirectory, id: str) -> Option<zapfast_ui.model.CommunityInfo> {
+    for community in dir.communities {
+        if community.id == id {
+            return .Some(community.clone())
+        }
+    }
+    .None
+}
+
+/// The short name WhatsApp shows where space is short.
+pub fn short_name(dir: NameDirectory, id: str, name: str) -> str {
+    if dir.me is .Some(me) {
+        if me == id {
+            return name.clone()
+        }
+    }
+    if name.starts_with("+") {
+        return name.clone()
+    }
+    if dir.contact(id.clone()) is .Some(contact) {
+        if contact.first_name is .Some(first) {
+            return first
+        }
+    }
+    first_word(name)
+}
+
+priv fn first_word(name: str) -> str {
+    let start: Option<u64> = .None
+    for (at, character) in name.char_indices() {
+        if std.text.is_whitespace(character) {
+            if start is .Some(from) {
+                return name[from..at].clone()
+            }
+        } else if start is .None {
+            start = .Some(at)
+        }
+    }
+    if start is .Some(from) {
+        return name[from..name.len()].clone()
+    }
+    ""
+}
+
+/// The saved, profile or stored chat name, without a phone-number fallback.
+pub fn person_name_without_phone(
+    dir: NameDirectory,
+    id: str,
+    hint: Option<str>,
+    chat: Option<zapfast_ui.model.Chat>,
+) -> Option<str> {
+    let contact = dir.contact(id.clone())
+    let saved: Option<str> = if contact is .Some(found) {
+        present_name(found.full_name.clone())
+    } else {
+        .None
+    }
+    if saved is .Some(name) {
+        return .Some(name)
+    }
+    let push: Option<str> = if contact is .Some(found) {
+        present_name(found.push_name.clone())
+    } else {
+        .None
+    }
+    let called: Option<str> = if push is .Some(name) {
+        .Some(name)
+    } else {
+        present_name(hint)
+    }
+    if zapfast_ui.model.is_bot(id.clone()) {
+        let found_chat: Option<zapfast_ui.model.Chat> = if chat is .Some(known) {
+            .Some(known.clone())
+        } else {
+            dir.chat(id.clone())
+        }
+        if found_chat is .Some(known) {
+            if !known.name.is_empty()
+                && !known.name.starts_with("~")
+                && !all_ascii_digits(known.name.clone())
+                && !std.text.eq_ignore_ascii_case(known.name.clone(), dir.labels.ai_assistant.clone())
+                && known.name != dir.labels.ai_assistant
+            {
+                return .Some(known.name.clone())
+            }
+        }
+    }
+    if called is .Some(name) {
+        return .Some("~${name}")
+    }
+    let phone = zapfast_ui.model.phone_of(id.clone())
+    let found_chat: Option<zapfast_ui.model.Chat> = if chat is .Some(known) {
+        .Some(known.clone())
+    } else {
+        dir.chat(id)
+    }
+    if found_chat is .Some(known) {
+        if !known.name.is_empty() {
+            let number_only = if phone is .Some {
+                zapfast_ui.model.is_number_only(known.name.clone())
+            } else {
+                all_ascii_digits(known.name.clone())
+            }
+            if !number_only {
+                return .Some(known.name.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn present_name(value: Option<str>) -> Option<str> {
+    if value is .Some(name) {
+        if !name.is_empty() {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn all_ascii_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for character in text.chars() {
+        if character < '0' || character > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves an address-book, push, phone or fallback name.
+pub fn display_name(dir: NameDirectory, id: str, hint: Option<str>) -> str {
+    if dir.me is .Some(me) {
+        if me == id {
+            return dir.labels.you.clone()
+        }
+    }
+    if person_name_without_phone(dir.clone(), id.clone(), hint, .None) is .Some(name) {
+        return name
+    }
+    if zapfast_ui.model.phone_of(id.clone()) is .Some(digits) {
+        return "+${digits}"
+    }
+    if zapfast_ui.model.is_bot(id) {
+        return dir.labels.ai_assistant.clone()
+    }
+    dir.labels.unknown.clone()
+}
+
+/// Our own chat's title, "Name (You)".
+pub fn self_title(dir: NameDirectory) -> str {
+    if dir.me_name is .Some(name) {
+        if !name.trim().is_empty() {
+            return dir.labels.self_with_name.replace("{name}", name)
+        }
+    }
+    dir.labels.you.clone()
+}
+
+/// The chat's title without formatting a phone number.
+pub fn chat_title_without_phone(dir: NameDirectory, chat: zapfast_ui.model.Chat) -> Option<str> {
+    if chat.is_group() {
+        if chat.name.trim().is_empty() || (chat.name == "Group" && !chat.group_subject_known) {
+            let participants = participant_names(dir.clone(), chat.clone())
+            if participants.is_empty() {
+                return .Some(dir.labels.group.clone())
+            }
+            return .Some(participants)
+        }
+        if is_community_announcements(dir.clone(), chat.clone())
+            && std.text.eq_ignore_ascii_case(chat.name.trim(), "Announcements")
+        {
+            if community_of_chat(dir.clone(), chat.clone()) is .Some(community) {
+                if !community.name.trim().is_empty() {
+                    return .Some("${community.name} · ${dir.labels.announcements}")
+                }
+            }
+        }
+        return .Some(chat.name.clone())
+    }
+    if dir.me is .Some(me) {
+        if me == chat.id {
+            return .Some(self_title(dir))
+        }
+    }
+    if person_name_without_phone(dir.clone(), chat.id.clone(), .None, .Some(chat.clone())) is .Some(name) {
+        return .Some(name)
+    }
+    if zapfast_ui.model.phone_of(chat.id.clone()) is .Some(_) {
+        return .None
+    }
+    if zapfast_ui.model.is_bot(chat.id) {
+        return .Some(dir.labels.ai_assistant.clone())
+    }
+    .Some(dir.labels.unknown.clone())
+}
+
+/// The chat-list title (phone formatting stays with the platform shell).
+pub fn chat_title(dir: NameDirectory, chat: zapfast_ui.model.Chat) -> str {
+    if chat_title_without_phone(dir, chat.clone()) is .Some(title) {
+        return title
+    }
+    if chat.phone() is .Some(digits) {
+        return "+${digits}"
+    }
+    ""
+}
+
+pub fn is_community_announcements(dir: NameDirectory, chat: zapfast_ui.model.Chat) -> bool {
+    if !chat.is_group() {
+        return false
+    }
+    if chat.is_default_sub_group {
+        return true
+    }
+    for community in dir.communities {
+        for subgroup in community.subgroups {
+            if subgroup.id == chat.id && subgroup.is_default_sub_group {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_community_parent(dir: NameDirectory, chat: zapfast_ui.model.Chat) -> bool {
+    if chat.is_parent_group {
+        return true
+    }
+    for community in dir.communities {
+        if community.id == chat.id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn community_of_chat(
+    dir: NameDirectory,
+    chat: zapfast_ui.model.Chat,
+) -> Option<zapfast_ui.model.CommunityInfo> {
+    if !chat.is_group() {
+        return .None
+    }
+    if chat.parent_group_jid is .Some(parent) {
+        if dir.community(parent) is .Some(community) {
+            return .Some(community)
+        }
+    }
+    for community in dir.communities {
+        for subgroup in community.subgroups {
+            if subgroup.id == chat.id {
+                return .Some(community.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn community_unread(
+    dir: NameDirectory,
+    community: zapfast_ui.model.CommunityInfo,
+) -> u64 {
+    let count: u64 = 0
+    for subgroup in community.subgroups {
+        if dir.chat(subgroup.id) is .Some(chat) {
+            if !chat.archived && !chat.locked && !chat.left && chat.looks_unread() {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Group members sorted by name, then phone number, with our id last.
+pub fn participant_list(
+    dir: NameDirectory,
+    chat: zapfast_ui.model.Chat,
+) -> Vec<(str, str)> {
+    let named: Vec<(str, str)> = []
+    let numbers: Vec<(str, str)> = []
+    for id in chat.participants.clone() {
+        if dir.me is .Some(me) {
+            if me == id {
+                continue
+            }
+        }
+        let name = display_name(dir.clone(), id.clone(), .None)
+        if name.starts_with("+") || name == dir.labels.unknown {
+            numbers.push((id.clone(), name.clone()))
+        } else {
+            named.push((id.clone(), name.clone()))
+        }
+    }
+    named.sort_by { a, b => name_sort_key(a.1.clone()).cmp(name_sort_key(b.1.clone())) }
+    numbers.sort_by { a, b => a.1.cmp(b.1.clone()) }
+    for item in numbers {
+        named.push(item.clone())
+    }
+    if dir.me is .Some(me) {
+        for id in chat.participants.clone() {
+            if id == me {
+                named.push((me.clone(), dir.labels.you.clone()))
+                break
+            }
+        }
+    }
+    named
+}
+
+priv fn name_sort_key(name: str) -> str {
+    let stripped = if name.starts_with("~") { name[1..name.len()].clone() } else { name.clone() }
+    std.text.lower(stripped.trim())
+}
+
+pub fn participant_names(dir: NameDirectory, chat: zapfast_ui.model.Chat) -> str {
+    let names: Vec<str> = []
+    let numbers: Vec<str> = []
+    let seen: Vec<str> = []
+    for id in chat.participants.clone() {
+        if dir.me is .Some(me) {
+            if me == id {
+                continue
+            }
+        }
+        if seen.contains(id.clone()) {
+            continue
+        }
+        seen.push(id.clone())
+        let name = display_name(dir.clone(), id.clone(), .None)
+        if name.starts_with("+") || name == dir.labels.unknown {
+            numbers.push(name)
+        } else {
+            names.push(short_name(dir.clone(), id.clone(), name.trim()))
+        }
+    }
+    names.sort_by { a, b => std.text.lower(a.clone()).cmp(std.text.lower(b.clone())) }
+    let counted: Vec<str> = []
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        let count: u64 = 1
+        let j = i + 1
+        while j < names.len() {
+            if std.text.lower(names[j].clone()) == std.text.lower(name.clone()) {
+                count += 1
+                j += 1
+            } else {
+                break
+            }
+        }
+        if count == 1 {
+            counted.push(name)
+        } else {
+            counted.push("${name} x${count}")
+        }
+        i = j
+    }
+    numbers.sort_by { a, b => a.cmp(b.clone()) }
+    for number in numbers {
+        counted.push(number.clone())
+    }
+    if dir.me is .Some(me) {
+        for id in chat.participants {
+            if id == me {
+                counted.push(dir.labels.you.clone())
+                break
+            }
+        }
+    }
+    join_with(counted, ", ")
+}
+
+priv fn join_with(values: Vec<str>, separator: str) -> str {
+    let out = ""
+    let first = true
+    for value in values {
+        if first {
+            out.push(value.clone())
+            first = false
+        } else {
+            out.push(separator.clone())
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+pub fn mention_candidates(
+    dir: NameDirectory,
+    chat: zapfast_ui.model.Chat,
+    query: str,
+    everyone_alias: str,
+) -> Vec<(str, str)> {
+    if !chat.is_group() {
+        return []
+    }
+    let typed = query.trim()
+    let needle = zapfast_ui.util.search_key(typed.clone())
+    let digits = only_ascii_digits(query)
+    let found: Vec<(str, str)> = []
+    for (id, name) in participant_list(dir.clone(), chat.clone()) {
+        if dir.me is .Some(me) {
+            if me == id {
+                continue
+            }
+        }
+        let matches = typed.is_empty()
+        if !typed.is_empty() {
+            let bare = if name.starts_with("~") { name[1..name.len()].clone() } else { name.clone() }
+            matches = (!needle.is_empty()
+                    && zapfast_ui.util.search_matches(zapfast_ui.util.search_key(bare), needle.clone()))
+                || (!digits.is_empty() && user_part(id.clone()).contains(digits.clone()))
+        }
+        if matches {
+            found.push((id.clone(), name.clone()))
+        }
+    }
+    if chat.can_mention_everyone()
+        && everyone_query_matches(query, everyone_alias)
+    {
+        let everyone: (str, str) = (
+            zapfast_ui.mentions.ALL_ID,
+            zapfast_ui.mentions.ALL_USER,
+        )
+        let result: Vec<(str, str)> = [everyone]
+        for item in found {
+            result.push(item.clone())
+        }
+        return result
+    }
+    found
+}
+
+priv fn only_ascii_digits(text: str) -> str {
+    let out = ""
+    for character in text.chars() {
+        if character >= '0' && character <= '9' {
+            out.push_scalar(character)
+        }
+    }
+    out
+}
+
+priv fn user_part(id: str) -> str {
+    let parts = id.split("@")
+    if parts.len() > 0 {
+        parts[0].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn everyone_query_matches(query: str, alias: str) -> bool {
+    let typed = query.trim().clone()
+    if typed.starts_with("@") {
+        typed = typed[1..typed.len()].clone()
+    }
+    let needle = zapfast_ui.util.search_key(typed.clone())
+    if needle.is_empty() {
+        return typed.is_empty()
+    }
+    zapfast_ui.mentions.ALL_USER.starts_with(needle.clone())
+        || zapfast_ui.util.search_key(alias).starts_with(needle)
+}
+
+pub fn chat_wears(chat: zapfast_ui.model.Chat, label: str) -> bool {
+    chat.labels.contains(label)
+}
+
+pub fn label_unread(
+    dir: NameDirectory,
+    label: str,
+) -> u64 {
+    let count: u64 = 0
+    for chat in dir.chats {
+        if !chat.archived && !chat.locked && chat.unread > 0 && chat_wears(chat.clone(), label) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn prune_labels(
+    chats: Vec<zapfast_ui.model.Chat>,
+    labels: Vec<zapfast_ui.model.Label>,
+) -> (Vec<zapfast_ui.model.Chat>, Vec<str>) {
+    let known: Vec<str> = []
+    for label in labels {
+        known.push(label.id.clone())
+    }
+    let updated: Vec<zapfast_ui.model.Chat> = []
+    for chat in chats {
+        let kept: Vec<str> = []
+        for id in chat.labels.clone() {
+            if known.contains(id.clone()) {
+                kept.push(id.clone())
+            }
+        }
+        let next = chat.clone()
+        next.labels = kept
+        updated.push(next)
+    }
+    (updated, known)
+}
+
+pub fn label_name_taken(
+    labels: Vec<zapfast_ui.model.Label>,
+    name: str,
+    except: Option<str>,
+) -> bool {
+    let wanted = std.text.lower(name)
+    for label in labels {
+        let same = if except is .Some(except_id) { label.id == except_id } else { false }
+        if !same && std.text.lower(label.name) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// One chat's state for the chat-list filter and ordering.
+pub struct ChatListState {
+    pub directory: NameDirectory = NameDirectory {}
+    pub search: str = ""
+    pub label_filter: Option<str> = .None
+    pub chat_filter: zapfast_ui.model.ChatFilter = .All
+    pub show_archived: bool = false
+    pub locked_folder: bool = false
+    pub locked_folder_open: bool = false
+    pub open_chat: Option<str> = .None
+    pub drafts: Vec<(str, str)> = []
+    pub attachment_drafts: Vec<str> = []
+    pub unread_kept: Vec<str> = []
+    pub open_draft_priority: bool = false
+}
+
+fn list_has_draft(state: ChatListState, chat: str) -> bool {
+    if state.open_chat is .Some(open) {
+        if open == chat {
+            return state.open_draft_priority
+        }
+    }
+    for (draft_chat, text) in state.drafts.clone() {
+        if draft_chat == chat && !text.trim().is_empty() {
+            return true
+        }
+    }
+    state.attachment_drafts.contains(chat)
+}
+
+pub fn visible_chat_indices(state: ChatListState) -> Vec<u64> {
+    let needle = zapfast_ui.util.search_key(state.search.trim())
+    let locked = state.locked_folder_open
+    let filtering = !locked && needle.is_empty() && !state.show_archived
+    let chosen: Vec<(u64, zapfast_ui.model.Chat)> = []
+    let index: u64 = 0
+    for chat in state.directory.chats.clone() {
+        if !is_community_parent(state.directory.clone(), chat.clone())
+            && chat.locked == locked
+            && (locked || chat.archived == state.show_archived || !needle.is_empty())
+            && (!needle.is_empty()
+                || (state.open_chat is .Some(open) && open == chat.id)
+                || !unlisted_stranger(chat.clone(), list_has_draft(state.clone(), chat.id.clone())))
+            && (!filtering
+                || if state.label_filter is .Some(label) {
+                    chat_wears(chat.clone(), label)
+                } else {
+                    state.chat_filter.matches(chat.clone())
+                        || (state.chat_filter == .Unread
+                            && state.unread_kept.contains(chat.id.clone()))
+                })
+            && ((state.locked_folder && !state.locked_folder_open)
+                || needle.is_empty()
+                || search_matches_chat(state.directory.clone(), chat.clone(), needle.clone()))
+        {
+            chosen.push((index, chat.clone()))
+        }
+        index += 1
+    }
+    let favorites = favorites_order(
+        state.label_filter.clone(),
+        state.chat_filter,
+        state.show_archived,
+        state.search.clone(),
+        state.locked_folder_open,
+    )
+    chosen.sort_by { a, b =>
+        list_chat_order(a, b, state.clone(), favorites)
+    }
+    let indices: Vec<u64> = []
+    for (at, _) in chosen {
+        indices.push(at)
+    }
+    indices
+}
+
+priv fn search_matches_chat(
+    dir: NameDirectory,
+    chat: zapfast_ui.model.Chat,
+    needle: str,
+) -> bool {
+    if chat_title_without_phone(dir.clone(), chat.clone()) is .Some(title) {
+        return zapfast_ui.util.search_matches(
+                zapfast_ui.util.search_key(title),
+                needle.clone(),
+            )
+            || (chat.phone() is .Some(digits)
+                && digits.contains(needle.clone()))
+    }
+    if chat.phone() is .Some(digits) {
+        if digits.contains(needle.clone()) {
+            return true
+        }
+    }
+    if chat.last is .Some(last) {
+        return zapfast_ui.util.search_key(last.summary).contains(needle)
+    }
+    false
+}
+
+priv fn list_chat_order(
+    a: (u64, zapfast_ui.model.Chat),
+    b: (u64, zapfast_ui.model.Chat),
+    state: ChatListState,
+    favorites: bool,
+) -> std.Ordering {
+    let left = a.1
+    let right = b.1
+    if left.pinned != right.pinned {
+        return if left.pinned { .Less } else { .Greater }
+    }
+    if left.pinned && right.pinned {
+        if left.pinned_at != right.pinned_at {
+            return right.pinned_at.cmp(left.pinned_at)
+        }
+        return left.id.cmp(right.id)
+    }
+    if favorites {
+        if left.favorite_position != right.favorite_position {
+            return left.favorite_position.cmp(right.favorite_position)
+        }
+        return left.id.cmp(right.id)
+    }
+    let left_draft = list_has_draft(state.clone(), left.id.clone())
+    let right_draft = list_has_draft(state.clone(), right.id.clone())
+    if left_draft != right_draft {
+        return if left_draft { .Less } else { .Greater }
+    }
+    if left.last_activity != right.last_activity {
+        return right.last_activity.cmp(left.last_activity)
+    }
+    left.id.cmp(right.id)
+}
+
+pub fn matching_contacts(state: ChatListState) -> Vec<zapfast_ui.model.Contact> {
+    let needle = zapfast_ui.util.search_key(state.search.trim())
+    if needle.is_empty() {
+        return []
+    }
+    let talked: Vec<str> = []
+    for chat in state.directory.chats {
+        talked.push(chat.id.clone())
+    }
+    let contacts: Vec<zapfast_ui.model.Contact> = []
+    for contact in state.directory.contacts {
+        if zapfast_ui.model.phone_of(contact.id.clone()) is .None {
+            continue
+        }
+        if state.directory.me is .Some(me) {
+            if me == contact.id {
+                continue
+            }
+        }
+        if talked.contains(contact.id.clone()) {
+            continue
+        }
+        let name_matches = if contact.display_name() is .Some(name) {
+            zapfast_ui.util.search_matches(zapfast_ui.util.search_key(name), needle.clone())
+        } else {
+            false
+        }
+        if name_matches || user_part(contact.id.clone()).contains(needle.clone()) {
+            contacts.push(contact.clone())
+        }
+    }
+    contacts.sort_by { a, b =>
+        let an = a.display_name() ?? a.id.clone()
+        let bn = b.display_name() ?? b.id.clone()
+        std.text.lower(an).cmp(std.text.lower(bn))
+    }
+    if contacts.len() > 15 {
+        contacts.truncate(15)
+    }
+    contacts
+}
+
+priv fn fixture_picture(path: Option<str>, state: zapfast_ui.model.MediaState) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: "picture",
+        chat: "fixture@s.whatsapp.net",
+        content: .Image {
+            caption: .None,
+            motion: .None,
+            media: zapfast_ui.model.Media { path: path.clone(), state: state.clone() },
+        },
+    }
+}
+
+test "conversation merge preserves downloaded media and older order" {
+    let conversation = Conversation {}
+    Conversation.merge(mut conversation, [fixture_picture(.None, .Idle)], false)
+    let at = Conversation.message_mut(mut conversation, "picture") ?? 0
+    conversation.messages[at].content = .Image {
+        caption: .None,
+        motion: .None,
+        media: zapfast_ui.model.Media {
+            path: .Some("/tmp/picture.jpg"),
+            state: .Failed("gone"),
+        },
+    }
+    Conversation.merge(mut conversation, [fixture_picture(.None, .Idle)], true)
+    let message = Conversation.message(conversation.clone(), "picture") ?? zapfast_ui.model.Message {}
+    let media = zapfast_ui.model.Content.media(message.content) ?? zapfast_ui.model.Media {}
+    assert media.path is .Some("/tmp/picture.jpg")
+    assert media.state == .Failed("gone")
+
+    Conversation.merge(mut conversation, [fixture_picture(.Some("/elsewhere/picture.jpg"), .Idle)], false)
+    let message = Conversation.message(conversation, "picture") ?? zapfast_ui.model.Message {}
+    let media = zapfast_ui.model.Content.media(message.content) ?? zapfast_ui.model.Media {}
+    assert media.path is .Some("/elsewhere/picture.jpg")
+    assert media.state == .Idle
+}
+
+test "key scroll eases and completes" {
+    let scroll = KeyScroll.new(.PageDown, 100.0, 10.0, 1.0)
+    let first = KeyScroll.advance(mut scroll, 10.25)
+    assert first > 0.5
+    let second = KeyScroll.advance(mut scroll, 11.0)
+    assert second == 1.0
+    assert KeyScroll.done(scroll)
+}
+
+test "selection range skips unforwardable content" {
+    let messages: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message { id: "a", content: zapfast_ui.model.Content.text("one") },
+        zapfast_ui.model.Message { id: "b", content: .Revoked },
+        zapfast_ui.model.Message { id: "c", content: zapfast_ui.model.Content.text("three") },
+    ]
+    let ids = add_range(messages, [], "c", "a")
+    assert ids == ["a", "c"]
+}
+
+test "jump highlight rises holds and fades" {
+    assert JumpHighlight.strength(-0.1) == 0.0
+    assert JumpHighlight.strength(0.075) == 0.5
+    assert JumpHighlight.strength(0.5) == 1.0
+    assert JumpHighlight.strength(2.0) == 0.0
+}
+
+test "pending photos and file runs batch like the composer" {
+    let staged: Vec<Staged> = [
+        Staged { id: 1, item: .File("a.pdf") },
+        Staged { id: 2, item: .Document("b.docx") },
+        Staged { id: 3, item: .Document("c.txt") },
+        Staged { id: 4, item: .Picture { width: 10, height: 20, rgba: [] } },
+        Staged { id: 5, item: .File("d.jpg") },
+    ]
+    let grouped = group_pending(staged)
+    assert grouped.len() == 4
+    assert grouped[0] is .Files
+    assert grouped[1] is .Files
+    assert grouped[2] is .Picture
+    assert grouped[3] is .Files
+    assert pending_supports_view_once([
+        Staged { id: 1, item: .File("photo.jpg") },
+    ])
+    assert !pending_supports_view_once([
+        Staged { id: 1, item: .File("photo.gif") },
+    ])
+    assert pending_supports_view_once([
+        Staged { id: 1, item: .Picture { width: 1, height: 1, rgba: [] } },
+    ])
+    assert !pending_supports_view_once([
+        Staged { id: 1, item: .Picture { width: 1, height: 1, rgba: [] } },
+        Staged { id: 2, item: .Picture { width: 1, height: 1, rgba: [] } },
+    ])
+}
+
+test "message timestamps only end older or prompt typing states" {
+    assert message_ends_typing(5.0, 100.0, 100)
+    assert !message_ends_typing(0.2, 100.0, 90)
+    assert message_ends_typing(1.5, 100.0, 91)
+    assert message_ends_typing(0.1, 100.0, 120)
+}
+
+test "edit and revoke windows follow the message age" {
+    let message = zapfast_ui.model.Message {
+        from_me: true,
+        timestamp: 1000,
+        content: zapfast_ui.model.Content.text("hi"),
+    }
+    assert can_edit(message.clone(), 1000 + EDIT_WINDOW_SECS)
+    assert !can_edit(message.clone(), 1000 + EDIT_WINDOW_SECS + 1)
+    assert can_revoke(message.clone(), 1000 + REVOKE_WINDOW_SECS)
+    assert !can_revoke(message.clone(), 1000 + REVOKE_WINDOW_SECS + 1)
+    let revoked = zapfast_ui.model.Message {
+        content: .Revoked,
+        ..message.clone()
+    }
+    assert !can_revoke(revoked, 1000)
+    assert !can_edit(zapfast_ui.model.Message { from_me: false, ..message }, 1000)
+}
+
+test "unlisted strangers stay out unless kept" {
+    let stranger = zapfast_ui.model.Chat.new("1@s.whatsapp.net", "Ada")
+    assert unlisted_stranger(stranger.clone(), false)
+    assert !unlisted_stranger(stranger.clone(), true)
+    let locked = zapfast_ui.model.Chat { locked: true, ..stranger.clone() }
+    assert !unlisted_stranger(locked, false)
+    let group = zapfast_ui.model.Chat.new("123@g.us", "Group")
+    assert !unlisted_stranger(group, false)
+}
+
+test "favorites ordering and unread counts" {
+    assert favorites_order(.None, .Favorites, false, "", false)
+    assert !favorites_order(.Some("x"), .Favorites, false, "", false)
+    let unread = zapfast_ui.model.Chat.new("1@s.whatsapp.net", "Ada")
+    unread.unread = 2
+    let archived = zapfast_ui.model.Chat.new("2@s.whatsapp.net", "Old")
+    archived.archived = true
+    archived.unread = 1
+    let channel = zapfast_ui.model.Chat.new("3@newsletter", "News")
+    channel.unread = 1
+    assert archived_unread([unread.clone(), archived.clone(), channel.clone()]) == 1
+    assert unread_chats([unread.clone(), archived.clone(), channel.clone()], .Unread) == 1
+    assert unread_chats([unread, archived, channel.clone()], .Channels) == 1
+}
+
+test "draft preview shows text or the first attachment" {
+    let drafts: Vec<(str, str)> = [("a@s.whatsapp.net", "  hello \n  there ")]
+    let preview = draft_preview(
+        drafts,
+        [],
+        .Some("b@s.whatsapp.net"),
+        "a@s.whatsapp.net",
+        "Image",
+    )
+    assert preview is .Some("hello there")
+    let attachments: Vec<AttachmentDraft> = [
+        AttachmentDraft {
+            pending: [Staged { id: 1, item: .Document("report final.pdf") }],
+        },
+    ]
+    let preview = draft_preview([], attachments, .None, "a@s.whatsapp.net", "Image")
+    assert preview is .Some("report final.pdf")
+}
+
+test "composer mentions become wire tokens and preserve existing ones" {
+    let member = "491702222222@s.whatsapp.net"
+    let selected: Vec<ComposerMention> = [
+        ComposerMention { id: member.clone(), name: "Mira Example" },
+    ]
+    let (text, mentions) = encode_composer_mentions(
+        [member.clone()],
+        selected,
+        "hello @Mira Example",
+        false,
+        "all",
+    )
+    assert text == "hello @491702222222"
+    assert mentions == [member.clone()]
+    let (text, mentions) = encode_composer_mentions(
+        [member.clone()],
+        [],
+        "still @491702222222!",
+        false,
+        "all",
+    )
+    assert text == "still @491702222222!"
+    assert mentions == [member.clone()]
+    let (text, _) = encode_composer_mentions(
+        [member],
+        [],
+        "oi @todos",
+        true,
+        "todos",
+    )
+    assert text == "oi @all"
+}
+
+test "tray and account rules stay pure" {
+    assert tray_action(.Show, false) is .Some(.ShowWindow)
+    assert tray_action(.Toggle, true) is .Some(.ShowWindow)
+    assert tray_action(.Toggle, false) is .Some(.HideWindow)
+    assert tray_action(.MenuLock, false) is .Some(.LockApp)
+    assert tray_action(.Other, false) is .None
+    assert tray_colour(.Some(true)) == .White
+    assert tray_colour(.None) == .Original
+    assert wants_tray_item(true, true, false)
+    assert !wants_tray_item(true, true, true)
+    assert closing_keeps_running(true, false, false)
+    assert cycled(2, 3, 1) is .Some(0)
+    assert cycled(0, 1, 1) is .None
+    assert tray_click_action(1000, .Some(900), .None, false, true) is .None
+    assert tray_click_action(1000, .None, .Some(900), false, false) is .Some(.HideWindow)
+    assert tray_click_action(1000, .None, .None, true, true) is .Some(.ShowWindow)
+}
+
+test "display names and participants keep saved and short forms" {
+    let contacts: Vec<zapfast_ui.model.Contact> = [
+        zapfast_ui.model.Contact {
+            id: "2@s.whatsapp.net",
+            full_name: .Some("Ada Lovelace"),
+            first_name: .Some("Ada"),
+            push_name: .None,
+        },
+        zapfast_ui.model.Contact {
+            id: "3@s.whatsapp.net",
+            full_name: .None,
+            first_name: .None,
+            push_name: .Some("Grace"),
+        },
+    ]
+    let dir = NameDirectory {
+        me: .Some("1@s.whatsapp.net"),
+        contacts: contacts,
+    }
+    assert display_name(dir.clone(), "1@s.whatsapp.net", .None) == "You"
+    assert display_name(dir.clone(), "2@s.whatsapp.net", .None) == "Ada Lovelace"
+    assert display_name(dir.clone(), "3@s.whatsapp.net", .None) == "~Grace"
+    assert short_name(dir.clone(), "2@s.whatsapp.net", "Ada Lovelace") == "Ada"
+    assert short_name(dir, "9@s.whatsapp.net", "+49 170") == "+49 170"
+}
+
+test "chat list filters, keeps pins first and searches names" {
+    let b = zapfast_ui.model.Chat {
+        id: "b@s.whatsapp.net",
+        name: "Bob",
+        last_activity: 20,
+        kind: .Direct,
+    }
+    let a = zapfast_ui.model.Chat {
+        id: "a@s.whatsapp.net",
+        name: "Ada",
+        last_activity: 10,
+        kind: .Direct,
+    }
+    let c = zapfast_ui.model.Chat {
+        id: "c@s.whatsapp.net",
+        name: "Cy",
+        last_activity: 5,
+        pinned: true,
+        kind: .Direct,
+    }
+    let d = zapfast_ui.model.Chat {
+        id: "d@s.whatsapp.net",
+        name: "Dee",
+        last_activity: 30,
+        archived: true,
+        kind: .Direct,
+    }
+    let state = ChatListState {
+        directory: NameDirectory { chats: [b, a, c, d] },
+    }
+    let visible = visible_chat_indices(state.clone())
+    assert visible == [2, 0, 1]
+    let searching = ChatListState { search: "ad", ..state.clone() }
+    assert visible_chat_indices(searching) == [1]
+}
+
+priv fn fixture_favorite(id: str, position: u32, activity: i64) -> zapfast_ui.model.Chat {
+    zapfast_ui.model.Chat {
+        id: id.clone(),
+        name: id.clone(),
+        favorite: true,
+        favorite_position: position,
+        last_activity: activity,
+        kind: .Direct,
+    }
+}
+
+test "favorite chip keeps the phone order below pins" {
+    let pinned = zapfast_ui.model.Chat {
+        id: "3@s.whatsapp.net",
+        name: "Pinned",
+        favorite: true,
+        favorite_position: 2,
+        last_activity: 1,
+        pinned: true,
+        kind: .Direct,
+    }
+    let state = ChatListState {
+        directory: NameDirectory {
+            chats: [
+                fixture_favorite("1@s.whatsapp.net", 1, 30),
+                fixture_favorite("2@s.whatsapp.net", 0, 10),
+                pinned,
+            ],
+        },
+        chat_filter: .Favorites,
+    }
+    let visible = visible_chat_indices(state)
+    assert visible == [2, 1, 0]
+}
+
+test "mention candidates search names, digits and everyone" {
+    let chat = zapfast_ui.model.Chat.new("123@g.us", "Group")
+    chat.participants = [
+        "1@s.whatsapp.net",
+        "2@s.whatsapp.net",
+        "3@s.whatsapp.net",
+    ]
+    let contacts: Vec<zapfast_ui.model.Contact> = [
+        zapfast_ui.model.Contact {
+            id: "2@s.whatsapp.net",
+            full_name: .Some("Ada Lovelace"),
+            first_name: .Some("Ada"),
+            push_name: .None,
+        },
+        zapfast_ui.model.Contact {
+            id: "3@s.whatsapp.net",
+            full_name: .Some("Grace Hopper"),
+            first_name: .Some("Grace"),
+            push_name: .None,
+        },
+    ]
+    let dir = NameDirectory {
+        me: .Some("1@s.whatsapp.net"),
+        contacts: contacts,
+    }
+    let all = mention_candidates(dir.clone(), chat.clone(), "", "all")
+    assert all[0].0 == zapfast_ui.mentions.ALL_ID
+    assert all[1].0 == "2@s.whatsapp.net"
+    assert mention_candidates(dir.clone(), chat.clone(), "lov", "all")[0].0 == "2@s.whatsapp.net"
+    assert mention_candidates(dir.clone(), chat.clone(), "3", "all")[0].0 == "3@s.whatsapp.net"
+    let direct = zapfast_ui.model.Chat.new("1@s.whatsapp.net", "Ada")
+    assert mention_candidates(dir, direct, "", "all").len() == 0
+}
+
+test "pruning labels and counting unread labels" {
+    let chat = zapfast_ui.model.Chat {
+        id: "1@s.whatsapp.net",
+        name: "Ada",
+        unread: 2,
+        labels: ["keep", "gone"],
+        kind: .Direct,
+    }
+    let labels: Vec<zapfast_ui.model.Label> = [
+        zapfast_ui.model.Label { id: "keep", name: "Keep" },
+    ]
+    let (chats, known) = prune_labels([chat], labels.clone())
+    assert known == ["keep"]
+    assert chats[0].labels == ["keep"]
+    assert label_unread(NameDirectory { chats: chats }, "keep") == 1
+    assert label_name_taken(labels, "keep", .None)
+    assert !label_name_taken(labels, "keep", .Some("keep"))
+}
+
+test "prefill and highlighted link rules" {
+    assert is_untouched_prefill(.Some(("a", "link")), "a", "link")
+    assert !is_untouched_prefill(.Some(("a", "link")), "a", "changed")
+    let preview = ComposerPreview {
+        url: "https://example.com",
+        state: .Loading,
+    }
+    assert ComposerPreview.ready(preview) is .None
+    let ready = ComposerPreview {
+        url: "https://example.com",
+        state: .Ready(zapfast_ui.model.ComposedPreview {}),
+    }
+    assert ComposerPreview.ready(ready) is .Some
+}

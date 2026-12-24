@@ -1,0 +1,204 @@
+//! Remaining pure helpers from the Rust frontend's `src/model.rs` that are
+//! not already in `model.blood`.
+//!
+//! Skipped, because they need the translation catalog, shared mutable
+//! references, atomics, or are already folded into `model.blood`:
+//!
+//! - localized helpers (`ChatFilter.label`, `CallFilter.label`,
+//!   `LastMessage.full_in`, `Message.summary_in`, `Content.summary_in`,
+//!   `Content.full_summary_in`, `Quoted.summary_in`, `PollRefusal.said` and
+//!   `PollRefusal.of_text`, `disappearing_summary`, `summary_label`,
+//!   `unsupported_kind`, `localized_summary`); `model.blood` keeps the
+//!   English forms and the catalog is still Rust-only;
+//! - `Content.media_mut` and `Content.media_at_mut`, which mutate through an
+//!   `&mut` borrow; `model.blood` works on owned copies (`Content.media`);
+//! - `Content.keep_sticker_audio`, a private in-place helper already folded
+//!   into `Content.keep_local_paths` and `Content.fill_local_paths`;
+//! - `UploadGate` (`cancel`, `commit`, `is_cancelled`), an atomic CAS gate
+//!   shared between the interface and worker threads;
+//! - trait impls (`Default`, `From`, `Deref`, `Display`) for `AccountId`,
+//!   `ReplyTarget` and `PollRefusal`; their free-function equivalents are in
+//!   `model.blood`.
+
+namespace zapfast_ui.model_extra
+
+/// The kind of view-once media `content` would be, if it can be sent to be
+/// viewed once.
+pub fn OnceMedia.of(content: zapfast_ui.model.Content) -> Option<zapfast_ui.model.OnceMedia> {
+    match content {
+        .Image { .. } => .Some(.Photo),
+        .Video { .. } => .Some(.Video),
+        .Audio { voice_note: true, .. } => .Some(.Voice),
+        .Audio { .. } => .Some(.Audio),
+        _ => .None,
+    }
+}
+
+/// The text fields the archive search matches (its `SEARCHED_TEXT`), so a
+/// search-result preview is built from the same set.
+priv fn searchable_fields(content: zapfast_ui.model.Content) -> Vec<str> {
+    match content {
+        .Text { text, .. } => [text.clone()],
+        .Interactive { text, .. } => [text.clone()],
+        .Image { caption, .. } => optional_text(caption),
+        .Video { caption, .. } => optional_text(caption),
+        .Document { file_name, caption, .. } => {
+            let out: Vec<str> = [file_name.clone()]
+            if caption is .Some(text) {
+                out.push(text.clone())
+            }
+            out
+        }
+        .StickerPack { name, caption, .. } => {
+            let out: Vec<str> = [name.clone()]
+            if caption is .Some(text) {
+                out.push(text.clone())
+            }
+            out
+        }
+        .Poll { question, .. } => [question.clone()],
+        .Contact { display_name, .. } => [display_name.clone()],
+        .Location { name, .. } => optional_text(name),
+        _ => [],
+    }
+}
+
+priv fn optional_text(text: Option<str>) -> Vec<str> {
+    if text is .Some(value) {
+        return [value.clone()]
+    }
+    []
+}
+
+/// The first line of the text the archive search looks at that contains
+/// `query`, trimmed, or `None` when no line has it. Case and accents do not
+/// matter, as in the archive's search.
+pub fn Content.text_matching(content: zapfast_ui.model.Content, query: str) -> Option<str> {
+    let needle = zapfast_ui.util.search_key(query.trim())
+    if needle.is_empty() {
+        return .None
+    }
+    for field in searchable_fields(content) {
+        for line in field.lines() {
+            if zapfast_ui.util.search_key(line).contains(needle) {
+                return .Some(line.trim())
+            }
+        }
+    }
+    .None
+}
+
+/// The line of this message that contains `query`, for a search result's
+/// preview.
+pub fn Message.text_matching(message: zapfast_ui.model.Message, query: str) -> Option<str> {
+    zapfast_ui.model_extra.Content.text_matching(message.content, query)
+}
+
+/// The album items of a message already in memory. The file check is passed
+/// in, as in `MediaItem.of_content`, because Blood reads no files here.
+pub fn MediaItem.of_message(
+    message: zapfast_ui.model.Message,
+    exists: str -> bool,
+) -> Vec<zapfast_ui.model.MediaItem> {
+    zapfast_ui.model.MediaItem.of_content(
+        message.id.clone(),
+        message.timestamp,
+        message.content.clone(),
+        message.thumbnail.clone(),
+        exists,
+        message.sender.clone(),
+        message.sender_name.clone(),
+    )
+}
+
+test "view-once media comes from the content kind" {
+    let photo = zapfast_ui.model.Content.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media {},
+        motion: .None,
+    }
+    assert zapfast_ui.model_extra.OnceMedia.of(photo) == .Some(.Photo)
+    let clip = zapfast_ui.model.Content.Video {
+        caption: .None,
+        media: zapfast_ui.model.Media {},
+        seconds: .None,
+        gif: false,
+        note: false,
+    }
+    assert zapfast_ui.model_extra.OnceMedia.of(clip) == .Some(.Video)
+    let voice = zapfast_ui.model.Content.Audio {
+        media: zapfast_ui.model.Media {},
+        seconds: .Some(3),
+        voice_note: true,
+        waveform: [],
+    }
+    assert zapfast_ui.model_extra.OnceMedia.of(voice) == .Some(.Voice)
+    let audio = zapfast_ui.model.Content.Audio {
+        media: zapfast_ui.model.Media {},
+        seconds: .Some(30),
+        voice_note: false,
+        waveform: [],
+    }
+    assert zapfast_ui.model_extra.OnceMedia.of(audio) == .Some(.Audio)
+    assert zapfast_ui.model_extra.OnceMedia.of(zapfast_ui.model.Content.text("hi")) is .None
+}
+
+test "a preview comes from the line the query matched" {
+    let text = zapfast_ui.model.Content.Text {
+        text: "First line\n  find ME here  \nZebra",
+        preview: .None,
+    }
+    assert zapfast_ui.model_extra.Content.text_matching(text.clone(), "me") is .Some("find ME here")
+    assert zapfast_ui.model_extra.Content.text_matching(text.clone(), "  ") is .None
+    assert zapfast_ui.model_extra.Content.text_matching(text, "nowhere") is .None
+
+    let photo = zapfast_ui.model.Content.Image {
+        caption: .Some("at the ZEBRA"),
+        media: zapfast_ui.model.Media {},
+        motion: .None,
+    }
+    assert zapfast_ui.model_extra.Content.text_matching(photo, "zebra") is .Some("at the ZEBRA")
+
+    let file = zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media {},
+        file_name: "holiday.pdf",
+        caption: .Some("notes"),
+        pages: .None,
+    }
+    assert zapfast_ui.model_extra.Content.text_matching(file.clone(), "holiday") is .Some("holiday.pdf")
+    assert zapfast_ui.model_extra.Content.text_matching(file, "notes") is .Some("notes")
+
+    let message = zapfast_ui.model.Message {
+        content: zapfast_ui.model.Content.text("hello\nworld"),
+    }
+    assert zapfast_ui.model_extra.Message.text_matching(message, "world") is .Some("world")
+}
+
+test "album items come from a stored message" {
+    let message = zapfast_ui.model.Message {
+        id: "m1",
+        sender: "2@s.whatsapp.net",
+        sender_name: .Some("Ada"),
+        timestamp: 42,
+        content: zapfast_ui.model.Content.Image {
+            caption: .Some("Look"),
+            media: zapfast_ui.model.Media { path: .Some("/a.jpg") },
+            motion: .None,
+        },
+        thumbnail: .Some([1, 2, 3]),
+    }
+    let items = zapfast_ui.model_extra.MediaItem.of_message(message, { p => p == "/a.jpg" })
+    assert items.len() == 1
+    assert items[0].id == "m1"
+    assert items[0].card is .None
+    assert items[0].timestamp == 42
+    assert !items[0].video
+    assert items[0].path is .Some("/a.jpg")
+    assert items[0].sender == "2@s.whatsapp.net"
+    assert items[0].sender_name is .Some("Ada")
+    if items[0].thumbnail is .Some(bytes) {
+        assert bytes == [1, 2, 3]
+    } else {
+        assert false
+    }
+}

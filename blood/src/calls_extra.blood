@@ -1,0 +1,428 @@
+//! The rest of the pure call rules from `src/calls.rs` (and the call-link
+//! parser that module uses) that `call_state` does not carry:
+//!
+//! - call-link parsing and what a clicked link means for calls;
+//! - who rang on an offer and how an offer or signaling stanza is
+//!   classified before it seeds a roster or moves a call;
+//! - the small outcome helpers outside the state machine (the engine's
+//!   silence reasons under this app's names, and the history status of a
+//!   finished call's outcome).
+//!
+//! The roster and its transitions live in `call_state`; this module only
+//! classifies what arrives into them. The worker's routing rules live in
+//! `worker_calls`.
+//!
+//! Skipped, since they belong to the protocol or the runtime:
+//!
+//! - the WhatsApp stanzas (`IncomingCall`, `CallAction`, `CallEvent`,
+//!   `GroupCallUpdate`, JIDs and call-log protobuf enums) that the worker
+//!   translates into the plain values here;
+//! - the VOIP engine, relay transport, media plane, keyframe requests, audio
+//!   devices and the camera and video pipelines;
+//! - `CallError` behind `GroupRefusal` (only its error text and the account's
+//!   gate are pure, and `call_state.group_refusal_of` already reads them);
+//! - the process-wide generation counter (`next_generation`) and wall/monotonic
+//!   time, which the caller supplies.
+
+namespace zapfast_ui.calls_extra
+
+// ---------------------------------------------------------------------------
+// Call links
+// ---------------------------------------------------------------------------
+
+/// A WhatsApp call link: its token and whether it is a video call's.
+@derive(Eq)
+pub struct CallLink {
+    pub token: str = ""
+    pub video: bool = false
+}
+
+/// Parses a WhatsApp call link such as
+/// `https://call.whatsapp.com/voice/AbCd123`: its token, and whether it is
+/// a video call's (`/video/`) rather than a voice call's (`/voice/`, or
+/// `/audio/` as whatsapp-rust writes it).
+///
+/// The URL rules live in `safety.call_link`; this is the call-facing wrapper
+/// so callers do not have to pass tuples around.
+pub fn parse_call_link(value: str) -> Option<CallLink> {
+    let parsed = zapfast_ui.safety.call_link(value)
+    if parsed is .Some(found) {
+        let (token, video) = found
+        return .Some(CallLink { token: token.clone(), video: video })
+    }
+    .None
+}
+
+/// What a clicked URL means for calls.
+@derive(Eq)
+pub enum CallLinkAction {
+    /// A call link and group calls are on: ask before joining.
+    Confirm(CallLink),
+    /// A call link while group calls are off: the window says why
+    /// (`call_state.CALL_LINKS_OFF`).
+    CallsOff,
+    /// Not a call link; the other URL handlers apply.
+    NotCallLink,
+}
+
+/// What a clicked URL means for calls when `group_calls` says whether joining
+/// a call link here is allowed.
+pub fn call_link_choice(url: str, group_calls: bool) -> CallLinkAction {
+    let link = parse_call_link(url)
+    if link is .Some(found) {
+        if group_calls {
+            return .Confirm(found)
+        }
+        return .CallsOff
+    }
+    .NotCallLink
+}
+
+/// What a clicked URL means for calls under the current group-call switch.
+pub fn call_link_action(url: str) -> CallLinkAction {
+    call_link_choice(url, zapfast_ui.call_state.group_calls_enabled())
+}
+
+// ---------------------------------------------------------------------------
+// Group offers and signaling classification
+// ---------------------------------------------------------------------------
+
+/// An address without its device suffix (`user:4@server` becomes
+/// `user@server`), as `Jid::to_non_ad` does.
+fn non_ad(address: str) -> str {
+    let at = address.find("@") ?? address.len()
+    let user = address[0..at]
+    let colon = user.find(":") ?? user.len()
+    "${user[0..colon]}${address[at..address.len()]}"
+}
+
+/// Who rang us with an offer: the member named on the call wrapper when the
+/// call service sent it (an invitation into a call already running), else
+/// the device that sent the offer, else the call's creator. The device
+/// suffix is dropped.
+pub fn offer_caller(
+    from_call_service: bool,
+    participant: Option<str>,
+    from: str,
+    creator: str,
+) -> str {
+    let picked = from.clone()
+    if from_call_service {
+        picked = creator.clone()
+        if participant is .Some(member) {
+            picked = member.clone()
+        }
+    }
+    non_ad(picked)
+}
+
+/// One inbound offer, as far as the pure call rules classify it.
+pub struct Offer {
+    /// The stanza's sender address.
+    pub from: str = ""
+    /// The call's creator address.
+    pub creator: str = ""
+    /// Whether the offer announces video.
+    pub video: bool = false,
+    /// The group named on the offer's action.
+    pub group: Option<str> = .None,
+    /// The group named on the offer's roster, when it carries one.
+    pub roster_group: Option<str> = .None,
+    /// The roster the offer rang with.
+    pub roster: Option<zapfast_ui.call_state.RosterUpdate> = .None,
+    /// Whether the offer came from the call service's call wrapper.
+    pub from_call_service: bool = false,
+    /// The member the call service named on the wrapper.
+    pub participant: Option<str> = .None,
+}
+
+/// Who rang us with `offer`.
+pub fn Offer.caller(o: Offer) -> str {
+    offer_caller(
+        o.from_call_service,
+        o.participant.clone(),
+        o.from.clone(),
+        o.creator.clone(),
+    )
+}
+
+/// Whether `offer` is a group call's: a group named on the action, a roster
+/// carried beside it, or both. A call among several people with no group
+/// behind it carries the roster alone.
+pub fn Offer.is_group(o: Offer) -> bool {
+    zapfast_ui.call_state.offer_is_group(
+        o.caller(),
+        o.group is .Some(_),
+        o.roster.clone(),
+    )
+}
+
+/// The group `offer` belongs to, when it names one.
+pub fn Offer.group_id(o: Offer) -> Option<str> {
+    zapfast_ui.call_state.offer_group(o.group.clone(), o.roster_group.clone())
+}
+
+/// The group roster an offer rings with, `None` for a one-to-one offer.
+pub fn Offer.roster_of(o: Offer) -> Option<zapfast_ui.call_state.GroupRoster> {
+    zapfast_ui.call_state.group_roster_of_offer(
+        o.caller(),
+        o.group is .Some(_),
+        o.roster.clone(),
+    )
+}
+
+/// One signaling stanza as far as the pure call rules classify it.
+pub enum CallSignal {
+    /// An offer, which may start ringing.
+    Offer(Offer),
+    /// The peer's device is ringing.
+    PreAccept,
+    /// The peer answered.
+    Accept,
+    /// The peer or call service refused.
+    Reject,
+    /// The call ended.
+    Terminate,
+    /// A newer group roster.
+    GroupUpdate(zapfast_ui.call_state.RosterUpdate),
+    /// Anything else (media events, video state and the rest).
+    Other,
+}
+
+/// Whether a stanza is an offer, which is the only one that may start
+/// ringing.
+pub fn is_offer(signal: CallSignal) -> bool {
+    match signal {
+        .Offer(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether an offer announces video. A non-offer is not a video offer.
+pub fn offer_is_video(signal: CallSignal) -> bool {
+    match signal {
+        .Offer(offer) => offer.video,
+        _ => false,
+    }
+}
+
+/// Whether a signaling stanza is a group call's.
+pub fn signal_is_group(signal: CallSignal) -> bool {
+    match signal {
+        .Offer(offer) => offer.is_group(),
+        _ => false,
+    }
+}
+
+/// The group a signaling stanza belongs to, when it names one.
+pub fn signal_group(signal: CallSignal) -> Option<str> {
+    match signal {
+        .Offer(offer) => offer.group_id(),
+        _ => .None,
+    }
+}
+
+/// Whether a stanza speaks for one member alone in a group call: a member's
+/// answer or refusal never ends the call for everyone else.
+pub fn is_member_answer(signal: CallSignal) -> bool {
+    match signal {
+        .PreAccept => true,
+        .Accept => true,
+        .Reject => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outcome helpers
+// ---------------------------------------------------------------------------
+
+/// The engine's audio-silence reason under this app's own name. The library's
+/// enum value arrives by name; anything unrecognised is `Unknown`.
+pub fn silence_reason(name: str) -> zapfast_ui.call_state.SilenceReason {
+    match name {
+        "NoDecoderForNegotiatedCodec" => .NoDecoder,
+        "AuthenticationFailing" => .AuthenticationFailing,
+        "UnexpectedPayloadType" => .UnexpectedPayloadType,
+        "CodecRejectingFrames" => .CodecRejectingFrames,
+        "CodecFlapping" => .CodecFlapping,
+        _ => .Unknown,
+    }
+}
+
+/// The call status a finished call's outcome files under in a chat.
+pub fn history_status(
+    outcome: zapfast_ui.call_state.CallOutcome,
+) -> zapfast_ui.model.CallStatus {
+    match outcome {
+        .Answered => .Answered,
+        .AnsweredElsewhere => .AnsweredElsewhere,
+        .Missed => .Missed,
+        .Declined => .Declined,
+        .DeclinedElsewhere => .DeclinedElsewhere,
+        .Busy => .Busy,
+        .Failed => .Failed,
+        .NoAnswer => .NoAnswer,
+        .ConnectionLost => .ConnectionLost,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "call links parse and other URLs do not" {
+    let token = "AbCdEf1234567890"
+    let voice = parse_call_link("https://call.whatsapp.com/voice/${token}")
+    assert voice is .Some
+    let link = voice ?? CallLink {}
+    assert link.token == token
+    assert !link.video
+
+    let video = parse_call_link("https://call.whatsapp.com/audio/${token}?utm=1")
+    assert video is .Some
+    let link = video ?? CallLink {}
+    assert link.token == token
+    assert !link.video
+
+    let video = parse_call_link("https://CALL.whatsapp.com/video/${token}/")
+    assert video is .Some
+    let link = video ?? CallLink {}
+    assert link.token == token
+    assert link.video
+
+    let rejects = Vec.new<str>()
+    rejects.push("https://call.whatsapp.com/")
+    rejects.push("https://call.whatsapp.com/voice/")
+    rejects.push("https://call.whatsapp.com/voice/short")
+    rejects.push("https://call.whatsapp.com/screen/AbCdEf1234567890")
+    rejects.push("https://call.whatsapp.com.evil.example/voice/AbCdEf1234567890")
+    rejects.push("https://call.whatsapp.com/voice/AbCdEf1234567890/extra")
+    rejects.push("https://call.whatsapp.com/voice/AbCd%20Ef1234567890")
+    rejects.push("https://chat.whatsapp.com/AbCdEf1234567890")
+    rejects.push("whatsapp://call.whatsapp.com/voice/AbCdEf1234567890")
+    for link in rejects {
+        assert parse_call_link(link) is .None
+    }
+}
+
+test "a call link asks before joining unless group calls are off" {
+    let url = "https://call.whatsapp.com/video/AbCdEf1234567890"
+    let on = call_link_choice(url, true)
+    if on is .Confirm(link) {
+        assert link.video
+        assert link.token == "AbCdEf1234567890"
+    } else {
+        assert false
+    }
+    let off = call_link_choice(url, false)
+    assert off == .CallsOff
+    let other = call_link_choice("https://example.com/video/AbCdEf1234567890", true)
+    assert other == .NotCallLink
+}
+
+test "the call service's invitation names the member who added us" {
+    let invited = offer_caller(
+        true,
+        .Some("200000000000003:7@lid"),
+        "3EB0CALL@call",
+        "200000000000001@lid",
+    )
+    assert invited == "200000000000003@lid"
+
+    // A plain offer comes from the device that sent it.
+    let direct = offer_caller(
+        false,
+        .Some("200000000000009@lid"),
+        "200000000000001:3@lid",
+        "200000000000001@lid",
+    )
+    assert direct == "200000000000001@lid"
+
+    // A service wrapper with no member falls back to the call's creator.
+    let anonymous = offer_caller(
+        true,
+        .None,
+        "3EB0CALL@call",
+        "200000000000001:9@lid",
+    )
+    assert anonymous == "200000000000001@lid"
+}
+
+test "an offer is classified by its group, roster and video" {
+    let named = Offer {
+        from: "200000000000001:3@lid",
+        creator: "200000000000001@lid",
+        video: true,
+        group: .Some("120363000000000001@g.us"),
+    }
+    let signal = CallSignal.Offer(named.clone())
+    assert is_offer(signal.clone())
+    assert offer_is_video(signal.clone())
+    assert signal_is_group(signal.clone())
+    assert signal_group(signal) == .Some("120363000000000001@g.us")
+    assert named.caller() == "200000000000001@lid"
+    assert named.group_id() == .Some("120363000000000001@g.us")
+
+    // A roster alone makes it a group call; a bare offer is one-to-one.
+    let roster = zapfast_ui.call_state.RosterUpdate {
+        transaction: 1,
+        participants: [zapfast_ui.call_state.RosterPerson {
+            jid: "100@lid",
+            joined: true,
+        }],
+    }
+    let without_group = Offer {
+        from: "200000000000001@lid",
+        creator: "200000000000001@lid",
+        roster: .Some(roster),
+    }
+    let signal = CallSignal.Offer(without_group.clone())
+    assert signal_is_group(signal.clone())
+    assert signal_group(signal) == .None
+    assert without_group.roster_of() is .Some
+
+    let direct = Offer {
+        from: "200000000000001@s.whatsapp.net",
+        creator: "200000000000001@s.whatsapp.net",
+    }
+    let signal = CallSignal.Offer(direct.clone())
+    assert is_offer(signal.clone())
+    assert !offer_is_video(signal.clone())
+    assert !signal_is_group(signal)
+    assert direct.roster_of() is .None
+}
+
+test "only offers ring and only member answers speak for one member" {
+    assert !is_offer(CallSignal.PreAccept)
+    assert !offer_is_video(CallSignal.Accept)
+    assert !signal_is_group(CallSignal.Other)
+    assert is_member_answer(CallSignal.PreAccept)
+    assert is_member_answer(CallSignal.Accept)
+    assert is_member_answer(CallSignal.Reject)
+    assert !is_member_answer(CallSignal.Terminate)
+    assert !is_member_answer(CallSignal.GroupUpdate(zapfast_ui.call_state.RosterUpdate {}))
+}
+
+test "the engine's silence reasons keep their own names" {
+    assert silence_reason("NoDecoderForNegotiatedCodec") == .NoDecoder
+    assert silence_reason("AuthenticationFailing") == .AuthenticationFailing
+    assert silence_reason("UnexpectedPayloadType") == .UnexpectedPayloadType
+    assert silence_reason("CodecRejectingFrames") == .CodecRejectingFrames
+    assert silence_reason("CodecFlapping") == .CodecFlapping
+    assert silence_reason("SomethingNew") == .Unknown
+}
+
+test "a finished call's outcome files under the matching history status" {
+    assert history_status(.Answered) == zapfast_ui.model.CallStatus.Answered
+    assert history_status(.AnsweredElsewhere) == zapfast_ui.model.CallStatus.AnsweredElsewhere
+    assert history_status(.Missed) == zapfast_ui.model.CallStatus.Missed
+    assert history_status(.Declined) == zapfast_ui.model.CallStatus.Declined
+    assert history_status(.DeclinedElsewhere) == zapfast_ui.model.CallStatus.DeclinedElsewhere
+    assert history_status(.Busy) == zapfast_ui.model.CallStatus.Busy
+    assert history_status(.Failed) == zapfast_ui.model.CallStatus.Failed
+    assert history_status(.NoAnswer) == zapfast_ui.model.CallStatus.NoAnswer
+    assert history_status(.ConnectionLost) == zapfast_ui.model.CallStatus.ConnectionLost
+    assert !history_status(.Answered).is_bad()
+    assert history_status(.Declined).is_bad()
+}

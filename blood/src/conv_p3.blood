@@ -1,0 +1,634 @@
+//! Pure logic from the third slice of `src/ui/conversation.rs`
+//! (lines 10400–15600): media geometry and fitting, auto-download decisions,
+//! attachment names, video click actions, audio-sticker actions, the page
+//! count label, thumbnail URIs, preview domains, grouping helpers and the
+//! message status label.
+//!
+//! Skipped, because they draw egui widgets, paint textures, mint egui ids,
+//! resolve `View`/`App` state, or record into the image cache:
+//!
+//! - `interactive_buttons`, `rich_body`, `preview_card`, `preview_layout`,
+//!   `location_card`, `paint_cover`, `tile_notice`, `paint_tile_notice`,
+//!   `picture`, `motion_clip`, `sticker_sound`, `sound_badge`, `corner_badge`,
+//!   `video`, `video_controls`, `video_note`, `paint_texture`, `attachment`,
+//!   `voice_player`, `recording_strip`, `recording_wave_id`, `select_box`,
+//!   `selection_bar` and `view_once_button`: they draw widgets or push
+//!   `Action`s from the live view;
+//! - `thumbnail_uri`'s image-cache registration (`ctx`, `bytes`), keeping only
+//!   the URI shape [`thumbnail_uri`];
+//! - `preview_layout`'s layout, keeping only its domain extraction
+//!   [`preview_domain`];
+//! - `media_state`-dependent card and badge labels and the `i18n` lookups in
+//!   the drawing helpers; [`page_count`] takes the catalog and locale it
+//!   needs;
+//! - `Attachment`'s wrapping and elision, which need the laid-out galley.
+//!
+//! `has_messages`, `status_label` and `chat_of` are the dead-code test
+//! helpers at the end of the slice.
+
+namespace zapfast_ui.conv_p3
+
+/// Default image width, matching the bubble card.
+pub const PICTURE_WIDTH: f32 = 320.0
+pub const PICTURE_HEIGHT: f32 = 440.0
+/// Standard sticker side.
+pub const STICKER_SIDE: f32 = 180.0
+/// Side of a round video message.
+pub const NOTE_SIDE: f32 = 220.0
+/// Height of a header row.
+pub const HEADER_ROW: f32 = 44.0
+/// The room a tile's notice keeps from each side of its tile.
+pub const TILE_NOTICE_MARGIN: f32 = 8.0
+/// Lines an attachment's name may take before it is cut.
+pub const ATTACHMENT_NAME_ROWS: u64 = 2
+
+/// A 2D vector in window points, as `egui::Vec2`.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.splat(value: f32) -> Vec2 {
+    Vec2 { x: value, y: value }
+}
+
+/// A rectangle in window points, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Vec2 = Vec2 {}
+    pub max: Vec2 = Vec2 {}
+}
+
+pub fn Rect.from_min_max(min: Vec2, max: Vec2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.from_center_size(center: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: Vec2.new(center.x - size.x / 2.0, center.y - size.y / 2.0),
+        max: Vec2.new(center.x + size.x / 2.0, center.y + size.y / 2.0),
+    }
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    r.max.x - r.min.x
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    r.max.y - r.min.y
+}
+
+pub fn Rect.center(r: Rect) -> Vec2 {
+    Vec2.new((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0)
+}
+
+/// A document's page count as its bubble and the media panel show it. Files
+/// without pages, such as archives, arrive from some phones with a count of 0
+/// and show none, as on the phone.
+pub fn page_count(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    pages: Option<u32>,
+) -> Option<str> {
+    if pages is .Some(count) {
+        if count > 0 {
+            let template = zapfast_ui.i18n.ngettext(
+                catalog,
+                locale,
+                "{} page",
+                "{} pages",
+                count.to_u64(),
+            )
+            return .Some(template.replace("{}", std.text.show(count)))
+        }
+    }
+    .None
+}
+
+/// The host a link preview card shows: the URL's authority without a scheme
+/// or path.
+pub fn preview_domain(url: str) -> str {
+    let after_scheme = url.split("://")
+    let host = if after_scheme.len() > 1 {
+        after_scheme[1].clone()
+    } else {
+        url.clone()
+    }
+    let host_parts = host.split("/")
+    if host_parts.len() == 0 {
+        ""
+    } else {
+        host_parts[0].clone()
+    }
+}
+
+/// The texture name a thumbnail is drawn under. Registering its bytes in the
+/// image cache stays with the view.
+pub fn thumbnail_uri(chat: str, id: str) -> str {
+    let clean: str = ""
+    for c in chat.chars() {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            clean.push_scalar(c)
+        }
+    }
+    "bytes://thumb-${clean}-${id}"
+}
+
+/// Fits an image within bounds without upscaling and with a readable minimum.
+pub fn fit_picture(width: f32, height: f32, max_width: f32, max_height: f32) -> Vec2 {
+    let w = width
+    let h = height
+    if !(width > 0.0 && height > 0.0) {
+        w = 4.0
+        h = 3.0
+    }
+    let limit_width = std.f32.max(max_width, 0.0)
+    let limit_height = std.f32.max(max_height, 0.0)
+    let base_scale = std.f32.clamp(
+        std.f32.min(limit_width / w, limit_height / h),
+        0.0,
+        1.0,
+    )
+    let scale = if w * base_scale < 120.0 {
+        std.f32.max(std.f32.min(120.0 / w, limit_width / w), 0.0)
+    } else {
+        base_scale
+    }
+    Vec2.new(
+        std.f32.max(w * scale, 0.0),
+        std.f32.max(std.f32.max(h * scale, 90.0), 0.0),
+    )
+}
+
+/// Fits a sticker to the standard square size.
+pub fn fit_sticker(width: f32, height: f32) -> Vec2 {
+    let w = width
+    let h = height
+    if !(width > 0.0 && height > 0.0) {
+        w = 1.0
+        h = 1.0
+    }
+    let scale = std.f32.min(STICKER_SIDE / w, STICKER_SIDE / h)
+    Vec2.new(w * scale, h * scale)
+}
+
+priv fn media_sides(width: Option<u32>, height: Option<u32>) -> Option<(u32, u32)> {
+    if width is .Some(w) {
+        if height is .Some(h) {
+            if w > 0 && h > 0 {
+                return .Some((w, h))
+            }
+        }
+    }
+    .None
+}
+
+/// Reserved size for an image or video before and after download.
+pub fn frame_size(
+    media: zapfast_ui.model.Media,
+    thumbnail_hint: Option<(u32, u32)>,
+    max_width: f32,
+    max_height: f32,
+) -> Vec2 {
+    let sides: (f32, f32) = if media_sides(media.width, media.height) is .Some(pair) {
+        (pair.0.to_f32(), pair.1.to_f32())
+    } else if thumbnail_hint is .Some(hint) {
+        if hint.0 > 0 && hint.1 > 0 {
+            (hint.0.to_f32(), hint.1.to_f32())
+        } else {
+            (4.0, 3.0)
+        }
+    } else {
+        (4.0, 3.0)
+    }
+    fit_picture(sides.0, sides.1, max_width, max_height)
+}
+
+/// Reports a downloaded picture or sticker that could not be drawn, so the app
+/// forgets its file and downloads it again or offers a retry.
+pub fn unreadable_media(chat: str, message: str, path: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.UnreadableMedia {
+        chat: chat.clone(),
+        message: message.clone(),
+        path: path.clone(),
+    }
+}
+
+/// Plays or stops an audio sticker's sound, fetching it first. A playing
+/// sound stops rather than pauses, so the next click starts it, and the
+/// picture, from the beginning together. A sound paused in the voice bar
+/// starts over too, since its picture does.
+pub fn sound_action(
+    chat: str,
+    message: str,
+    audio: zapfast_ui.model.Motion,
+    state: zapfast_ui.audio.State,
+) -> zapfast_ui.model.Action {
+    if audio.path is .Some(path) {
+        if state == .Playing {
+            return zapfast_ui.model.Action.StopVoice
+        }
+        return zapfast_ui.model.Action.SeekVoice {
+            message: message.clone(),
+            path: path.clone(),
+            fraction: 0.0,
+        }
+    }
+    zapfast_ui.model.Action.ToggleMotion {
+        chat: chat.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Whether this content downloads on its own once drawn, as the bubbles decide
+/// with [`auto_download_allowed`]: stickers always load, other media and
+/// documents follow the setting, and nothing over the size limit starts.
+pub fn download_starts_by_itself(
+    content: zapfast_ui.model.Content,
+    auto_download: bool,
+) -> bool {
+    match content {
+        .Sticker { media, .. } => auto_download_allowed(media, true, auto_download),
+        other => {
+            if zapfast_ui.model.Content.media(other) is .Some(media) {
+                auto_download_allowed(media, false, auto_download)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Stickers always download when visible, while other media follows the
+/// setting. Every automatic download still respects the shared size limit.
+pub fn auto_download_allowed(
+    media: zapfast_ui.model.Media,
+    sticker: bool,
+    auto_download: bool,
+) -> bool {
+    media.is_within_download_limit() && (sticker || auto_download)
+}
+
+/// What "Fill the window" does: the video covers the window, starting it
+/// when it is not the one loaded.
+pub fn expand_video_action(message: str, path: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.ExpandVideo {
+        message: message.clone(),
+        path: path.clone(),
+    }
+}
+
+/// What a click on a video does: a downloaded video plays or pauses, a GIF
+/// that cannot play here opens in the system viewer, and a video still on
+/// WhatsApp's servers downloads and then plays. `downloading` is set when this
+/// frame already asked for the download.
+pub fn video_clicked(
+    chat: str,
+    message: str,
+    media: zapfast_ui.model.Media,
+    gif: bool,
+    downloading: bool,
+) -> Vec<zapfast_ui.model.Action> {
+    let actions: Vec<zapfast_ui.model.Action> = []
+    if media.path is .Some(path) {
+        if gif {
+            actions.push(zapfast_ui.model.Action.OpenFile(path.clone()))
+        } else {
+            actions.push(zapfast_ui.model.Action.PlayVideo {
+                message: message.clone(),
+                path: path.clone(),
+            })
+        }
+    } else {
+        if !downloading && !(media.state is .Downloading) {
+            actions.push(zapfast_ui.model.Action.Download {
+                manual: true,
+                card: .None,
+                chat: chat.clone(),
+                message: message.clone(),
+            })
+        }
+        if !gif {
+            actions.push(zapfast_ui.model.Action.PlayVideoWhenDownloaded(message.clone()))
+        }
+    }
+    actions
+}
+
+/// The largest rect with the proportions of `size` centred in `rect`.
+pub fn fit_within(size: Vec2, rect: Rect) -> Rect {
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return rect
+    }
+    let scale = std.f32.min(rect.width() / size.x, rect.height() / size.y)
+    Rect.from_center_size(rect.center(), Vec2.new(size.x * scale, size.y * scale))
+}
+
+/// The width of an attachment card's name in a card `card` points wide: what
+/// the icon, the action and the gaps between them leave.
+pub fn attachment_name_width(card: f32) -> f32 {
+    std.f32.max(card - 70.0, 0.0)
+}
+
+/// The space above a conversation's messages that keeps a short one at the
+/// bottom of the view: what `natural`, the height the messages took last
+/// frame, leaves of the viewport. Unmeasured, there is none.
+pub fn bottom_filler(viewport: f32, natural: Option<f32>, spacing: f32) -> f32 {
+    if natural is .Some(height) {
+        std.f32.max(viewport - height - spacing, 0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The file name to suggest when saving an attachment: the sender's name for
+/// documents, the cached file's name otherwise. Path separators are dropped so
+/// a crafted name cannot point the dialog somewhere else, and invisible
+/// controls so it cannot disguise its extension.
+pub fn attachment_name(content: zapfast_ui.model.Content, path: str) -> str {
+    let name = match content {
+        .Document { file_name, .. } => {
+            if file_name.trim().is_empty() {
+                zapfast_ui.model.file_name_of(path.clone())
+            } else {
+                file_name.clone()
+            }
+        }
+        _ => zapfast_ui.model.file_name_of(path.clone()),
+    }
+    let chosen = if name.is_empty() {
+        "attachment"
+    } else {
+        name
+    }
+    zapfast_ui.safety.plain_file_name(chosen)
+        .replace("/", "_")
+        .replace("\\", "_")
+}
+
+/// Whether a conversation has visible content.
+pub fn has_messages(conversation: zapfast_ui.account.Conversation) -> bool {
+    conversation.messages.len() > 0
+}
+
+/// The message's delivery status as its bubble's text.
+pub fn status_label(status: zapfast_ui.model.Delivery) -> str {
+    match status {
+        .None => "",
+        .Pending => "sending",
+        .Sent => "sent",
+        .Delivered => "delivered",
+        .Read => "read",
+        .Played => "played",
+        .Failed => "failed",
+    }
+}
+
+/// A chat id is a string in Blood.
+pub fn chat_of(chat: str) -> str {
+    chat.clone()
+}
+
+test "picture placeholder matches decoded dimensions" {
+    let limits: [f32; 2] = [200.0, PICTURE_WIDTH]
+    let sizes: [(u32, u32); 3] = [(900, 1200), (600, 1600), (1600, 900)]
+    for limit in limits {
+        for sides in sizes {
+            let photo = zapfast_ui.model.Media {
+                width: .Some(sides.0),
+                height: .Some(sides.1),
+            }
+            let reserved = frame_size(photo, .None, limit, PICTURE_HEIGHT)
+            let fitted = fit_picture(
+                sides.0.to_f32(),
+                sides.1.to_f32(),
+                limit,
+                PICTURE_HEIGHT,
+            )
+            assert reserved.x == fitted.x && reserved.y == fitted.y
+        }
+    }
+}
+
+test "picture frames keep their shape within the limit" {
+    let landscape = frame_size(
+        zapfast_ui.model.Media { width: .Some(1600), height: .Some(1200) },
+        .None,
+        340.0,
+        PICTURE_HEIGHT,
+    )
+    assert (landscape.x - 340.0).abs() < 0.01
+    assert (landscape.y - 255.0).abs() < 0.01
+    let tall = frame_size(
+        zapfast_ui.model.Media { width: .Some(600), height: .Some(1200) },
+        .None,
+        340.0,
+        PICTURE_HEIGHT,
+    )
+    assert tall.y > 340.0 && tall.y <= PICTURE_HEIGHT
+    let exact = fit_picture(900.0, 1600.0, PICTURE_WIDTH, PICTURE_HEIGHT)
+    assert (exact.y - PICTURE_HEIGHT).abs() < 0.01
+    assert exact.x < PICTURE_WIDTH
+    let unknown = frame_size(zapfast_ui.model.Media {}, .Some((16, 9)), 340.0, PICTURE_HEIGHT)
+    assert unknown.x > unknown.y
+    let tiny = frame_size(
+        zapfast_ui.model.Media { width: .Some(40), height: .Some(40) },
+        .None,
+        340.0,
+        PICTURE_HEIGHT,
+    )
+    assert tiny.x >= 120.0
+    let sticker = fit_sticker(180.0, 360.0)
+    assert sticker.x == 90.0 && sticker.y == 180.0
+    let square = fit_sticker(0.0, 0.0)
+    assert square.x == STICKER_SIDE && square.y == STICKER_SIDE
+}
+
+test "visible stickers download automatically with the attachment setting off" {
+    let sticker = zapfast_ui.model.Media { size: 1 }
+    assert auto_download_allowed(sticker.clone(), true, false)
+    assert !auto_download_allowed(sticker.clone(), false, false)
+    let over = zapfast_ui.model.Media {
+        size: zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT + 1,
+    }
+    assert !auto_download_allowed(over, true, false)
+}
+
+priv fn sized_document(size: u64) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media { size: size },
+        file_name: "Notes.pdf",
+        caption: .None,
+        pages: .None,
+    }
+}
+
+priv fn named_document(file_name: str) -> zapfast_ui.model.Content {
+    zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media {},
+        file_name: file_name.clone(),
+        caption: .None,
+        pages: .None,
+    }
+}
+
+test "documents read as not downloaded when their card waits" {
+    let within = sized_document(482_113)
+    let over = sized_document(zapfast_ui.model.ATTACHMENT_DOWNLOAD_LIMIT + 1)
+    assert download_starts_by_itself(within.clone(), true)
+    assert !download_starts_by_itself(within.clone(), false)
+    assert !download_starts_by_itself(over.clone(), true)
+    assert !download_starts_by_itself(over, false)
+    let sticker = zapfast_ui.model.Content.Sticker {
+        media: zapfast_ui.model.Media { size: 1 },
+        animated: false,
+        audio: .None,
+    }
+    assert download_starts_by_itself(sticker, false)
+    assert !download_starts_by_itself(.Text { text: "hi" }, true)
+}
+
+test "documents without pages show no page count" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let english = zapfast_ui.i18n.Locale.English
+    assert page_count(catalog.clone(), english, .Some(0)) is .None
+    assert page_count(catalog.clone(), english, .None) is .None
+    assert page_count(catalog.clone(), english, .Some(1)) == .Some("1 page")
+    assert page_count(catalog, english, .Some(12)) == .Some("12 pages")
+}
+
+test "saved attachments suggest a plain file name" {
+    let cached = "/cache/media/abc123.pdf"
+    assert attachment_name(named_document("Notes.pdf"), cached) == "Notes.pdf"
+    assert attachment_name(named_document("../../.bashrc"), cached) == ".._.._.bashrc"
+    assert attachment_name(named_document("invoice\u{202E}fdp.scr"), cached) == "invoice_fdp.scr"
+    assert attachment_name(named_document("  "), cached) == "abc123.pdf"
+}
+
+test "audio sticker action toggles or seeks from the start" {
+    let audio = zapfast_ui.model.Motion { path: .Some("/cache/sound.ogg") }
+    match sound_action("chat", "m1", audio.clone(), .Playing) {
+        zapfast_ui.model.Action.StopVoice => assert true,
+        _ => assert false,
+    }
+    match sound_action("chat", "m1", audio.clone(), .Paused) {
+        zapfast_ui.model.Action.SeekVoice { message, path, fraction } => {
+            assert message == "m1"
+            assert path == "/cache/sound.ogg"
+            assert fraction == 0.0
+        }
+        _ => assert false,
+    }
+    match sound_action("chat", "m1", zapfast_ui.model.Motion {}, .Idle) {
+        zapfast_ui.model.Action.ToggleMotion { chat, message } => {
+            assert chat == "chat"
+            assert message == "m1"
+        }
+        _ => assert false,
+    }
+}
+
+test "video clicks download, play, or open the file by kind" {
+    let downloaded = zapfast_ui.model.Media { path: .Some("/cache/v.mp4") }
+    let playing = video_clicked("chat", "m1", downloaded.clone(), false, false)
+    assert playing.len() == 1
+    match playing[0] {
+        zapfast_ui.model.Action.PlayVideo { message, path } => {
+            assert message == "m1"
+            assert path == "/cache/v.mp4"
+        }
+        _ => assert false,
+    }
+    let gif = video_clicked("chat", "m1", downloaded, true, false)
+    assert gif.len() == 1
+    match gif[0] {
+        zapfast_ui.model.Action.OpenFile(path) => assert path == "/cache/v.mp4",
+        _ => assert false,
+    }
+    let pending = video_clicked("chat", "m1", zapfast_ui.model.Media {}, false, false)
+    assert pending.len() == 2
+    match pending[0] {
+        zapfast_ui.model.Action.Download { manual, chat, message, .. } => {
+            assert manual
+            assert chat == "chat"
+            assert message == "m1"
+        }
+        _ => assert false,
+    }
+    match pending[1] {
+        zapfast_ui.model.Action.PlayVideoWhenDownloaded(message) => assert message == "m1",
+        _ => assert false,
+    }
+    let asked = video_clicked("chat", "m1", zapfast_ui.model.Media {}, false, true)
+    assert asked.len() == 1
+    let downloading = video_clicked(
+        "chat",
+        "m1",
+        zapfast_ui.model.Media { state: .Downloading },
+        false,
+        false,
+    )
+    assert downloading.len() == 1
+    match expand_video_action("m1", "/cache/v.mp4") {
+        zapfast_ui.model.Action.ExpandVideo { message, path } => {
+            assert message == "m1"
+            assert path == "/cache/v.mp4"
+        }
+        _ => assert false,
+    }
+    match unreadable_media("chat", "m1", "/cache/v.mp4") {
+        zapfast_ui.model.Action.UnreadableMedia { chat, message, path } => {
+            assert chat == "chat"
+            assert message == "m1"
+            assert path == "/cache/v.mp4"
+        }
+        _ => assert false,
+    }
+}
+
+test "fit within centers the scaled picture in its rect" {
+    let bounds = Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(100.0, 100.0))
+    let fitted = fit_within(Vec2.new(16.0, 9.0), bounds)
+    assert (fitted.width() - 100.0).abs() < 0.01
+    assert (fitted.height() - 56.25).abs() < 0.01
+    assert (fitted.min.y - 21.875).abs() < 0.01
+    let unchanged = fit_within(Vec2.new(0.0, 5.0), bounds)
+    assert unchanged.width() == 100.0 && unchanged.height() == 100.0
+}
+
+test "attachment name width and bottom filler keep their margins" {
+    assert attachment_name_width(80.0) == 10.0
+    assert attachment_name_width(70.0) == 0.0
+    assert attachment_name_width(40.0) == 0.0
+    assert bottom_filler(600.0, .None, 8.0) == 0.0
+    assert bottom_filler(600.0, .Some(400.0), 8.0) == 192.0
+    assert bottom_filler(600.0, .Some(700.0), 8.0) == 0.0
+}
+
+test "thumbnail URIs and preview domains follow the card" {
+    assert thumbnail_uri("1@s.whatsapp.net", "abc") == "bytes://thumb-1swhatsappnet-abc"
+    assert thumbnail_uri("34-556@g.us", "m1") == "bytes://thumb-34556gus-m1"
+    assert preview_domain("https://example.com/path") == "example.com"
+    assert preview_domain("example.com/path") == "example.com"
+    assert preview_domain("https://sub.example.org:8443/x") == "sub.example.org:8443"
+}
+
+test "message helpers read conversations and delivery states" {
+    assert !has_messages(zapfast_ui.account.Conversation {})
+    assert has_messages(zapfast_ui.account.Conversation {
+        messages: [zapfast_ui.model.Message { id: "m1" }],
+    })
+    assert status_label(.None) == ""
+    assert status_label(.Pending) == "sending"
+    assert status_label(.Sent) == "sent"
+    assert status_label(.Delivered) == "delivered"
+    assert status_label(.Read) == "read"
+    assert status_label(.Played) == "played"
+    assert status_label(.Failed) == "failed"
+    assert chat_of("alice@s.whatsapp.net") == "alice@s.whatsapp.net"
+}
