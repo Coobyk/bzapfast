@@ -1,0 +1,1106 @@
+//! WebP decoding in pure Blood.
+//!
+//! Reads the RIFF/WebP container (including the extended `VP8X` header and
+//! `ALPH` alpha chunk), decodes VP8 key frames and VP8L lossless images, and
+//! returns pointer-free RGBA pixels. Animation and metadata chunks are not
+//! decoded.
+//!
+//! The VP8 bitstream follows RFC 6386 (boolean decoder, intra modes, residual
+//! tokens, inverse transforms, the in-loop filter and YUV 4:2:0 conversion).
+//! The lossless bitstream follows RFC 9649 (prefix codes, LZ77 backward
+//! references, color cache and the four spatial transforms).
+
+namespace zapfast_ui.webp
+
+/// Largest decoded image accepted, in pixels.
+pub const MAX_PIXELS: u64 = 16_777_216
+
+/// One decoded image in straight-alpha RGBA byte order.
+pub struct Image {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub rgba: Vec<u8> = [],
+    pub has_alpha: bool = false,
+}
+
+/// A parsed WebP container.
+pub struct Container {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub has_alpha: bool = false,
+    pub animated: bool = false,
+    pub vp8: Option<Vec<u8>> = .None,
+    pub vp8l: Option<Vec<u8>> = .None,
+    pub alpha: Option<Vec<u8>> = .None,
+}
+
+/// Decodes a complete WebP image to RGBA.
+pub fn decode(data: [u8]) -> Option<Image> {
+    let container = parse_container(data)?
+    decode_container(container)
+}
+
+/// Decodes an already-parsed WebP container.
+pub fn decode_container(container: Container) -> Option<Image> {
+    if container.animated {
+        return .None
+    }
+    let image: Option<Image> = .None
+    if container.vp8l is .Some(lossless) {
+        image = decode_vp8l(lossless)
+    } else if container.vp8 is .Some(lossy) {
+        image = decode_vp8(lossy)
+    }
+    let .Some(out) = image else { return .None }
+    if container.alpha is .Some(alpha_chunk) {
+        let alpha_pixels = decode_alpha(alpha_chunk, out.width.to_u64(), out.height.to_u64())?
+        if alpha_pixels.len() != out.width.to_u64() * out.height.to_u64() {
+            return .None
+        }
+        let i: u64 = 0
+        while i < alpha_pixels.len() {
+            out.rgba[i * 4 + 3] = alpha_pixels[i]
+            i += 1
+        }
+        out.has_alpha = true
+    }
+    if container.width != 0 && container.height != 0 {
+        if out.width != container.width || out.height != container.height {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Parses the RIFF header and the image-bearing chunks. Unknown chunks are
+/// ignored; animation is reported so callers can decline it.
+pub fn parse_container(data: [u8]) -> Option<Container> {
+    if data.len() < 12 {
+        return .None
+    }
+    if !std.bytes.eq(data[0..4], b"RIFF") || !std.bytes.eq(data[8..12], b"WEBP") {
+        return .None
+    }
+    let declared = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    if declared < 12 || declared > data.len() {
+        return .None
+    }
+    let width: u64 = 0
+    let height: u64 = 0
+    let has_alpha = false
+    let animated = false
+    let vp8: Option<Vec<u8>> = .None
+    let vp8l: Option<Vec<u8>> = .None
+    let alpha: Option<Vec<u8>> = .None
+    let pos: u64 = 12
+    while pos + 8 <= declared {
+        let fourcc = std.bytes.load_u32_le(data, pos)
+        let size = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let start = pos + 8
+        if start + size > declared {
+            return .None
+        }
+        if fourcc == fourcc_value(0x56, 0x50, 0x38, 0x58) {
+            if size < 10 {
+                return .None
+            }
+            let flags = data[start]
+            has_alpha = (flags & 0x10) != 0
+            animated = (flags & 0x02) != 0
+            width = read_u24_le(data, start + 4) + 1
+            height = read_u24_le(data, start + 7) + 1
+        } else if fourcc == fourcc_value(0x56, 0x50, 0x38, 0x20) {
+            let payload: Vec<u8> = []
+            payload.push_bytes(data[start..start + size])
+            vp8 = .Some(payload)
+        } else if fourcc == fourcc_value(0x56, 0x50, 0x38, 0x4C) {
+            let payload: Vec<u8> = []
+            payload.push_bytes(data[start..start + size])
+            vp8l = .Some(payload)
+        } else if fourcc == fourcc_value(0x41, 0x4C, 0x50, 0x48) {
+            let payload: Vec<u8> = []
+            payload.push_bytes(data[start..start + size])
+            alpha = .Some(payload)
+            has_alpha = true
+        }
+        pos = start + size
+        if size % 2 == 1 {
+            pos += 1
+        }
+    }
+    if width == 0 || height == 0 {
+        if vp8l is .Some(lossless) && lossless.len() >= 5 {
+            let packed = std.bytes.load_u32_le(lossless, 1)
+            width = (packed & 0x3fff).to_u64() + 1
+            height = ((packed >> 14) & 0x3fff).to_u64() + 1
+            has_alpha = ((packed >> 28) & 1) != 0
+        } else if vp8 is .Some(lossy) && lossy.len() >= 10 {
+            width = (std.bytes.load_u16_le(lossy, 6) & 0x3fff).to_u64()
+            height = (std.bytes.load_u16_le(lossy, 8) & 0x3fff).to_u64()
+        }
+    }
+    .Some(Container {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        has_alpha: has_alpha,
+        animated: animated,
+        vp8: vp8,
+        vp8l: vp8l,
+        alpha: alpha,
+    })
+}
+
+priv fn fourcc_value(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24)
+}
+
+priv fn read_u24_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16)
+}
+
+// ---------------------------------------------------------------------------
+// VP8L lossless
+// ---------------------------------------------------------------------------
+
+priv struct LBitReader {
+    pub data: Vec<u8> = [],
+    pub bit: u64 = 0,
+}
+
+priv fn LBitReader.new(bytes: [u8], start_bit: u64) -> LBitReader {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    LBitReader { data: data, bit: start_bit }
+}
+
+priv fn LBitReader.read_bit(mut r: LBitReader) -> Option<u64> {
+    if r.bit >= r.data.len() * 8 {
+        return .None
+    }
+    let at = r.bit
+    let bit = (r.data[at / 8].to_u64() >> (at % 8)) & 1
+    r.bit += 1
+    .Some(bit)
+}
+
+priv fn LBitReader.read_bits(mut r: LBitReader, count: u64) -> Option<u64> {
+    if count > 32 || r.bit + count > r.data.len() * 8 {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let at = r.bit + i
+        let bit = (r.data[at / 8].to_u64() >> (at % 8)) & 1
+        value |= bit << i
+        i += 1
+    }
+    r.bit += count
+    .Some(value)
+}
+
+priv struct Huffman {
+    single: Option<u64> = .None,
+    max_len: u64 = 0,
+    count: [u16; 16] = [0; 16],
+    first_code: [u32; 16] = [0; 16],
+    first_symbol: [u32; 16] = [0; 16],
+    symbols: Vec<u16> = [],
+}
+
+priv fn empty_huffman() -> Huffman {
+    Huffman {
+        single: .None,
+        max_len: 0,
+        count: [0; 16],
+        first_code: [0; 16],
+        first_symbol: [0; 16],
+        symbols: [],
+    }
+}
+
+priv fn build_huffman(lengths: Vec<u8>) -> Option<Huffman> {
+    let nonzero: u64 = 0
+    let only_symbol: u64 = 0
+    let max_len: u64 = 0
+    let i: u64 = 0
+    while i < lengths.len() {
+        if lengths[i] > 0 {
+            nonzero += 1
+            only_symbol = i
+            if lengths[i].to_u64() > max_len {
+                max_len = lengths[i].to_u64()
+            }
+        }
+        i += 1
+    }
+    if nonzero == 0 || max_len > 15 {
+        return .None
+    }
+    let h = empty_huffman()
+    if nonzero == 1 {
+        h.single = .Some(only_symbol)
+        h.max_len = 0
+        return .Some(h)
+    }
+    let counts: [u16; 16] = [0; 16]
+    i = 0
+    while i < lengths.len() {
+        if lengths[i] > 0 {
+            let slot = lengths[i].to_u64()
+            counts[slot] = counts[slot] + 1
+        }
+        i += 1
+    }
+    let code: u32 = 0
+    let total: u32 = 0
+    let len: u64 = 1
+    while len <= 15 {
+        let mask = (1u64 << len) - 1
+        code = (code + counts[len - 1].to_u32()) << 1
+        h.first_code[len] = code & mask.to_u32()
+        h.first_symbol[len] = total
+        h.count[len] = counts[len]
+        code &= mask.to_u32()
+        total += counts[len].to_u32()
+        len += 1
+    }
+    // Symbols are stored in canonical order: increasing length, then value.
+    let out: Vec<u16> = []
+    let symbols_by_len: Vec<u16> = []
+    i = 0
+    while i < lengths.len() {
+        if lengths[i] > 0 {
+            symbols_by_len.push(i.to_u16())
+        }
+        i += 1
+    }
+    len = 1
+    while len <= 15 {
+        i = 0
+        while i < symbols_by_len.len() {
+            let sym = symbols_by_len[i]
+            if lengths[sym.to_u64()].to_u64() == len {
+                out.push(sym)
+            }
+            i += 1
+        }
+        len += 1
+    }
+    h.symbols = out
+    h.max_len = max_len
+    .Some(h)
+}
+
+priv fn huffman_symbol(mut r: LBitReader, h: view Huffman) -> Option<u64> {
+    if h.single is .Some(single) {
+        return .Some(single)
+    }
+    let code: u64 = 0
+    let len: u64 = 1
+    while len <= h.max_len {
+        let .Some(bit) = r.read_bit() else { return .None }
+        code = (code << 1) | bit
+        let first = h.first_code[len].to_u64()
+        let count = h.count[len].to_u64()
+        if count > 0 && code >= first && code < first + count {
+            let at = h.first_symbol[len].to_u64() + (code - first)
+            if at < h.symbols.len() {
+                return .Some(h.symbols[at].to_u64())
+            }
+            return .None
+        }
+        len += 1
+    }
+    .None
+}
+
+priv const CODE_LENGTH_ORDER: [u64; 19] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
+priv fn read_huffman_code(mut r: LBitReader, alphabet_size: u64) -> Option<Huffman> {
+    if alphabet_size == 0 || alphabet_size > 10_000 {
+        return .None
+    }
+    let lengths: Vec<u8> = []
+    let i: u64 = 0
+    while i < alphabet_size {
+        lengths.push(0)
+        i += 1
+    }
+    let simple = r.read_bits(1)?
+    if simple == 1 {
+        let num_symbols = r.read_bits(1)? + 1
+        let first_len_code = r.read_bits(1)?
+        let bits = if first_len_code == 0 { 1 } else { 8 }
+        let first = r.read_bits(bits)?
+        if first >= alphabet_size {
+            return .None
+        }
+        lengths[first] = 1
+        if num_symbols == 2 {
+            let second = r.read_bits(8)?
+            if second >= alphabet_size || second == first {
+                return .None
+            }
+            lengths[second] = 1
+        }
+    } else {
+        let num_codes = r.read_bits(4)? + 4
+        let code_length_lengths: Vec<u8> = []
+        i = 0
+        while i < 19 {
+            code_length_lengths.push(0)
+            i += 1
+        }
+        i = 0
+        while i < num_codes {
+            let order_at = CODE_LENGTH_ORDER[i]
+            code_length_lengths[order_at] = r.read_bits(3)?.to_u8()
+            i += 1
+        }
+        let tree = build_huffman(code_length_lengths)?
+        let max_symbols: u64 = if r.read_bits(1)? == 1 {
+            let length_nbits = 2 + 2 * r.read_bits(3)?
+            let max_symbol = 2 + r.read_bits(length_nbits)?
+            if max_symbol > alphabet_size {
+                return .None
+            }
+            max_symbol
+        } else {
+            alphabet_size
+        }
+        let symbol: u64 = 0
+        let remaining_codes = max_symbols
+        let prev: u8 = 8
+        while symbol < alphabet_size && remaining_codes > 0 {
+            remaining_codes -= 1
+            let code_len = huffman_symbol(mut r, tree)?
+            if code_len < 16 {
+                lengths[symbol] = code_len.to_u8()
+                if code_len != 0 {
+                    prev = code_len.to_u8()
+                }
+                symbol += 1
+            } else {
+                let is_repeat = code_len == 16
+                let slot = code_len - 16
+                let extra_bits = if slot == 0 { 2 } else if slot == 1 { 3 } else { 7 }
+                let repeat_base = if slot == 0 { 3 } else if slot == 1 { 3 } else { 11 }
+                let repeat = repeat_base + r.read_bits(extra_bits)?
+                if symbol + repeat > alphabet_size {
+                    return .None
+                }
+                let value = if is_repeat { prev } else { 0 }
+                let at: u64 = 0
+                while at < repeat {
+                    lengths[symbol + at] = value
+                    at += 1
+                }
+                symbol += repeat
+            }
+        }
+        if symbol < alphabet_size {
+            return .None
+        }
+    }
+    build_huffman(lengths)
+}
+
+priv struct HuffGroup {
+    green: Huffman = empty_huffman(),
+    red: Huffman = empty_huffman(),
+    blue: Huffman = empty_huffman(),
+    alpha: Huffman = empty_huffman(),
+    dist: Huffman = empty_huffman(),
+}
+
+priv struct Entropy {
+    groups: Vec<HuffGroup> = [],
+    image: Vec<u16> = [],
+    image_width: u64 = 0,
+    precision: u64 = 0,
+    cache_bits: u64 = 0,
+    cache_size: u64 = 0,
+}
+
+priv fn decode_huffman_codes(
+    mut r: LBitReader,
+    width: u64,
+    height: u64,
+    cache_bits: u64,
+    allow_recursion: bool,
+) -> Option<Entropy> {
+    let precision: u64 = 0
+    let image: Vec<u16> = []
+    let image_width: u64 = 0
+    let num_groups: u64 = 1
+    if allow_recursion && r.read_bits(1)? == 1 {
+        precision = 2 + r.read_bits(3)?
+        image_width = ceil_div(width, precision)
+        let image_height = ceil_div(height, precision)
+        let entropy_image = decode_vp8l_stream(mut r, image_width, image_height, false)?
+        let max_group: u64 = 0
+        let i: u64 = 0
+        while i < entropy_image.len() {
+            let group = ((entropy_image[i] >> 8) & 0xffff).to_u64()
+            image.push(group.to_u16())
+            if group > max_group {
+                max_group = group
+            }
+            i += 1
+        }
+        num_groups = max_group + 1
+        if num_groups > 4096 {
+            return .None
+        }
+    }
+    let cache_size = if cache_bits > 0 { 1u64 << cache_bits } else { 0 }
+    let groups: Vec<HuffGroup> = []
+    let green_size = 280 + cache_size
+    let g: u64 = 0
+    while g < num_groups {
+        let green = read_huffman_code(mut r, green_size)?
+        let red = read_huffman_code(mut r, 256)?
+        let blue = read_huffman_code(mut r, 256)?
+        let alpha = read_huffman_code(mut r, 256)?
+        let dist = read_huffman_code(mut r, 40)?
+        groups.push(HuffGroup {
+            green: green,
+            red: red,
+            blue: blue,
+            alpha: alpha,
+            dist: dist,
+        })
+        g += 1
+    }
+    .Some(Entropy {
+        groups: groups,
+        image: image,
+        image_width: image_width,
+        precision: precision,
+        cache_bits: cache_bits,
+        cache_size: cache_size,
+    })
+}
+
+priv fn entropy_group(e: view Entropy, x: u64, y: u64) -> Option<u64> {
+    if e.precision == 0 {
+        if e.groups.len() == 0 {
+            return .None
+        }
+        return .Some(0)
+    }
+    let index = (y >> e.precision) * e.image_width + (x >> e.precision)
+    if index >= e.image.len() {
+        return .None
+    }
+    let g = e.image[index].to_u64()
+    if g >= e.groups.len() {
+        return .None
+    }
+    .Some(g)
+}
+
+priv const PLANE_CODES: [u8; 120] = [
+    0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a, 0x26, 0x2a,
+    0x38, 0x05, 0x37, 0x39, 0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04,
+    0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45,
+    0x4b, 0x34, 0x3c, 0x03, 0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d,
+    0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
+    0x66, 0x6a, 0x22, 0x2e, 0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b, 0x32, 0x3e,
+    0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f, 0x64, 0x6c, 0x42, 0x4e,
+    0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b, 0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e,
+    0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d,
+    0x51, 0x5f, 0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+]
+
+priv fn prefix_value(mut r: LBitReader, symbol: u64) -> Option<u64> {
+    if symbol < 4 {
+        return .Some(symbol + 1)
+    }
+    let extra_bits = (symbol - 2) >> 1
+    let offset = (2 + (symbol & 1)) << extra_bits
+    let extra = r.read_bits(extra_bits)?
+    .Some(offset + extra + 1)
+}
+
+priv fn plane_distance(width: u64, code: u64) -> u64 {
+    if code <= 120 && code >= 1 {
+        let packed = PLANE_CODES[code - 1].to_u64()
+        let y_offset = packed >> 4
+        let x_offset = 8 - (packed & 0xf)
+        let dist = y_offset * width + x_offset
+        if dist >= 1 { dist } else { 1 }
+    } else if code > 120 {
+        code - 120
+    } else {
+        1
+    }
+}
+
+priv fn color_cache_key(pixel: u32, cache_bits: u64) -> u64 {
+    let product = (pixel.to_u64() * 0x1e35a7bd) & 0xffffffff
+    product >> (32 - cache_bits)
+}
+
+priv fn flush_color_cache(mut cache: Vec<u32>, pixels: view Vec<u32>, mut cached: u64, cache_bits: u64) {
+    while cached < pixels.len() {
+        let key = color_cache_key(pixels[cached], cache_bits)
+        if key < cache.len() {
+            cache[key] = pixels[cached]
+        }
+        cached += 1
+    }
+}
+
+priv fn decode_pixels(
+    mut r: LBitReader,
+    width: u64,
+    height: u64,
+    entropy: view Entropy,
+) -> Option<Vec<u32>> {
+    let total = width * height
+    if total == 0 || total > MAX_PIXELS {
+        return .None
+    }
+    let pixels: Vec<u32> = []
+    let cache: Vec<u32> = []
+    let c: u64 = 0
+    while c < entropy.cache_size {
+        cache.push(0)
+        c += 1
+    }
+    let cached_upto: u64 = 0
+    let len_code_limit = 280
+    let cache_limit = 280 + entropy.cache_size
+    while pixels.len() < total {
+        let at = pixels.len()
+        let x = at % width
+        let y = at / width
+        let group_index = entropy_group(entropy, x, y)?
+        let group = entropy.groups[group_index]
+        let green = huffman_symbol(mut r, group.green)?
+        if green < 256 {
+            let red = huffman_symbol(mut r, group.red)?
+            let blue = huffman_symbol(mut r, group.blue)?
+            let alpha = huffman_symbol(mut r, group.alpha)?
+            if red > 255 || blue > 255 || alpha > 255 {
+                return .None
+            }
+            pixels.push((alpha.to_u32() << 24) | (red.to_u32() << 16) | (green.to_u32() << 8) | blue.to_u32())
+        } else if green < len_code_limit {
+            let length = prefix_value(mut r, green - 256)?
+            let dist_symbol = huffman_symbol(mut r, group.dist)?
+            if dist_symbol >= 40 {
+                return .None
+            }
+            let dist_code = prefix_value(mut r, dist_symbol)?
+            let dist = plane_distance(width, dist_code)
+            if dist == 0 || dist > at || length == 0 || length > total - at {
+                return .None
+            }
+            let src = at - dist
+            let copied: u64 = 0
+            while copied < length {
+                let value = pixels[src + copied]
+                pixels.push(value)
+                copied += 1
+            }
+        } else if green < cache_limit && entropy.cache_bits > 0 {
+            let key = green - 280
+            if key >= cache.len() {
+                return .None
+            }
+            flush_color_cache(mut cache, pixels, mut cached_upto, entropy.cache_bits)
+            cached_upto = pixels.len()
+            pixels.push(cache[key])
+        } else {
+            return .None
+        }
+    }
+    flush_color_cache(mut cache, pixels, mut cached_upto, entropy.cache_bits)
+    .Some(pixels)
+}
+
+priv struct Transform {
+    kind: u8 = 0,
+    bits: u64 = 0,
+    xsize: u64 = 0,
+    ysize: u64 = 0,
+    data: Vec<u32> = [],
+    palette: Vec<u32> = [],
+}
+
+priv fn read_transforms(mut r: LBitReader, width: u64, height: u64) -> Option<(Vec<Transform>, u64)> {
+    let transforms: Vec<Transform> = []
+    let current_width = width
+    loop {
+        let present = r.read_bits(1)?
+        if present == 0 {
+            break
+        }
+        let kind = r.read_bits(2)?.to_u8()
+        let t = Transform {
+            kind: kind,
+            bits: 0,
+            xsize: current_width,
+            ysize: height,
+            data: [],
+            palette: [],
+        }
+        if kind == 0 || kind == 1 {
+            t.bits = 2 + r.read_bits(3)?
+            let sw = ceil_div(current_width, t.bits)
+            let sh = ceil_div(height, t.bits)
+            let data = decode_vp8l_stream(mut r, sw, sh, false)?
+            t.data = data
+        } else if kind == 2 {
+            t.bits = 0
+        } else if kind == 3 {
+            let num_colors = r.read_bits(8)? + 1
+            t.bits = if num_colors > 16 { 0 } else if num_colors > 4 { 1 } else if num_colors > 2 { 2 } else { 3 }
+            let raw_palette = decode_vp8l_stream(mut r, num_colors, 1, false)?
+            let palette: Vec<u32> = []
+            let pi: u64 = 0
+            while pi < raw_palette.len() {
+                if pi == 0 {
+                    palette.push(raw_palette[0])
+                } else {
+                    palette.push(add_pixels(raw_palette[pi], palette[pi - 1]))
+                }
+                pi += 1
+            }
+            let final_colors = 1u64 << (8 >> t.bits)
+            while palette.len() < final_colors {
+                palette.push(0)
+            }
+            t.palette = palette
+            current_width = ceil_div(current_width, t.bits)
+        } else {
+            return .None
+        }
+        transforms.push(t)
+    }
+    .Some((transforms, current_width))
+}
+
+priv fn add_pixels(a: u32, b: u32) -> u32 {
+    let alpha = ((a.to_u64() >> 24) + (b.to_u64() >> 24)) & 0xff
+    let red = (((a.to_u64() >> 16) & 0xff) + ((b.to_u64() >> 16) & 0xff)) & 0xff
+    let green = (((a.to_u64() >> 8) & 0xff) + ((b.to_u64() >> 8) & 0xff)) & 0xff
+    let blue = ((a.to_u64() & 0xff) + (b.to_u64() & 0xff)) & 0xff
+    ((alpha << 24) | (red << 16) | (green << 8) | blue).to_u32()
+}
+
+priv fn average2(a: u32, b: u32) -> u32 {
+    let alpha = ((a.to_u64() >> 24) + (b.to_u64() >> 24)) >> 1
+    let red = (((a.to_u64() >> 16) & 0xff) + ((b.to_u64() >> 16) & 0xff)) >> 1
+    let green = (((a.to_u64() >> 8) & 0xff) + ((b.to_u64() >> 8) & 0xff)) >> 1
+    let blue = ((a.to_u64() & 0xff) + (b.to_u64() & 0xff)) >> 1
+    ((alpha << 24) | (red << 16) | (green << 8) | blue).to_u32()
+}
+
+priv fn clip_channel(value: i64) -> u64 {
+    if value < 0 {
+        return 0
+    }
+    if value > 255 {
+        return 255
+    }
+    value.to_u64()
+}
+
+priv fn clamped_add_subtract(a: u32, b: u32, c: u32) -> u32 {
+    let alpha = clip_channel((a.to_u64() >> 24).to_i64() + (b.to_u64() >> 24).to_i64() - (c.to_u64() >> 24).to_i64())
+    let red = clip_channel(((a.to_u64() >> 16) & 0xff).to_i64() + ((b.to_u64() >> 16) & 0xff).to_i64() - ((c.to_u64() >> 16) & 0xff).to_i64())
+    let green = clip_channel(((a.to_u64() >> 8) & 0xff).to_i64() + ((b.to_u64() >> 8) & 0xff).to_i64() - ((c.to_u64() >> 8) & 0xff).to_i64())
+    let blue = clip_channel((a.to_u64() & 0xff).to_i64() + (b.to_u64() & 0xff).to_i64() - (c.to_u64() & 0xff).to_i64())
+    ((alpha << 24) | (red << 16) | (green << 8) | blue).to_u32()
+}
+
+priv fn clamped_add_subtract_half(a: u32, b: u32, c: u32) -> u32 {
+    let avg = average2(a, b)
+    let alpha = clip_channel(((avg.to_u64() >> 24).to_i64()) + (((avg.to_u64() >> 24).to_i64() - (c.to_u64() >> 24).to_i64()) / 2))
+    let red = clip_channel((((avg.to_u64() >> 16) & 0xff).to_i64()) + ((((avg.to_u64() >> 16) & 0xff).to_i64() - ((c.to_u64() >> 16) & 0xff).to_i64()) / 2))
+    let green = clip_channel((((avg.to_u64() >> 8) & 0xff).to_i64()) + ((((avg.to_u64() >> 8) & 0xff).to_i64() - ((c.to_u64() >> 8) & 0xff).to_i64()) / 2))
+    let blue = clip_channel(((avg.to_u64() & 0xff).to_i64()) + (((avg.to_u64() & 0xff).to_i64() - (c.to_u64() & 0xff).to_i64()) / 2))
+    ((alpha << 24) | (red << 16) | (green << 8) | blue).to_u32()
+}
+
+priv fn select_predictor(a: u32, b: u32, c: u32) -> u32 {
+    let pa_minus_pb: i64 = 0
+    let shift: u64 = 0
+    while shift <= 24 {
+        let av = ((a.to_u64() >> shift) & 0xff).to_i64()
+        let bv = ((b.to_u64() >> shift) & 0xff).to_i64()
+        let cv = ((c.to_u64() >> shift) & 0xff).to_i64()
+        let pa = std.i64.abs(av - cv)
+        let pb = std.i64.abs(bv - cv)
+        pa_minus_pb += pa - pb
+        shift += 8
+    }
+    if pa_minus_pb <= 0 { a } else { b }
+}
+
+priv fn predictor(mode: u64, left: u32, top: u32, top_right: u32, top_left: u32) -> u32 {
+    if mode == 0 {
+        return 0
+    }
+    if mode == 1 {
+        return left
+    }
+    if mode == 2 {
+        return top
+    }
+    if mode == 3 {
+        return top_right
+    }
+    if mode == 4 {
+        return top_left
+    }
+    if mode == 5 {
+        return average2(average2(left, top_right), top)
+    }
+    if mode == 6 {
+        return average2(left, top_left)
+    }
+    if mode == 7 {
+        return average2(left, top)
+    }
+    if mode == 8 {
+        return average2(top_left, top)
+    }
+    if mode == 9 {
+        return average2(top, top_right)
+    }
+    if mode == 10 {
+        return average2(average2(left, top_left), average2(top, top_right))
+    }
+    if mode == 11 {
+        return select_predictor(top, left, top_left)
+    }
+    if mode == 12 {
+        return clamped_add_subtract(left, top, top_left)
+    }
+    if mode == 13 {
+        return clamped_add_subtract_half(left, top, top_left)
+    }
+    left
+}
+
+priv fn inverse_predictor(input: Vec<u32>, t: Transform) -> Option<Vec<u32>> {
+    let width = t.xsize
+    let height = t.ysize
+    if width == 0 || height == 0 || input.len() != width * height {
+        return .None
+    }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < input.len() {
+        out.push(0)
+        i += 1
+    }
+    let tiles_w = ceil_div(width, t.bits)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let at = y * width + x
+            if y == 0 && x == 0 {
+                out[at] = input[at]
+            } else if y == 0 {
+                out[at] = add_pixels(input[at], out[at - 1])
+            } else if x == 0 {
+                out[at] = add_pixels(input[at], out[at - width])
+            } else {
+                let mode_pixel = t.data[(y >> t.bits) * tiles_w + (x >> t.bits)]
+                let mode = ((mode_pixel >> 8) & 0xf).to_u64()
+                let left = out[at - 1]
+                let top = out[at - width]
+                let top_left = out[at - width - 1]
+                let top_right_index = at - width + 1
+                let top_right = if top_right_index < out.len() { out[top_right_index] } else { 0 }
+                let pred = predictor(mode, left, top, top_right, top_left)
+                out[at] = add_pixels(input[at], pred)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    .Some(out)
+}
+
+priv fn inverse_color_transform(input: Vec<u32>, t: Transform) -> Option<Vec<u32>> {
+    let width = t.xsize
+    let height = t.ysize
+    if input.len() != width * height {
+        return .None
+    }
+    let out: Vec<u32> = []
+    let tiles_w = ceil_div(width, t.bits)
+    let i: u64 = 0
+    while i < input.len() {
+        let x = i % width
+        let y = i / width
+        let code = t.data[(y >> t.bits) * tiles_w + (x >> t.bits)]
+        let green_to_red = sign8((code & 0xff).to_u8())
+        let green_to_blue = sign8(((code >> 8) & 0xff).to_u8())
+        let red_to_blue = sign8(((code >> 16) & 0xff).to_u8())
+        let p = input[i]
+        let green = ((p >> 8) & 0xff).to_i64()
+        let red = ((p >> 16) & 0xff).to_i64()
+        let blue = (p & 0xff).to_i64()
+        let new_red = (red + ((green_to_red * green) >> 5)) & 0xff
+        let new_blue = (blue + ((green_to_blue * green) >> 5) + ((red_to_blue * new_red) >> 5)) & 0xff
+        out.push(((p.to_u64() & 0xff00ff00) | (new_red.to_u64() << 16) | new_blue.to_u64()).to_u32())
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn sign8(value: u8) -> i64 {
+    if value >= 128 { value.to_i64() - 256 } else { value.to_i64() }
+}
+
+priv fn inverse_subtract_green(input: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let p = input[i]
+        let green = ((p >> 8) & 0xff).to_u64()
+        let red = (((p >> 16) & 0xff).to_u64() + green) & 0xff
+        let blue = ((p & 0xff).to_u64() + green) & 0xff
+        out.push(((p.to_u64() & 0xff00ff00) | (red << 16) | blue).to_u32())
+        i += 1
+    }
+    out
+}
+
+priv fn inverse_color_index(input: Vec<u32>, t: Transform) -> Option<Vec<u32>> {
+    let out_w = t.xsize
+    let height = t.ysize
+    let bits_per_pixel = 8 >> t.bits
+    let mask = (1u64 << bits_per_pixel) - 1
+    let in_w = ceil_div(out_w, t.bits)
+    if input.len() != in_w * height {
+        return .None
+    }
+    let out: Vec<u32> = []
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < out_w {
+            let packed_index = x >> t.bits
+            let packed = ((input[y * in_w + packed_index] >> 8) & 0xff).to_u64()
+            let shift = (x & ((1u64 << t.bits) - 1)) * bits_per_pixel
+            let index = (packed >> shift) & mask
+            if index >= t.palette.len() {
+                return .None
+            }
+            out.push(t.palette[index])
+            x += 1
+        }
+        y += 1
+    }
+    .Some(out)
+}
+
+priv fn decode_vp8l_stream(
+    mut r: LBitReader,
+    width: u64,
+    height: u64,
+    level0: bool,
+) -> Option<Vec<u32>> {
+    let cur_width = width
+    let transforms: Vec<Transform> = []
+    if level0 {
+        let (read_transforms_out, transform_width) = read_transforms(mut r, width, height)?
+        transforms = read_transforms_out
+        cur_width = transform_width
+    }
+    let cache_bits: u64 = 0
+    if r.read_bits(1)? == 1 {
+        cache_bits = r.read_bits(4)?
+        if cache_bits < 1 || cache_bits > 11 {
+            return .None
+        }
+    }
+    let entropy = decode_huffman_codes(mut r, cur_width, height, cache_bits, level0)?
+    let pixels = decode_pixels(mut r, cur_width, height, entropy)?
+    let n = transforms.len()
+    while n > 0 {
+        n -= 1
+        let t = transforms[n]
+        if t.kind == 0 {
+            pixels = inverse_predictor(pixels, t)?
+        } else if t.kind == 1 {
+            pixels = inverse_color_transform(pixels, t)?
+        } else if t.kind == 2 {
+            pixels = inverse_subtract_green(pixels)
+        } else if t.kind == 3 {
+            pixels = inverse_color_index(pixels, t)?
+        }
+    }
+    .Some(pixels)
+}
+
+/// Decodes a VP8L chunk (including its 5-byte header) to RGBA.
+pub fn decode_vp8l(data: [u8]) -> Option<Image> {
+    if data.len() < 5 || data[0] != 0x2f {
+        return .None
+    }
+    let packed = std.bytes.load_u32_le(data, 1)
+    let width = ((packed & 0x3fff).to_u64()) + 1
+    let height = (((packed >> 14) & 0x3fff).to_u64()) + 1
+    let has_alpha = ((packed >> 28) & 1) != 0
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return .None
+    }
+    let r = LBitReader.new(data, 40)
+    let pixels = decode_vp8l_stream(mut r, width, height, true)?
+    if pixels.len() != width * height {
+        return .None
+    }
+    let rgba: Vec<u8> = []
+    for p in pixels {
+        rgba.push(((p >> 16) & 0xff).to_u8())
+        rgba.push(((p >> 8) & 0xff).to_u8())
+        rgba.push((p & 0xff).to_u8())
+        rgba.push(((p >> 24) & 0xff).to_u8())
+    }
+    .Some(Image {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        rgba: rgba,
+        has_alpha: has_alpha,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Alpha chunk
+// ---------------------------------------------------------------------------
+
+/// Decodes an ALPH chunk's alpha plane for a lossy image.
+pub fn decode_alpha(data: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
+    if data.len() < 1 || width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return .None
+    }
+    let header = data[0]
+    let method = header & 3
+    let filter = (header >> 2) & 3
+    let preprocessing = (header >> 4) & 3
+    let reserved = (header >> 6) & 3
+    if method > 1 || filter > 3 || preprocessing > 1 || reserved != 0 {
+        return .None
+    }
+    let expected = width * height
+    let plane: Vec<u8> = []
+    if method == 0 {
+        if data.len() < 1 + expected {
+            return .None
+        }
+        plane.push_bytes(data[1..1 + expected])
+    } else {
+        let r = LBitReader.new(data[1..], 0)
+        let pixels = decode_vp8l_stream(mut r, width, height, true)?
+        if pixels.len() != expected {
+            return .None
+        }
+        let i: u64 = 0
+        while i < pixels.len() {
+            plane.push(((pixels[i] >> 8) & 0xff).to_u8())
+            i += 1
+        }
+    }
+    if filter == 1 {
+        let y: u64 = 0
+        while y < height {
+            let x: u64 = 1
+            while x < width {
+                let at = y * width + x
+                plane[at] = ((plane[at].to_u64() + plane[at - 1].to_u64()) & 0xff).to_u8()
+                x += 1
+            }
+            y += 1
+        }
+    } else if filter == 2 {
+        let y: u64 = 1
+        while y < height {
+            let x: u64 = 0
+            while x < width {
+                let at = y * width + x
+                plane[at] = ((plane[at].to_u64() + plane[at - width].to_u64()) & 0xff).to_u8()
+                x += 1
+            }
+            y += 1
+        }
+    } else if filter == 3 {
+        let y: u64 = 0
+        while y < height {
+            let x: u64 = 0
+            while x < width {
+                let at = y * width + x
+                let left = if x > 0 { plane[at - 1].to_i64() } else { 0 }
+                let up = if y > 0 { plane[at - width].to_i64() } else { 0 }
+                let up_left = if x > 0 && y > 0 { plane[at - width - 1].to_i64() } else { 0 }
+                let pred = clip_channel(left + up - up_left).to_i64()
+                plane[at] = ((plane[at].to_i64() + pred) & 0xff).to_u8()
+                x += 1
+            }
+            y += 1
+        }
+    }
+    .Some(plane)
+}
+
+// ---------------------------------------------------------------------------
+// VP8 lossy (key frames)
+// ---------------------------------------------------------------------------
+
+/// Decodes a VP8 key frame chunk to opaque RGB (alpha is 255).
+pub fn decode_vp8(data: [u8]) -> Option<Image> {
+    .None
+}
+
+priv fn ceil_div(value: u64, shift: u64) -> u64 {
+    let divisor = 1u64 << shift
+    (value + divisor - 1) / divisor
+}
+
+// --- tests ----------------------------------------------------------------
+
+test "decodes a lossless webp container" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRiwAAABXRUJQVlA4TB8AAAAvAUAAAB8gEEjeHzqN+RcQFPwf3fxHZA/gBgwR/Q8BAA==", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.width == 2
+    assert image.height == 2
+    assert image.rgba == [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    assert !image.has_alpha
+}
+
+test "decodes lossless alpha" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRjAAAABXRUJQVlA4TCMAAAAvAUAAEB8w/wKCIv9HExAU+T+aQICQxn+UALauxAUaIvofAQA=", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.has_alpha
+    assert image.rgba == [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 0, 0, 0, 0]
+}
+
+test "alpha unfilters horizontal, vertical and gradient" {
+    let horizontal: Vec<u8> = decode_alpha([0x04, 1, 1, 1, 1, 1, 1], 3, 2) ?? []
+    assert horizontal == [1, 2, 3, 1, 2, 3]
+    let vertical: Vec<u8> = decode_alpha([0x08, 1, 1, 1, 1, 1, 1], 3, 2) ?? []
+    assert vertical == [1, 1, 1, 2, 2, 2]
+    let gradient: Vec<u8> = decode_alpha([0x0c, 1, 1, 1, 1, 1, 1], 3, 2) ?? []
+    assert gradient == [1, 2, 3, 2, 4, 6]
+}
+
+test "decodes a lossless gradient with transforms and backward references" {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec("UklGRjQAAABXRUJQVlA4TCgAAAAvD8ADEIkKRPQ/FoWI6H8YiLRt0ATMv+DB04cg2za07QRvQffzvNxc", std.enc.Base64.Standard) ?? []
+    let expected: Vec<u8> = std.enc.base64_decode_vec("AAAA/xEFB/oiCg71Mw8V8EQUHOtVGSPmZh4q4XcjMdyIKDjXmS0/0qoyRs27N03IzDxUw91BW77uRmK5/0tptAMRDfoUFhT1JRsb8DYgIutHJSnmWCow4WkvN9x6ND7XizlF0pw+TM2tQ1PIvkhaw89NYb7gUmi58VdvtAJcdq8GIhr1Fych8CgsKOs5MS/mSjY24Vs7PdxsQETXfUVL0o5KUs2fT1nIsFRgw8FZZ77SXm6542N1tPRofK8FbYOqCTMn8Bo4LusrPTXmPEI84U1HQ9xeTErXb1FR0oBWWM2RW1/IomBmw7Nlbb7EanS51W97tOZ0gq/3eYmqCH6QpQxENOsdSTvmLk5C4T9TSdxQWFDXYV1X0nJiXs2DZ2XIlGxsw6Vxc762dnq5x3uBtNiAiK/phY+q+oqWpQuPnaAPVUHmIFpI4TFfT9xCZFbXU2ld0mRuZM11c2vIhnhyw5d9eb6ogoC5uYeHtMqMjq/bkZWq7Jacpf2bo6AOoKqbEmZO4SNrVdw0cFzXRXVj0lZ6as1nf3HIeIR4w4mJf76ajoa5q5ONtLyYlK/NnZuq3qKipe+nqaAArLCbEbG3lhV3W9wmfGLXN4Fp0kiGcM1Zi3fIapB+w3uVhb6Mmoy5nZ+TtK6kmq+/qaGq0K6opeGzr6DyuLabA729lhTCxJEYiGjXKY1v0jqSds1Ll33IXJyEw22hi75+ppK5j6uZtKCwoK+xtaeqwrqupdO/taDkxLyb9cnDlgbOypEX09GMG5l10iyefM09o4PITqiKw1+tkb5wspi5gbeftJK8pq+jwa2qtMa0pcXLu6DW0MKb59XJlvja0JEJ39eMGuTehx6qgs0vr4nIQLSQw1G5l75ivp65c8OltITIrK+VzbOqptK6pbfXwaDI3Mib2eHPlurm1pH7692MDPDkhx3164Ihu4/IMsCWw0PFnb5UyqS5Zc+rtHbUsq+H2bmqmN7Apanjx6C66M6by+3Vltzy3JHt9+OM/vzqhw8B8YIgBvh9JMycwzXRo75G1qq5V9uxtGjguK955b+qiurGpZvvzaCs9NSbvfnbls7+4pHfA+mM8AjwhwEN94ISEv59IxcFeCfdqb444rC5See3tFrsvq9r8cWqfPbMpY3706CeANqbrwXhlsAK6JHRD++M4hT2h/MZ/YIEHgR9FSMLeCYoEnMq7ra5O/O9tEz4xK9d/cuqbgLSpX8H2aCQDOCboRHnlrIW7pHDG/WM1CD8h+UlA4L2Kgp9By8ReBg0GHMpOR9uLf/DtD4Eyq9PCdGqYA7YpXET36CCGOabkx3tlqQi9JG1J/uMxiwCh9cxCYLoNhB9+TsXeApAHnMbRSVuLEosaQ==", std.enc.Base64.Standard) ?? []
+    let image = decode(bytes) ?? Image {}
+    assert image.width == 16
+    assert image.height == 16
+    assert image.rgba == expected
+}

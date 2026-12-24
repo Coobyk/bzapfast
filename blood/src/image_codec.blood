@@ -1,0 +1,2094 @@
+//! PNG and JPEG decoding in pure Blood.
+//!
+//! PNG: signature and chunk framing with CRC checks, IHDR/PLTE/tRNS/IDAT,
+//! zlib inflation through `std.compress.deflate`, all five scanline filters,
+//! Adam7 interlacing and conversion to RGBA8 for every color type and bit
+//! depth the format allows.
+//!
+//! JPEG: marker and segment parsing (DQT, DHT, DRI, SOF, SOS), canonical
+//! Huffman decoding, dequantization, 8x8 IDCT and YCbCr-to-RGB for baseline
+//! (`SOF0`) 8-bit sequential images, including restart intervals and either
+//! interleaved or single-component scans.
+//!
+//! Not handled: PNG ancillary chunks are skipped (no colour management),
+//! animated PNG, JPEG progressive (`SOF2`), lossless, arithmetic coding,
+//! 12-bit precision, CMYK output and EXIF orientation.
+
+namespace zapfast_ui.image_codec
+
+/// Largest width or height accepted. PNG and baseline JPEG both store
+/// dimensions in 16 bits.
+pub const MAX_DIM: u64 = 65_535
+
+/// Most pixels one image may carry, so a corrupt header cannot reserve an
+/// arbitrary amount of memory.
+pub const MAX_PIXELS: u64 = 16_777_216
+
+/// Decoded pixels as row-major RGBA, four bytes per pixel.
+pub struct Image {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rgba: Vec<u8> = []
+}
+
+/// Whether the bytes start with the PNG signature.
+pub fn is_png(data: [u8]) -> bool {
+    data.len() >= 8 && std.bytes.eq(data[0..8], PNG_SIGNATURE)
+}
+
+/// Whether the bytes start with JPEG's SOI marker.
+pub fn is_jpeg(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0xff && data[1] == 0xd8
+}
+
+/// Decodes a PNG or JPEG image by its signature.
+pub fn decode(data: [u8]) -> Option<Image> {
+    if is_png(data) {
+        return decode_png(data)
+    }
+    if is_jpeg(data) {
+        return decode_jpeg(data)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Checksums and compression
+// ---------------------------------------------------------------------------
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffff
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+/// Inflates a zlib stream, validating its header, Adler-32 trailer and
+/// output ceiling.
+priv fn inflate_zlib(bytes: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if bytes.len() < 6 {
+        return .None
+    }
+    let cmf = bytes[0]
+    let flg = bytes[1]
+    if (cmf & 0x0f) != 8 {
+        return .None
+    }
+    if ((cmf.to_u64() * 256 + flg.to_u64()) % 31) != 0 {
+        return .None
+    }
+    if (flg & 0x20) != 0 {
+        return .None
+    }
+    let end = bytes.len() - 4
+    let body = bytes[2..end]
+    let plain: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_raw(body, max_out)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(inflated) = plain else { return .None }
+    if inflated.len() > max_out {
+        return .None
+    }
+    let expected = std.bytes.load_u32_be(bytes, end)
+    if adler32(inflated) != expected {
+        return .None
+    }
+    .Some(inflated)
+}
+
+// ---------------------------------------------------------------------------
+// PNG
+// ---------------------------------------------------------------------------
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+const ADAM7_X0: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+const ADAM7_Y0: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+const ADAM7_DX: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+const ADAM7_DY: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+
+/// One chunk of a PNG stream, with offsets into the original bytes.
+pub struct Chunk {
+    /// The four-letter chunk type.
+    pub kind: str = ""
+    /// Offset of the length field.
+    pub offset: u64 = 0
+    /// Offset of the first data byte.
+    pub data_start: u64 = 0
+    /// Number of data bytes, not counting length, type or CRC.
+    pub length: u64 = 0
+}
+
+/// The colour type of a PNG image.
+@derive(Copy, Eq)
+pub enum ColorType {
+    Grayscale,
+    Rgb,
+    Indexed,
+    GrayscaleAlpha,
+    Rgba,
+}
+
+/// The fields of an IHDR chunk.
+@derive(Copy, Eq)
+pub struct PngHeader {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub bit_depth: u8 = 8
+    pub color_type: ColorType = .Rgba
+    pub interlaced: bool = false
+}
+
+/// Parses the chunk stream after the PNG signature, checking every CRC.
+pub fn png_chunks(data: [u8]) -> Option<Vec<Chunk>> {
+    if !is_png(data) {
+        return .None
+    }
+    let out: Vec<Chunk> = []
+    let pos: u64 = 8
+    while pos < data.len() {
+        if data.len() - pos < 12 {
+            return .None
+        }
+        let length = std.bytes.load_u32_be(data, pos).to_u64()
+        if length > data.len() - pos - 12 {
+            return .None
+        }
+        let kind_start = pos + 4
+        let data_start = pos + 8
+        let crc_start = data_start + length
+        let crc = std.bytes.load_u32_be(data, crc_start)
+        if crc != crc32(data[kind_start..crc_start]) {
+            return .None
+        }
+        let kind = std.text.from_utf8_lossy(data[kind_start..data_start])
+        out.push(Chunk {
+            kind: kind.clone(),
+            offset: pos,
+            data_start: data_start,
+            length: length,
+        })
+        pos = crc_start + 4
+        if kind == "IEND" {
+            break
+        }
+    }
+    .Some(out)
+}
+
+/// Parses the IHDR chunk into a header.
+pub fn parse_png(data: [u8]) -> Option<PngHeader> {
+    let list = png_chunks(data)?
+    for chunk in list {
+        if chunk.kind == "IHDR" {
+            return parse_ihdr(data, chunk)
+        }
+    }
+    .None
+}
+
+priv fn parse_ihdr(data: [u8], chunk: Chunk) -> Option<PngHeader> {
+    if chunk.length != 13 {
+        return .None
+    }
+    let at = chunk.data_start
+    let width = std.bytes.load_u32_be(data, at).to_u64()
+    let height = std.bytes.load_u32_be(data, at + 4).to_u64()
+    let bit_depth = data[at + 8]
+    let color_raw = data[at + 9]
+    let compression = data[at + 10]
+    let filter = data[at + 11]
+    let interlace = data[at + 12]
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+        return .None
+    }
+    if width * height > MAX_PIXELS {
+        return .None
+    }
+    if compression != 0 || filter != 0 || (interlace != 0 && interlace != 1) {
+        return .None
+    }
+    let color_type: Option<ColorType> = if color_raw == 0 {
+        .Some(.Grayscale)
+    } else if color_raw == 2 {
+        .Some(.Rgb)
+    } else if color_raw == 3 {
+        .Some(.Indexed)
+    } else if color_raw == 4 {
+        .Some(.GrayscaleAlpha)
+    } else if color_raw == 6 {
+        .Some(.Rgba)
+    } else {
+        .None
+    }
+    let .Some(kind) = color_type else { return .None }
+    if !valid_depth(kind, bit_depth) {
+        return .None
+    }
+    .Some(PngHeader {
+        width: width,
+        height: height,
+        bit_depth: bit_depth,
+        color_type: kind,
+        interlaced: interlace == 1,
+    })
+}
+
+priv fn valid_depth(kind: ColorType, depth: u8) -> bool {
+    if kind == .Grayscale {
+        return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+    }
+    if kind == .Indexed {
+        return depth == 1 || depth == 2 || depth == 4 || depth == 8
+    }
+    depth == 8 || depth == 16
+}
+
+priv fn png_channels(kind: ColorType) -> u64 {
+    if kind == .Grayscale {
+        1
+    } else if kind == .Rgb {
+        3
+    } else if kind == .Indexed {
+        1
+    } else if kind == .GrayscaleAlpha {
+        2
+    } else {
+        4
+    }
+}
+
+/// Decodes a PNG file to RGBA8.
+pub fn decode_png(data: [u8]) -> Option<Image> {
+    let list = png_chunks(data)?
+    let header: Option<PngHeader> = .None
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let ended = false
+    for chunk in list {
+        if chunk.kind == "IHDR" {
+            if header is .Some(_) {
+                return .None
+            }
+            let parsed = parse_ihdr(data, chunk)
+            if parsed is .None {
+                return .None
+            }
+            header = parsed
+        } else if chunk.kind == "PLTE" {
+            palette.push_bytes(data[chunk.data_start..chunk.data_start + chunk.length])
+        } else if chunk.kind == "tRNS" {
+            trns.push_bytes(data[chunk.data_start..chunk.data_start + chunk.length])
+        } else if chunk.kind == "IDAT" {
+            idat.push_bytes(data[chunk.data_start..chunk.data_start + chunk.length])
+        } else if chunk.kind == "IEND" {
+            ended = true
+            break
+        }
+    }
+    if !ended {
+        return .None
+    }
+    let .Some(h) = header else { return .None }
+    if h.color_type == .Indexed {
+        if palette.len() < 3 || (palette.len() % 3) != 0 || palette.len() / 3 > 256 {
+            return .None
+        }
+    }
+    if trns.len() > 0 {
+        if h.color_type == .Grayscale && trns.len() != 2 {
+            return .None
+        }
+        if h.color_type == .Rgb && trns.len() != 6 {
+            return .None
+        }
+        if h.color_type == .Indexed && trns.len() > palette.len() / 3 {
+            return .None
+        }
+        if h.color_type == .GrayscaleAlpha || h.color_type == .Rgba {
+            return .None
+        }
+    }
+
+    let channels = png_channels(h.color_type)
+    let bpp = channels * h.bit_depth.to_u64()
+    let expected = png_raw_size(h, bpp)
+    let raw = inflate_zlib(idat, expected + 1)?
+    if raw.len() != expected {
+        return .None
+    }
+
+    let filter_bpp = if bpp < 8 { 1 } else { (bpp + 7) / 8 }
+    let out: Vec<u8> = []
+    let z: u64 = 0
+    while z < h.width * h.height * 4 {
+        out.push(0)
+        z += 1
+    }
+    let pos: u64 = 0
+    if !h.interlaced {
+        let row_len = (h.width * bpp + 7) / 8
+        let prev = zero_bytes(row_len)
+        let y: u64 = 0
+        while y < h.height {
+            if pos >= raw.len() {
+                return .None
+            }
+            let filter = raw[pos]
+            pos += 1
+            let row = unfilter_row(raw, pos, row_len, filter, prev, filter_bpp)?
+            pos += row_len
+            if !png_put_row(mut out, row, h, palette, trns, h.width, y, 0, 1) {
+                return .None
+            }
+            prev = row
+            y += 1
+        }
+    } else {
+        let pass: u64 = 0
+        while pass < 7 {
+            let pw = pass_extent(h.width, ADAM7_X0[pass], ADAM7_DX[pass])
+            let ph = pass_extent(h.height, ADAM7_Y0[pass], ADAM7_DY[pass])
+            if pw > 0 && ph > 0 {
+                let row_len = (pw * bpp + 7) / 8
+                let prev = zero_bytes(row_len)
+                let py: u64 = 0
+                while py < ph {
+                    if pos >= raw.len() {
+                        return .None
+                    }
+                    let filter = raw[pos]
+                    pos += 1
+                    let row = unfilter_row(raw, pos, row_len, filter, prev, filter_bpp)?
+                    pos += row_len
+                    if !png_put_row(
+                        mut out,
+                        row,
+                        h,
+                        palette,
+                        trns,
+                        pw,
+                        ADAM7_Y0[pass] + py * ADAM7_DY[pass],
+                        ADAM7_X0[pass],
+                        ADAM7_DX[pass],
+                    ) {
+                        return .None
+                    }
+                    prev = row
+                    py += 1
+                }
+            }
+            pass += 1
+        }
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(Image {
+        width: h.width.to_u32(),
+        height: h.height.to_u32(),
+        rgba: out,
+    })
+}
+
+priv fn png_raw_size(h: PngHeader, bpp: u64) -> u64 {
+    if !h.interlaced {
+        let row_len = (h.width * bpp + 7) / 8
+        return h.height * (row_len + 1)
+    }
+    let total: u64 = 0
+    let pass: u64 = 0
+    while pass < 7 {
+        let pw = pass_extent(h.width, ADAM7_X0[pass], ADAM7_DX[pass])
+        let ph = pass_extent(h.height, ADAM7_Y0[pass], ADAM7_DY[pass])
+        if pw > 0 && ph > 0 {
+            let row_len = (pw * bpp + 7) / 8
+            total += ph * (row_len + 1)
+        }
+        pass += 1
+    }
+    total
+}
+
+priv fn pass_extent(size: u64, origin: u64, step: u64) -> u64 {
+    if size > origin {
+        (size - origin + step - 1) / step
+    } else {
+        0
+    }
+}
+
+priv fn zero_bytes(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+priv fn abs_i64(value: i64) -> i64 {
+    if value < 0 {
+        -value
+    } else {
+        value
+    }
+}
+
+priv fn paeth(left: i64, up: i64, up_left: i64) -> i64 {
+    let p = left + up - up_left
+    let pa = abs_i64(p - left)
+    let pb = abs_i64(p - up)
+    let pc = abs_i64(p - up_left)
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        up
+    } else {
+        up_left
+    }
+}
+
+priv fn unfilter_row(
+    raw: [u8],
+    at: u64,
+    row_len: u64,
+    filter: u8,
+    prev: [u8],
+    bpp: u64,
+) -> Option<Vec<u8>> {
+    if at + row_len > raw.len() || prev.len() != row_len {
+        return .None
+    }
+    let row: Vec<u8> = []
+    let x: u64 = 0
+    while x < row_len {
+        let r = raw[at + x].to_i64()
+        let left: i64 = if x >= bpp { row[x - bpp].to_i64() } else { 0 }
+        let up: i64 = prev[x].to_i64()
+        let up_left: i64 = if x >= bpp { prev[x - bpp].to_i64() } else { 0 }
+        let value: i64 = if filter == 0 {
+            r
+        } else if filter == 1 {
+            r + left
+        } else if filter == 2 {
+            r + up
+        } else if filter == 3 {
+            r + (left + up) / 2
+        } else if filter == 4 {
+            r + paeth(left, up, up_left)
+        } else {
+            return .None
+        }
+        row.push((value & 0xff).to_u8())
+        x += 1
+    }
+    .Some(row)
+}
+
+priv fn png_sample(row: [u8], index: u64, bit_depth: u8) -> u64 {
+    if bit_depth == 8 {
+        if index >= row.len() {
+            return 0
+        }
+        return row[index].to_u64()
+    }
+    if bit_depth == 16 {
+        let at = index * 2
+        if at + 1 >= row.len() {
+            return 0
+        }
+        return (row[at].to_u64() << 8) | row[at + 1].to_u64()
+    }
+    let bits = bit_depth.to_u64()
+    let bit = index * bits
+    let at = bit / 8
+    if at >= row.len() {
+        return 0
+    }
+    let shift = 8 - bits - (bit % 8)
+    let mask = (1u64 << bits) - 1
+    (row[at].to_u64() >> shift) & mask
+}
+
+priv fn scale_sample(value: u64, bit_depth: u8) -> u8 {
+    if bit_depth == 8 {
+        return value.to_u8()
+    }
+    if bit_depth == 16 {
+        return ((value * 255 + 32_767) / 65_535).to_u8()
+    }
+    let max = (1u64 << bit_depth.to_u64()) - 1
+    ((value * 255 + max / 2) / max).to_u8()
+}
+
+priv fn png_put_row(
+    mut out: Vec<u8>,
+    row: [u8],
+    h: PngHeader,
+    palette: [u8],
+    trns: [u8],
+    pass_width: u64,
+    dest_y: u64,
+    x0: u64,
+    dx: u64,
+) -> bool {
+    let channels = png_channels(h.color_type)
+    let bd = h.bit_depth
+    let px: u64 = 0
+    while px < pass_width {
+        let dest_x = x0 + px * dx
+        let at = (dest_y * h.width + dest_x) * 4
+        let base = px * channels
+        let red: u8 = 0
+        let green: u8 = 0
+        let blue: u8 = 0
+        let alpha: u8 = 255
+        if h.color_type == .Grayscale {
+            let v = png_sample(row, base, bd)
+            let g8 = scale_sample(v, bd)
+            red = g8
+            green = g8
+            blue = g8
+            if trns.len() == 2 {
+                if v == std.bytes.load_u16_be(trns, 0).to_u64() {
+                    alpha = 0
+                }
+            }
+        } else if h.color_type == .Rgb {
+            let rv = png_sample(row, base, bd)
+            let gv = png_sample(row, base + 1, bd)
+            let bv = png_sample(row, base + 2, bd)
+            red = scale_sample(rv, bd)
+            green = scale_sample(gv, bd)
+            blue = scale_sample(bv, bd)
+            if trns.len() == 6 {
+                if rv == std.bytes.load_u16_be(trns, 0).to_u64()
+                    && gv == std.bytes.load_u16_be(trns, 2).to_u64()
+                    && bv == std.bytes.load_u16_be(trns, 4).to_u64() {
+                    alpha = 0
+                }
+            }
+        } else if h.color_type == .Indexed {
+            let idx = png_sample(row, base, bd)
+            if idx * 3 + 2 >= palette.len() {
+                return false
+            }
+            red = palette[idx * 3]
+            green = palette[idx * 3 + 1]
+            blue = palette[idx * 3 + 2]
+            if idx < trns.len() {
+                alpha = trns[idx]
+            }
+        } else if h.color_type == .GrayscaleAlpha {
+            let gv = png_sample(row, base, bd)
+            let av = png_sample(row, base + 1, bd)
+            let g8 = scale_sample(gv, bd)
+            red = g8
+            green = g8
+            blue = g8
+            alpha = scale_sample(av, bd)
+        } else {
+            let rv = png_sample(row, base, bd)
+            let gv = png_sample(row, base + 1, bd)
+            let bv = png_sample(row, base + 2, bd)
+            let av = png_sample(row, base + 3, bd)
+            red = scale_sample(rv, bd)
+            green = scale_sample(gv, bd)
+            blue = scale_sample(bv, bd)
+            alpha = scale_sample(av, bd)
+        }
+        out[at] = red
+        out[at + 1] = green
+        out[at + 2] = blue
+        out[at + 3] = alpha
+        px += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JPEG
+// ---------------------------------------------------------------------------
+
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// One marker segment of a JPEG stream.
+pub struct Segment {
+    pub marker: u8 = 0
+    /// Offset of the first `0xFF` of the marker.
+    pub offset: u64 = 0
+    /// Offset of the payload after the two-byte length.
+    pub data_start: u64 = 0
+    /// Payload length (segment length minus two).
+    pub data_length: u64 = 0
+    /// For a scan segment (`0xDA`), the entropy-coded bytes that follow.
+    pub scan_start: u64 = 0
+    pub scan_end: u64 = 0
+}
+
+/// One frame component: its id, sampling factors and quantization table.
+@derive(Copy, Eq)
+pub struct JpegComponent {
+    pub id: u8 = 0
+    pub h: u8 = 1
+    pub v: u8 = 1
+    pub quant: u8 = 0
+}
+
+/// One quantization table in zigzag order.
+@derive(Copy, Eq)
+pub struct QuantTable {
+    pub id: u8 = 0
+    pub values: [u16; 64] = [0; 64]
+}
+
+/// A canonical Huffman table, ready for bit-at-a-time decoding.
+pub struct Huffman {
+    pub id: u8 = 0
+    /// 0 for DC, 1 for AC.
+    pub kind: u8 = 0
+    pub count: [u8; 17] = [0; 17]
+    pub first_code: [i32; 17] = [0; 17]
+    pub first_index: [i32; 17] = [0; 17]
+    pub symbols: Vec<u8> = []
+}
+
+/// One component of a scan and the tables it selects.
+@derive(Copy, Eq)
+pub struct ScanComponent {
+    pub component: u64 = 0
+    pub dc: u8 = 0
+    pub ac: u8 = 0
+}
+
+/// One Scan Header (`SOS`) together with its entropy-coded bytes.
+pub struct Scan {
+    pub components: Vec<ScanComponent> = []
+    pub data_start: u64 = 0
+    pub data_end: u64 = 0
+}
+
+/// Parsed JPEG headers and scans.
+pub struct Jpeg {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub precision: u8 = 0
+    pub components: Vec<JpegComponent> = []
+    pub quant: Vec<QuantTable> = []
+    pub dc_tables: Vec<Huffman> = []
+    pub ac_tables: Vec<Huffman> = []
+    pub restart_interval: u64 = 0
+    pub scans: Vec<Scan> = []
+    /// True only for baseline (`SOF0`) frames.
+    pub baseline: bool = false
+}
+
+/// Walks the marker segments of a JPEG stream, skipping no payload but
+/// stopping at EOI. Scan entropy data is recorded on the scan's segment.
+pub fn jpeg_segments(data: [u8]) -> Option<Vec<Segment>> {
+    if !is_jpeg(data) {
+        return .None
+    }
+    let out: Vec<Segment> = []
+    let pos: u64 = 2
+    while pos < data.len() {
+        if data[pos] != 0xff {
+            return .None
+        }
+        let offset = pos
+        while pos < data.len() && data[pos] == 0xff {
+            pos += 1
+        }
+        if pos >= data.len() {
+            return .None
+        }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0xd9 {
+            out.push(Segment {
+                marker: marker,
+                offset: offset,
+                data_start: pos,
+                data_length: 0,
+                scan_start: 0,
+                scan_end: 0,
+            })
+            break
+        }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0xd8 {
+            out.push(Segment {
+                marker: marker,
+                offset: offset,
+                data_start: pos,
+                data_length: 0,
+                scan_start: 0,
+                scan_end: 0,
+            })
+            continue
+        }
+        if pos + 2 > data.len() {
+            return .None
+        }
+        let length = std.bytes.load_u16_be(data, pos).to_u64()
+        if length < 2 || pos + length > data.len() {
+            return .None
+        }
+        let data_start = pos + 2
+        let data_length = length - 2
+        pos += length
+        if marker == 0xda {
+            let scan_start = pos
+            let scan_end = entropy_end(data, scan_start)?
+            out.push(Segment {
+                marker: marker,
+                offset: offset,
+                data_start: data_start,
+                data_length: data_length,
+                scan_start: scan_start,
+                scan_end: scan_end,
+            })
+            pos = scan_end
+        } else {
+            out.push(Segment {
+                marker: marker,
+                offset: offset,
+                data_start: data_start,
+                data_length: data_length,
+                scan_start: 0,
+                scan_end: 0,
+            })
+        }
+    }
+    .Some(out)
+}
+
+/// Parses JPEG headers into tables, components and scan ranges.
+pub fn parse_jpeg(data: [u8]) -> Option<Jpeg> {
+    if !is_jpeg(data) {
+        return .None
+    }
+    let j = Jpeg {}
+    let pos: u64 = 2
+    while pos < data.len() {
+        if data[pos] != 0xff {
+            return .None
+        }
+        while pos < data.len() && data[pos] == 0xff {
+            pos += 1
+        }
+        if pos >= data.len() {
+            return .None
+        }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0xd9 {
+            break
+        }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker == 0xd8 {
+            continue
+        }
+        if pos + 2 > data.len() {
+            return .None
+        }
+        let length = std.bytes.load_u16_be(data, pos).to_u64()
+        if length < 2 || pos + length > data.len() {
+            return .None
+        }
+        let payload = pos + 2
+        let plen = length - 2
+        pos += length
+
+        if is_sof(marker) {
+            if plen < 6 || data[payload] != 8 {
+                return .None
+            }
+            let ncomp = data[payload + 5].to_u64()
+            if ncomp == 0 || ncomp > 4 || plen != 6 + ncomp * 3 {
+                return .None
+            }
+            let height = std.bytes.load_u16_be(data, payload + 1).to_u64()
+            let width = std.bytes.load_u16_be(data, payload + 3).to_u64()
+            if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+                return .None
+            }
+            if width * height > MAX_PIXELS {
+                return .None
+            }
+            let comps: Vec<JpegComponent> = []
+            let i: u64 = 0
+            while i < ncomp {
+                let at = payload + 6 + i * 3
+                let h = data[at + 1] >> 4
+                let v = data[at + 1] & 0x0f
+                if h == 0 || v == 0 || h > 4 || v > 4 {
+                    return .None
+                }
+                comps.push(JpegComponent {
+                    id: data[at],
+                    h: h,
+                    v: v,
+                    quant: data[at + 2],
+                })
+                i += 1
+            }
+            j.width = width.to_u32()
+            j.height = height.to_u32()
+            j.precision = data[payload]
+            j.components = comps
+            j.baseline = marker == 0xc0
+        } else if marker == 0xdb {
+            let tables = parse_dqt(data, payload, plen)?
+            let k: u64 = 0
+            while k < tables.len() {
+                let table = tables[k]
+                let found: i64 = -1
+                let m: u64 = 0
+                while m < j.quant.len() {
+                    if j.quant[m].id == table.id {
+                        found = m.to_i64()
+                    }
+                    m += 1
+                }
+                if found >= 0 {
+                    j.quant[found.to_u64()] = table
+                } else {
+                    j.quant.push(table)
+                }
+                k += 1
+            }
+        } else if marker == 0xc4 {
+            let tables = parse_dht(data, payload, plen)?
+            let k: u64 = 0
+            while k < tables.len() {
+                let table = tables[k].clone()
+                if table.kind == 0 {
+                    let found: i64 = -1
+                    let m: u64 = 0
+                    while m < j.dc_tables.len() {
+                        if j.dc_tables[m].id == table.id {
+                            found = m.to_i64()
+                        }
+                        m += 1
+                    }
+                    if found >= 0 {
+                        j.dc_tables[found.to_u64()] = table
+                    } else {
+                        j.dc_tables.push(table)
+                    }
+                } else if table.kind == 1 {
+                    let found: i64 = -1
+                    let m: u64 = 0
+                    while m < j.ac_tables.len() {
+                        if j.ac_tables[m].id == table.id {
+                            found = m.to_i64()
+                        }
+                        m += 1
+                    }
+                    if found >= 0 {
+                        j.ac_tables[found.to_u64()] = table
+                    } else {
+                        j.ac_tables.push(table)
+                    }
+                } else {
+                    return .None
+                }
+                k += 1
+            }
+        } else if marker == 0xdd {
+            if plen != 2 {
+                return .None
+            }
+            j.restart_interval = std.bytes.load_u16_be(data, payload).to_u64()
+        } else if marker == 0xda {
+            if j.components.len() == 0 || plen < 4 {
+                return .None
+            }
+            let ncomp = data[payload].to_u64()
+            if ncomp == 0 || ncomp > 4 || plen != 1 + ncomp * 2 + 3 {
+                return .None
+            }
+            let scan_comps: Vec<ScanComponent> = []
+            let i: u64 = 0
+            while i < ncomp {
+                let at = payload + 1 + i * 2
+                let id = data[at]
+                let index: Option<u64> = .None
+                let k: u64 = 0
+                while k < j.components.len() {
+                    if j.components[k].id == id {
+                        index = .Some(k)
+                    }
+                    k += 1
+                }
+                let .Some(ci) = index else { return .None }
+                scan_comps.push(ScanComponent {
+                    component: ci,
+                    dc: data[at + 1] >> 4,
+                    ac: data[at + 1] & 0x0f,
+                })
+                i += 1
+            }
+            let tail = payload + 1 + ncomp * 2
+            if data[tail] != 0 || data[tail + 1] != 63 || data[tail + 2] != 0 {
+                return .None
+            }
+            let scan_start = pos
+            let scan_end = entropy_end(data, scan_start)?
+            j.scans.push(Scan {
+                components: scan_comps,
+                data_start: scan_start,
+                data_end: scan_end,
+            })
+            pos = scan_end
+        }
+    }
+    .Some(j)
+}
+
+priv fn is_sof(marker: u8) -> bool {
+    if marker == 0xc4 || marker == 0xc8 || marker == 0xcc {
+        return false
+    }
+    marker >= 0xc0 && marker <= 0xcf
+}
+
+priv fn parse_dqt(data: [u8], start: u64, len: u64) -> Option<Vec<QuantTable>> {
+    let out: Vec<QuantTable> = []
+    let at = start
+    let end = start + len
+    while at < end {
+        let spec = data[at]
+        at += 1
+        let precision = spec >> 4
+        let id = spec & 0x0f
+        if precision > 1 {
+            return .None
+        }
+        let step: u64 = if precision == 0 { 1 } else { 2 }
+        if at + 64 * step > end {
+            return .None
+        }
+        let values: [u16; 64] = [0; 64]
+        let i: u64 = 0
+        while i < 64 {
+            if precision == 0 {
+                values[i] = data[at + i].to_u16()
+            } else {
+                values[i] = std.bytes.load_u16_be(data, at + i * 2)
+            }
+            i += 1
+        }
+        at += 64 * step
+        out.push(QuantTable { id: id, values: values })
+    }
+    .Some(out)
+}
+
+priv fn parse_dht(data: [u8], start: u64, len: u64) -> Option<Vec<Huffman>> {
+    let out: Vec<Huffman> = []
+    let at = start
+    let end = start + len
+    while at < end {
+        let spec = data[at]
+        at += 1
+        if at + 16 > end {
+            return .None
+        }
+        let counts: [u8; 16] = [0; 16]
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < 16 {
+            counts[i] = data[at + i]
+            total += data[at + i].to_u64()
+            i += 1
+        }
+        at += 16
+        if at + total > end {
+            return .None
+        }
+        let symbols: Vec<u8> = []
+        i = 0
+        while i < total {
+            symbols.push(data[at + i])
+            i += 1
+        }
+        at += total
+        out.push(make_huffman(spec & 0x0f, spec >> 4, counts, symbols))
+    }
+    .Some(out)
+}
+
+priv fn make_huffman(id: u8, kind: u8, counts: [u8; 16], symbols: Vec<u8>) -> Huffman {
+    let count: [u8; 17] = [0; 17]
+    let first_code: [i32; 17] = [0; 17]
+    let first_index: [i32; 17] = [0; 17]
+    let code: i32 = 0
+    let index: i32 = 0
+    let length: u64 = 1
+    while length <= 16 {
+        let n = counts[length - 1].to_i32()
+        count[length] = counts[length - 1]
+        first_code[length] = code
+        first_index[length] = index
+        code = (code + n) << 1
+        index += n
+        length += 1
+    }
+    Huffman {
+        id: id,
+        kind: kind,
+        count: count,
+        first_code: first_code,
+        first_index: first_index,
+        symbols: symbols.clone(),
+    }
+}
+
+priv fn find_quant(tables: [QuantTable], id: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < tables.len() {
+        if tables[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_huffman(tables: [Huffman], id: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < tables.len() {
+        if tables[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Offset of the first marker after an entropy-coded scan. Stuffed `0xFF00`
+/// bytes and restart markers stay inside the scan.
+priv fn entropy_end(data: [u8], from: u64) -> Option<u64> {
+    let pos = from
+    while pos < data.len() {
+        if data[pos] != 0xff {
+            pos += 1
+            continue
+        }
+        let at = pos
+        let next = pos + 1
+        while next < data.len() && data[next] == 0xff {
+            next += 1
+        }
+        if next >= data.len() {
+            return .None
+        }
+        let marker = data[next]
+        if marker == 0x00 {
+            pos = next + 1
+            continue
+        }
+        if marker >= 0xd0 && marker <= 0xd7 {
+            pos = next + 1
+            continue
+        }
+        return .Some(at)
+    }
+    .None
+}
+
+/// Removes byte stuffing and restart markers from a scan, remembering where
+/// each restart interval's next byte begins.
+priv fn scan_payload(data: [u8], start: u64, end: u64) -> Option<(Vec<u8>, Vec<u64>)> {
+    let out: Vec<u8> = []
+    let restarts: Vec<u64> = []
+    let pos = start
+    while pos < end {
+        let b = data[pos]
+        if b == 0xff {
+            if pos + 1 >= end {
+                return .None
+            }
+            let next = data[pos + 1]
+            if next == 0x00 {
+                out.push(0xff)
+                pos += 2
+                continue
+            }
+            if next >= 0xd0 && next <= 0xd7 {
+                restarts.push(out.len())
+                pos += 2
+                continue
+            }
+            if next == 0xff {
+                out.push(0xff)
+                pos += 1
+                continue
+            }
+            return .None
+        }
+        out.push(b)
+        pos += 1
+    }
+    .Some((out, restarts))
+}
+
+/// A bit cursor over unstuffed entropy bytes.
+priv struct Bits {
+    pub bytes: Vec<u8> = []
+    pub bit: u64 = 0
+}
+
+priv fn bits_read_bit(mut b: Bits) -> Option<u64> {
+    if b.bit >= b.bytes.len() * 8 {
+        return .None
+    }
+    let index = b.bit / 8
+    let shift = 7 - (b.bit % 8)
+    let value = (b.bytes[index].to_u64() >> shift) & 1
+    b.bit += 1
+    .Some(value)
+}
+
+priv fn bits_read(mut b: Bits, count: u64) -> Option<u64> {
+    if count == 0 {
+        return .Some(0)
+    }
+    let total = b.bytes.len() * 8
+    if count > 32 || b.bit > total || count > total - b.bit {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let bit = bits_read_bit(mut b)?
+        value = (value << 1) | bit
+        i += 1
+    }
+    .Some(value)
+}
+
+/// Reads `count` bits and sign-extends them as JPEG's magnitude categories.
+priv fn receive_extend(mut b: Bits, count: u8) -> Option<i32> {
+    if count == 0 {
+        return .Some(0)
+    }
+    let n = count.to_u64()
+    let raw = bits_read(mut b, n)?
+    let threshold = 1u64 << (n - 1)
+    if raw < threshold {
+        let value = raw.to_i64() - ((1u64 << n) - 1).to_i64()
+        .Some(value.to_i32())
+    } else {
+        .Some(raw.to_i32())
+    }
+}
+
+priv fn decode_huffman(mut b: Bits, table: Huffman) -> Option<u8> {
+    let code: i32 = 0
+    let length: u64 = 1
+    while length <= 16 {
+        let bit = bits_read_bit(mut b)?
+        code = (code << 1) | bit.to_i32()
+        let n = table.count[length].to_i32()
+        if n > 0 {
+            let first = table.first_code[length]
+            if code >= first && code < first + n {
+                let index = table.first_index[length].to_u64() + (code - first).to_u64()
+                if index >= table.symbols.len() {
+                    return .None
+                }
+                return .Some(table.symbols[index])
+            }
+        }
+        length += 1
+    }
+    .None
+}
+
+/// Decodes one 8x8 block to spatial pixels, returning the new DC predictor.
+priv fn decode_block(
+    mut bits: Bits,
+    dc_pred: i32,
+    dc_table: Huffman,
+    ac_table: Huffman,
+    quant: QuantTable,
+    cosines: [f64; 64],
+) -> Option<(Vec<u8>, i32)> {
+    let size = decode_huffman(mut bits, dc_table)?
+    if size > 11 {
+        return .None
+    }
+    let diff = receive_extend(mut bits, size)?
+    let new_pred = dc_pred + diff
+    let coeffs: [f64; 64] = [0.0; 64]
+    coeffs[0] = new_pred.to_f64() * quant.values[0].to_f64()
+    let k: u64 = 1
+    while k < 64 {
+        let rs = decode_huffman(mut bits, ac_table)?
+        let run = (rs >> 4).to_u64()
+        let size = rs & 0x0f
+        if size == 0 {
+            if run == 0 {
+                break
+            }
+            if run == 15 {
+                k += 16
+                continue
+            }
+            return .None
+        }
+        if size > 10 {
+            return .None
+        }
+        k += run
+        if k >= 64 {
+            return .None
+        }
+        let value = receive_extend(mut bits, size)?
+        coeffs[ZIGZAG[k].to_u64()] = value.to_f64() * quant.values[k].to_f64()
+        k += 1
+    }
+    let pixels = idct(coeffs, cosines)
+    .Some((pixels, new_pred))
+}
+
+priv fn abs_f64(value: f64) -> f64 {
+    if value < 0.0 {
+        -value
+    } else {
+        value
+    }
+}
+
+priv fn clamp_byte(value: f64) -> u8 {
+    let rounded = std.f64.round(value)
+    if rounded <= 0.0 {
+        return 0
+    }
+    if rounded >= 255.0 {
+        return 255
+    }
+    rounded.to_u8()
+}
+
+priv fn idct_cosines() -> [f64; 64] {
+    let m: [f64; 64] = [0.0; 64]
+    let u: u64 = 0
+    while u < 8 {
+        let cu: f64 = if u == 0 {
+            1.0 / std.f64.sqrt(2.0)
+        } else {
+            1.0
+        }
+        let x: u64 = 0
+        while x < 8 {
+            let angle = ((2.0 * x.to_f64() + 1.0) * u.to_f64() * std.f64.PI) / 16.0
+            m[u * 8 + x] = cu * std.f64.cos(angle)
+            x += 1
+        }
+        u += 1
+    }
+    m
+}
+
+priv fn idct(coeffs: [f64; 64], cosines: [f64; 64]) -> Vec<u8> {
+    let tmp: [f64; 64] = [0.0; 64]
+    let v: u64 = 0
+    while v < 8 {
+        let x: u64 = 0
+        while x < 8 {
+            let sum: f64 = 0.0
+            let u: u64 = 0
+            while u < 8 {
+                sum += coeffs[v * 8 + u] * cosines[u * 8 + x]
+                u += 1
+            }
+            tmp[v * 8 + x] = sum
+            x += 1
+        }
+        v += 1
+    }
+    let out = zero_bytes(64)
+    let y: u64 = 0
+    while y < 8 {
+        let x: u64 = 0
+        while x < 8 {
+            let sum: f64 = 0.0
+            let v: u64 = 0
+            while v < 8 {
+                sum += tmp[v * 8 + x] * cosines[v * 8 + y]
+                v += 1
+            }
+            out[y * 8 + x] = clamp_byte(0.25 * sum + 128.0)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+priv struct Plane {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub stride: u64 = 0
+    pub rows: u64 = 0
+    pub samples: Vec<u8> = []
+}
+
+priv struct ScanTables {
+    pub component: u64
+    pub dc_table: Huffman
+    pub ac_table: Huffman
+    pub quant: QuantTable
+}
+
+priv fn tables_for_scan(j: Jpeg, scan: Scan) -> Option<Vec<ScanTables>> {
+    let out: Vec<ScanTables> = []
+    for sc in scan.components {
+        let comp = j.components[sc.component]
+        let dc_index = find_huffman(j.dc_tables, sc.dc)?
+        let ac_index = find_huffman(j.ac_tables, sc.ac)?
+        let quant_index = find_quant(j.quant, comp.quant)?
+        out.push(ScanTables {
+            component: sc.component,
+            dc_table: j.dc_tables[dc_index].clone(),
+            ac_table: j.ac_tables[ac_index].clone(),
+            quant: j.quant[quant_index],
+        })
+    }
+    .Some(out)
+}
+
+priv fn blit_block(mut planes: Vec<Plane>, index: u64, block: [u8], bx: u64, by: u64) {
+    let stride = planes[index].stride
+    let ox = bx * 8
+    let oy = by * 8
+    let y: u64 = 0
+    while y < 8 {
+        let row = (oy + y) * stride + ox
+        let x: u64 = 0
+        while x < 8 {
+            planes[index].samples[row + x] = block[y * 8 + x]
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn plane_sample(planes: [Plane], index: u64, x: u64, y: u64) -> u8 {
+    let stride = planes[index].stride
+    let px = if x < planes[index].width { x } else { planes[index].width - 1 }
+    let py = if y < planes[index].height { y } else { planes[index].height - 1 }
+    planes[index].samples[py * stride + px]
+}
+
+/// Decodes a baseline 8-bit JPEG to RGBA8.
+pub fn decode_jpeg(data: [u8]) -> Option<Image> {
+    let j = parse_jpeg(data)?
+    if !j.baseline || j.precision != 8 {
+        return .None
+    }
+    let ncomp = j.components.len()
+    if ncomp != 1 && ncomp != 3 {
+        return .None
+    }
+    if j.scans.len() == 0 {
+        return .None
+    }
+    let width = j.width.to_u64()
+    let height = j.height.to_u64()
+    let max_h = max_sampling(j.components, true)
+    let max_v = max_sampling(j.components, false)
+    let mcu_w = (width + 8 * max_h - 1) / (8 * max_h)
+    let mcu_y = (height + 8 * max_v - 1) / (8 * max_v)
+
+    let planes: Vec<Plane> = []
+    let ci: u64 = 0
+    while ci < ncomp {
+        let comp = j.components[ci]
+        let cw = (width * comp.h.to_u64() + max_h - 1) / max_h
+        let ch = (height * comp.v.to_u64() + max_v - 1) / max_v
+        let bw_need = (cw + 7) / 8
+        let bh_need = (ch + 7) / 8
+        let bw_mcu = mcu_w * comp.h.to_u64()
+        let bh_mcu = mcu_y * comp.v.to_u64()
+        let bw = if bw_mcu > bw_need { bw_mcu } else { bw_need }
+        let bh = if bh_mcu > bh_need { bh_mcu } else { bh_need }
+        let stride = bw * 8
+        let rows = bh * 8
+        planes.push(Plane {
+            width: cw,
+            height: ch,
+            stride: stride,
+            rows: rows,
+            samples: zero_bytes(stride * rows),
+        })
+        ci += 1
+    }
+
+    let cosines = idct_cosines()
+    let scans = j.scans.clone()
+    for scan in scans {
+        if scan.components.len() == 0 {
+            return .None
+        }
+        let scan_tables = tables_for_scan(j, scan.clone())?
+        let payload = scan_payload(data, scan.data_start, scan.data_end)?
+        let entropy = payload.0
+        let restarts = payload.1
+        let bits = Bits { bytes: entropy, bit: 0 }
+        let interleaved = scan.components.len() > 1
+        let dc_preds: Vec<i32> = []
+        let p: u64 = 0
+        while p < ncomp {
+            dc_preds.push(0)
+            p += 1
+        }
+        let mcu_total: u64 = if interleaved {
+            mcu_w * mcu_y
+        } else {
+            let idx = scan_tables[0].component
+            let bw = (planes[idx].width + 7) / 8
+            let bh = (planes[idx].height + 7) / 8
+            bw * bh
+        }
+        let mcu_index: u64 = 0
+        let next_restart: u64 = 0
+        while mcu_index < mcu_total {
+            if interleaved {
+                let mx = mcu_index % mcu_w
+                let my = mcu_index / mcu_w
+                let ti: u64 = 0
+                while ti < scan_tables.len() {
+                    let st = scan_tables[ti].clone()
+                    let comp = j.components[st.component]
+                    let vy: u64 = 0
+                    while vy < comp.v.to_u64() {
+                        let hx: u64 = 0
+                        while hx < comp.h.to_u64() {
+                            let bx = mx * comp.h.to_u64() + hx
+                            let by = my * comp.v.to_u64() + vy
+                            let predicted = dc_preds[st.component]
+                            let result = decode_block(
+                                mut bits,
+                                predicted,
+                                st.dc_table,
+                                st.ac_table,
+                                st.quant,
+                                cosines,
+                            )?
+                            dc_preds[st.component] = result.1
+                            blit_block(mut planes, st.component, result.0, bx, by)
+                            hx += 1
+                        }
+                        vy += 1
+                    }
+                    ti += 1
+                }
+            } else {
+                let st = scan_tables[0].clone()
+                let idx = st.component
+                let bw = (planes[idx].width + 7) / 8
+                let bx = mcu_index % bw
+                let by = mcu_index / bw
+                let predicted = dc_preds[idx]
+                let result = decode_block(
+                    mut bits,
+                    predicted,
+                    st.dc_table,
+                    st.ac_table,
+                    st.quant,
+                    cosines,
+                )?
+                dc_preds[idx] = result.1
+                blit_block(mut planes, idx, result.0, bx, by)
+            }
+            mcu_index += 1
+            if j.restart_interval > 0
+                && (mcu_index % j.restart_interval) == 0
+                && mcu_index < mcu_total {
+                if next_restart >= restarts.len() {
+                    return .None
+                }
+                bits.bit = restarts[next_restart] * 8
+                next_restart += 1
+                let q: u64 = 0
+                while q < dc_preds.len() {
+                    dc_preds[q] = 0
+                    q += 1
+                }
+            }
+        }
+    }
+
+    let out: Vec<u8> = []
+    let z: u64 = 0
+    while z < width * height * 4 {
+        out.push(0)
+        z += 1
+    }
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let at = (y * width + x) * 4
+            if ncomp == 1 {
+                let comp = j.components[0]
+                let sx = (x * comp.h.to_u64()) / max_h
+                let sy = (y * comp.v.to_u64()) / max_v
+                let luma = plane_sample(planes, 0, sx, sy)
+                out[at] = luma
+                out[at + 1] = luma
+                out[at + 2] = luma
+                out[at + 3] = 255
+            } else {
+                let c0 = j.components[0]
+                let c1 = j.components[1]
+                let c2 = j.components[2]
+                let y_sample = plane_sample(
+                    planes,
+                    0,
+                    (x * c0.h.to_u64()) / max_h,
+                    (y * c0.v.to_u64()) / max_v,
+                ).to_f64()
+                let cb = plane_sample(
+                    planes,
+                    1,
+                    (x * c1.h.to_u64()) / max_h,
+                    (y * c1.v.to_u64()) / max_v,
+                ).to_f64() - 128.0
+                let cr = plane_sample(
+                    planes,
+                    2,
+                    (x * c2.h.to_u64()) / max_h,
+                    (y * c2.v.to_u64()) / max_v,
+                ).to_f64() - 128.0
+                out[at] = clamp_byte(y_sample + 1.402 * cr)
+                out[at + 1] = clamp_byte(y_sample - 0.344_136 * cb - 0.714_136 * cr)
+                out[at + 2] = clamp_byte(y_sample + 1.772 * cb)
+                out[at + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    .Some(Image {
+        width: j.width,
+        height: j.height,
+        rgba: out,
+    })
+}
+
+priv fn max_sampling(components: [JpegComponent], horizontal: bool) -> u64 {
+    let max: u64 = 1
+    for c in components {
+        let value = if horizontal { c.h.to_u64() } else { c.v.to_u64() }
+        if value > max {
+            max = value
+        }
+    }
+    max
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn bytes_of(values: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(values)
+    out
+}
+
+priv fn zlib_encode(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x78, 0x01]
+    out.push_bytes(std.compress.deflate.deflate(raw))
+    out.push_u32_be(adler32(raw))
+    out
+}
+
+priv fn push_chunk(mut out: Vec<u8>, kind: [u8; 4], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    let crc_input: Vec<u8> = []
+    crc_input.push_bytes(kind)
+    crc_input.push_bytes(body)
+    out.push_u32_be(crc32(crc_input))
+}
+
+priv fn png_file(
+    width: u64,
+    height: u64,
+    depth: u8,
+    color: u8,
+    interlace: bool,
+    palette: [u8],
+    trns: [u8],
+    raw: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(PNG_SIGNATURE)
+    let ihdr: Vec<u8> = []
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push(depth)
+    ihdr.push(color)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(if interlace { 1 } else { 0 })
+    push_chunk(mut out, b"IHDR", ihdr)
+    if palette.len() > 0 {
+        push_chunk(mut out, b"PLTE", palette)
+    }
+    if trns.len() > 0 {
+        push_chunk(mut out, b"tRNS", trns)
+    }
+    push_chunk(mut out, b"IDAT", zlib_encode(raw))
+    push_chunk(mut out, b"IEND", [])
+    out
+}
+
+test "PNG rgb rows unfilter through all five filters" {
+    let raw: Vec<u8> = []
+    raw.push_bytes([0, 10, 20, 30, 40, 50, 60])
+    raw.push_bytes([1, 15, 25, 35, 30, 30, 30])
+    raw.push_bytes([2, 2, 2, 2, 2, 2, 2])
+    raw.push_bytes([3, 12, 17, 22, 17, 17, 17])
+    raw.push_bytes([4, 5, 5, 5, 5, 5, 5])
+
+    let file = png_file(2, 5, 8, 2, false, [], [], raw)
+    let chunks = png_chunks(file.clone()) ?? []
+    assert chunks.len() == 3
+    assert chunks[0].kind == "IHDR"
+    assert chunks[1].kind == "IDAT"
+    assert chunks[2].kind == "IEND"
+
+    let header = parse_png(file.clone()) ?? PngHeader {}
+    assert header.width == 2
+    assert header.height == 5
+    assert header.bit_depth == 8
+    assert header.color_type == .Rgb
+    assert !header.interlaced
+
+    let image = decode(file) ?? Image {}
+    assert image.width == 2
+    assert image.height == 5
+    assert std.bytes.eq(
+        image.rgba,
+        bytes_of([
+            10, 20, 30, 255, 40, 50, 60, 255,
+            15, 25, 35, 255, 45, 55, 65, 255,
+            17, 27, 37, 255, 47, 57, 67, 255,
+            20, 30, 40, 255, 50, 60, 70, 255,
+            25, 35, 45, 255, 55, 65, 75, 255,
+        ]),
+    )
+}
+
+test "PNG 2-bit palette with tRNS decodes Adam7 passes" {
+    let palette = bytes_of([
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        255, 255, 255,
+    ])
+    let trns = bytes_of([128])
+    let raw = bytes_of([
+        0, 0x40,
+        0, 0xC0,
+        0, 0xD0,
+        0, 0x80, 0, 0x00,
+        0, 0x18,
+    ])
+    let file = png_file(3, 3, 2, 3, true, palette, trns, raw)
+    let header = parse_png(file.clone()) ?? PngHeader {}
+    assert header.color_type == .Indexed
+    assert header.bit_depth == 2
+    assert header.interlaced
+    let image = decode(file) ?? Image {}
+    assert image.width == 3
+    assert image.height == 3
+    assert std.bytes.eq(
+        image.rgba,
+        bytes_of([
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 255,
+            255, 0, 0, 128,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 255,
+            255, 0, 0, 128,
+            0, 255, 0, 255,
+        ]),
+    )
+}
+
+test "PNG 16-bit gray alpha scales and broken files are rejected" {
+    let file = png_file(
+        1,
+        1,
+        16,
+        4,
+        false,
+        [],
+        [],
+        bytes_of([0, 0x80, 0x00, 0x40, 0x00]),
+    )
+    let image = decode(file.clone()) ?? Image {}
+    assert std.bytes.eq(image.rgba, bytes_of([128, 128, 128, 64]))
+
+    let chunks = png_chunks(file.clone()) ?? []
+    let crc_at = chunks[1].data_start + chunks[1].length
+    let bad_crc = file.clone()
+    bad_crc[crc_at] = bad_crc[crc_at] ^ 1
+    assert decode_png(bad_crc) is .None
+    assert decode_png(file.clone()[0..10]) is .None
+    assert decode_png(bytes_of([1, 2, 3])) is .None
+    assert decode(bytes_of([1, 2, 3, 4])) is .None
+}
+
+priv fn push_dqt(mut out: Vec<u8>, values: [u8; 64]) {
+    out.push(0xff)
+    out.push(0xdb)
+    out.push_u16_be(67)
+    out.push(0)
+    let i: u64 = 0
+    while i < 64 {
+        out.push(values[i])
+        i += 1
+    }
+}
+
+priv fn push_dqt_ones(mut out: Vec<u8>) {
+    let values: [u8; 64] = [1; 64]
+    push_dqt(mut out, values)
+}
+
+priv fn push_dht(
+    mut out: Vec<u8>,
+    kind: u8,
+    id: u8,
+    counts: [u8; 16],
+    symbols: Vec<u8>,
+) {
+    out.push(0xff)
+    out.push(0xc4)
+    out.push_u16_be((2 + 1 + 16 + symbols.len()).to_u16())
+    out.push((kind << 4) | id)
+    let i: u64 = 0
+    while i < 16 {
+        out.push(counts[i])
+        i += 1
+    }
+    out.push_bytes(symbols)
+}
+
+priv fn push_sof0(
+    mut out: Vec<u8>,
+    width: u16,
+    height: u16,
+    components: Vec<(u8, u8, u8)>,
+) {
+    out.push(0xff)
+    out.push(0xc0)
+    out.push_u16_be((2 + 6 + components.len() * 3).to_u16())
+    out.push(8)
+    out.push_u16_be(height)
+    out.push_u16_be(width)
+    out.push(components.len().to_u8())
+    for component in components {
+        out.push(component.0)
+        out.push(component.1)
+        out.push(component.2)
+    }
+}
+
+priv fn push_sos(mut out: Vec<u8>, components: Vec<(u8, u8)>) {
+    out.push(0xff)
+    out.push(0xda)
+    out.push_u16_be((2 + 1 + components.len() * 2 + 3).to_u16())
+    out.push(components.len().to_u8())
+    for component in components {
+        out.push(component.0)
+        out.push(component.1)
+    }
+    out.push(0)
+    out.push(63)
+    out.push(0)
+}
+
+priv fn append_bits(mut bits: Vec<u8>, value: u64, count: u64) {
+    let remaining = count
+    while remaining > 0 {
+        remaining -= 1
+        bits.push(((value >> remaining) & 1).to_u8())
+    }
+}
+
+priv fn pack_bits(bits: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bits.len() {
+        let byte: u8 = 0
+        let j: u64 = 0
+        while j < 8 {
+            let bit: u8 = if i + j < bits.len() {
+                bits[i + j]
+            } else {
+                1
+            }
+            byte = (byte << 1) | bit
+            j += 1
+        }
+        out.push(byte)
+        i += 8
+    }
+    out
+}
+
+priv fn push_entropy(mut out: Vec<u8>, packed: [u8]) {
+    for byte in packed {
+        out.push(byte)
+        if byte == 0xff {
+            out.push(0)
+        }
+    }
+}
+
+priv fn push_std_tables(mut out: Vec<u8>) {
+    push_dht(
+        mut out,
+        0,
+        0,
+        [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bytes_of([0, 8]),
+    )
+    push_dht(
+        mut out,
+        1,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bytes_of([0]),
+    )
+}
+
+test "baseline grayscale JPEG decodes a negative DC block" {
+    let file: Vec<u8> = []
+    file.push(0xff)
+    file.push(0xd8)
+    push_dqt_ones(mut file)
+    push_sof0(mut file, 8, 8, [(1, 0x11, 0)])
+    push_std_tables(mut file)
+    push_sos(mut file, [(1, 0x00)])
+    let bits: Vec<u8> = []
+    append_bits(mut bits, 0b10, 2)
+    append_bits(mut bits, 31, 8)
+    append_bits(mut bits, 0, 1)
+    push_entropy(mut file, pack_bits(bits))
+    file.push(0xff)
+    file.push(0xd9)
+
+    let segments = jpeg_segments(file.clone()) ?? []
+    assert segments.len() == 6
+    assert segments[0].marker == 0xdb
+    assert segments[0].data_length == 65
+    assert segments[1].marker == 0xc0
+    assert segments[2].marker == 0xc4
+    assert segments[4].marker == 0xda
+    assert segments[4].scan_start < segments[4].scan_end
+    assert segments[5].marker == 0xd9
+
+    let parsed = parse_jpeg(file.clone()) ?? Jpeg {}
+    assert parsed.baseline
+    assert parsed.width == 8
+    assert parsed.height == 8
+    assert parsed.components.len() == 1
+    assert parsed.scans.len() == 1
+
+    let image = decode(file) ?? Image {}
+    assert image.width == 8
+    assert image.height == 8
+    assert image.rgba.len() == 64 * 4
+    let i: u64 = 0
+    while i < 64 {
+        let at = i * 4
+        assert image.rgba[at] == 100
+        assert image.rgba[at + 1] == 100
+        assert image.rgba[at + 2] == 100
+        assert image.rgba[at + 3] == 255
+        i += 1
+    }
+}
+
+test "baseline colour JPEG converts YCbCr to RGB" {
+    let file: Vec<u8> = []
+    file.push(0xff)
+    file.push(0xd8)
+    push_dqt_ones(mut file)
+    push_sof0(mut file, 8, 8, [(1, 0x11, 0), (2, 0x11, 0), (3, 0x11, 0)])
+    push_std_tables(mut file)
+    push_sos(mut file, [(1, 0x00), (2, 0x00), (3, 0x00)])
+    let bits: Vec<u8> = []
+    // Y = 100: diff -224, category 8.
+    append_bits(mut bits, 0b10, 2)
+    append_bits(mut bits, 31, 8)
+    append_bits(mut bits, 0, 1)
+    // Cb = 150: diff +176, category 8.
+    append_bits(mut bits, 0b10, 2)
+    append_bits(mut bits, 176, 8)
+    append_bits(mut bits, 0, 1)
+    // Cr = 128: diff 0, category 0.
+    append_bits(mut bits, 0, 1)
+    append_bits(mut bits, 0, 1)
+    push_entropy(mut file, pack_bits(bits))
+    file.push(0xff)
+    file.push(0xd9)
+
+    let image = decode(file) ?? Image {}
+    assert image.width == 8
+    assert image.height == 8
+    let at = 0
+    assert image.rgba[at] == 100
+    assert image.rgba[at + 1] == 92
+    assert image.rgba[at + 2] == 139
+    assert image.rgba[at + 3] == 255
+}
+
+test "baseline JPEG decodes interleaved 4:2:0 MCUs" {
+    let file: Vec<u8> = []
+    file.push(0xff)
+    file.push(0xd8)
+    push_dqt_ones(mut file)
+    push_sof0(mut file, 16, 16, [(1, 0x22, 0), (2, 0x11, 0), (3, 0x11, 0)])
+    push_std_tables(mut file)
+    push_sos(mut file, [(1, 0x00), (2, 0x00), (3, 0x00)])
+    let bits: Vec<u8> = []
+    // Four Y blocks, one Cb block and one Cr block, all with zero DC diff
+    // and EOB: two zero bits each.
+    let b: u64 = 0
+    while b < 6 {
+        append_bits(mut bits, 0, 2)
+        b += 1
+    }
+    push_entropy(mut file, pack_bits(bits))
+    file.push(0xff)
+    file.push(0xd9)
+
+    let image = decode(file) ?? Image {}
+    assert image.width == 16
+    assert image.height == 16
+    assert image.rgba.len() == 256 * 4
+    let i: u64 = 0
+    while i < 256 {
+        let at = i * 4
+        assert image.rgba[at] == 128
+        assert image.rgba[at + 1] == 128
+        assert image.rgba[at + 2] == 128
+        assert image.rgba[at + 3] == 255
+        i += 1
+    }
+}
+
+test "baseline JPEG decodes an AC coefficient through the IDCT" {
+    let values: [u8; 64] = [1; 64]
+    values[1] = 100
+    let file: Vec<u8> = []
+    file.push(0xff)
+    file.push(0xd8)
+    push_dqt(mut file, values)
+    push_sof0(mut file, 8, 8, [(1, 0x11, 0)])
+    push_dht(
+        mut file,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bytes_of([0]),
+    )
+    push_dht(
+        mut file,
+        1,
+        0,
+        [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        bytes_of([0, 1]),
+    )
+    push_sos(mut file, [(1, 0x00)])
+    let bits: Vec<u8> = []
+    append_bits(mut bits, 0, 1)   // DC category 0
+    append_bits(mut bits, 1, 1)   // AC symbol 0x01: run 0, size 1
+    append_bits(mut bits, 1, 1)   // value 1
+    append_bits(mut bits, 0, 1)   // EOB
+    push_entropy(mut file, pack_bits(bits))
+    file.push(0xff)
+    file.push(0xd9)
+
+    let image = decode(file) ?? Image {}
+    assert image.width == 8
+    assert image.height == 8
+    // A single horizontal frequency gives a row-independent cosine ramp.
+    assert image.rgba[0] == 145
+    assert image.rgba[4 * 4] == 125
+    assert image.rgba[7 * 4] == 111
+    assert image.rgba[(7 * 8 + 7) * 4] == 111
+}
+
+test "progressive and malformed JPEGs are rejected" {
+    let file: Vec<u8> = []
+    file.push(0xff)
+    file.push(0xd8)
+    push_dqt_ones(mut file)
+    push_sof0(mut file, 8, 8, [(1, 0x11, 0)])
+    // Turn SOF0 into SOF2 to mark a progressive frame.
+    let sof: u64 = 2 + 2 + 67
+    file[sof + 1] = 0xc2
+    push_std_tables(mut file)
+    push_sos(mut file, [(1, 0x00)])
+    let bits: Vec<u8> = []
+    append_bits(mut bits, 0, 1)
+    append_bits(mut bits, 0, 1)
+    push_entropy(mut file, pack_bits(bits))
+    file.push(0xff)
+    file.push(0xd9)
+
+    let parsed = parse_jpeg(file.clone()) ?? Jpeg {}
+    assert !parsed.baseline
+    assert decode_jpeg(file) is .None
+    assert decode_jpeg(bytes_of([0xff, 0xd8])) is .None
+    assert decode_jpeg(bytes_of([1, 2, 3])) is .None
+}

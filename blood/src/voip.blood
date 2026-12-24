@@ -1,0 +1,1951 @@
+//! VoIP signalling and media-transport state, ported from the control plane
+//! that surrounds WhatsApp's call engine.
+//!
+//! Covers:
+//! - offer/preaccept/accept/reject/terminate stanzas and the per-call
+//!   signalling state (which devices rang, which one answered, why a call
+//!   ended);
+//! - the `<relay>` block (hbh key, relay key, indexed tokens and `te2`
+//!   endpoints), the two-stage HKDF-SHA256 key derivation for hop-by-hop
+//!   SRTP/SRTCP, the call-key and keygen-v2 epoch key derivation for end-to-end
+//!   SRTP, and the monotonic epoch ring;
+//! - ICE candidate prioritisation and selection, WhatsApp's relay-endpoint
+//!   preference (web-client port, outbound candidates, usable IPv4 + token),
+//!   and STUN header parsing/error codes;
+//! - the DTLS/SRTP key-exchange state machine (role, hello exchange, key
+//!   installation, failure);
+//! - the media transport state machine (relay allocation, connectivity
+//!   checks, keying, readiness, live media, relay migration and teardown).
+//!
+//! Skipped, because they are the wire/engine layers rather than state:
+//! - XML/binary `<call>` stanza encoding and parsing (`whatsapp-rust` owns
+//!   it; this module keeps the fields and decisions the UI and control plane
+//!   read);
+//! - STUN/TURN packet construction, HMAC-SHA1 MESSAGE-INTEGRITY and CRC-32
+//!   FINGERPRINT (the relay transport frames those packets);
+//! - DTLS record framing, retransmission timers and certificate exchange
+//!   (WhatsApp's native call path keys SRTP from call/epoch keys rather than
+//!   running DTLS, so the exchange here models key agreement, not records);
+//! - RTP/RTCP packet protection, replay windows and ROC bookkeeping, which
+//!   live in `zapfast_ui.srtp`.
+
+namespace zapfast_ui.voip
+
+/// Default UDP port on a `te2` relay endpoint (0x0D96).
+pub const DEFAULT_RELAY_PORT: u16 = 3478
+/// Relay port WhatsApp Web connects media to when it can.
+pub const WEB_CLIENT_RELAY_PORT: u16 = 3480
+/// A relay `hbh_key` is a 14-byte salt seed followed by a 16-byte key seed.
+pub const HBH_KEY_LEN: u64 = 30
+pub const HBH_SALT_SEED_LEN: u64 = 14
+/// Length of a call key or keygen-v2 epoch key used for E2E SRTP.
+pub const CALL_KEY_LEN: u64 = 32
+/// HKDF output length for an E2E master key (16-byte key + 14-byte salt).
+pub const E2E_MASTER_LEN: u64 = 30
+/// Larger relay-supplied token index bound, so an untrusted relay cannot force
+/// an unbounded allocation.
+pub const MAX_RELAY_TOKENS: u64 = 64
+/// STUN magic cookie (RFC 5389).
+pub const STUN_MAGIC: u32 = 0x2112_a442
+pub const STUN_HEADER_LEN: u64 = 20
+
+pub const MSG_BINDING_REQUEST: u16 = 0x0001
+pub const MSG_ALLOCATE_REQUEST: u16 = 0x0003
+pub const MSG_BINDING_SUCCESS: u16 = 0x0101
+pub const MSG_BINDING_ERROR: u16 = 0x0111
+pub const MSG_ALLOCATE_SUCCESS: u16 = 0x0103
+pub const MSG_ALLOCATE_ERROR: u16 = 0x0113
+pub const MSG_WHATSAPP_PING: u16 = 0x0801
+pub const MSG_WHATSAPP_PONG: u16 = 0x0802
+
+/// How long the relay has to answer an allocate before media setup fails.
+pub const ALLOCATE_TIMEOUT_MS: u64 = 10_000
+/// Keepalive cadence on the media transport.
+pub const KEEPALIVE_MS: u64 = 1_000
+
+const HBH_UPLINK_SALT_LABEL: str = "uplink hbh srtcp salt"
+const HBH_UPLINK_KEY_LABEL: str = "uplink hbh srtcp key"
+const HBH_DOWNLINK_SALT_LABEL: str = "downlink hbh srtcp salt"
+const HBH_DOWNLINK_KEY_LABEL: str = "downlink hbh srtcp key"
+const HBH_SHARED_SRTCP_SALT_LABEL: str = "hbh srtcp salt"
+const HBH_SHARED_SRTCP_KEY_LABEL: str = "hbh srtcp key"
+const HBH_SHARED_SRTP_SALT_LABEL: str = "hbh srtp salt"
+const HBH_SHARED_SRTP_KEY_LABEL: str = "hbh srtp key"
+
+// ---------------------------------------------------------------------------
+// Signalling stanzas and session state
+// ---------------------------------------------------------------------------
+
+/// The action carried by a `<call>` stanza.
+@derive(Copy, Eq)
+pub enum CallAction {
+    Offer
+    PreAccept
+    Accept
+    Reject
+    Terminate
+    Ack
+    Transport
+    RelayLatency
+    EncRekey
+}
+
+/// The wire name of a call action child.
+pub fn CallAction.tag(action: CallAction) -> str {
+    match action {
+        .Offer => "offer"
+        .PreAccept => "preaccept"
+        .Accept => "accept"
+        .Reject => "reject"
+        .Terminate => "terminate"
+        .Ack => "ack"
+        .Transport => "transport"
+        .RelayLatency => "relaylatency"
+        .EncRekey => "enc_rekey"
+    }
+}
+
+/// Maps the tag of a known call action back to its value.
+pub fn CallAction.from_tag(tag: str) -> Option<CallAction> {
+    match tag {
+        "offer" => .Some(.Offer)
+        "preaccept" => .Some(.PreAccept)
+        "accept" => .Some(.Accept)
+        "reject" => .Some(.Reject)
+        "terminate" => .Some(.Terminate)
+        "ack" => .Some(.Ack)
+        "transport" => .Some(.Transport)
+        "relaylatency" => .Some(.RelayLatency)
+        "enc_rekey" => .Some(.EncRekey)
+        _ => .None,
+    }
+}
+
+/// Why a call was terminated, as WhatsApp names it on the wire.
+@derive(Copy, Eq)
+pub enum TerminateReason {
+    Timeout
+    Rejected
+    AcceptedElsewhere
+    RejectedElsewhere
+    Busy
+    Canceled
+    Ended
+    Other
+}
+
+/// The wire string for a termination reason.
+pub fn TerminateReason.code(reason: TerminateReason) -> str {
+    match reason {
+        .Timeout => "timeout"
+        .Rejected => "rejected"
+        .AcceptedElsewhere => "accepted_elsewhere"
+        .RejectedElsewhere => "rejected_elsewhere"
+        .Busy => "busy"
+        .Canceled => "canceled"
+        .Ended => "ended"
+        .Other => "unknown"
+    }
+}
+
+/// Maps a peer's termination reason back to a value. An unknown wire string
+/// stays representable as [`TerminateReason.Other`].
+pub fn TerminateReason.from_code(code: str) -> TerminateReason {
+    match code {
+        "timeout" => .Timeout
+        "rejected" => .Rejected
+        "accepted_elsewhere" => .AcceptedElsewhere
+        "rejected_elsewhere" => .RejectedElsewhere
+        "busy" => .Busy
+        "canceled" => .Canceled
+        "ended" => .Ended
+        _ => .Other,
+    }
+}
+
+/// Which side placed a call.
+@derive(Copy, Eq)
+pub enum CallDirection {
+    Outgoing
+    Incoming
+}
+
+/// An outgoing or incoming call offer.
+pub struct OfferStanza {
+    pub call_id: str = ""
+    pub call_creator: str = ""
+    pub peer: str = ""
+    pub stanza_id: str = ""
+    pub timestamp: i64 = 0
+    pub video: bool = false
+    /// Carries a group-call roster (a group JID in `call_id`).
+    pub group: bool = false
+    pub audio_rate: u32 = 0
+    pub capability: str = ""
+}
+
+/// An answer to an offer, sent to the device that answered.
+pub struct AcceptStanza {
+    pub call_id: str = ""
+    pub call_creator: str = ""
+    pub peer: str = ""
+    pub stanza_id: str = ""
+    pub answering_device: str = ""
+    pub video: bool = false
+    pub audio_rate: u32 = 0
+    pub capability: str = ""
+}
+
+/// A hangup or refusal.
+pub struct TerminateStanza {
+    pub call_id: str = ""
+    pub call_creator: str = ""
+    pub peer: str = ""
+    pub stanza_id: str = ""
+    pub reason: TerminateReason = .Ended
+}
+
+/// Why a stanza could not be built or validated.
+@derive(Copy, Eq)
+pub enum StanzaError {
+    MissingCallId
+    MissingCallCreator
+    MissingPeer
+    MissingStanzaId
+    MissingAnsweringDevice
+    MissingReason
+}
+
+/// Builds an offer for an outgoing call.
+pub fn offer(
+    call_id: str,
+    call_creator: str,
+    peer: str,
+    stanza_id: str,
+    timestamp: i64,
+    video: bool,
+    group: bool,
+    audio_rate: u32,
+    capability: str,
+) -> OfferStanza {
+    OfferStanza {
+        call_id: call_id.clone(),
+        call_creator: call_creator.clone(),
+        peer: peer.clone(),
+        stanza_id: stanza_id.clone(),
+        timestamp: timestamp,
+        video: video,
+        group: group,
+        audio_rate: audio_rate,
+        capability: capability.clone(),
+    }
+}
+
+/// Builds the answer to an offer, targeting the device that answered.
+pub fn accept(
+    offer: OfferStanza,
+    stanza_id: str,
+    answering_device: str,
+    audio_rate: u32,
+    capability: str,
+) -> AcceptStanza {
+    AcceptStanza {
+        call_id: offer.call_id.clone(),
+        call_creator: offer.call_creator.clone(),
+        peer: offer.peer.clone(),
+        stanza_id: stanza_id.clone(),
+        answering_device: answering_device.clone(),
+        video: offer.video,
+        audio_rate: audio_rate,
+        capability: capability.clone(),
+    }
+}
+
+/// Builds a terminate for a call.
+pub fn terminate(
+    offer: OfferStanza,
+    stanza_id: str,
+    reason: TerminateReason,
+) -> TerminateStanza {
+    TerminateStanza {
+        call_id: offer.call_id.clone(),
+        call_creator: offer.call_creator.clone(),
+        peer: offer.peer.clone(),
+        stanza_id: stanza_id.clone(),
+        reason: reason,
+    }
+}
+
+/// Validates the fields an offer must carry.
+pub fn OfferStanza.validate(offer: OfferStanza) -> Option<StanzaError> {
+    if offer.call_id.is_empty() {
+        return .Some(.MissingCallId)
+    }
+    if offer.call_creator.is_empty() {
+        return .Some(.MissingCallCreator)
+    }
+    if offer.peer.is_empty() {
+        return .Some(.MissingPeer)
+    }
+    if offer.stanza_id.is_empty() {
+        return .Some(.MissingStanzaId)
+    }
+    .None
+}
+
+/// Validates the fields an accept must carry.
+pub fn AcceptStanza.validate(answer: AcceptStanza) -> Option<StanzaError> {
+    if answer.call_id.is_empty() {
+        return .Some(.MissingCallId)
+    }
+    if answer.call_creator.is_empty() {
+        return .Some(.MissingCallCreator)
+    }
+    if answer.peer.is_empty() {
+        return .Some(.MissingPeer)
+    }
+    if answer.stanza_id.is_empty() {
+        return .Some(.MissingStanzaId)
+    }
+    if answer.answering_device.is_empty() {
+        return .Some(.MissingAnsweringDevice)
+    }
+    .None
+}
+
+/// Validates the fields a terminate must carry.
+pub fn TerminateStanza.validate(stanza: TerminateStanza) -> Option<StanzaError> {
+    if stanza.call_id.is_empty() {
+        return .Some(.MissingCallId)
+    }
+    if stanza.call_creator.is_empty() {
+        return .Some(.MissingCallCreator)
+    }
+    if stanza.peer.is_empty() {
+        return .Some(.MissingPeer)
+    }
+    .None
+}
+
+/// The signalling lifecycle of one call, kept apart from the media plane.
+@derive(Copy, Eq)
+pub enum SignalingState {
+    Idle
+    Offering
+    PreAccepted
+    Accepted
+    Terminated
+}
+
+/// Signalling state for one call.
+///
+/// An outgoing offer rings a list of device JIDs; the first `<accept>` answers
+/// and fixes the answering device (another device answering afterwards is
+/// `accepted_elsewhere`). An incoming offer starts in `Offering` until the
+/// user answers or declines.
+pub struct SignalingSession {
+    pub call_id: str = ""
+    pub call_creator: str = ""
+    pub direction: CallDirection = .Outgoing
+    pub state: SignalingState = .Idle
+    pub video: bool = false
+    pub ring_devices: Vec<str> = []
+    pub answering_device: Option<str> = .None
+    pub reason: Option<TerminateReason> = .None
+    pub accepted_elsewhere: bool = false
+}
+
+/// Starts signalling for an outgoing call after its offer goes out.
+pub fn start_outgoing(
+    call_id: str,
+    call_creator: str,
+    ring_devices: Vec<str>,
+    video: bool,
+) -> SignalingSession {
+    SignalingSession {
+        call_id: call_id.clone(),
+        call_creator: call_creator.clone(),
+        direction: .Outgoing,
+        state: .Offering,
+        video: video,
+        ring_devices: ring_devices.clone(),
+    }
+}
+
+/// Starts signalling for an incoming call from its offer.
+pub fn start_incoming(offer: OfferStanza) -> SignalingSession {
+    SignalingSession {
+        call_id: offer.call_id.clone(),
+        call_creator: offer.call_creator.clone(),
+        direction: .Incoming,
+        state: .Offering,
+        video: offer.video,
+    }
+}
+
+/// Records the peer's `<preaccept>`: its device is ringing.
+pub fn SignalingSession.preaccept(move s: SignalingSession, from: str) -> SignalingSession {
+    if s.state == .Offering {
+        s.state = .PreAccepted
+        if (s.ring_devices.find_index { d => d == from }) is .None {
+            s.ring_devices.push(from.clone())
+        }
+    }
+    s
+}
+
+/// Records an `<accept>`. The first answering device wins; a later accept
+/// from another device marks the call answered elsewhere and changes nothing.
+pub fn SignalingSession.accept(move s: SignalingSession, from_device: str) -> SignalingSession {
+    if s.state == .Terminated {
+        return s
+    }
+    if s.answering_device is .Some(existing) {
+        if existing != from_device {
+            s.accepted_elsewhere = true
+        }
+        return s
+    }
+    s.answering_device = .Some(from_device.clone())
+    s.state = .Accepted
+    s
+}
+
+/// Ends the call with a reason.
+pub fn SignalingSession.terminate(
+    move s: SignalingSession,
+    reason: TerminateReason,
+) -> SignalingSession {
+    if s.state == .Terminated {
+        return s
+    }
+    s.state = .Terminated
+    s.reason = .Some(reason)
+    s
+}
+
+/// Whether signalling has finished.
+pub fn SignalingSession.is_closed(s: SignalingSession) -> bool {
+    s.state == .Terminated
+}
+
+/// Who answered the call, if anyone.
+pub fn SignalingSession.answered_by(s: SignalingSession) -> Option<str> {
+    if s.answering_device is .Some(device) {
+        return .Some(device.clone())
+    }
+    .None
+}
+
+/// Builds the accept stanza an answered session must send. Targets the
+/// answering device, as WhatsApp addresses every signal after the offer per
+/// device.
+pub fn SignalingSession.accept_stanza(
+    s: SignalingSession,
+    stanza_id: str,
+    audio_rate: u32,
+    capability: str,
+) -> Option<AcceptStanza> {
+    if s.state != .Accepted {
+        return .None
+    }
+    if s.answering_device is .Some(device) {
+        let answer = AcceptStanza {
+            call_id: s.call_id.clone(),
+            call_creator: s.call_creator.clone(),
+            peer: device.clone(),
+            stanza_id: stanza_id.clone(),
+            answering_device: device.clone(),
+            video: s.video,
+            audio_rate: audio_rate,
+            capability: capability.clone(),
+        }
+        return .Some(answer)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Relay data, SRTP keys and group epochs
+// ---------------------------------------------------------------------------
+
+/// One transport address of a relay endpoint.
+pub struct RelayAddress {
+    /// 0 is UDP, 1 is TCP.
+    pub protocol: u8 = 0
+    pub ipv4: Option<str> = .None
+    pub ipv6: Option<str> = .None
+    pub port: u16 = DEFAULT_RELAY_PORT
+}
+
+/// One relay endpoint from the `<relay>` block.
+pub struct RelayEndpoint {
+    pub relay_id: u32 = 0
+    pub relay_name: str = ""
+    pub token_id: u32 = 0
+    pub auth_token_id: u32 = 0
+    /// FNA relays are inbound-only and not used for outbound media.
+    pub is_fna: bool = false
+    /// Raw 6-byte IPv4:port from the latest matching `te2`.
+    pub ipv4_te2: Option<Vec<u8>> = .None
+    pub addresses: Vec<RelayAddress> = []
+    pub c2r_rtt_ms: Option<u32> = .None
+}
+
+/// The relay block from a call ack.
+pub struct RelayData {
+    pub hbh_key: Option<Vec<u8>> = .None
+    pub relay_key: Option<Vec<u8>> = .None
+    pub warp_mi_tag_len: Option<u32> = .None
+    pub uuid: str = ""
+    pub self_pid: Option<u32> = .None
+    pub peer_pid: Option<u32> = .None
+    pub relay_tokens: Vec<Vec<u8>> = []
+    pub auth_tokens: Vec<Vec<u8>> = []
+    pub endpoints: Vec<RelayEndpoint> = []
+}
+
+/// A 30-byte libsrtp master keying material (16-byte key + 14-byte salt).
+@derive(Copy, Eq)
+pub struct SrtpKeyingMaterial {
+    pub master_key: [u8; 16] = [0; 16]
+    pub master_salt: [u8; 14] = [0; 14]
+}
+
+/// Expanded session keys for one SRTP or SRTCP direction.
+@derive(Copy, Eq)
+pub struct SrtpSessionKeys {
+    pub cipher_key: [u8; 16] = [0; 16]
+    pub salt: [u8; 14] = [0; 14]
+    pub auth_key: [u8; 20] = [0; 20]
+}
+
+/// Which SRTCP key derivation a rollout calls for.
+@derive(Copy, Eq)
+pub enum HbhSrtcpMode {
+    Directional
+    Shared
+}
+
+/// One keygen-v2 group epoch and its raw key material.
+pub struct EpochKey {
+    pub id: u32 = 0
+    pub raw: Vec<u8> = []
+}
+
+/// Keeps the newest authoritative group epoch. A late or replayed older
+/// epoch never replaces the current one.
+pub struct EpochRing {
+    pub current: Option<EpochKey> = .None
+    pub applied: bool = false
+}
+
+/// Installs an epoch if it is newer than the one we hold (the first one always
+/// applies). A malformed raw key is refused.
+pub fn EpochRing.install(ring: EpochRing, epoch: EpochKey) -> Option<EpochRing> {
+    if epoch.raw.len() < CALL_KEY_LEN {
+        return .None
+    }
+    if ring.current is .Some(current) {
+        if epoch.id <= current.id {
+            return .None
+        }
+    }
+    let out = ring.clone()
+    out.current = .Some(epoch.clone())
+    out.applied = true
+    .Some(out)
+}
+
+/// Derives this participant's SRTP keys from the installed epoch.
+pub fn EpochRing.keys_for(ring: EpochRing, participant: str) -> Option<SrtpSessionKeys> {
+    if ring.current is .Some(epoch) {
+        return derive_e2e_keys(epoch.raw.clone(), participant)
+    }
+    .None
+}
+
+/// HKDF-SHA256 with explicit salt, IKM and info.
+priv fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Option<Vec<u8>> {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    let expanded: Option<Vec<u8>> = try {
+        Option.Some(std.crypto.hkdf_sha256_expand(prk, info, out_len)?)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => Option.None
+    }
+    if expanded is .Some(bytes) {
+        if bytes.len() != out_len {
+            return .None
+        }
+        return .Some(bytes)
+    }
+    .None
+}
+
+priv fn looks_base64(bytes: [u8]) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 43 || b == 47 || b == 61
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn try_decode_base64(bytes: [u8]) -> Option<Vec<u8>> {
+    if !looks_base64(bytes) {
+        return .None
+    }
+    let standard: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(bytes, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if standard is .Some(decoded) {
+        return .Some(decoded)
+    }
+    let no_pad: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(bytes, std.enc.Base64.StandardNoPad)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    no_pad
+}
+
+/// Decodes a relay `<hbh_key>` to its 30 bytes, accepting raw bytes, base64
+/// and the double-base64 shape some clients send.
+pub fn decode_hbh_key(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let decoded = try_decode_base64(bytes) ?? bytes.to_vec()
+    if decoded.len() == HBH_KEY_LEN {
+        return .Some(decoded)
+    }
+    if try_decode_base64(decoded) is .Some(inner) {
+        if inner.len() == HBH_KEY_LEN {
+            return .Some(inner)
+        }
+    }
+    .None
+}
+
+/// Decodes a relay `<key>` to raw bytes, falling back to the UTF-8 content.
+pub fn decode_relay_key_content(bytes: [u8]) -> Vec<u8> {
+    if try_decode_base64(bytes) is .Some(decoded) {
+        return decoded
+    }
+    bytes.to_vec()
+}
+
+/// Decodes a `<raw_e2e>` keygen-v2 payload: base64 or raw, at least 32 bytes.
+pub fn decode_raw_e2e(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let decoded = try_decode_base64(bytes) ?? bytes.to_vec()
+    if decoded.len() < CALL_KEY_LEN {
+        return .None
+    }
+    .Some(decoded)
+}
+
+/// A `te2` endpoint's IPv4 address and port.
+@derive(Eq)
+pub struct Ipv4Endpoint {
+    pub ip: str = ""
+    pub port: u16 = 0
+}
+
+/// The UDP IPv4 address a media transport dials, when the endpoint has one.
+pub fn primary_ipv4(endpoint: RelayEndpoint) -> Option<Ipv4Endpoint> {
+    for addr in endpoint.addresses {
+        if addr.protocol == 0 {
+            if addr.ipv4 is .Some(ip) {
+                return .Some(Ipv4Endpoint { ip: ip.clone(), port: addr.port })
+            }
+        }
+    }
+    .None
+}
+
+/// Outbound relay candidates (FNA and tokenless entries are inbound-only).
+pub fn is_outbound_relay_candidate(endpoint: RelayEndpoint) -> bool {
+    !endpoint.is_fna && endpoint.auth_token_id != 0
+}
+
+/// Outbound relay endpoints sorted by relay id.
+pub fn outbound_relay_endpoints(data: RelayData) -> Vec<RelayEndpoint> {
+    let out: Vec<RelayEndpoint> = []
+    for endpoint in data.endpoints {
+        if is_outbound_relay_candidate(endpoint.clone()) {
+            out.push(endpoint.clone())
+        }
+    }
+    insertion_sort_endpoints(out)
+}
+
+priv fn insertion_sort_endpoints(endpoints: Vec<RelayEndpoint>) -> Vec<RelayEndpoint> {
+    let out: Vec<RelayEndpoint> = []
+    for endpoint in endpoints {
+        let at: u64 = out.len()
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i].relay_id > endpoint.relay_id {
+                at = i
+                break
+            }
+            i += 1
+        }
+        // Rebuild with the endpoint inserted at `at`.
+        let inserted: Vec<RelayEndpoint> = []
+        let j: u64 = 0
+        while j <= out.len() {
+            if j == at {
+                inserted.push(endpoint.clone())
+            }
+            if j < out.len() {
+                inserted.push(out[j].clone())
+            }
+            j += 1
+        }
+        out = inserted
+    }
+    out
+}
+
+priv fn relay_has_token(data: RelayData, token_id: u32) -> bool {
+    let index = token_id.to_u64()
+    if index >= data.relay_tokens.len() {
+        return false
+    }
+    data.relay_tokens[index].len() > 0
+}
+
+priv fn endpoint_usable(data: RelayData, endpoint: RelayEndpoint) -> bool {
+    primary_ipv4(endpoint.clone()) is .Some && relay_has_token(data.clone(), endpoint.token_id)
+}
+
+priv fn endpoint_on_web_port(endpoint: RelayEndpoint) -> bool {
+    if primary_ipv4(endpoint) is .Some(ipv4) {
+        return ipv4.port == WEB_CLIENT_RELAY_PORT
+    }
+    false
+}
+
+/// Chooses the relay endpoint a media transport connects to: prefer the
+/// web-client port, then outbound relay candidates, then any non-FNA entry,
+/// then the first entry. Within each tier a usable endpoint (IPv4 + token)
+/// wins over an unusable one; when nothing is usable the first in the tier is
+/// still returned so the caller can report a precise failure.
+pub fn media_relay_endpoint(data: RelayData) -> Option<RelayEndpoint> {
+    if pick_relay_endpoint(data.clone(), true) is .Some(endpoint) {
+        return .Some(endpoint)
+    }
+    pick_relay_endpoint(data, false)
+}
+
+priv fn pick_relay_endpoint(data: RelayData, usable_only: bool) -> Option<RelayEndpoint> {
+    for endpoint in data.endpoints.clone() {
+        if endpoint_on_web_port(endpoint.clone())
+            && (!usable_only || endpoint_usable(data.clone(), endpoint.clone()))
+        {
+            return .Some(endpoint.clone())
+        }
+    }
+    for endpoint in data.endpoints.clone() {
+        if is_outbound_relay_candidate(endpoint.clone())
+            && (!usable_only || endpoint_usable(data.clone(), endpoint.clone()))
+        {
+            return .Some(endpoint.clone())
+        }
+    }
+    for endpoint in data.endpoints.clone() {
+        if !endpoint.is_fna && (!usable_only || endpoint_usable(data.clone(), endpoint.clone())) {
+            return .Some(endpoint.clone())
+        }
+    }
+    for endpoint in data.endpoints.clone() {
+        if !usable_only || endpoint_usable(data.clone(), endpoint.clone()) {
+            return .Some(endpoint.clone())
+        }
+    }
+    .None
+}
+
+/// The endpoint's `<auth_token>` at `auth_token_id`, or empty when absent.
+pub fn select_auth_token(auth_tokens: Vec<Vec<u8>>, auth_token_id: u32) -> Vec<u8> {
+    let index = auth_token_id.to_u64()
+    if index < auth_tokens.len() {
+        if auth_tokens[index].len() > 0 {
+            return auth_tokens[index].clone()
+        }
+    }
+    []
+}
+
+/// The synthetic SDP `ice-ufrag` for a relay token.
+pub fn token_to_ice_ufrag(token: [u8]) -> str {
+    if token.len() == 0 {
+        return ""
+    }
+    std.enc.base64_str(token, .Standard)
+}
+
+/// Merges an ack patch over relay data already held for a call.
+pub fn merge_relay_data(base: RelayData, patch: RelayData) -> RelayData {
+    RelayData {
+        hbh_key: if patch.hbh_key is .Some(value) { .Some(value.clone()) } else { base.hbh_key.clone() }
+        relay_key: if patch.relay_key is .Some(value) { .Some(value.clone()) } else { base.relay_key.clone() }
+        warp_mi_tag_len: if patch.warp_mi_tag_len is .Some(value) { .Some(value) } else { base.warp_mi_tag_len }
+        uuid: if patch.uuid.is_empty() { base.uuid.clone() } else { patch.uuid.clone() }
+        self_pid: if patch.self_pid is .Some(value) { .Some(value) } else { base.self_pid }
+        peer_pid: if patch.peer_pid is .Some(value) { .Some(value) } else { base.peer_pid }
+        relay_tokens: if patch.relay_tokens.len() > 0 { patch.relay_tokens.clone() } else { base.relay_tokens.clone() }
+        auth_tokens: if patch.auth_tokens.len() > 0 { patch.auth_tokens.clone() } else { base.auth_tokens.clone() }
+        endpoints: if patch.endpoints.len() > 0 { patch.endpoints.clone() } else { base.endpoints.clone() }
+    }
+}
+
+/// Token in the outbound relay candidate set by its relay id, with a fallback
+/// to the first candidate. Used by relay latency probes.
+pub fn outbound_relay_token(data: RelayData, relay_id: u32) -> Option<Vec<u8>> {
+    for endpoint in outbound_relay_endpoints(data.clone()) {
+        if endpoint.relay_id == relay_id {
+            return .Some(select_auth_token(data.auth_tokens.clone(), endpoint.auth_token_id))
+        }
+    }
+    .None
+}
+
+/// The two-stage WhatsApp SFU HKDF that derives an HBH key from the relay's
+/// 30-byte `hbh_key`.
+pub fn derive_hbh_key_with_labels(
+    hbh_key: [u8],
+    salt_label: str,
+    key_label: str,
+) -> Option<Vec<u8>> {
+    if hbh_key.len() != HBH_KEY_LEN {
+        return .None
+    }
+    let raw = hbh_key.to_vec()
+    let salt_seed = raw.slice(0, HBH_SALT_SEED_LEN)
+    let key_seed = raw.slice(HBH_SALT_SEED_LEN, HBH_KEY_LEN)
+    let zero_salt: [u8; 32] = [0; 32]
+    let derived_salt = hkdf_sha256(
+        zero_salt,
+        salt_seed,
+        std.bytes.of_str(salt_label),
+        32,
+    )?
+    hkdf_sha256(
+        derived_salt,
+        key_seed,
+        std.bytes.of_str(key_label),
+        HBH_KEY_LEN,
+    )
+}
+
+/// HBH SRTCP key for packets this client sends (directional mode).
+pub fn derive_hbh_srtcp_key_uplink(hbh_key: [u8]) -> Option<Vec<u8>> {
+    derive_hbh_key_with_labels(hbh_key, HBH_UPLINK_SALT_LABEL, HBH_UPLINK_KEY_LABEL)
+}
+
+/// HBH SRTCP key for packets this client receives (directional mode).
+pub fn derive_hbh_srtcp_key_downlink(hbh_key: [u8]) -> Option<Vec<u8>> {
+    derive_hbh_key_with_labels(hbh_key, HBH_DOWNLINK_SALT_LABEL, HBH_DOWNLINK_KEY_LABEL)
+}
+
+/// Shared HBH SRTP key used in either direction.
+pub fn derive_hbh_srtp_key_shared(hbh_key: [u8]) -> Option<Vec<u8>> {
+    derive_hbh_key_with_labels(hbh_key, HBH_SHARED_SRTP_SALT_LABEL, HBH_SHARED_SRTP_KEY_LABEL)
+}
+
+/// Shared HBH SRTCP key used in either direction.
+pub fn derive_hbh_srtcp_key_shared(hbh_key: [u8]) -> Option<Vec<u8>> {
+    derive_hbh_key_with_labels(hbh_key, HBH_SHARED_SRTCP_SALT_LABEL, HBH_SHARED_SRTCP_KEY_LABEL)
+}
+
+/// Splits a 30-byte derived key into master key and salt.
+pub fn keying_from_crypto_key(crypto_key: [u8]) -> Option<SrtpKeyingMaterial> {
+    if crypto_key.len() != HBH_KEY_LEN {
+        return .None
+    }
+    let master_key: [u8; 16] = [0; 16]
+    let master_salt: [u8; 14] = [0; 14]
+    let i: u64 = 0
+    while i < 16 {
+        master_key[i] = crypto_key[i]
+        i += 1
+    }
+    let i: u64 = 0
+    while i < 14 {
+        master_salt[i] = crypto_key[16 + i]
+        i += 1
+    }
+    .Some(SrtpKeyingMaterial { master_key: master_key, master_salt: master_salt })
+}
+
+/// HBH SRTCP keying material for this client's uplink.
+pub fn keying_from_hbh_srtcp_key_uplink(hbh_key: [u8]) -> Option<SrtpKeyingMaterial> {
+    keying_from_crypto_key(derive_hbh_srtcp_key_uplink(hbh_key)?)
+}
+
+/// HBH SRTCP keying material for this client's downlink.
+pub fn keying_from_hbh_srtcp_key_downlink(hbh_key: [u8]) -> Option<SrtpKeyingMaterial> {
+    keying_from_crypto_key(derive_hbh_srtcp_key_downlink(hbh_key)?)
+}
+
+/// Shared HBH SRTCP keying material.
+pub fn keying_from_hbh_srtcp_key_shared(hbh_key: [u8]) -> Option<SrtpKeyingMaterial> {
+    keying_from_crypto_key(derive_hbh_srtcp_key_shared(hbh_key)?)
+}
+
+/// Shared HBH SRTP keying material.
+pub fn keying_from_hbh_srtp_key_shared(hbh_key: [u8]) -> Option<SrtpKeyingMaterial> {
+    keying_from_crypto_key(derive_hbh_srtp_key_shared(hbh_key)?)
+}
+
+/// The HBH SRTCP keying material for a rollout mode and direction.
+pub fn keying_from_hbh_srtcp_for_mode(
+    hbh_key: [u8],
+    mode: HbhSrtcpMode,
+    uplink: bool,
+) -> Option<SrtpKeyingMaterial> {
+    match mode {
+        .Directional => if uplink {
+            keying_from_hbh_srtcp_key_uplink(hbh_key)
+        } else {
+            keying_from_hbh_srtcp_key_downlink(hbh_key)
+        },
+        .Shared => keying_from_hbh_srtcp_key_shared(hbh_key),
+    }
+}
+
+/// Expands master keying material into session keys using the libsrtp KDF
+/// already implemented by `zapfast_ui.srtp`.
+pub fn expand_session_keys(
+    keying: SrtpKeyingMaterial,
+    srtcp: bool,
+) -> Option<SrtpSessionKeys> {
+    let key: Vec<u8> = []
+    key.push_bytes(keying.master_key)
+    let salt: Vec<u8> = []
+    salt.push_bytes(keying.master_salt)
+    let master = zapfast_ui.srtp.MasterKey { key: key, salt: salt }
+    let expanded = if srtcp {
+        zapfast_ui.srtp.derive_srtcp(master, 0, 0)?
+    } else {
+        zapfast_ui.srtp.derive_srtp(master, 0, 0)?
+    }
+    .Some(SrtpSessionKeys {
+        cipher_key: expanded.enc,
+        salt: expanded.salt,
+        auth_key: expanded.auth,
+    })
+}
+
+/// Participant id used as HKDF info for E2E SRTP and SFrame: strip a
+/// resource, keep an existing `:N` device suffix, and give a bare `@lid` an
+/// implicit `:0`.
+pub fn format_participant_id(jid: str) -> str {
+    let parts = jid.split("/")
+    let bare = parts[0].trim()
+    if last_at(bare) is .Some(at) {
+        if at == 0 {
+            return bare.clone()
+        }
+        let user = bare[0..at]
+        let domain = bare[at + 1..bare.len()]
+        if domain == "lid" && !user.contains(":") {
+            return "${user}:0@${domain}"
+        }
+    }
+    bare.clone()
+}
+
+priv fn last_at(text: str) -> Option<u64> {
+    try {
+        Option.Some(text.rfind("@")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+/// E2E 1:1 SRTP keys from a call key (or raw keygen-v2 epoch) and a
+/// participant id. The info is the sender's own id for send keys and the
+/// peer's id for receive keys.
+pub fn derive_e2e_keys(call_key: [u8], participant: str) -> Option<SrtpSessionKeys> {
+    if call_key.len() < CALL_KEY_LEN {
+        return .None
+    }
+    let raw = call_key.to_vec()
+    let key32 = raw.slice(0, CALL_KEY_LEN)
+    let zero_salt: [u8; 32] = [0; 32]
+    let master = hkdf_sha256(
+        zero_salt,
+        key32,
+        std.bytes.of_str(participant),
+        E2E_MASTER_LEN,
+    )?
+    if master.len() != E2E_MASTER_LEN {
+        return .None
+    }
+    let keying = keying_from_crypto_key(master)?
+    expand_session_keys(keying, false)
+}
+
+/// The same derivation for a group epoch, named for the call site.
+pub fn derive_e2e_keys_from_raw_epoch(raw_epoch: [u8], participant: str) -> Option<SrtpSessionKeys> {
+    derive_e2e_keys(raw_epoch, participant)
+}
+
+// ---------------------------------------------------------------------------
+// ICE / STUN / TURN candidate selection
+// ---------------------------------------------------------------------------
+
+/// ICE candidate types, with RFC 8445 type preferences.
+@derive(Copy, Eq)
+pub enum CandidateKind {
+    Host
+    ServerReflexive
+    PeerReflexive
+    Relay
+}
+
+/// Transport protocol of a candidate.
+@derive(Copy, Eq)
+pub enum TransportProtocol {
+    Udp
+    Tcp
+}
+
+/// The RFC 8445 type preference for a candidate kind.
+pub fn type_preference(kind: CandidateKind) -> u32 {
+    match kind {
+        .Host => 126
+        .PeerReflexive => 110
+        .ServerReflexive => 100
+        .Relay => 0
+    }
+}
+
+/// RFC 8445 candidate priority:
+/// `(2^24)*type_pref + (2^8)*local_pref + (256 - component)`.
+pub fn candidate_priority(kind: CandidateKind, component: u8, local_preference: u32) -> u32 {
+    let type_part = type_preference(kind) << 24
+    let local_part = (local_preference & 0xffff) << 8
+    let component_part = 256 - component.to_u32()
+    type_part | local_part | component_part
+}
+
+/// One gathered ICE candidate.
+pub struct Candidate {
+    pub foundation: str = ""
+    pub component: u8 = 1
+    pub kind: CandidateKind = .Host
+    pub transport: TransportProtocol = .Udp
+    pub ipv4: Option<str> = .None
+    pub ipv6: Option<str> = .None
+    pub port: u16 = 0
+    pub priority: u32 = 0
+    pub relay_id: u32 = 0
+    pub token_id: u32 = 0
+    pub auth_token_id: u32 = 0
+    pub is_fna: bool = false
+}
+
+/// Whether a candidate has an address a transport can dial.
+pub fn Candidate.usable(candidate: Candidate) -> bool {
+    if candidate.port == 0 {
+        return false
+    }
+    if candidate.is_fna {
+        return false
+    }
+    if candidate.ipv4 is .Some(ip) && !ip.is_empty() {
+        return true
+    }
+    if candidate.ipv6 is .Some(ip) && !ip.is_empty() {
+        return true
+    }
+    false
+}
+
+/// Builds a relay candidate from a relay endpoint's primary IPv4 address.
+pub fn relay_candidate(endpoint: RelayEndpoint, has_token: bool) -> Option<Candidate> {
+    if !has_token {
+        return .None
+    }
+    if primary_ipv4(endpoint.clone()) is .Some(ipv4) {
+        let foundation = "relay"
+        return .Some(Candidate {
+            foundation: foundation,
+            component: 1,
+            kind: .Relay,
+            transport: .Udp,
+            ipv4: .Some(ipv4.ip.clone()),
+            ipv6: .None,
+            port: ipv4.port,
+            priority: candidate_priority(.Relay, 1, 0),
+            relay_id: endpoint.relay_id,
+            token_id: endpoint.token_id,
+            auth_token_id: endpoint.auth_token_id,
+            is_fna: endpoint.is_fna,
+        })
+    }
+    .None
+}
+
+/// Highest priority first, ties broken by the original order.
+pub fn sort_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for candidate in candidates {
+        let at: u64 = out.len()
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i].priority < candidate.priority {
+                at = i
+                break
+            }
+            i += 1
+        }
+        // Insert preserving order for equal priorities.
+        let sorted: Vec<Candidate> = []
+        let j: u64 = 0
+        while j <= out.len() {
+            if j == at {
+                sorted.push(candidate.clone())
+            }
+            if j < out.len() {
+                sorted.push(out[j].clone())
+            }
+            j += 1
+        }
+        out = sorted
+    }
+    out
+}
+
+/// Selects the highest-priority usable candidate.
+pub fn select_candidate(candidates: Vec<Candidate>) -> Option<Candidate> {
+    for candidate in sort_candidates(candidates) {
+        if candidate.usable() {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// The STUN header fields this module cares about.
+@derive(Copy, Eq)
+pub struct StunHeader {
+    pub msg_type: u16 = 0
+    pub length: u16 = 0
+    pub transaction_id: [u8; 12] = [0; 12]
+}
+
+/// Parses and validates a STUN packet header.
+pub fn parse_stun_header(packet: [u8]) -> Option<StunHeader> {
+    if packet.len() < STUN_HEADER_LEN {
+        return .None
+    }
+    let msg_type = std.bytes.load_u16_be(packet, 0)
+    let length = std.bytes.load_u16_be(packet, 2)
+    let magic = std.bytes.load_u32_be(packet, 4)
+    if magic != STUN_MAGIC {
+        return .None
+    }
+    if STUN_HEADER_LEN + length.to_u64() > packet.len() {
+        return .None
+    }
+    let transaction_id: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 12 {
+        transaction_id[i] = packet[8 + i]
+        i += 1
+    }
+    .Some(StunHeader { msg_type: msg_type, length: length, transaction_id: transaction_id })
+}
+
+/// Whether a STUN message type carries the success class (class 2).
+pub fn stun_is_success(msg_type: u16) -> bool {
+    (msg_type & 0x0110) == 0x0100
+}
+
+/// Whether a STUN message type carries the error class (class 3).
+pub fn stun_is_error(msg_type: u16) -> bool {
+    (msg_type & 0x0110) == 0x0110
+}
+
+/// WhatsApp's STUN error code: class * 100 + number (e.g. 486 allocation
+/// quota reached, 427 allocation retry).
+pub fn stun_error_code(class: u16, number: u16) -> u16 {
+    class * 100 + number
+}
+
+// ---------------------------------------------------------------------------
+// DTLS/SRTP key exchange state
+// ---------------------------------------------------------------------------
+
+/// Which side sends the first hello.
+@derive(Copy, Eq)
+pub enum KeyExchangeRole {
+    Initiator
+    Responder
+}
+
+/// Where the key exchange is in its handshake.
+@derive(Copy, Eq)
+pub enum KeyExchangeState {
+    Idle
+    HelloSent
+    HelloReceived
+    Established
+    Failed
+}
+
+/// One side's key-exchange state: the local and peer randoms, the epochs they
+/// name, and the SRTP session keys once the exchange completes.
+pub struct KeyExchange {
+    pub role: KeyExchangeRole = .Initiator
+    pub state: KeyExchangeState = .Idle
+    /// Whether this side's hello has gone out. Kept apart from the state so
+    /// a responder that received first can still send its reply once.
+    pub sent_hello: bool = false
+    pub local_random: [u8; 32] = [0; 32]
+    pub remote_random: Option<[u8; 32]> = .None
+    pub local_epoch: u32 = 0
+    pub remote_epoch: Option<u32> = .None
+    pub keys: Option<SrtpSessionKeys> = .None
+}
+
+/// Starts a key exchange with a local random and epoch.
+pub fn begin_exchange(
+    role: KeyExchangeRole,
+    local_random: [u8; 32],
+    local_epoch: u32,
+) -> KeyExchange {
+    KeyExchange {
+        role: role,
+        state: .Idle,
+        local_random: local_random,
+        local_epoch: local_epoch,
+    }
+}
+
+/// Sends this side's hello, once. An idle exchange moves to `HelloSent`; a
+/// responder that already received the peer's hello stays in `HelloReceived`
+/// so it can complete after its reply goes out.
+pub fn KeyExchange.send_hello(move ex: KeyExchange) -> Option<KeyExchange> {
+    if ex.sent_hello || ex.state == .Failed || ex.state == .Established {
+        return .None
+    }
+    if ex.state == .Idle {
+        ex.state = .HelloSent
+    }
+    ex.sent_hello = true
+    .Some(ex)
+}
+
+/// Receives the peer's hello: records its random and epoch. A failed or
+/// completed exchange ignores it.
+pub fn KeyExchange.receive_hello(
+    move ex: KeyExchange,
+    remote_random: [u8; 32],
+    remote_epoch: u32,
+) -> Option<KeyExchange> {
+    if ex.state == .Failed || ex.state == .Established {
+        return .None
+    }
+    ex.remote_random = .Some(remote_random)
+    ex.remote_epoch = .Some(remote_epoch)
+    if ex.state == .HelloSent || ex.state == .Idle {
+        ex.state = .HelloReceived
+        return .Some(ex)
+    }
+    .None
+}
+
+/// Installs the shared call/epoch key and derives this participant's SRTP
+/// session keys. Requires the peer's hello (its random and epoch) to have
+/// arrived, so an out-of-order completion cannot establish an unauthenticated
+/// exchange.
+pub fn KeyExchange.complete(
+    move ex: KeyExchange,
+    raw_key: [u8],
+    participant: str,
+) -> Option<KeyExchange> {
+    if ex.state != .HelloReceived {
+        return .None
+    }
+    if ex.remote_random is .None {
+        return .None
+    }
+    if raw_key.len() < CALL_KEY_LEN {
+        return .None
+    }
+    if derive_e2e_keys(raw_key, participant) is .Some(keys) {
+        ex.keys = .Some(keys)
+        ex.state = .Established
+        return .Some(ex)
+    }
+    .None
+}
+
+/// Fails the exchange and drops any keys.
+pub fn KeyExchange.fail(move ex: KeyExchange) -> KeyExchange {
+    ex.state = .Failed
+    ex.keys = .None
+    ex
+}
+
+/// Whether keys were installed.
+pub fn KeyExchange.is_established(ex: KeyExchange) -> bool {
+    ex.state == .Established
+}
+
+/// The peer epoch that won the exchange, if one arrived.
+pub fn KeyExchange.peer_epoch(ex: KeyExchange) -> Option<u32> {
+    ex.remote_epoch
+}
+
+// ---------------------------------------------------------------------------
+// Media transport state machine
+// ---------------------------------------------------------------------------
+
+/// Where the media transport is in bringing a call up (or tearing it down).
+@derive(Copy, Eq)
+pub enum TransportState {
+    Idle
+    /// Gathering local candidates and waiting for the relay block.
+    Gathering
+    /// Choosing a relay and exchange path.
+    Connecting
+    /// Waiting for the STUN allocate on the chosen relay.
+    Allocating
+    /// Running ICE connectivity checks.
+    Checking
+    /// Negotiating/installing SRTP keys.
+    Securing
+    /// Keys are installed; waiting for the media plane to report live.
+    Ready
+    /// Media is flowing.
+    Connected
+    /// A relay migration is replacing the transport.
+    Reconnecting
+    /// Closed cleanly.
+    Closed
+    /// Media setup or migration failed.
+    Failed
+}
+
+/// Events that drive the media transport.
+@derive(Eq)
+pub enum TransportEvent {
+    ResolveRelay
+    LocalCandidatesReady
+    RelayResolved
+    CandidateSelected
+    AllocateRequested
+    AllocateSucceeded
+    AllocateFailed(u16)
+    AllocateTimedOut
+    IceConnected
+    KeyingStarted
+    KeysInstalled
+    MediaConnected
+    RelayMigrated
+    ReconnectTimedOut
+    SetupFailed
+    Disconnect
+}
+
+/// Whether the transport is still bringing media up or carrying it.
+pub fn TransportState.is_live(state: TransportState) -> bool {
+    match state {
+        .Gathering => true
+        .Connecting => true
+        .Allocating => true
+        .Checking => true
+        .Securing => true
+        .Ready => true
+        .Connected => true
+        .Reconnecting => true
+        _ => false,
+    }
+}
+
+/// Whether media is flowing.
+pub fn TransportState.is_connected(state: TransportState) -> bool {
+    state == .Connected
+}
+
+/// Whether the transport has finished trying.
+pub fn TransportState.is_terminal(state: TransportState) -> bool {
+    state == .Closed || state == .Failed
+}
+
+/// Media transport state for one call.
+pub struct MediaTransport {
+    pub state: TransportState = .Idle
+    /// Whether the selected path goes through a relay.
+    pub used_relay: bool = false
+    /// Whether SRTP keys are installed.
+    pub keys_installed: bool = false
+    /// STUN error code when allocation failed.
+    pub error_code: u16 = 0
+    pub reconnect_attempts: u64 = 0
+    pub selected: Option<Candidate> = .None
+}
+
+/// Applies one transport event, ignoring transitions that are not legal from
+/// the current state. Terminal states never leave.
+pub fn MediaTransport.advance(move m: MediaTransport, event: TransportEvent) -> MediaTransport {
+    if m.state.is_terminal() {
+        return m
+    }
+    match event {
+        .Disconnect => {
+            m.state = .Closed
+        }
+        .SetupFailed => {
+            m.state = .Failed
+        }
+        .ResolveRelay => if m.state == .Idle {
+            m.state = .Gathering
+        },
+        .LocalCandidatesReady => if m.state == .Gathering {
+            m.state = .Connecting
+        },
+        .RelayResolved => if m.state == .Idle || m.state == .Gathering || m.state == .Connecting {
+            m.used_relay = true
+            m.state = .Connecting
+        },
+        .CandidateSelected => if m.state == .Connecting {
+            if m.used_relay {
+                m.state = .Allocating
+            } else {
+                m.state = .Checking
+            }
+        },
+        .AllocateRequested => if m.state == .Connecting || m.state == .Gathering {
+            m.used_relay = true
+            m.state = .Allocating
+        },
+        .AllocateSucceeded => if m.state == .Allocating {
+            m.state = .Checking
+        },
+        .AllocateFailed(code) => if m.state == .Allocating {
+            m.error_code = code
+            m.state = .Failed
+        },
+        .AllocateTimedOut => if m.state == .Allocating {
+            m.state = .Failed
+        },
+        .IceConnected => if m.state == .Checking {
+            m.state = .Securing
+        },
+        .KeyingStarted => if m.state == .Checking || m.state == .Allocating {
+            m.state = .Securing
+        },
+        .KeysInstalled => if m.state == .Securing {
+            m.keys_installed = true
+            m.state = .Ready
+        },
+        .MediaConnected => {
+            if m.state == .Ready && m.keys_installed {
+                m.state = .Connected
+            } else if m.state == .Reconnecting {
+                m.state = .Connected
+                m.reconnect_attempts = 0
+            }
+        }
+        .RelayMigrated => if m.state == .Connected {
+            m.reconnect_attempts = 0
+            m.state = .Reconnecting
+        },
+        .ReconnectTimedOut => if m.state == .Reconnecting {
+            m.state = .Failed
+        }
+    }
+    m
+}
+
+/// Records the selected candidate.
+pub fn MediaTransport.select(move m: MediaTransport, candidate: Candidate) -> MediaTransport {
+    m.selected = .Some(candidate.clone())
+    m
+}
+
+/// Whether the transport can carry media or is on its way there.
+pub fn MediaTransport.is_live(m: MediaTransport) -> bool {
+    m.state.is_live()
+}
+
+/// Whether media is flowing.
+pub fn MediaTransport.is_connected(m: MediaTransport) -> bool {
+    m.state.is_connected()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn bytes_of_hex(hex: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex) ?? []
+}
+
+priv fn fixed32(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let bytes = bytes_of_hex(hex)
+    let i: u64 = 0
+    while i < 32 && i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    out
+}
+
+test "call actions map to their wire tags" {
+    assert CallAction.Offer.tag() == "offer"
+    assert CallAction.Accept.tag() == "accept"
+    assert CallAction.Terminate.tag() == "terminate"
+    assert CallAction.from_tag("preaccept") == .Some(.PreAccept)
+    assert CallAction.from_tag("nope") is .None
+}
+
+test "terminate reasons round-trip through their wire codes" {
+    assert TerminateReason.Timeout.code() == "timeout"
+    assert TerminateReason.AcceptedElsewhere.code() == "accepted_elsewhere"
+    assert TerminateReason.from_code("accepted_elsewhere") == .AcceptedElsewhere
+    assert TerminateReason.from_code("something_new") == .Other
+}
+
+test "offer, accept and terminate builders carry the call identity" {
+    let o = offer("call-1", "alice", "bob", "stanza-1", 1000, true, false, 16000, "cap")
+    assert o.validate() is .None
+    let a = accept(o.clone(), "stanza-2", "bob:1@s.whatsapp.net", 16000, "cap")
+    assert a.validate() is .None
+    assert a.call_id == "call-1"
+    assert a.answering_device == "bob:1@s.whatsapp.net"
+    assert a.video
+    let t = terminate(o, "stanza-3", .Busy)
+    assert t.validate() is .None
+    assert t.reason == .Busy
+}
+
+test "stanza validation names the missing field" {
+    let empty = OfferStanza {}
+    assert empty.validate() == .Some(.MissingCallId)
+    let no_creator = OfferStanza { call_id: "c", peer: "p", stanza_id: "s" }
+    assert no_creator.validate() == .Some(.MissingCallCreator)
+    let no_device = AcceptStanza { call_id: "c", call_creator: "a", peer: "p", stanza_id: "s" }
+    assert no_device.validate() == .Some(.MissingAnsweringDevice)
+}
+
+test "signalling session picks the first answering device" {
+    let s = start_outgoing("call-1", "alice", ["bob:1@dev", "bob:2@dev"], false)
+    let s = s.preaccept("bob:2@dev")
+    assert s.state == .PreAccepted
+    let s = s.accept("bob:1@dev")
+    assert s.state == .Accepted
+    assert s.answered_by() == .Some("bob:1@dev")
+    // A second device answering later is answered elsewhere, not a new answer.
+    let s = s.accept("bob:2@dev")
+    assert s.accepted_elsewhere
+    assert s.answered_by() == .Some("bob:1@dev")
+    let answer = s.accept_stanza("stanza-2", 16000, "cap") ?? AcceptStanza {}
+    assert answer.peer == "bob:1@dev"
+    assert answer.validate() is .None
+}
+
+test "a terminated signalling session ignores further accepts" {
+    let s = start_outgoing("call-1", "alice", ["bob:1@dev"], false)
+    let s = s.terminate(.Canceled)
+    assert s.is_closed()
+    assert s.reason == .Some(.Canceled)
+    let s = s.accept("bob:1@dev")
+    assert s.state == .Terminated
+    assert s.answered_by() is .None
+    assert s.terminate(.Timeout).reason == .Some(.Canceled)
+}
+
+test "an incoming offer starts in offering state" {
+    let o = offer("call-1", "alice", "me", "stanza-1", 10, true, false, 16000, "cap")
+    let s = start_incoming(o)
+    assert s.direction == .Incoming
+    assert s.state == .Offering
+    assert s.video
+    assert s.accept_stanza("s", 16000, "cap") is .None
+    let s = s.accept("me:1@dev")
+    let answer = s.accept_stanza("s", 16000, "cap") ?? AcceptStanza {}
+    assert answer.video
+}
+
+test "hbh key decoding accepts raw, base64 and double base64" {
+    let raw = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d")
+    assert raw.len() == 30
+    let once = std.enc.base64_str(raw, .Standard)
+    let twice = std.enc.base64_str(std.bytes.of_str(once), .Standard)
+    let a = decode_hbh_key(raw) ?? []
+    let b = decode_hbh_key(std.bytes.of_str(once)) ?? []
+    let c = decode_hbh_key(std.bytes.of_str(twice)) ?? []
+    assert std.bytes.eq(a, raw)
+    assert std.bytes.eq(b, raw)
+    assert std.bytes.eq(c, raw)
+    assert decode_hbh_key(std.bytes.of_str("short")) is .None
+}
+
+test "hbh derivation matches the two-stage HKDF vectors" {
+    let raw = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d")
+    let uplink = derive_hbh_srtcp_key_uplink(raw.clone()) ?? []
+    let downlink = derive_hbh_srtcp_key_downlink(raw.clone()) ?? []
+    let shared_srtcp = derive_hbh_srtcp_key_shared(raw.clone()) ?? []
+    let shared_srtp = derive_hbh_srtp_key_shared(raw.clone()) ?? []
+    assert std.enc.hex_str(uplink) == "e6fe8368789a23fcc9e1e8a7f1de3854183e2eea8e17048a7f61cb3a459f"
+    assert std.enc.hex_str(downlink) == "2bec3e085698cf33147c6ccdb6022fa56a830a43f0bd65a7efb57b27110a"
+    assert std.enc.hex_str(shared_srtcp) == "bf8b6a9e18e0d9c57adf86569a0732388c13c274670819d88b87fe6d827a"
+    assert std.enc.hex_str(shared_srtp) == "795db68b36290dbc73efb4d81013863b762848bfde638d8eddde1fe5fa26"
+    assert derive_hbh_srtcp_key_uplink(std.bytes.of_str("bad")) is .None
+}
+
+test "hbh keying material expands through the SRTP module" {
+    let raw = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d")
+    let keying = keying_from_hbh_srtcp_key_uplink(raw.clone()) ?? SrtpKeyingMaterial {}
+    let srtcp = expand_session_keys(keying.clone(), true) ?? SrtpSessionKeys {}
+    let key: Vec<u8> = []
+    key.push_bytes(keying.master_key)
+    let salt: Vec<u8> = []
+    salt.push_bytes(keying.master_salt)
+    let expected = zapfast_ui.srtp.derive_srtcp(
+        zapfast_ui.srtp.MasterKey { key: key, salt: salt },
+        0,
+        0,
+    ) ?? zapfast_ui.srtp.SessionKeys {}
+    assert srtcp.cipher_key == expected.enc
+    assert srtcp.auth_key == expected.auth
+    assert srtcp.salt == expected.salt
+    assert keying_from_crypto_key(std.bytes.of_str("short")) is .None
+}
+
+test "e2e keys match the call-key HKDF vectors" {
+    let call_key = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let keys = derive_e2e_keys(call_key, "abc:0@lid")
+    assert keys is .Some
+    assert derive_e2e_keys(bytes_of_hex("00"), "abc:0@lid") is .None
+
+    // The master key itself is pinned by the Rust derivation; check it via the
+    // same HKDF inputs with an independent hex vector.
+    let zero_salt: [u8; 32] = [0; 32]
+    let master: Vec<u8> = hkdf_sha256(zero_salt, call_key, std.bytes.of_str("abc:0@lid"), 46) ?? []
+    assert std.enc.hex_str(master) == "d06f56168fc83d3051087df61bc8daafc2d844cc9c2711ff3f55a607b952fcebfb0a5241d37af1c12d9710aeba0c"
+}
+
+test "e2e key derivation expands a raw epoch for each participant" {
+    let raw = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let alice = derive_e2e_keys_from_raw_epoch(raw.clone(), "alice:0@lid") ?? SrtpSessionKeys {}
+    let bob = derive_e2e_keys_from_raw_epoch(raw.clone(), "bob:0@lid") ?? SrtpSessionKeys {}
+    assert alice.cipher_key != bob.cipher_key
+    assert derive_e2e_keys_from_raw_epoch(raw.clone(), "alice:0@lid") is .Some
+}
+
+test "participant ids normalize resources and bare lids" {
+    assert format_participant_id("5551234@s.whatsapp.net") == "5551234@s.whatsapp.net"
+    assert format_participant_id("5551234@s.whatsapp.net/0") == "5551234@s.whatsapp.net"
+    assert format_participant_id("abc@lid") == "abc:0@lid"
+    assert format_participant_id("abc:4@lid") == "abc:4@lid"
+    assert format_participant_id("abc:4@lid/device") == "abc:4@lid"
+    assert format_participant_id("plain") == "plain"
+}
+
+test "epoch ring accepts only newer epochs" {
+    let ring = EpochRing {}
+    let raw = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let ring = ring.install(EpochKey { id: 2, raw: raw.clone() }) ?? EpochRing {}
+    assert ring.current is .Some
+    assert ring.install(EpochKey { id: 2, raw: raw.clone() }) is .None
+    assert ring.install(EpochKey { id: 1, raw: raw.clone() }) is .None
+    let next = ring.clone().install(EpochKey { id: 3, raw: raw.clone() })
+    assert next is .Some
+    assert ring.keys_for("alice:0@lid") is .Some
+    assert ring.install(EpochKey { id: 4, raw: bytes_of_hex("00") }) is .None
+}
+
+test "relay endpoints are filtered, ordered and selected by preference" {
+    let web = RelayEndpoint {
+        relay_id: 2,
+        relay_name: "web",
+        token_id: 0,
+        auth_token_id: 1,
+        addresses: [RelayAddress { ipv4: .Some("1.2.3.4"), port: WEB_CLIENT_RELAY_PORT }],
+    }
+    let outbound = RelayEndpoint {
+        relay_id: 1,
+        relay_name: "out",
+        token_id: 1,
+        auth_token_id: 1,
+        addresses: [RelayAddress { ipv4: .Some("5.6.7.8"), port: DEFAULT_RELAY_PORT }],
+    }
+    let fna = RelayEndpoint {
+        relay_id: 0,
+        relay_name: "fna",
+        is_fna: true,
+        addresses: [RelayAddress { ipv4: .Some("9.9.9.9"), port: DEFAULT_RELAY_PORT }],
+    }
+    let data = RelayData {
+        relay_tokens: [bytes_of_hex("aa"), bytes_of_hex("bb")],
+        auth_tokens: [bytes_of_hex("cc"), bytes_of_hex("dd")],
+        endpoints: [fna.clone(), outbound.clone(), web.clone()],
+    }
+    let chosen = media_relay_endpoint(data.clone()) ?? RelayEndpoint {}
+    assert chosen.relay_id == 2
+    assert chosen.relay_name == "web"
+
+    let sorted = outbound_relay_endpoints(data.clone())
+    assert sorted.len() == 2
+    assert sorted[0].relay_id == 1
+    assert sorted[1].relay_id == 2
+
+    // Without the web-port entry, the outbound (auth_token_id != 0) wins.
+    let without_web = RelayData {
+        relay_tokens: data.relay_tokens.clone(),
+        auth_tokens: data.auth_tokens.clone(),
+        endpoints: [fna.clone(), outbound.clone()],
+    }
+    let chosen2 = media_relay_endpoint(without_web) ?? RelayEndpoint {}
+    assert chosen2.relay_id == 1
+}
+
+test "relay selection still returns an unusable endpoint for a precise error" {
+    let no_token = RelayEndpoint {
+        relay_id: 7,
+        relay_name: "tokenless",
+        auth_token_id: 0,
+        addresses: [RelayAddress { ipv4: .Some("1.1.1.1"), port: DEFAULT_RELAY_PORT }],
+    }
+    let data = RelayData { endpoints: [no_token.clone()] }
+    let chosen = media_relay_endpoint(data) ?? RelayEndpoint {}
+    assert chosen.relay_id == 7
+    assert select_auth_token([], 0) == []
+    assert token_to_ice_ufrag(bytes_of_hex("6162")) == "YWI="
+    assert token_to_ice_ufrag([]) == ""
+}
+
+test "relay merge keeps base fields the patch omits" {
+    let base = RelayData {
+        hbh_key: .Some(bytes_of_hex("aa")),
+        uuid: "base-uuid",
+        endpoints: [RelayEndpoint { relay_id: 1 }],
+    }
+    let patch = RelayData {
+        hbh_key: .Some(bytes_of_hex("bb")),
+        uuid: "",
+        self_pid: .Some(4),
+        endpoints: [],
+    }
+    let merged = merge_relay_data(base, patch)
+    assert merged.hbh_key == .Some(bytes_of_hex("bb"))
+    assert merged.uuid == "base-uuid"
+    assert merged.self_pid == .Some(4)
+    assert merged.endpoints.len() == 1
+}
+
+test "candidate priorities and selection follow ICE ordering" {
+    assert type_preference(.Host) > type_preference(.ServerReflexive)
+    assert type_preference(.ServerReflexive) > type_preference(.Relay)
+    let host = candidate_priority(.Host, 1, 0)
+    let relay = candidate_priority(.Relay, 1, 0)
+    assert host > relay
+    assert (host & 0xff) == 255
+
+    let host_candidate = Candidate {
+        kind: .Host,
+        ipv4: .Some("10.0.0.1"),
+        port: 5000,
+        priority: host,
+    }
+    let relay_candidate_value = Candidate {
+        kind: .Relay,
+        ipv4: .Some("1.2.3.4"),
+        port: 3478,
+        priority: relay,
+    }
+    let unusable = Candidate {
+        kind: .Host,
+        ipv4: .None,
+        ipv6: .None,
+        port: 0,
+        priority: 0xffffffff,
+    }
+    assert !unusable.usable()
+    let sorted = sort_candidates([relay_candidate_value.clone(), host_candidate.clone()])
+    assert sorted[0].kind == .Host
+    assert sorted[1].kind == .Relay
+    let chosen = select_candidate([unusable, relay_candidate_value.clone(), host_candidate]) ?? Candidate {}
+    assert chosen.kind == .Host
+
+    let endpoint = RelayEndpoint {
+        relay_id: 3,
+        auth_token_id: 1,
+        addresses: [RelayAddress { ipv4: .Some("1.2.3.4"), port: 3480 }],
+    }
+    assert relay_candidate(endpoint.clone(), false) is .None
+    let from_relay = relay_candidate(endpoint, true) ?? Candidate {}
+    assert from_relay.kind == .Relay
+    assert from_relay.port == 3480
+    assert from_relay.usable()
+}
+
+test "STUN headers parse and classify" {
+    let packet = [0u8, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let header = parse_stun_header(packet) ?? StunHeader {}
+    assert header.msg_type == MSG_BINDING_REQUEST
+    assert header.length == 0
+    assert header.transaction_id[0] == 1
+    assert header.transaction_id[11] == 12
+    assert parse_stun_header([0u8, 1, 0, 0, 0, 0, 0, 0]) is .None
+    assert stun_is_success(MSG_BINDING_SUCCESS)
+    assert stun_is_success(MSG_ALLOCATE_SUCCESS)
+    assert !stun_is_success(MSG_BINDING_REQUEST)
+    assert stun_is_error(MSG_ALLOCATE_ERROR)
+    assert stun_is_error(MSG_BINDING_ERROR)
+    assert stun_error_code(4, 86) == 486
+    assert stun_error_code(4, 27) == 427
+}
+
+test "key exchange completes only after both hellos" {
+    let alice_random = fixed32("1111111111111111111111111111111111111111111111111111111111111111")
+    let bob_random = fixed32("2222222222222222222222222222222222222222222222222222222222222222")
+    let raw = bytes_of_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+
+    let alice = begin_exchange(.Initiator, alice_random, 1)
+    assert alice.clone().complete(raw.clone(), "alice:0@lid") is .None
+    let alice = alice.send_hello() ?? KeyExchange {}
+    assert alice.state == .HelloSent
+    // A hello cannot be sent twice.
+    assert alice.clone().send_hello() is .None
+
+    let bob = begin_exchange(.Responder, bob_random, 1)
+    let bob = bob.receive_hello(alice.local_random, 1) ?? KeyExchange {}
+    assert bob.state == .HelloReceived
+    let bob = bob.send_hello() ?? KeyExchange {}
+    assert bob.state == .HelloReceived
+    assert bob.sent_hello
+
+    let alice = alice.receive_hello(bob.local_random, 1) ?? KeyExchange {}
+    assert alice.state == .HelloReceived
+    let alice = alice.complete(raw.clone(), "alice:0@lid") ?? KeyExchange {}
+    assert alice.is_established()
+    assert alice.peer_epoch() == .Some(1)
+    assert alice.keys is .Some
+
+    // Bob already has Alice's hello; completing installs the shared raw key.
+    let bob = bob.complete(raw.clone(), "bob:0@lid") ?? KeyExchange {}
+    assert bob.is_established()
+    // Each side derives its own direction's keys from its own participant id.
+    let alice_keys = alice.keys ?? SrtpSessionKeys {}
+    let bob_keys = bob.keys ?? SrtpSessionKeys {}
+    assert alice_keys.cipher_key != bob_keys.cipher_key
+
+    let failed = alice.fail()
+    assert failed.state == .Failed
+    assert failed.keys is .None
+    assert failed.receive_hello(bob_random, 1) is .None
+}
+
+test "media transport follows the relay allocation path" {
+    let m = MediaTransport {}
+    let m = m.advance(.ResolveRelay)
+    assert m.state == .Gathering
+    let m = m.advance(.RelayResolved)
+    assert m.used_relay
+    assert m.state == .Connecting
+    let m = m.advance(.CandidateSelected)
+    assert m.state == .Allocating
+    let m = m.advance(.AllocateSucceeded)
+    assert m.state == .Checking
+    let m = m.advance(.IceConnected)
+    assert m.state == .Securing
+    let m = m.advance(.KeysInstalled)
+    assert m.state == .Ready
+    assert m.keys_installed
+    let m = m.advance(.MediaConnected)
+    assert m.state == .Connected
+    assert m.is_connected()
+    assert m.is_live()
+
+    let migrated = m.advance(.RelayMigrated)
+    assert migrated.state == .Reconnecting
+    let back = migrated.advance(.MediaConnected)
+    assert back.state == .Connected
+    assert back.reconnect_attempts == 0
+    let closed = back.advance(.Disconnect)
+    assert closed.state == .Closed
+    assert closed.state.is_terminal()
+    // Terminal states stay put.
+    assert closed.advance(.ResolveRelay).state == .Closed
+}
+
+test "media transport takes the direct path without a relay" {
+    let m = MediaTransport {}
+    let m = m.advance(.ResolveRelay)
+    let m = m.advance(.LocalCandidatesReady)
+    assert m.state == .Connecting
+    let m = m.advance(.CandidateSelected)
+    assert !m.used_relay
+    assert m.state == .Checking
+    let m = m.advance(.IceConnected)
+    assert m.state == .Securing
+    let m = m.advance(.KeysInstalled)
+    let m = m.advance(.MediaConnected)
+    assert m.state == .Connected
+}
+
+test "media transport fails on allocation errors and ignores out-of-order events" {
+    let m = MediaTransport {}
+    // An event for a later phase is ignored while idle.
+    assert m.clone().advance(.MediaConnected).state == .Idle
+    let m = m.advance(.RelayResolved)
+    let m = m.advance(.CandidateSelected)
+    assert m.state == .Allocating
+    let failed = m.clone().advance(.AllocateFailed(486))
+    assert failed.state == .Failed
+    assert failed.error_code == 486
+    assert failed.state.is_terminal()
+
+    let timed_out = m.clone().advance(.AllocateTimedOut)
+    assert timed_out.state == .Failed
+
+    let direct = m.clone().advance(.AllocateSucceeded).advance(.IceConnected)
+    assert direct.state == .Securing
+    // Keys cannot be installed while still checking.
+    let still_checking = m.clone().advance(.AllocateSucceeded)
+    assert still_checking.advance(.KeysInstalled).state == .Checking
+
+    let ready = MediaTransport { state: .Ready, keys_installed: false }
+    assert ready.advance(.MediaConnected).state == .Ready
+    let setup_failed = m.advance(.SetupFailed)
+    assert setup_failed.state == .Failed
+}
+
+test "media transport tracks a selected candidate" {
+    let m = MediaTransport {}
+    let candidate = Candidate {
+        kind: .Relay,
+        ipv4: .Some("1.2.3.4"),
+        port: 3480,
+        priority: candidate_priority(.Relay, 1, 0),
+    }
+    let m = m.select(candidate.clone())
+    assert m.selected is .Some
+    let selected = m.selected ?? Candidate {}
+    assert selected.ipv4 == .Some("1.2.3.4")
+}

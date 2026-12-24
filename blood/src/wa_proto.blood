@@ -1,0 +1,708 @@
+//! Protobuf wire codec and the core WhatsApp protobuf structures.
+//!
+//! The wire format is a sequence of tagged fields: a varint tag carries the
+//! field number in bits 3.. and the wire type in bits 0..2, followed by a
+//! payload whose shape the wire type names. This module reads and writes
+//! varints, fixed32, fixed64 and length-delimited values, iterates a
+//! message's fields, and encodes and decodes the core WhatsApp message shapes
+//! (`MessageKey`, `ExtendedText`, `Message` and the `MessageFrame` that
+//! carries them with a timestamp).
+//!
+//! Skipped:
+//! - protobuf groups (wire types 3 and 4) and the deprecated fixed 0/6/7
+//!   wire types, which fail as malformed fields;
+//! - packed repeated fields: callers iterate the unpacked fields;
+//! - the rest of the WhatsApp schema (media, protocol, polls, interactive
+//!   messages and app-state payloads), which stays in Rust until its worker
+//!   layer moves over.
+
+namespace zapfast_ui.wa_proto
+
+/// Wire type for a varint: int32, int64, uint32, uint64, sint32, sint64,
+/// bool and enum.
+pub const WIRE_VARINT: u32 = 0
+/// Wire type for a 64-bit fixed value: fixed64, sfixed64 and double.
+pub const WIRE_FIXED64: u32 = 1
+/// Wire type for a length-delimited value: string, bytes and nested messages.
+pub const WIRE_LEN: u32 = 2
+/// Wire type for a 32-bit fixed value: fixed32, sfixed32 and float.
+pub const WIRE_FIXED32: u32 = 5
+
+/// The largest field number protobuf allows (2^29 - 1).
+const MAX_FIELD_NUMBER: u64 = 0x1fff_ffff
+
+/// MessageKey: identifies one WhatsApp message.
+const KEY_REMOTE_JID: u32 = 1
+const KEY_FROM_ME: u32 = 2
+const KEY_ID: u32 = 3
+const KEY_PARTICIPANT: u32 = 4
+
+/// Message: the content wrapper of one message.
+const MSG_CONVERSATION: u32 = 1
+const MSG_EXTENDED_TEXT: u32 = 6
+
+/// ExtendedTextMessage: a text message with preview metadata.
+const TEXT_TEXT: u32 = 1
+const TEXT_MATCHED_TEXT: u32 = 2
+const TEXT_CANONICAL_URL: u32 = 3
+const TEXT_DESCRIPTION: u32 = 4
+const TEXT_TITLE: u32 = 5
+
+/// WebMessageInfo: the frame WhatsApp sends for a message in chat history
+/// and notifications.
+const FRAME_KEY: u32 = 1
+const FRAME_MESSAGE: u32 = 2
+const FRAME_TIMESTAMP: u32 = 3
+
+/// A cursor over an encoded protobuf message.
+pub struct Reader {
+    pub data: Vec<u8> = [],
+    pub pos: u64 = 0,
+}
+
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data: data.to_vec(), pos: 0 }
+}
+
+/// Whether the reader reached the end of the encoded bytes.
+pub fn Reader.at_end(r: Reader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// The next field in the message, advancing the reader past it.
+pub fn Reader.take_field(mut r: Reader) -> Option<Field> {
+    let field = next_field(r.data.view_of(), r.pos)?
+    r.pos = field.next
+    .Some(field)
+}
+
+/// Reads a varint from the reader, advancing past it.
+pub fn Reader.take_varint(mut r: Reader) -> Option<u64> {
+    let (value, next) = read_varint(r.data.view_of(), r.pos)?
+    r.pos = next
+    .Some(value)
+}
+
+/// Reads a fixed32 from the reader, advancing past it.
+pub fn Reader.take_fixed32(mut r: Reader) -> Option<u32> {
+    let (value, next) = read_fixed32(r.data.view_of(), r.pos)?
+    r.pos = next
+    .Some(value)
+}
+
+/// Reads a fixed64 from the reader, advancing past it.
+pub fn Reader.take_fixed64(mut r: Reader) -> Option<u64> {
+    let (value, next) = read_fixed64(r.data.view_of(), r.pos)?
+    r.pos = next
+    .Some(value)
+}
+
+/// Reads a length-delimited value from the reader, advancing past it.
+pub fn Reader.take_length_delimited(mut r: Reader) -> Option<Vec<u8>> {
+    let (bytes, next) = read_length_delimited(r.data.view_of(), r.pos)?
+    r.pos = next
+    .Some(bytes)
+}
+
+/// Reads a length-delimited value and validates it as UTF-8.
+pub fn Reader.take_string(mut r: Reader) -> Option<str> {
+    let (bytes, next) = read_length_delimited(r.data.view_of(), r.pos)?
+    let text = bytes_to_str(bytes.view_of())?
+    r.pos = next
+    .Some(text)
+}
+
+/// Reads a varint from `data` at `at` and returns the value and the offset
+/// just past it.
+pub fn read_varint(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let pos = at
+    while pos < data.len() && shift < 64 {
+        let byte = data[pos]
+        // The tenth byte only has one data bit left, and no continuation.
+        if shift == 63 && (byte & 0x7e) != 0 {
+            return .None
+        }
+        value = value | ((byte & 0x7f).to_u64() << shift)
+        pos += 1
+        if (byte & 0x80) == 0 {
+            return .Some((value, pos))
+        }
+        shift += 7
+    }
+    .None
+}
+
+/// Writes a varint to `out`.
+pub fn write_varint(mut out: Vec<u8>, value: u64) {
+    let remaining = value
+    while remaining >= 0x80 {
+        out.push(((remaining & 0x7f).to_u8()) | 0x80)
+        remaining = remaining >> 7
+    }
+    out.push(remaining.to_u8())
+}
+
+/// Reads a little-endian fixed32 from `data` at `at`, returning the value
+/// and the offset just past it.
+pub fn read_fixed32(data: [u8], at: u64) -> Option<(u32, u64)> {
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    .Some((std.bytes.load_u32_le(data, at), at + 4))
+}
+
+/// Writes a little-endian fixed32 to `out`.
+pub fn write_fixed32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push(((value >> 16) & 0xff).to_u8())
+    out.push(((value >> 24) & 0xff).to_u8())
+}
+
+/// Reads a little-endian fixed64 from `data` at `at`, returning the value
+/// and the offset just past it.
+pub fn read_fixed64(data: [u8], at: u64) -> Option<(u64, u64)> {
+    if at > data.len() || data.len() - at < 8 {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        value = value | (data[at + i].to_u64() << (i * 8))
+        i += 1
+    }
+    .Some((value, at + 8))
+}
+
+/// Writes a little-endian fixed64 to `out`.
+pub fn write_fixed64(mut out: Vec<u8>, value: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        out.push(((value >> (i * 8)) & 0xff).to_u8())
+        i += 1
+    }
+}
+
+/// Reads a length prefix and its bytes from `data` at `at`, returning the
+/// bytes and the offset just past them.
+pub fn read_length_delimited(data: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    let (length, after_len) = read_varint(data, at)?
+    if length > data.len() - after_len {
+        return .None
+    }
+    let end = after_len + length
+    let out: Vec<u8> = []
+    let pos = after_len
+    while pos < end {
+        out.push(data[pos])
+        pos += 1
+    }
+    .Some((out, end))
+}
+
+/// Writes a length prefix and `bytes` to `out`.
+pub fn write_length_delimited(mut out: Vec<u8>, bytes: [u8]) {
+    write_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+/// Writes the tag for `field` with wildcard wire type `wire`.
+pub fn write_tag(mut out: Vec<u8>, field: u32, wire: u32) {
+    write_varint(mut out, (field.to_u64() << 3) | wire.to_u64())
+}
+
+/// Writes a length-delimited string field to `out`.
+pub fn write_string_field(mut out: Vec<u8>, field: u32, value: str) {
+    let bytes = std.bytes.of_str(value)
+    write_tag(mut out, field, WIRE_LEN)
+    write_length_delimited(mut out, bytes)
+}
+
+/// Writes a length-delimited bytes field to `out`.
+pub fn write_bytes_field(mut out: Vec<u8>, field: u32, bytes: [u8]) {
+    write_tag(mut out, field, WIRE_LEN)
+    write_length_delimited(mut out, bytes)
+}
+
+/// Writes a varint field to `out`.
+pub fn write_varint_field(mut out: Vec<u8>, field: u32, value: u64) {
+    write_tag(mut out, field, WIRE_VARINT)
+    write_varint(mut out, value)
+}
+
+/// Writes a bool field to `out`.
+pub fn write_bool_field(mut out: Vec<u8>, field: u32, value: bool) {
+    let encoded: u64 = 1
+    if !value {
+        encoded = 0
+    }
+    write_varint_field(mut out, field, encoded)
+}
+
+/// One decoded field: its number and wire type plus the payload slot that
+/// wire type fills (`varint`, `fixed32`, `fixed64` or `bytes`).
+@derive(Eq)
+pub struct Field {
+    pub number: u32 = 0
+    pub wire: u32 = 0
+    pub varint: u64 = 0
+    pub fixed32: u32 = 0
+    pub fixed64: u64 = 0
+    pub bytes: Vec<u8> = [],
+    /// Offset just past this field.
+    pub next: u64 = 0,
+}
+
+/// Reads the field starting at `at`, returning it with its end offset.
+/// Unknown wire types and truncated payloads fail.
+pub fn next_field(data: [u8], at: u64) -> Option<Field> {
+    let (tag, after_tag) = read_varint(data, at)?
+    let wire = (tag & 7).to_u32()
+    let raw_number = tag >> 3
+    if raw_number == 0 || raw_number > MAX_FIELD_NUMBER {
+        return .None
+    }
+    let number = raw_number.to_u32()
+    if wire == WIRE_VARINT {
+        let (value, next) = read_varint(data, after_tag)?
+        return .Some(Field { number: number, wire: wire, varint: value, next: next })
+    }
+    if wire == WIRE_FIXED64 {
+        let (value, next) = read_fixed64(data, after_tag)?
+        return .Some(Field { number: number, wire: wire, fixed64: value, next: next })
+    }
+    if wire == WIRE_LEN {
+        let (bytes, next) = read_length_delimited(data, after_tag)?
+        return .Some(Field {
+            number: number,
+            wire: wire,
+            bytes: bytes,
+            next: next,
+        })
+    }
+    if wire == WIRE_FIXED32 {
+        let (value, next) = read_fixed32(data, after_tag)?
+        return .Some(Field { number: number, wire: wire, fixed32: value, next: next })
+    }
+    .None
+}
+
+/// Decodes every field in a message, rejecting malformed bytes.
+pub fn field_list(data: [u8]) -> Option<Vec<Field>> {
+    let out: Vec<Field> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let field = next_field(data, pos)?
+        let next = field.next
+        if next <= pos {
+            return .None
+        }
+        out.push(field)
+        pos = next
+    }
+    .Some(out)
+}
+
+/// The first field with the given number, if the message carries one.
+pub fn find_field(data: [u8], number: u32) -> Option<Field> {
+    let list = field_list(data)?
+    for field in list {
+        if field.number == number {
+            return .Some(field.clone())
+        }
+    }
+    .None
+}
+
+/// Identifies one WhatsApp message in a chat.
+@derive(Eq)
+pub struct MessageKey {
+    pub remote_jid: str = ""
+    pub from_me: bool = false
+    pub id: str = ""
+    pub participant: str = ""
+}
+
+/// Encodes a message key as protobuf bytes.
+pub fn encode_message_key(key: MessageKey) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !key.remote_jid.is_empty() {
+        write_string_field(mut out, KEY_REMOTE_JID, key.remote_jid.clone())
+    }
+    if key.from_me {
+        write_bool_field(mut out, KEY_FROM_ME, true)
+    }
+    if !key.id.is_empty() {
+        write_string_field(mut out, KEY_ID, key.id.clone())
+    }
+    if !key.participant.is_empty() {
+        write_string_field(mut out, KEY_PARTICIPANT, key.participant.clone())
+    }
+    out
+}
+
+/// Decodes a message key, ignoring fields it does not know.
+pub fn decode_message_key(data: [u8]) -> Option<MessageKey> {
+    let key = MessageKey {}
+    let list = field_list(data)?
+    for field in list {
+        if field.number == KEY_REMOTE_JID && field.wire == WIRE_LEN {
+            key.remote_jid = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == KEY_FROM_ME && field.wire == WIRE_VARINT {
+            key.from_me = field.varint != 0
+        } else if field.number == KEY_ID && field.wire == WIRE_LEN {
+            key.id = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == KEY_PARTICIPANT && field.wire == WIRE_LEN {
+            key.participant = bytes_to_str(field.bytes.view_of())?
+        }
+    }
+    .Some(key)
+}
+
+/// A text message with WhatsApp's link preview metadata.
+@derive(Eq)
+pub struct ExtendedText {
+    pub text: str = ""
+    pub matched_text: str = ""
+    pub canonical_url: str = ""
+    pub description: str = ""
+    pub title: str = ""
+}
+
+/// Encodes an extended text message as protobuf bytes.
+pub fn encode_extended_text(text: ExtendedText) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !text.text.is_empty() {
+        write_string_field(mut out, TEXT_TEXT, text.text.clone())
+    }
+    if !text.matched_text.is_empty() {
+        write_string_field(mut out, TEXT_MATCHED_TEXT, text.matched_text.clone())
+    }
+    if !text.canonical_url.is_empty() {
+        write_string_field(mut out, TEXT_CANONICAL_URL, text.canonical_url.clone())
+    }
+    if !text.description.is_empty() {
+        write_string_field(mut out, TEXT_DESCRIPTION, text.description.clone())
+    }
+    if !text.title.is_empty() {
+        write_string_field(mut out, TEXT_TITLE, text.title.clone())
+    }
+    out
+}
+
+/// Decodes an extended text message, ignoring fields it does not know.
+pub fn decode_extended_text(data: [u8]) -> Option<ExtendedText> {
+    let text = ExtendedText {}
+    let list = field_list(data)?
+    for field in list {
+        if field.number == TEXT_TEXT && field.wire == WIRE_LEN {
+            text.text = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == TEXT_MATCHED_TEXT && field.wire == WIRE_LEN {
+            text.matched_text = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == TEXT_CANONICAL_URL && field.wire == WIRE_LEN {
+            text.canonical_url = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == TEXT_DESCRIPTION && field.wire == WIRE_LEN {
+            text.description = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == TEXT_TITLE && field.wire == WIRE_LEN {
+            text.title = bytes_to_str(field.bytes.view_of())?
+        }
+    }
+    .Some(text)
+}
+
+/// A WhatsApp message's content: either plain conversation text or an
+/// extended text message carrying preview metadata.
+@derive(Eq)
+pub struct Message {
+    pub conversation: str = ""
+    pub extended_text: Option<ExtendedText> = .None
+}
+
+/// Encodes a message as protobuf bytes.
+pub fn encode_message(message: Message) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !message.conversation.is_empty() {
+        write_string_field(mut out, MSG_CONVERSATION, message.conversation.clone())
+    }
+    if message.extended_text is .Some(extended) {
+        let nested = encode_extended_text(extended)
+        write_bytes_field(mut out, MSG_EXTENDED_TEXT, nested.view_of())
+    }
+    out
+}
+
+/// Decodes a message, ignoring fields it does not know.
+pub fn decode_message(data: [u8]) -> Option<Message> {
+    let message = Message {}
+    let list = field_list(data)?
+    for field in list {
+        if field.number == MSG_CONVERSATION && field.wire == WIRE_LEN {
+            message.conversation = bytes_to_str(field.bytes.view_of())?
+        } else if field.number == MSG_EXTENDED_TEXT && field.wire == WIRE_LEN {
+            message.extended_text = .Some(decode_extended_text(field.bytes.view_of())?)
+        }
+    }
+    .Some(message)
+}
+
+/// The wrapper WhatsApp sends for a message in chat history and
+/// notifications (`WebMessageInfo`): its key, its content and its server
+/// timestamp in milliseconds.
+@derive(Eq)
+pub struct MessageFrame {
+    pub key: MessageKey = MessageKey {}
+    pub message: Message = Message {}
+    pub timestamp: u64 = 0
+}
+
+/// Encodes a message frame as protobuf bytes.
+pub fn encode_message_frame(frame: MessageFrame) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !message_key_is_empty(frame.key.clone()) {
+        let encoded_key = encode_message_key(frame.key.clone())
+        write_bytes_field(mut out, FRAME_KEY, encoded_key.view_of())
+    }
+    if !message_is_empty(frame.message.clone()) {
+        let encoded_message = encode_message(frame.message.clone())
+        write_bytes_field(mut out, FRAME_MESSAGE, encoded_message.view_of())
+    }
+    if frame.timestamp != 0 {
+        write_varint_field(mut out, FRAME_TIMESTAMP, frame.timestamp)
+    }
+    out
+}
+
+/// Decodes a message frame, ignoring fields it does not know.
+pub fn decode_message_frame(data: [u8]) -> Option<MessageFrame> {
+    let frame = MessageFrame {}
+    let list = field_list(data)?
+    for field in list {
+        if field.number == FRAME_KEY && field.wire == WIRE_LEN {
+            frame.key = decode_message_key(field.bytes.view_of())?
+        } else if field.number == FRAME_MESSAGE && field.wire == WIRE_LEN {
+            frame.message = decode_message(field.bytes.view_of())?
+        } else if field.number == FRAME_TIMESTAMP && field.wire == WIRE_VARINT {
+            frame.timestamp = field.varint
+        }
+    }
+    .Some(frame)
+}
+
+priv fn message_key_is_empty(key: MessageKey) -> bool {
+    key.remote_jid.is_empty()
+        && !key.from_me
+        && key.id.is_empty()
+        && key.participant.is_empty()
+}
+
+priv fn message_is_empty(message: Message) -> bool {
+    message.conversation.is_empty() && message.extended_text.is_none()
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> Option<str> {
+    let out: Option<str> = try {
+        Option.Some(std.text.from_utf8(bytes.to_vec())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    out
+}
+
+test "varints round-trip across the width" {
+    let values: Vec<u64> = [
+        0,
+        1,
+        127,
+        128,
+        300,
+        16_384,
+        0xffff_ffff,
+        0x1_0000_0000,
+        0x7fff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+    ]
+    for value in values {
+        let out: Vec<u8> = []
+        write_varint(mut out, value)
+        let decoded = read_varint(out.view_of(), 0)
+        assert decoded is .Some
+        let (got, next) = decoded ?? (0, 0)
+        assert got == value
+        assert next == out.len()
+    }
+}
+
+test "varint encodes known bytes and rejects bad input" {
+    let out: Vec<u8> = []
+    write_varint(mut out, 300)
+    assert out.len() == 2
+    assert out[0] == 0xac
+    assert out[1] == 0x02
+    assert read_varint(out.view_of(), 0) is .Some
+
+    let truncated: Vec<u8> = [0x80]
+    assert read_varint(truncated.view_of(), 0) is .None
+
+    let overflow: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]
+    assert read_varint(overflow.view_of(), 0) is .None
+
+    let eleven: Vec<u8> = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    assert read_varint(eleven.view_of(), 0) is .None
+}
+
+test "fixed32 and fixed64 are little-endian and bounds checked" {
+    let out: Vec<u8> = []
+    write_fixed32(mut out, 0x1234_5678)
+    assert out.len() == 4
+    assert out[0] == 0x78
+    assert out[1] == 0x56
+    assert out[2] == 0x34
+    assert out[3] == 0x12
+    let (word, next) = read_fixed32(out.view_of(), 0) ?? (0, 0)
+    assert word == 0x1234_5678
+    assert next == 4
+
+    let long: Vec<u8> = []
+    write_fixed64(mut long, 0x0102_0304_0506_0708)
+    assert long.len() == 8
+    assert long[0] == 0x08
+    assert long[7] == 0x01
+    let (word64, next64) = read_fixed64(long.view_of(), 0) ?? (0, 0)
+    assert word64 == 0x0102_0304_0506_0708
+    assert next64 == 8
+
+    assert read_fixed32(out.slice(0, 3), 0) is .None
+    assert read_fixed32(out.view_of(), 1) is .None
+    assert read_fixed64(long.slice(0, 7), 0) is .None
+}
+
+test "length-delimited values round-trip and reject truncation" {
+    let out: Vec<u8> = []
+    write_length_delimited(mut out, b"hello")
+    assert out[0] == 5
+    let decoded = read_length_delimited(out.view_of(), 0)
+    assert decoded is .Some
+    let (bytes, next) = decoded ?? ([], 0)
+    assert std.bytes.eq(bytes.view_of(), b"hello")
+    assert next == out.len()
+
+    let truncated: Vec<u8> = [5, 'h', 'i']
+    assert read_length_delimited(truncated.view_of(), 0) is .None
+}
+
+test "field iteration yields every wire type in order" {
+    let out: Vec<u8> = []
+    write_varint_field(mut out, 1, 42)
+    write_bytes_field(mut out, 2, b"abc")
+    write_tag(mut out, 3, WIRE_FIXED32)
+    write_fixed32(mut out, 0x0102_0304)
+    write_tag(mut out, 4, WIRE_FIXED64)
+    write_fixed64(mut out, 0x0102_0304_0506_0708)
+    write_bool_field(mut out, 5, true)
+
+    let list = field_list(out.view_of()) ?? []
+    assert list.len() == 5
+    assert list[0].number == 1
+    assert list[0].wire == WIRE_VARINT
+    assert list[0].varint == 42
+    assert list[1].number == 2
+    assert list[1].wire == WIRE_LEN
+    assert std.bytes.eq(list[1].bytes.view_of(), b"abc")
+    assert list[2].number == 3
+    assert list[2].fixed32 == 0x0102_0304
+    assert list[3].number == 4
+    assert list[3].fixed64 == 0x0102_0304_0506_0708
+    assert list[4].number == 5
+    assert list[4].varint == 1
+
+    let reader = Reader.new(out.view_of())
+    let first = Reader.take_field(mut reader) ?? Field {}
+    assert first.number == 1
+    assert !Reader.at_end(reader)
+    assert find_field(out.view_of(), 4) is .Some
+}
+
+test "field iteration rejects malformed messages" {
+    let empty: Vec<u8> = []
+    assert field_list(empty.view_of()) is .Some
+    let zero_tag: Vec<u8> = [0x08]
+    assert field_list(zero_tag.view_of()) is .None
+    let group: Vec<u8> = [0x0b, 0x0c]
+    assert field_list(group.view_of()) is .None
+    let truncated_len: Vec<u8> = [0x12, 0x05, 'a']
+    assert field_list(truncated_len.view_of()) is .None
+    let truncated_fixed: Vec<u8> = [0x15, 0x01, 0x02]
+    assert field_list(truncated_fixed.view_of()) is .None
+}
+
+test "message keys round-trip and skip unknown fields" {
+    let key = MessageKey {
+        remote_jid: "123@s.whatsapp.net",
+        from_me: true,
+        id: "3EB0ABC",
+        participant: "456@s.whatsapp.net",
+    }
+    let encoded = encode_message_key(key.clone())
+    let decoded = decode_message_key(encoded.view_of()) ?? MessageKey {}
+    assert decoded == key
+
+    let unknown: Vec<u8> = []
+    write_bytes_field(mut unknown, KEY_ID, b"MSG")
+    write_varint_field(mut unknown, 99, 7)
+    let parsed = decode_message_key(unknown.view_of()) ?? MessageKey {}
+    assert parsed.id == "MSG"
+    assert !parsed.from_me
+    assert parsed.remote_jid.is_empty()
+}
+
+test "messages round-trip conversation and extended text" {
+    let plain = encode_message(Message { conversation: "hi" })
+    let decoded_plain = decode_message(plain.view_of()) ?? Message {}
+    assert decoded_plain.conversation == "hi"
+    assert decoded_plain.extended_text is .None
+
+    let extended = ExtendedText {
+        text: "see https://example.com",
+        matched_text: "example.com",
+        canonical_url: "https://example.com",
+        description: "Example",
+        title: "Example site",
+    }
+    let encoded = encode_message(Message { extended_text: .Some(extended.clone()) })
+    let decoded = decode_message(encoded.view_of()) ?? Message {}
+    assert decoded.conversation.is_empty()
+    assert decoded.extended_text is .Some
+    let got = decoded.extended_text ?? ExtendedText {}
+    assert got == extended
+}
+
+test "message frames round-trip key, message and timestamp" {
+    let frame = MessageFrame {
+        key: MessageKey {
+            remote_jid: "123@s.whatsapp.net",
+            from_me: false,
+            id: "3EB0ABC",
+        },
+        message: Message { conversation: "hello" },
+        timestamp: 1_765_000_000_000,
+    }
+    let encoded = encode_message_frame(frame.clone())
+    let decoded = decode_message_frame(encoded.view_of()) ?? MessageFrame {}
+    assert decoded == frame
+
+    let empty = encode_message_frame(MessageFrame {})
+    assert empty.len() == 0
+    let empty_decoded = decode_message_frame(empty.view_of()) ?? MessageFrame {}
+    assert empty_decoded.timestamp == 0
+}
+
+test "decoders reject invalid UTF-8 strings" {
+    let bad: Vec<u8> = []
+    write_bytes_field(mut bad, KEY_ID, [0xff, 0xfe])
+    assert decode_message_key(bad.view_of()) is .None
+    let bad_text: Vec<u8> = []
+    write_bytes_field(mut bad_text, MSG_CONVERSATION, [0xc3])
+    assert decode_message(bad_text.view_of()) is .None
+}

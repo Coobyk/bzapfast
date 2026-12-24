@@ -1,0 +1,615 @@
+//! Noise Protocol Framework `Noise_XX_25519_ChaChaPoly_SHA256`.
+//!
+//! Implements the XX handshake state machine, its message transcript, the
+//! two-byte big-endian transport framing, and the transport cipher state:
+//!
+//! ```text
+//! XX:
+//!   -> e
+//!   <- e, ee, s, es
+//!   -> s, se
+//! ```
+//!
+//! The handshake binds a caller-supplied prologue and each side's static key
+//! pair, authenticates both static keys, and splits into one sending and one
+//! receiving ChaCha20-Poly1305 cipher state. Nonces are the 96-bit Noise form:
+//! four zero bytes followed by the 64-bit little-endian counter.
+//!
+//! `std.crypto` provides X25519, ChaCha20-Poly1305, SHA-256 and HKDF-SHA256.
+//! Skipped (kept to the caller):
+//! - random key-pair generation (`std.sys.Random` or the caller's RNG);
+//! - pre-shared keys (XXpsk patterns) and fallback/hybrid handshakes;
+//! - session serialization and rekey scheduling on a message interval.
+
+namespace zapfast_ui.noise
+
+/// The protocol name hashed into the handshake state.
+pub const PROTOCOL_NAME: str = "Noise_XX_25519_ChaChaPoly_SHA256"
+/// Length of a DH key, cipher key, chaining key and handshake hash.
+pub const KEY_LEN: u64 = 32
+/// Length of a ChaCha20-Poly1305 nonce.
+pub const NONCE_LEN: u64 = 12
+/// Length of the ChaCha20-Poly1305 authentication tag.
+pub const TAG_LEN: u64 = 16
+/// Largest message body a frame can carry.
+pub const MAX_MESSAGE_LEN: u64 = 65_535
+
+@derive(Copy, Eq)
+pub enum Role {
+    Initiator,
+    Responder
+}
+
+/// An X25519 key pair.
+@derive(Copy, Eq)
+pub struct KeyPair {
+    pub private: [u8; 32] = [0; 32]
+    pub public: [u8; 32] = [0; 32]
+}
+
+pub fn KeyPair.from_private(private: [u8; 32]) -> KeyPair {
+    KeyPair {
+        private: private,
+        public: std.crypto.x25519_public(private),
+    }
+}
+
+/// One direction of transport encryption: a key and its 64-bit nonce.
+/// A state without a key passes bytes through unchanged, as the Noise
+/// specification's `EncryptWithAd` and `DecryptWithAd` do before `MixKey`.
+@derive(Copy, Eq)
+pub struct CipherState {
+    pub key: [u8; 32] = [0; 32]
+    pub nonce: u64 = 0
+    pub has_key: bool = false
+}
+
+pub fn CipherState.with_key(key: [u8; 32]) -> CipherState {
+    CipherState { key: key, nonce: 0, has_key: true }
+}
+
+/// Encrypts `plaintext` with `associated` data and the next nonce.
+pub fn CipherState.encrypt_with_ad(
+    c: CipherState,
+    associated: [u8],
+    plaintext: [u8],
+) -> Option<(CipherState, Vec<u8>)> {
+    let out = c.clone()
+    if !out.has_key {
+        return .Some((out, plaintext.to_vec()))
+    }
+    if out.nonce == 0xffff_ffff_ffff_ffff {
+        return .None
+    }
+    let nonce = nonce_bytes(out.nonce)
+    let sealed = std.bytes.Bytes.with_capacity(plaintext.len() + TAG_LEN)
+    let ok: Option<bool> = try {
+        std.crypto.chacha20_poly1305_seal(out.key.clone(), nonce, associated, plaintext, mut sealed)?
+        Option.Some(true)
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => Option.None
+    }
+    if ok.is_none() {
+        return .None
+    }
+    out.nonce += 1
+    .Some((out, sealed.into_vec()))
+}
+
+/// Verifies and decrypts a ciphertext with `associated` data and the next
+/// nonce. A bad tag or short ciphertext fails without changing the state.
+pub fn CipherState.decrypt_with_ad(
+    c: CipherState,
+    associated: [u8],
+    ciphertext: [u8],
+) -> Option<(CipherState, Vec<u8>)> {
+    let out = c.clone()
+    if !out.has_key {
+        return .Some((out, ciphertext.to_vec()))
+    }
+    if out.nonce == 0xffff_ffff_ffff_ffff {
+        return .None
+    }
+    if ciphertext.len() < TAG_LEN {
+        return .None
+    }
+    let nonce = nonce_bytes(out.nonce)
+    let opened = std.bytes.Bytes.with_capacity(ciphertext.len() - TAG_LEN)
+    let ok: Option<bool> = try {
+        std.crypto.chacha20_poly1305_open(out.key.clone(), nonce, associated, ciphertext, mut opened)?
+        Option.Some(true)
+    } catch {
+        std.crypto.AeadOpenError.BadTag => Option.None
+        std.crypto.AeadOpenError.InputTooLong => Option.None
+    }
+    if ok.is_none() {
+        return .None
+    }
+    out.nonce += 1
+    .Some((out, opened.into_vec()))
+}
+
+pub fn CipherState.encrypt(c: CipherState, plaintext: [u8]) -> Option<(CipherState, Vec<u8>)> {
+    CipherState.encrypt_with_ad(c, [], plaintext)
+}
+
+pub fn CipherState.decrypt(c: CipherState, ciphertext: [u8]) -> Option<(CipherState, Vec<u8>)> {
+    CipherState.decrypt_with_ad(c, [], ciphertext)
+}
+
+/// Replaces the key with `REKEY(k) = ENCRYPT(k, maxnonce, "", zeros(32))`.
+/// The nonce is unchanged.
+pub fn CipherState.rekey(c: CipherState) -> Option<CipherState> {
+    if !c.has_key {
+        return .None
+    }
+    let nonce = nonce_bytes(0xffff_ffff_ffff_ffff)
+    let zeros: [u8; 32] = [0; 32]
+    let sealed = std.bytes.Bytes.with_capacity(KEY_LEN + TAG_LEN)
+    let ok: Option<bool> = try {
+        std.crypto.chacha20_poly1305_seal(c.key.clone(), nonce, [], zeros, mut sealed)?
+        Option.Some(true)
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => Option.None
+    }
+    if ok.is_none() {
+        return .None
+    }
+    let bytes = sealed.into_vec()
+    .Some(CipherState {
+        key: take32(bytes, 0),
+        nonce: c.nonce,
+        has_key: true,
+    })
+}
+
+/// The XX handshake state. `step` counts completed messages: 0 before the
+/// initiator's first message, 3 once both sides have exchanged all three.
+pub struct Handshake {
+    pub role: Role = .Initiator
+    pub h: [u8; 32] = [0; 32]
+    pub ck: [u8; 32] = [0; 32]
+    pub cipher: CipherState = CipherState {}
+    pub local_static: KeyPair = KeyPair {}
+    pub remote_static: Option<[u8; 32]> = .None
+    pub local_ephemeral: Option<KeyPair> = .None
+    pub remote_ephemeral: Option<[u8; 32]> = .None
+    pub step: u8 = 0
+}
+
+/// Initializes a handshake with the protocol name, prologue and local static
+/// key pair. The initiator and responder must use the same prologue.
+pub fn initialize(role: Role, prologue: [u8], local_static: KeyPair) -> Option<Handshake> {
+    if !std.bytes.eq(local_static.public, std.crypto.x25519_public(local_static.private)) {
+        return .None
+    }
+    let protocol = protocol_hash(PROTOCOL_NAME)
+    .Some(Handshake {
+        role: role,
+        h: mix_hash(protocol, prologue),
+        ck: protocol,
+        cipher: CipherState {},
+        local_static: local_static,
+        remote_static: .None,
+        local_ephemeral: .None,
+        remote_ephemeral: .None,
+        step: 0,
+    })
+}
+
+/// Writes this side's next handshake message. `ephemeral` must be supplied
+/// for each message carrying `e` (the initiator's first and the responder's
+/// second) and is ignored for the initiator's final `s, se` message.
+pub fn write_message(
+    hs: Handshake,
+    ephemeral: Option<KeyPair>,
+    payload: [u8],
+) -> Option<(Handshake, Vec<u8>)> {
+    let out = hs.clone()
+    let buf: Vec<u8> = []
+
+    if out.role is .Initiator && out.step == 0 {
+        let eph = ephemeral?
+        if !std.bytes.eq(eph.public, std.crypto.x25519_public(eph.private)) {
+            return .None
+        }
+        out.local_ephemeral = .Some(eph.clone())
+        out.h = mix_hash(out.h, eph.public)
+        buf.push_bytes(eph.public)
+        let (after_payload, ciphertext) = encrypt_and_hash(out, payload)?
+        out = after_payload
+        buf.push_bytes(ciphertext)
+        out.step = 1
+        return .Some((out, buf))
+    }
+
+    if out.role is .Responder && out.step == 1 {
+        let eph = ephemeral?
+        if !std.bytes.eq(eph.public, std.crypto.x25519_public(eph.private)) {
+            return .None
+        }
+        let remote_e = out.remote_ephemeral?
+        out.local_ephemeral = .Some(eph.clone())
+        out.h = mix_hash(out.h, eph.public)
+        buf.push_bytes(eph.public)
+
+        let shared_ee = dh_shared(eph.private, remote_e)?
+        out = mix_key(out, shared_ee)?
+
+        let (after_s, static_ct) = encrypt_and_hash(out, out.local_static.public)?
+        out = after_s
+        buf.push_bytes(static_ct)
+
+        let shared_es = dh_shared(out.local_static.private, remote_e)?
+        out = mix_key(out, shared_es)?
+
+        let (after_payload, payload_ct) = encrypt_and_hash(out, payload)?
+        out = after_payload
+        buf.push_bytes(payload_ct)
+
+        out.step = 2
+        return .Some((out, buf))
+    }
+
+    if out.role is .Initiator && out.step == 2 {
+        let remote_e = out.remote_ephemeral?
+        let (after_s, static_ct) = encrypt_and_hash(out, out.local_static.public)?
+        out = after_s
+        buf.push_bytes(static_ct)
+
+        let shared_se = dh_shared(out.local_static.private, remote_e)?
+        out = mix_key(out, shared_se)?
+
+        let (after_payload, payload_ct) = encrypt_and_hash(out, payload)?
+        out = after_payload
+        buf.push_bytes(payload_ct)
+
+        out.step = 3
+        return .Some((out, buf))
+    }
+
+    .None
+}
+
+/// Reads the next handshake message from the peer and returns its payload.
+pub fn read_message(hs: Handshake, message: [u8]) -> Option<(Handshake, Vec<u8>)> {
+    let out = hs.clone()
+
+    if out.role is .Responder && out.step == 0 {
+        if message.len() < KEY_LEN {
+            return .None
+        }
+        let eph = take32(message, 0)
+        out.remote_ephemeral = .Some(eph)
+        out.h = mix_hash(out.h, eph)
+        let (after_payload, payload) = decrypt_and_hash(out, message[KEY_LEN..message.len()])?
+        out = after_payload
+        out.step = 1
+        return .Some((out, payload))
+    }
+
+    if out.role is .Initiator && out.step == 1 {
+        if message.len() < KEY_LEN + KEY_LEN + TAG_LEN + TAG_LEN {
+            return .None
+        }
+        let eph = take32(message, 0)
+        out.remote_ephemeral = .Some(eph)
+        out.h = mix_hash(out.h, eph)
+        let local_e = out.local_ephemeral?
+
+        let shared_ee = dh_shared(local_e.private, eph)?
+        out = mix_key(out, shared_ee)?
+
+        let static_end = KEY_LEN + KEY_LEN + TAG_LEN
+        let (after_s, static_plain) = decrypt_and_hash(out, message[KEY_LEN..static_end])?
+        if static_plain.len() != KEY_LEN {
+            return .None
+        }
+        out = after_s
+        let remote_s = take32(static_plain, 0)
+        out.remote_static = .Some(remote_s)
+
+        let shared_es = dh_shared(local_e.private, remote_s)?
+        out = mix_key(out, shared_es)?
+
+        let (after_payload, payload) = decrypt_and_hash(out, message[static_end..message.len()])?
+        out = after_payload
+        out.step = 2
+        return .Some((out, payload))
+    }
+
+    if out.role is .Responder && out.step == 2 {
+        if message.len() < KEY_LEN + TAG_LEN + TAG_LEN {
+            return .None
+        }
+        let static_end = KEY_LEN + TAG_LEN
+        let (after_s, static_plain) = decrypt_and_hash(out, message[0..static_end])?
+        if static_plain.len() != KEY_LEN {
+            return .None
+        }
+        out = after_s
+        let remote_s = take32(static_plain, 0)
+        out.remote_static = .Some(remote_s)
+        let local_e = out.local_ephemeral?
+
+        let shared_se = dh_shared(local_e.private, remote_s)?
+        out = mix_key(out, shared_se)?
+
+        let (after_payload, payload) = decrypt_and_hash(out, message[static_end..message.len()])?
+        out = after_payload
+        out.step = 3
+        return .Some((out, payload))
+    }
+
+    .None
+}
+
+/// Splits a completed handshake into `(sending, receiving)` transport cipher
+/// states. The initiator sends with the first key and the responder with the
+/// second.
+pub fn split(hs: Handshake) -> Option<(CipherState, CipherState)> {
+    if hs.step != 3 || hs.remote_static is .None {
+        return .None
+    }
+    let (first, second) = hkdf2(hs.ck, [])?
+    if hs.role is .Initiator {
+        .Some((CipherState.with_key(first), CipherState.with_key(second)))
+    } else {
+        .Some((CipherState.with_key(second), CipherState.with_key(first)))
+    }
+}
+
+/// Prefixes a Noise message with its two-byte big-endian length.
+pub fn frame(message: [u8]) -> Option<Vec<u8>> {
+    if message.len() > MAX_MESSAGE_LEN {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push((message.len() >> 8).to_u8())
+    out.push((message.len() & 0xff).to_u8())
+    out.push_bytes(message)
+    .Some(out)
+}
+
+/// Removes one length-prefixed frame from the front of `buffer`, returning
+/// the message body and the bytes after it.
+pub fn unframe(buffer: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if buffer.len() < 2 {
+        return .None
+    }
+    let length = buffer[0].to_u64() * 256 + buffer[1].to_u64()
+    if buffer.len() < 2 + length {
+        return .None
+    }
+    .Some((
+        buffer[2..2 + length].to_vec(),
+        buffer[2 + length..buffer.len()].to_vec(),
+    ))
+}
+
+/// Hashes the protocol name, zero-padding names up to the hash length.
+priv fn protocol_hash(name: str) -> [u8; 32] {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() <= KEY_LEN {
+        let padded: Vec<u8> = []
+        padded.push_bytes(bytes)
+        while padded.len() < KEY_LEN {
+            padded.push(0)
+        }
+        take32(padded, 0)
+    } else {
+        std.crypto.sha256(bytes)
+    }
+}
+
+/// `MixHash(data)`: h = HASH(h || data).
+priv fn mix_hash(h: [u8; 32], data: [u8]) -> [u8; 32] {
+    let combined: Vec<u8> = []
+    combined.push_bytes(h)
+    combined.push_bytes(data)
+    std.crypto.sha256(combined)
+}
+
+/// `HKDF(ck, ikm, 2)` with an empty info string.
+priv fn hkdf2(ck: [u8; 32], ikm: [u8]) -> Option<([u8; 32], [u8; 32])> {
+    let prk = std.crypto.hkdf_sha256_extract(ck, ikm)
+    let okm: [u8; 64] = [0; 64]
+    let expanded: Option<bool> = try {
+        std.crypto.hkdf_sha256_expand_into(prk, [], mut okm)?
+        Option.Some(true)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => Option.None
+    }
+    if expanded.is_none() {
+        return .None
+    }
+    .Some((take32(okm, 0), take32(okm, 32)))
+}
+
+/// `MixKey(ikm)`: advances the chaining key and installs a fresh cipher.
+priv fn mix_key(hs: Handshake, ikm: [u8]) -> Option<Handshake> {
+    let out = hs.clone()
+    let (ck, key) = hkdf2(out.ck, ikm)?
+    out.ck = ck
+    out.cipher = CipherState.with_key(key)
+    .Some(out)
+}
+
+priv fn encrypt_and_hash(hs: Handshake, plaintext: [u8]) -> Option<(Handshake, Vec<u8>)> {
+    let out = hs.clone()
+    let (after_cipher, ciphertext) = CipherState.encrypt_with_ad(out.cipher.clone(), out.h, plaintext)?
+    out.cipher = after_cipher
+    out.h = mix_hash(out.h, ciphertext)
+    .Some((out, ciphertext))
+}
+
+priv fn decrypt_and_hash(hs: Handshake, ciphertext: [u8]) -> Option<(Handshake, Vec<u8>)> {
+    let out = hs.clone()
+    let (after_cipher, plaintext) = CipherState.decrypt_with_ad(out.cipher.clone(), out.h, ciphertext)?
+    out.cipher = after_cipher
+    out.h = mix_hash(out.h, ciphertext)
+    .Some((out, plaintext))
+}
+
+priv fn dh_shared(private: [u8; 32], public: [u8; 32]) -> Option<[u8; 32]> {
+    let shared: Option<[u8; 32]> = try {
+        Option.Some(std.crypto.x25519_shared(private, public)?)
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => Option.None
+    }
+    shared
+}
+
+/// The 96-bit Noise nonce: four zero bytes and the little-endian counter.
+priv fn nonce_bytes(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 8 {
+        out[4 + i] = ((n >> (8 * i)) & 0xff).to_u8()
+        i += 1
+    }
+    out
+}
+
+priv fn take32(bytes: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    out
+}
+
+// Test helpers: deterministic keys, matching the official Noise test vector.
+
+priv fn hex_bytes(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? []
+}
+
+priv fn hex32(text: str) -> [u8; 32] {
+    take32(hex_bytes(text), 0)
+}
+
+test "Noise_XX matches the official ChaChaPoly test vector" {
+    let prologue = hex_bytes("4a6f686e2047616c74")
+    let init_static = KeyPair.from_private(hex32("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1"))
+    let init_ephemeral = KeyPair.from_private(hex32("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a"))
+    let resp_static = KeyPair.from_private(hex32("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893"))
+    let resp_ephemeral = KeyPair.from_private(hex32("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b"))
+
+    let initiator = initialize(.Initiator, prologue.clone(), init_static.clone()) ?? Handshake {}
+    let responder = initialize(.Responder, prologue.clone(), resp_static.clone()) ?? Handshake {}
+
+    let (initiator, first) = write_message(initiator, .Some(init_ephemeral), hex_bytes("4c756477696720766f6e204d69736573")) ?? (Handshake {}, [])
+    assert std.enc.hex_str(first) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+
+    let (responder, first_payload) = read_message(responder, first) ?? (Handshake {}, [])
+    assert std.enc.hex_str(first_payload) == "4c756477696720766f6e204d69736573"
+
+    let (responder, second) = write_message(responder, .Some(resp_ephemeral), hex_bytes("4d757272617920526f746862617264")) ?? (Handshake {}, [])
+    assert std.enc.hex_str(second) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b7815528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad"
+
+    let (initiator, second_payload) = read_message(initiator, second) ?? (Handshake {}, [])
+    assert std.enc.hex_str(second_payload) == "4d757272617920526f746862617264"
+    assert initiator.remote_static is .Some
+
+    let (initiator, third) = write_message(initiator, .None, hex_bytes("462e20412e20486179656b")) ?? (Handshake {}, [])
+    assert std.enc.hex_str(third) == "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030"
+
+    let (responder, third_payload) = read_message(responder, third) ?? (Handshake {}, [])
+    assert std.enc.hex_str(third_payload) == "462e20412e20486179656b"
+    assert responder.remote_static is .Some
+
+    assert std.enc.hex_str(initiator.h) == "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"
+    assert std.enc.hex_str(responder.h) == "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"
+
+    let (init_send, init_recv) = split(initiator) ?? (CipherState {}, CipherState {})
+    let (resp_send, resp_recv) = split(responder) ?? (CipherState {}, CipherState {})
+
+    // The official vector's transport messages keep alternating by message
+    // index, so message 3 is sent by the responder and message 4 by the
+    // initiator.
+    let (resp_send, transport1) = CipherState.encrypt(resp_send, hex_bytes("4361726c204d656e676572")) ?? (CipherState {}, [])
+    assert std.enc.hex_str(transport1) == "96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df"
+    let (init_recv, opened1) = CipherState.decrypt(init_recv, transport1) ?? (CipherState {}, [])
+    assert std.enc.hex_str(opened1) == "4361726c204d656e676572"
+
+    let (init_send, transport2) = CipherState.encrypt(init_send, hex_bytes("4a65616e2d426170746973746520536179")) ?? (CipherState {}, [])
+    assert std.enc.hex_str(transport2) == "3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5"
+    let (resp_recv, opened2) = CipherState.decrypt(resp_recv, transport2) ?? (CipherState {}, [])
+    assert std.enc.hex_str(opened2) == "4a65616e2d426170746973746520536179"
+
+    let (resp_send, transport3) = CipherState.encrypt(resp_send, hex_bytes("457567656e2042f6686d20766f6e2042617765726b")) ?? (CipherState {}, [])
+    assert std.enc.hex_str(transport3) == "eb3f3515110702e047a6c9da4478b6ead94873c11c0f2d710ddb3f09fce024b3a58502ae3f"
+    let (init_recv, opened3) = CipherState.decrypt(init_recv, transport3) ?? (CipherState {}, [])
+    assert std.enc.hex_str(opened3) == "457567656e2042f6686d20766f6e2042617765726b"
+}
+
+test "handshake messages reject a wrong prologue or tampered bytes" {
+    let init_static = KeyPair.from_private(hex32("0101010101010101010101010101010101010101010101010101010101010101"))
+    let init_ephemeral = KeyPair.from_private(hex32("0202020202020202020202020202020202020202020202020202020202020202"))
+    let resp_static = KeyPair.from_private(hex32("0303030303030303030303030303030303030303030303030303030303030303"))
+    let resp_ephemeral = KeyPair.from_private(hex32("0404040404040404040404040404040404040404040404040404040404040404"))
+
+    let initiator = initialize(.Initiator, std.bytes.of_str("prologue one"), init_static) ?? Handshake {}
+    let responder = initialize(.Responder, std.bytes.of_str("prologue two"), resp_static) ?? Handshake {}
+
+    let (initiator, first) = write_message(initiator, .Some(init_ephemeral), std.bytes.of_str("one")) ?? (Handshake {}, [])
+    let (responder, _) = read_message(responder, first) ?? (Handshake {}, [])
+    let (_, second) = write_message(responder, .Some(resp_ephemeral), std.bytes.of_str("two")) ?? (Handshake {}, [])
+    assert read_message(initiator.clone(), second.clone()).is_none()
+
+    let tampered = second.clone()
+    tampered[40] = tampered[40] ^ 1
+    assert read_message(initiator, tampered).is_none()
+}
+
+test "initialize rejects mismatched static keys and gates split" {
+    let good = KeyPair.from_private(hex32("0505050505050505050505050505050505050505050505050505050505050505"))
+    let bad = KeyPair {
+        private: hex32("0505050505050505050505050505050505050505050505050505050505050505"),
+        public: hex32("0606060606060606060606060606060606060606060606060606060606060606"),
+    }
+    assert initialize(.Initiator, [], bad).is_none()
+    let hs = initialize(.Initiator, [], good) ?? Handshake {}
+    assert split(hs).is_none()
+}
+
+test "cipher state passes bytes through without a key and rejects bad tags" {
+    let key = hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let base = CipherState.with_key(key)
+    let message = hex_bytes("68656c6c6f")
+
+    let (_, sealed) = CipherState.encrypt_with_ad(base.clone(), hex_bytes("a0a1"), message.clone()) ?? (CipherState {}, [])
+    let (_, opened) = CipherState.decrypt_with_ad(base.clone(), hex_bytes("a0a1"), sealed.clone()) ?? (CipherState {}, [])
+    assert std.bytes.eq(opened, message)
+    assert CipherState.decrypt_with_ad(base.clone(), hex_bytes("a0a2"), sealed.clone()).is_none()
+    let changed = sealed.clone()
+    changed[0] = changed[0] ^ 1
+    assert CipherState.decrypt_with_ad(base, hex_bytes("a0a1"), changed).is_none()
+
+    let empty = CipherState {}
+    let (_, clear) = CipherState.encrypt(empty.clone(), message.clone()) ?? (CipherState {}, [])
+    assert std.bytes.eq(clear, message)
+}
+
+test "framing prefixes big-endian lengths and parses partial buffers" {
+    let body = hex_bytes("01020304")
+    let framed = frame(body.clone()) ?? []
+    assert std.enc.hex_str(framed) == "000401020304"
+    assert unframe(hex_bytes("0004")).is_none()
+    assert unframe(hex_bytes("00040102")).is_none()
+    let (parsed, rest) = unframe(framed) ?? ([], [])
+    assert std.bytes.eq(parsed, body)
+    assert rest.len() == 0
+
+    let joined = framed.clone()
+    joined.push_bytes(hex_bytes("0002aabb"))
+    let (first, tail) = unframe(joined) ?? ([], [])
+    assert std.bytes.eq(first, body)
+    let (second, tail) = unframe(tail) ?? ([], [])
+    assert std.enc.hex_str(second) == "aabb"
+    assert tail.len() == 0
+    assert unframe(hex_bytes("0000")).is_some()
+}

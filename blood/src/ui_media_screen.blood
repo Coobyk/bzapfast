@@ -1,0 +1,966 @@
+//! The media viewer and message editor, drawn with `pkg/ui`.
+//!
+//! The screen combines the pieces a person uses while reviewing media in a
+//! chat: an attachment strip, an image stage that zooms and pans, video
+//! controls, and the editor for the message that owns the media. The screen
+//! keeps its own small `State` and `Msg`; the app routes a message into
+//! [`apply`] and receives the worker `Action` it asks for.
+//!
+//! Skipped, because they need decoded textures, a video player, or the
+//! platform:
+//!
+//! - uploading a decoded image or video frame and painting it in the stage;
+//! - playing audio and advancing the video clock;
+//! - reading attachment metadata from disk and opening a system player;
+//! - translated catalogs: strings here are English source strings.
+
+namespace zapfast_ui.ui_media_screen
+
+pub const TITLE: str = "Media viewer"
+pub const ATTACHMENTS: str = "Attachments"
+pub const NO_MEDIA: str = "No media selected"
+pub const IMAGE: str = "Image"
+pub const VIDEO: str = "Video"
+pub const FILE: str = "File"
+pub const MESSAGE: str = "Message"
+pub const EDIT_MESSAGE: str = "Edit message"
+pub const SAVE: str = "Save"
+pub const CANCEL: str = "Cancel"
+pub const REMOVE: str = "Remove"
+pub const CLOSE: str = "Close"
+pub const ZOOM_IN: str = "Zoom in"
+pub const ZOOM_OUT: str = "Zoom out"
+pub const FIT: str = "Fit"
+pub const ACTUAL_SIZE: str = "100%"
+pub const PLAY: str = "Play"
+pub const PAUSE: str = "Pause"
+pub const BACK_10: str = "-10 s"
+pub const FORWARD_10: str = "+10 s"
+pub const MUTE: str = "Mute"
+pub const UNMUTE: str = "Unmute"
+pub const NO_EDIT: str = "This message has no text to edit."
+pub const NO_PATH: str = "Not downloaded"
+
+pub const LIST_WIDTH: f32 = 280.0
+pub const STAGE_HEIGHT: f32 = 320.0
+pub const VIDEO_HEIGHT: f32 = 360.0
+pub const CONTROL_HEIGHT: f32 = 36.0
+pub const SEEK_HEIGHT: f32 = 18.0
+pub const FIELD_HEIGHT: f32 = 36.0
+pub const PAD: f32 = 14.0
+pub const GAP: f32 = 10.0
+pub const MIN_ZOOM: f32 = 0.25
+pub const MAX_ZOOM: f32 = 4.0
+pub const ZOOM_STEP: f32 = 1.25
+pub const PAN_LIMIT: f32 = 400.0
+pub const VIDEO_STEP: f32 = 10.0
+
+/// What kind of attachment an attachment card shows.
+@derive(Copy, Eq)
+pub enum MediaKind {
+    Image
+    Video
+    File
+}
+
+/// One attachment card in the viewer's strip.
+@derive(Eq)
+pub struct Attachment {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub media: zapfast_ui.model.Media = zapfast_ui.model.Media {}
+}
+
+/// How an attachment is treated by the viewer.
+pub fn Attachment.kind(a: Attachment) -> MediaKind {
+    let mime = zapfast_ui.model.ascii_lower(a.media.mime.clone())
+    if mime.starts_with("image/") {
+        return .Image
+    }
+    if mime.starts_with("video/") {
+        return .Video
+    }
+    if zapfast_ui.model.gallery_kind_for_path(a.name) is .Some(kind) {
+        if kind == .Photo {
+            return .Image
+        }
+        return .Video
+    }
+    .File
+}
+
+pub fn attachment_kind_name(kind: MediaKind) -> str {
+    match kind {
+        .Image => IMAGE
+        .Video => VIDEO
+        .File => FILE
+    }
+}
+
+/// A short, whole-unit file size for a card.
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 {
+        return "${bytes} B"
+    }
+    let kb = (bytes + 512) / 1024
+    if kb < 1024 {
+        return "${kb} KB"
+    }
+    let mb = (kb + 512) / 1024
+    "${mb} MB"
+}
+
+/// The image stage's zoom, fit mode, and pan offset.
+@derive(Eq)
+pub struct ImagePreview {
+    pub path: Option<str> = .None
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub zoom: f32 = 1.0
+    pub fit: bool = true
+    pub fit_scale: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+}
+
+/// The scale the stage currently draws at.
+pub fn ImagePreview.scale(p: ImagePreview) -> f32 {
+    if p.fit {
+        p.fit_scale
+    } else {
+        p.zoom
+    }
+}
+
+/// Scales the picture, keeping the view fitted when zooming out from a fit.
+pub fn ImagePreview.zoom_by(mut p: ImagePreview, factor: f32) {
+    if !std.f32.is_finite(factor) || factor <= 0.0 {
+        return
+    }
+    let current = p.scale()
+    let next = if factor > 1.0 {
+        std.f32.max(std.f32.min(current * factor, MAX_ZOOM), current)
+    } else {
+        std.f32.min(std.f32.max(current * factor, MIN_ZOOM), current)
+    }
+    if next != current {
+        p.zoom = next
+        p.fit = false
+    }
+}
+
+/// Returns the image to its fitted view and centres it again.
+pub fn ImagePreview.reset_view(mut p: ImagePreview) {
+    p.fit = true
+    p.zoom = 1.0
+    p.pan_x = 0.0
+    p.pan_y = 0.0
+}
+
+/// Shows the picture at 100% without fitting it to the stage.
+pub fn ImagePreview.actual_size(mut p: ImagePreview) {
+    p.fit = false
+    p.zoom = 1.0
+    p.pan_x = 0.0
+    p.pan_y = 0.0
+}
+
+/// Moves the panned image within the stage's reasonable bounds.
+pub fn ImagePreview.pan_by(mut p: ImagePreview, dx: f32, dy: f32) {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return
+    }
+    p.pan_x = std.f32.max(-PAN_LIMIT, std.f32.min(p.pan_x + dx, PAN_LIMIT))
+    p.pan_y = std.f32.max(-PAN_LIMIT, std.f32.min(p.pan_y + dy, PAN_LIMIT))
+}
+
+/// The video stage's playback state.
+@derive(Eq)
+pub struct VideoState {
+    pub path: Option<str> = .None
+    pub duration: f32 = 0.0
+    pub position: f32 = 0.0
+    pub playing: bool = false
+    pub muted: bool = false
+    pub speed: f32 = 1.0
+}
+
+/// The fraction of the clip currently played.
+pub fn VideoState.fraction(v: VideoState) -> f32 {
+    if v.duration <= 0.0 {
+        return 0.0
+    }
+    std.f32.max(0.0, std.f32.min(v.position / v.duration, 1.0))
+}
+
+/// Moves playback to a fraction of the clip.
+pub fn VideoState.seek_fraction(mut v: VideoState, fraction: f32) {
+    let clamped = std.f32.max(0.0, std.f32.min(fraction, 1.0))
+    v.position = v.duration * clamped
+}
+
+/// Moves playback by a number of seconds, clamped to the clip.
+pub fn VideoState.seek_by(mut v: VideoState, seconds: f32) {
+    v.position = std.f32.max(0.0, std.f32.min(v.position + seconds, v.duration))
+}
+
+/// The next speed in the same cycle the in-chat player uses.
+pub fn next_speed(speed: f32) -> f32 {
+    if speed < 1.0 {
+        return 1.0
+    }
+    if speed < 1.5 {
+        return 1.5
+    }
+    if speed < 2.0 {
+        return 2.0
+    }
+    0.5
+}
+
+/// A message being edited in the inline editor.
+@derive(Eq)
+pub struct EditDraft {
+    pub chat: str = ""
+    pub message: str = ""
+    pub text: str = ""
+}
+
+/// What a click or gesture in the media screen asks for.
+pub enum Msg {
+    Close,
+    SelectAttachment(u64),
+    RemoveAttachment(u64),
+    ZoomIn,
+    ZoomOut,
+    ZoomBy(f32),
+    FitImage,
+    ActualSize,
+    PanBy { dx: f32, dy: f32 },
+    TogglePlay,
+    SeekBy(f32),
+    SeekTo(f32),
+    ToggleMute,
+    CycleSpeed,
+    BeginEdit,
+    TextChanged(str),
+    SaveEdit,
+    CancelEdit,
+}
+
+/// The media screen's state.
+pub struct State {
+    pub chat: str = ""
+    pub message_id: str = ""
+    pub message_text: str = ""
+    pub attachments: Vec<Attachment> = []
+    pub selected: Option<u64> = .None
+    pub image: ImagePreview = ImagePreview {}
+    pub video: VideoState = VideoState {}
+    pub editing: Option<EditDraft> = .None
+}
+
+/// The selected attachment, falling back to the first card when the remembered
+/// card has gone.
+pub fn State.selected_attachment(s: State) -> Option<Attachment> {
+    if s.selected is .Some(id) {
+        for attachment in s.attachments {
+            if attachment.id == id {
+                return .Some(attachment.clone())
+            }
+        }
+    }
+    if s.attachments.len() > 0 {
+        return .Some(s.attachments[0].clone())
+    }
+    .None
+}
+
+/// Whether an attachment is the selected card.
+pub fn State.is_selected(s: State, id: u64) -> bool {
+    if s.selected is .Some(chosen) {
+        return chosen == id
+    }
+    false
+}
+
+/// Resets the stage state when another attachment becomes active.
+fn select_attachment(mut s: State, id: u64) {
+    s.selected = .Some(id)
+    if s.selected_attachment() is .Some(item) {
+        match item.kind() {
+            .Image => {
+                s.image = ImagePreview {
+                    path: item.media.path.clone()
+                    width: media_width(item.clone())
+                    height: media_height(item.clone())
+                }
+            }
+            .Video => {
+                s.video = VideoState { path: item.media.path.clone() }
+            }
+            .File => {}
+        }
+    }
+}
+
+priv fn media_width(item: Attachment) -> f32 {
+    if item.media.width is .Some(width) {
+        return width.to_f32()
+    }
+    0.0
+}
+
+priv fn media_height(item: Attachment) -> f32 {
+    if item.media.height is .Some(height) {
+        return height.to_f32()
+    }
+    0.0
+}
+
+/// Applies a screen message, returning the action the host should receive
+/// when one crosses out of the screen.
+pub fn apply(mut s: State, msg: Msg) -> Option<zapfast_ui.model.Action> {
+    match msg {
+        .Close => .Some(.CloseImagePreview),
+        .SelectAttachment(id) => {
+            select_attachment(mut s, id)
+            .None
+        }
+        .RemoveAttachment(id) => {
+            let left: Vec<Attachment> = []
+            for attachment in s.attachments {
+                if attachment.id != id {
+                    left.push(attachment.clone())
+                }
+            }
+            s.attachments = left
+            if s.is_selected(id) {
+                s.selected = if s.attachments.len() > 0 {
+                    .Some(s.attachments[0].id)
+                } else {
+                    .None
+                }
+                if s.selected_attachment() is .Some(next) {
+                    select_attachment(mut s, next.id)
+                } else {
+                    s.image = ImagePreview {}
+                    s.video = VideoState {}
+                }
+            }
+            .Some(.CancelUpload(id))
+        }
+        .ZoomIn => {
+            s.image.zoom_by(ZOOM_STEP)
+            .Some(.ZoomImageIn)
+        }
+        .ZoomOut => {
+            s.image.zoom_by(1.0 / ZOOM_STEP)
+            .Some(.ZoomImageOut)
+        }
+        .ZoomBy(factor) => {
+            s.image.zoom_by(factor)
+            .Some(.ZoomImageBy(factor))
+        }
+        .FitImage => {
+            s.image.reset_view()
+            .Some(.FitImage)
+        }
+        .ActualSize => {
+            s.image.actual_size()
+            .Some(.ImageActualSize)
+        }
+        .PanBy { dx, dy } => {
+            s.image.pan_by(dx, dy)
+            .None
+        }
+        .TogglePlay => {
+            s.video.playing = !s.video.playing
+            if s.video.playing {
+                if s.video.path is .Some(path) {
+                    return .Some(.PlayVideo {
+                        message: s.message_id.clone()
+                        path: path.clone()
+                    })
+                }
+            }
+            .None
+        }
+        .SeekBy(seconds) => {
+            s.video.seek_by(seconds)
+            .Some(.SeekVideo {
+                message: s.message_id.clone()
+                fraction: s.video.fraction()
+            })
+        }
+        .SeekTo(fraction) => {
+            s.video.seek_fraction(fraction)
+            .Some(.SeekVideo {
+                message: s.message_id.clone()
+                fraction: s.video.fraction()
+            })
+        }
+        .ToggleMute => {
+            s.video.muted = !s.video.muted
+            .Some(.ToggleVideoSound)
+        }
+        .CycleSpeed => {
+            s.video.speed = next_speed(s.video.speed)
+            .Some(.CycleVideoSpeed)
+        }
+        .BeginEdit => {
+            s.editing = .Some(EditDraft {
+                chat: s.chat.clone()
+                message: s.message_id.clone()
+                text: s.message_text.clone()
+            })
+            .Some(.Edit(s.message_id.clone()))
+        }
+        .TextChanged(text) => {
+            let current = s.editing.clone()
+            if current is .Some(draft) {
+                s.editing = .Some(EditDraft {
+                    chat: draft.chat.clone()
+                    message: draft.message.clone()
+                    text: text.clone()
+                })
+            }
+            .None
+        }
+        .SaveEdit => {
+            let current = s.editing.clone()
+            if current is .Some(draft) {
+                let text = draft.text.trim()
+                if text.is_empty() {
+                    return .None
+                }
+                s.message_text = text.clone()
+                s.editing = .None
+                return .Some(.SendText {
+                    chat: draft.chat.clone()
+                    text: text.clone()
+                    quoting: .None
+                })
+            }
+            .None
+        }
+        .CancelEdit => {
+            s.editing = .None
+            .Some(.CancelEdit)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text))
+        font: zapfast_ui.theme.semibold(17.0)
+        pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: 8.0 }
+    })
+}
+
+fn body_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text))
+        font: zapfast_ui.theme.regular(14.0)
+        pad: ui.Insets { left: PAD, top: 6.0, right: PAD, bottom: 6.0 }
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary))
+        font: zapfast_ui.theme.regular(13.0)
+        pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 4.0 }
+    })
+}
+
+fn button_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.surface))
+        hover_bg: .Some(srgb(p.surface_hover))
+        color: .Some(srgb(p.text))
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0 }
+    })
+}
+
+fn selected_card_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.surface_active))
+        hover_bg: .Some(srgb(p.surface_hover))
+        color: .Some(srgb(p.text))
+        border: .Some(srgb(p.accent))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+    })
+}
+
+fn stage_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.panel))
+        color: .Some(srgb(p.text))
+        border: .Some(srgb(p.outline))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets { left: PAD, top: PAD, right: PAD, bottom: PAD }
+    })
+}
+
+fn track_style(p: zapfast_ui.theme.Palette, filled: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if filled { p.accent } else { p.outline }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill))
+        radius: 3.0
+    })
+}
+
+fn attachment_label(s: State, attachment: Attachment) -> str {
+    let selected = if s.is_selected(attachment.id) { "selected" } else { " " }
+    let path = attachment.media.path ?? NO_PATH
+    "${selected} · ${attachment_kind_name(attachment.kind())} · ${attachment.name}\n${format_size(attachment.media.size)} · ${path}"
+}
+
+fn attachment_card(
+    s: State,
+    attachment: Attachment,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let selected = s.is_selected(attachment.id)
+    let card = if selected {
+        selected_card_style(p.clone(), mut v)
+    } else {
+        button_style(p.clone(), mut v)
+    }
+    v.row("attachment-row-${attachment.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.button_styled(
+            "attachment-${attachment.id}",
+            attachment_label(s.clone(), attachment.clone()),
+            card,
+            Msg.SelectAttachment(attachment.id),
+        )
+        v.button_styled(
+            "attachment-remove-${attachment.id}",
+            REMOVE,
+            button_style(p.clone(), mut v),
+            Msg.RemoveAttachment(attachment.id),
+        )
+    }
+}
+
+fn attachments_pane(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("media-attachments", ui.Box { w: .Fixed { pt: LIST_WIDTH }, h: .Fill, gap: GAP }) { mut v =>
+        v.label_styled(ATTACHMENTS, title)
+        v.scroll("media-attachment-list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if s.attachments.len() == 0 {
+                v.label_styled(NO_MEDIA, muted)
+            }
+            for attachment in s.attachments {
+                attachment_card(s.clone(), attachment, p.clone(), mut v)
+            }
+        }
+    }
+}
+
+fn zoom_controls(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let button = button_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let zoom_percent = (s.image.scale() * 100.0).to_i64()
+    v.row("image-controls", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_HEIGHT }, gap: 6.0 }) { mut v =>
+        v.button_styled("media-zoom-out", ZOOM_OUT, button, Msg.ZoomOut)
+        v.button_styled("media-fit", FIT, button, Msg.FitImage)
+        v.button_styled("media-actual", ACTUAL_SIZE, button, Msg.ActualSize)
+        v.button_styled("media-zoom-in", ZOOM_IN, button, Msg.ZoomIn)
+        v.label_styled("${zoom_percent}%", muted)
+    }
+}
+
+fn image_stage(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let path = s.image.path ?? NO_PATH
+    let pan_x = s.image.pan_x.to_i64()
+    let pan_y = s.image.pan_y.to_i64()
+    v.col("media-image", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+        v.rect("image-stage", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: STAGE_HEIGHT }
+            style: stage_style(p.clone(), mut v)
+        })
+        v.on_drag { ev => match ev.kind {
+            .Move => if ev.dx != 0.0 || ev.dy != 0.0 {
+                .Some(Msg.PanBy { dx: ev.dx, dy: ev.dy })
+            } else {
+                .None
+            }
+            _ => .None
+        } }
+        v.on_input { move ev => match ev.kind {
+            .Wheel { dy, .. } => {
+                if dy < 0.0 {
+                    .Send(Msg.ZoomBy(ZOOM_STEP))
+                } else if dy > 0.0 {
+                    .Send(Msg.ZoomBy(1.0 / ZOOM_STEP))
+                } else {
+                    .Pass
+                }
+            }
+            _ => .Pass,
+        } }
+        v.label_styled("Image preview", title)
+        v.label_styled("${path}\nPan ${pan_x}, ${pan_y}. Drag to pan, wheel to zoom.", muted)
+        zoom_controls(s.clone(), p.clone(), mut v)
+    }
+}
+
+fn video_seek_bar(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let fraction = s.video.fraction()
+    let cells: u64 = 20
+    let filled = (fraction * cells.to_f32()).to_u64()
+    v.row("video-seek-bar", ui.Box { w: .Fill, h: .Fixed { pt: SEEK_HEIGHT }, gap: 2.0 }) { mut v =>
+        for index in 0..cells {
+            let style = track_style(p.clone(), index < filled, mut v)
+            v.rect("video-seek-${index}", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: SEEK_HEIGHT }
+                style: style
+            })
+        }
+    }
+    v.on_input { move ev =>
+        let ratio = if ev.rect.w > 0.0 {
+            std.f32.max(0.0, std.f32.min(ev.x / ev.rect.w, 1.0))
+        } else {
+            0.0
+        }
+        match ev.kind {
+            .Down { button: .Left, .. } => .Send(Msg.SeekTo(ratio))
+            .Move => .Send(Msg.SeekTo(ratio))
+            .Up { button: .Left } => .Send(Msg.SeekTo(ratio))
+            _ => .Pass
+        }
+    }
+}
+
+fn video_controls(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let button = button_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let play_label = if s.video.playing { PAUSE } else { PLAY }
+    let mute_label = if s.video.muted { UNMUTE } else { MUTE }
+    let speed = s.video.speed
+    let speed_label = if speed == speed.to_i64().to_f32() {
+        "${speed.to_i64()}x"
+    } else {
+        "${speed.to_i64()}x"
+    }
+    v.row("video-controls", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_HEIGHT }, gap: 6.0 }) { mut v =>
+        v.button_styled("video-play", play_label, button, Msg.TogglePlay)
+        v.button_styled("video-back", BACK_10, button, Msg.SeekBy(-VIDEO_STEP))
+        v.button_styled("video-forward", FORWARD_10, button, Msg.SeekBy(VIDEO_STEP))
+        v.button_styled("video-mute", mute_label, button, Msg.ToggleMute)
+        v.button_styled("video-speed", speed_label, button, Msg.CycleSpeed)
+        let position = s.video.position.to_i64()
+        let duration = s.video.duration.to_i64()
+        v.label_styled("${position} / ${duration} s", muted)
+    }
+}
+
+fn video_stage(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let path = s.video.path ?? NO_PATH
+    v.col("media-video", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+        v.rect("video-stage", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: VIDEO_HEIGHT }
+            style: stage_style(p.clone(), mut v)
+        })
+        v.on_click(Msg.TogglePlay)
+        v.label_styled("Video", title)
+        v.label_styled("${path}\nClick the stage to play or pause.", muted)
+        video_seek_bar(s.clone(), p.clone(), mut v)
+        video_controls(s.clone(), p.clone(), mut v)
+    }
+}
+
+fn file_stage(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    if s.selected_attachment() is .Some(item) {
+        if item.media.path is .Some(path) {
+            v.label_styled(path, muted)
+        }
+    }
+    v.col("media-file", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v =>
+        v.label_styled(FILE, title)
+        v.label_styled("This attachment opens in the system application.", muted)
+    }
+}
+
+fn message_editor(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let button = button_style(p.clone(), mut v)
+    v.col("media-message-editor", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if s.editing is .Some(draft) {
+            v.label_styled("${EDIT_MESSAGE} · ${draft.message}", title)
+            v.field(
+                "media-message-field",
+                MESSAGE,
+                draft.text.clone(),
+                ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: FIELD_HEIGHT }
+                    font: .None
+                    style: ui.StyleId.none()
+                },
+                { move value => Msg.TextChanged(move value) },
+            )
+            v.row("media-message-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("media-message-save", SAVE, button, Msg.SaveEdit)
+                v.button_styled("media-message-cancel", CANCEL, button, Msg.CancelEdit)
+            }
+        } else {
+            let text = if s.message_text.is_empty() {
+                NO_EDIT
+            } else {
+                s.message_text.clone()
+            }
+            v.label_styled(MESSAGE, title)
+            v.label_styled(text, muted)
+            if !s.message_id.is_empty() && !s.message_text.is_empty() {
+                v.button_styled("media-message-start", EDIT_MESSAGE, button, Msg.BeginEdit)
+            }
+        }
+    }
+}
+
+fn detail_pane(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let button = button_style(p.clone(), mut v)
+    v.col("media-detail", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v =>
+        v.row("media-header", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+            let name = if s.selected_attachment() is .Some(item) {
+                "${TITLE} · ${item.name}"
+            } else {
+                TITLE
+            }
+            v.label_styled(name, title)
+            v.spacer("media-header-grow", .Fill, .Hug)
+            v.button_styled("media-close", CLOSE, button, Msg.Close)
+        }
+        if s.selected_attachment() is .Some(item) {
+            match item.kind() {
+                .Image => image_stage(s.clone(), p.clone(), mut v)
+                .Video => video_stage(s.clone(), p.clone(), mut v)
+                .File => file_stage(s.clone(), p.clone(), mut v)
+            }
+        } else {
+            let muted = muted_style(p.clone(), mut v)
+            v.label_styled(NO_MEDIA, muted)
+        }
+        v.spacer("media-detail-grow", .Fill, .Fill)
+        message_editor(s.clone(), p.clone(), mut v)
+    }
+}
+
+/// Draws the media viewer: attachment cards at the left, the selected stage and
+/// its controls in the centre, and the message editor below.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = zapfast_ui.theme.Palette.dark()
+    v.row("media-screen", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        attachments_pane(s.clone(), p.clone(), mut v)
+        detail_pane(s, p, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn attachment(id: u64, name: str, mime: str, bytes: u64) -> Attachment {
+    Attachment {
+        id: id
+        name: name.clone()
+        media: zapfast_ui.model.Media {
+            mime: mime.clone()
+            size: bytes
+            width: .Some(1600)
+            height: .Some(1200)
+            path: .Some("/cache/${name}")
+        }
+    }
+}
+
+test "attachments classify and show readable sizes" {
+    let photo = attachment(1, "photo.jpg", "image/jpeg", 1536)
+    let clip = attachment(2, "clip.mp4", "video/mp4", 1_572_864)
+    let document = attachment(3, "report.pdf", "application/pdf", 512)
+    assert photo.kind() == .Image
+    assert clip.kind() == .Video
+    assert document.kind() == .File
+    assert attachment_kind_name(.Image) == IMAGE
+    assert format_size(512) == "512 B"
+    assert format_size(1536) == "2 KB"
+    assert format_size(1_572_864) == "2 MB"
+}
+
+test "image preview zooms, pans, fits and resets" {
+    let s = State {
+        attachments: [attachment(1, "photo.jpg", "image/jpeg", 1024)]
+        selected: .Some(1)
+    }
+    select_attachment(mut s, 1)
+    assert s.image.path == .Some("/cache/photo.jpg")
+    assert s.image.width == 1600.0
+    s.image.zoom_by(ZOOM_STEP)
+    assert !s.image.fit
+    assert s.image.zoom == 1.25
+    s.image.pan_by(900.0, -900.0)
+    assert s.image.pan_x == PAN_LIMIT
+    assert s.image.pan_y == -PAN_LIMIT
+    s.image.reset_view()
+    assert s.image.fit
+    assert s.image.pan_x == 0.0
+    s.image.actual_size()
+    assert !s.image.fit
+    assert s.image.zoom == 1.0
+    s.image.zoom_by(20.0)
+    assert s.image.zoom == MAX_ZOOM
+    s.image.zoom_by(0.0001)
+    assert s.image.zoom == MIN_ZOOM
+    let zoomed = apply(mut s, Msg.ZoomIn)
+    assert zoomed is .Some
+}
+
+test "video controls seek, toggle and cycle speed" {
+    let s = State {
+        message_id: "m1"
+        attachments: [attachment(2, "clip.mp4", "video/mp4", 2048)]
+        selected: .Some(2)
+    }
+    select_attachment(mut s, 2)
+    s.video.duration = 60.0
+    s.video.position = 15.0
+    let played = apply(mut s, Msg.TogglePlay)
+    assert s.video.playing
+    if played is .Some(action) {
+        match action {
+            .PlayVideo { message, path } => {
+                assert message == "m1"
+                assert path == "/cache/clip.mp4"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    apply(mut s, Msg.SeekBy(VIDEO_STEP))
+    assert s.video.position == 25.0
+    apply(mut s, Msg.SeekTo(1.0))
+    assert s.video.position == 60.0
+    assert std.f32.abs(s.video.fraction() - 1.0) < 0.0001
+    apply(mut s, Msg.ToggleMute)
+    assert s.video.muted
+    apply(mut s, Msg.CycleSpeed)
+    assert s.video.speed == 1.5
+}
+
+test "removing the selected attachment chooses the next card" {
+    let s = State {
+        attachments: [
+            attachment(1, "photo.jpg", "image/jpeg", 1024),
+            attachment(2, "clip.mp4", "video/mp4", 2048),
+        ]
+        selected: .Some(1)
+    }
+    let removed = apply(mut s, Msg.RemoveAttachment(1))
+    assert s.attachments.len() == 1
+    assert s.selected == .Some(2)
+    assert s.video.path == .Some("/cache/clip.mp4")
+    if removed is .Some(action) {
+        match action {
+            .CancelUpload(id) => assert id == 1,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "message editor sends an edit through the normal text send action" {
+    let s = State {
+        chat: "ada@s.whatsapp.net"
+        message_id: "m1"
+        message_text: "old"
+    }
+    apply(mut s, Msg.BeginEdit)
+    assert s.editing is .Some
+    apply(mut s, Msg.TextChanged("  new words  ".clone()))
+    let saved = apply(mut s, Msg.SaveEdit)
+    assert s.editing is .None
+    assert s.message_text == "new words"
+    if saved is .Some(action) {
+        match action {
+            .SendText { chat, text, .. } => {
+                assert chat == "ada@s.whatsapp.net"
+                assert text == "new words"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "draws image, video and message-editor states with a View" {
+    let image_state = State {
+        chat: "ada@s.whatsapp.net"
+        message_id: "m1"
+        message_text: "holiday"
+        attachments: [
+            attachment(1, "photo.jpg", "image/jpeg", 1536),
+            attachment(2, "clip.mp4", "video/mp4", 1_572_864),
+        ]
+        selected: .Some(1)
+    }
+    let image_view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(image_state.clone(), mut image_view)
+    assert image_view.node_count() > 0
+
+    let video_state = State {
+        attachments: image_state.attachments.clone()
+        selected: .Some(2)
+        message_id: "m2"
+        message_text: "clip"
+    }
+    let video_view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(video_state, mut video_view)
+    assert video_view.node_count() > 0
+
+    let edit_state = State {
+        attachments: image_state.attachments.clone()
+        selected: .Some(1)
+        message_id: "m1"
+        editing: .Some(EditDraft {
+            chat: "ada@s.whatsapp.net"
+            message: "m1"
+            text: "edited"
+        })
+    }
+    let edit_view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(edit_state, mut edit_view)
+    assert edit_view.node_count() > 0
+}
