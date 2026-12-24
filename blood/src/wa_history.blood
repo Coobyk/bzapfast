@@ -17,6 +17,9 @@ const PROTO_HISTORY_SYNC: u32 = 6
 const NOTIF_INLINE_PAYLOAD: u32 = 11
 /// HistorySync.conversations
 const HS_CONVERSATIONS: u32 = 2
+const HS_PUSHNAMES: u32 = 7
+const PUSHNAME_ID: u32 = 1
+const PUSHNAME_TEXT: u32 = 2
 /// Conversation fields
 const CONV_ID: u32 = 1
 const CONV_MESSAGES: u32 = 2
@@ -39,6 +42,11 @@ pub struct HistoryMessage {
     pub sender: str = ""
     pub text: str = ""
     pub time: i64 = 0
+}
+
+pub struct PushName {
+    pub jid: str = ""
+    pub name: str = ""
 }
 
 pub struct HistoryChat {
@@ -174,6 +182,56 @@ pub fn decode_history_sync(bytes: [u8]) -> Vec<HistoryChat> {
     out
 }
 
+/// Decodes the push names in an inflated `HistorySync` protobuf.
+pub fn decode_pushnames(bytes: [u8]) -> Vec<PushName> {
+    let out: Vec<PushName> = []
+    for field in fields_of(bytes) {
+        if field.number == HS_PUSHNAMES {
+            let entry = fields_of(field.bytes.view_of())
+            let id = text_of(len_field(entry.clone(), PUSHNAME_ID) ?? [])
+            let name = text_of(len_field(entry, PUSHNAME_TEXT) ?? [])
+            if !id.is_empty() && !name.is_empty() {
+                out.push(PushName { jid: id, name: name })
+            }
+        }
+    }
+    out
+}
+
+pub struct HistoryBundle {
+    pub chats: Vec<HistoryChat> = []
+    pub pushnames: Vec<PushName> = []
+}
+
+/// Unwraps a decrypted `Message` for its inline history sync and returns
+/// both the conversations and the push names.
+pub fn decode_inline_bundle(message_bytes: [u8]) -> Option<HistoryBundle> {
+    let message_fields = fields_of(message_bytes)
+    let protocol_bytes = len_field(message_fields, MSG_PROTOCOL)?
+    let protocol_fields = fields_of(protocol_bytes.view_of())
+    let notification_bytes = len_field(protocol_fields, PROTO_HISTORY_SYNC)?
+    let notification_fields = fields_of(notification_bytes.view_of())
+    let compressed = len_field(notification_fields, NOTIF_INLINE_PAYLOAD)?
+    if compressed.len() == 0 {
+        return Option.None
+    }
+    let inflated: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_zlib(
+            compressed.view_of(),
+            std.compress.deflate.Options.default(),
+        )?)
+    } catch {
+        _ => Option.None
+    }
+    if inflated is .Some(raw) {
+        return Option.Some(HistoryBundle {
+            chats: decode_history_sync(raw.view_of()),
+            pushnames: decode_pushnames(raw.view_of()),
+        })
+    }
+    Option.None
+}
+
 /// Unwraps a decrypted `Message` for an inline history sync payload and
 /// inflates it. Returns `None` when the message is not a history sync or has
 /// no inline payload.
@@ -243,5 +301,19 @@ test "an inline history notification decodes its conversations" {
             assert chats[0].messages[0].time == 1_700_000_000
             assert !chats[0].messages[0].from_me
         }
+    }
+}
+
+test "push names decode from the history payload" {
+    let entry: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut entry, PUSHNAME_ID, "alice@s.whatsapp.net")
+    zapfast_ui.wa_proto.write_string_field(mut entry, PUSHNAME_TEXT, "Alice")
+    let history: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut history, HS_PUSHNAMES, entry.view_of())
+    let names = decode_pushnames(history.view_of())
+    assert names.len() == 1
+    if names.len() == 1 {
+        assert names[0].jid == "alice@s.whatsapp.net"
+        assert names[0].name == "Alice"
     }
 }
