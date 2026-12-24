@@ -1,0 +1,543 @@
+//! WhatsApp usync (user synchronisation) device-list query and response.
+//!
+//! Builds the `<iq xmlns="usync">` that asks the server for every device of
+//! a set of contacts, and parses the `<usync><list><user><devices>...`
+//! response into per-user device records. Multi-device message fan-out needs
+//! the full device list of a contact, including the device id, its
+//! registration id and identity key when the server supplies them.
+//!
+//! Reference: whatsapp-rust `wacore/src/iq/usync/query.rs`. The request
+//! carries a `<usync>` envelope with `<query><devices version="2"/></query>`
+//! and one `<user jid="..."/>` per queried contact. Responses may list
+//! devices directly under `<devices>` or inside a `<device-list>` child.
+
+namespace zapfast_ui.wa_usync
+
+/// One device belonging to a WhatsApp user.
+pub struct Device {
+    pub jid: str = ""
+    pub device_id: u32 = 0
+    pub registration_id: u32 = 0
+    pub identity_key: Vec<u8> = []
+    pub is_hosted: bool = false
+}
+
+/// A user's devices as returned by a usync device query.
+pub struct UserDevices {
+    pub jid: str = ""
+    pub devices: Vec<Device> = []
+}
+
+fn attr_value(node: zapfast_ui.wa_binary.Node, key: str) -> Option<str> {
+    for attr in node.attrs.clone() {
+        if attr.key == key {
+            return Option.Some(attr.value.clone())
+        }
+    }
+    Option.None
+}
+
+fn child_node(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn children_with_tag(node: zapfast_ui.wa_binary.Node, tag: str) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        out.push(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+fn node_bytes(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return Option.Some(bytes.clone()),
+            zapfast_ui.wa_binary.NodeContent.String(text) => {
+                return Option.Some(std.bytes.of_str(text))
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn u32_from_bytes(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 4 {
+        return Option.Some(
+            bytes[0].to_u32() * 16_777_216
+                + bytes[1].to_u32() * 65_536
+                + bytes[2].to_u32() * 256
+                + bytes[3].to_u32(),
+        )
+    }
+    Option.None
+}
+
+fn u32_from_node(node: zapfast_ui.wa_binary.Node) -> Option<u32> {
+    if node_bytes(node.clone()) is .Some(bytes) {
+        if bytes.len() == 4 {
+            return u32_from_bytes(bytes)
+        }
+        if bytes.len() > 0 {
+            let text = std.bytes.to_str(bytes.view_of()) ?? ""
+            if text.len() > 0 {
+                return Option.Some(std.num.parse_u32(text) ?? 0)
+            }
+        }
+    }
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.String(text) => {
+                return Option.Some(std.num.parse_u32(text) ?? 0)
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn u32_from_attr(node: zapfast_ui.wa_binary.Node, keys: Vec<str>) -> u32 {
+    for key in keys {
+        if attr_value(node.clone(), key.clone()) is .Some(text) {
+            return std.num.parse_u32(text) ?? 0
+        }
+    }
+    0
+}
+
+fn decode_key_text(text: str) -> Vec<u8> {
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.hex_decode_vec(text.clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if decoded is .Some(bytes) {
+        return bytes
+    }
+    std.bytes.of_str(text)
+}
+
+fn identity_from(node: zapfast_ui.wa_binary.Node) -> Vec<u8> {
+    let tags = ["identity", "identity_key"]
+    for tag in tags {
+        if child_node(node.clone(), tag.clone()) is .Some(child) {
+            if node_bytes(child) is .Some(bytes) {
+                return bytes
+            }
+        }
+    }
+    let attrs = ["identity", "identity_key"]
+    for key in attrs {
+        if attr_value(node.clone(), key.clone()) is .Some(text) {
+            return decode_key_text(text)
+        }
+    }
+    []
+}
+
+fn registration_from(node: zapfast_ui.wa_binary.Node) -> u32 {
+    let tags = ["registration", "registration_id"]
+    for tag in tags {
+        if child_node(node.clone(), tag.clone()) is .Some(child) {
+            if u32_from_node(child.clone()) is .Some(value) {
+                return value
+            }
+            if attr_value(child.clone(), "value".clone()) is .Some(text) {
+                return std.num.parse_u32(text) ?? 0
+            }
+            if attr_value(child, "id".clone()) is .Some(text) {
+                return std.num.parse_u32(text) ?? 0
+            }
+        }
+    }
+    let attrs = ["registration", "registration_id"]
+    for key in attrs {
+        if attr_value(node.clone(), key.clone()) is .Some(text) {
+            return std.num.parse_u32(text) ?? 0
+        }
+    }
+    0
+}
+
+fn hosted_from(node: zapfast_ui.wa_binary.Node) -> bool {
+    if attr_value(node, "is_hosted".clone()) is .Some(text) {
+        return text == "true" || text == "1"
+    }
+    false
+}
+
+fn device_jid(user_jid: str, device_id: u32) -> str {
+    if device_id == 0 {
+        return user_jid.clone()
+    }
+    let parts = user_jid.split("@")
+    if parts.len() == 2 {
+        let head = parts[0]
+        let server = parts[1]
+        let head_parts = head.split(":")
+        return "${head_parts[0]}:${device_id}@${server}"
+    }
+    user_jid.clone()
+}
+
+fn parse_device(node: zapfast_ui.wa_binary.Node, user_jid: str) -> Device {
+    let device_id = u32_from_attr(node.clone(), ["id", "device_id"])
+    let explicit_jid = attr_value(node.clone(), "jid".clone())
+    let jid = if explicit_jid is .Some(value) {
+        value
+    } else {
+        device_jid(user_jid, device_id)
+    }
+    Device {
+        jid: jid,
+        device_id: device_id,
+        registration_id: registration_from(node.clone()),
+        identity_key: identity_from(node.clone()),
+        is_hosted: hosted_from(node),
+    }
+}
+
+fn device_nodes(devices: zapfast_ui.wa_binary.Node) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    for child in children_with_tag(devices.clone(), "device") {
+        out.push(child.clone())
+    }
+    for list in children_with_tag(devices, "device-list") {
+        for child in children_with_tag(list, "device") {
+            out.push(child.clone())
+        }
+    }
+    out
+}
+
+fn parse_user(node: zapfast_ui.wa_binary.Node) -> UserDevices {
+    let jid = attr_value(node.clone(), "jid".clone()) ?? ""
+    let devices: Vec<Device> = []
+    if child_node(node, "devices".clone()) is .Some(devices_node) {
+        for device_node in device_nodes(devices_node) {
+            devices.push(parse_device(device_node, jid.clone()))
+        }
+    }
+    UserDevices { jid: jid, devices: devices }
+}
+
+/// Builds the usync IQ that asks for the device list of each JID.
+pub fn build_device_query(
+    request_id: str,
+    jids: Vec<str>,
+) -> zapfast_ui.wa_binary.Node {
+    let users: Vec<zapfast_ui.wa_binary.Node> = []
+    for jid in jids {
+        users.push(zapfast_ui.wa_binary.Node {
+            tag: "user",
+            attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: jid.clone() }],
+            content: .None,
+        })
+    }
+    let devices = zapfast_ui.wa_binary.Node {
+        tag: "devices",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "version", value: "2" }],
+        content: .None,
+    }
+    let query = zapfast_ui.wa_binary.Node {
+        tag: "query",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([devices])),
+    }
+    let list = zapfast_ui.wa_binary.Node {
+        tag: "list",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(users)),
+    }
+    let usync = zapfast_ui.wa_binary.Node {
+        tag: "usync",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "sid", value: request_id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "mode", value: "query" },
+            zapfast_ui.wa_binary.Attr { key: "context", value: "interactive" },
+            zapfast_ui.wa_binary.Attr { key: "index", value: "0" },
+            zapfast_ui.wa_binary.Attr { key: "last", value: "true" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([query, list])),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "usync" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([usync])),
+    }
+}
+
+/// Parses a usync device response into per-user device lists.
+///
+/// Accepts the `<iq>` wrapper or the `<usync>` node itself. Users with no
+/// `<devices>` child are returned with an empty list. Device nodes may sit
+/// directly under `<devices>` or inside a `<device-list>` child.
+pub fn parse_device_response(
+    node: zapfast_ui.wa_binary.Node,
+) -> Vec<UserDevices> {
+    let usync = if node.tag == "usync" {
+        node.clone()
+    } else if child_node(node.clone(), "usync".clone()) is .Some(inner) {
+        inner
+    } else {
+        node.clone()
+    }
+    let out: Vec<UserDevices> = []
+    let list = if usync.tag == "list" {
+        Option.Some(usync.clone())
+    } else {
+        child_node(usync, "list".clone())
+    }
+    if list is .Some(list_node) {
+        for user in children_with_tag(list_node, "user") {
+            out.push(parse_user(user))
+        }
+    }
+    out
+}
+
+test "device query builds the usync envelope" {
+    let query = build_device_query(
+        "req-1",
+        ["551199887766@s.whatsapp.net", "100000001@lid"],
+    )
+    assert query.tag == "iq"
+    assert (attr_value(query.clone(), "xmlns".clone()) ?? "") == "usync"
+    assert (attr_value(query.clone(), "type".clone()) ?? "") == "get"
+    assert (attr_value(query.clone(), "to".clone()) ?? "") == "s.whatsapp.net"
+    assert (attr_value(query.clone(), "id".clone()) ?? "") == "req-1"
+    let usync = child_node(query, "usync".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert (attr_value(usync.clone(), "sid".clone()) ?? "") == "req-1"
+    assert (attr_value(usync.clone(), "mode".clone()) ?? "") == "query"
+    assert (attr_value(usync.clone(), "context".clone()) ?? "") == "interactive"
+    let query_node = child_node(usync.clone(), "query".clone()) ?? zapfast_ui.wa_binary.Node {}
+    let devices = child_node(query_node, "devices".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert devices.tag == "devices"
+    assert (attr_value(devices, "version".clone()) ?? "") == "2"
+    let list = child_node(usync, "list".clone()) ?? zapfast_ui.wa_binary.Node {}
+    let users = children_with_tag(list, "user")
+    assert users.len() == 2
+    assert (attr_value(users[0].clone(), "jid".clone()) ?? "") == "551199887766@s.whatsapp.net"
+    assert (attr_value(users[1].clone(), "jid".clone()) ?? "") == "100000001@lid"
+}
+
+priv fn device_node(attrs: Vec<zapfast_ui.wa_binary.Attr>, children: Vec<zapfast_ui.wa_binary.Node>) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "device",
+        attrs: attrs.clone(),
+        content: if children.len() > 0 {
+            .Some(zapfast_ui.wa_binary.NodeContent.Nodes(children.clone()))
+        } else {
+            .None
+        },
+    }
+}
+
+test "device response parses multiple users and devices" {
+    let alice = zapfast_ui.wa_binary.Node {
+        tag: "user",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "1111@s.whatsapp.net" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "devices",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    device_node(
+                        [
+                            zapfast_ui.wa_binary.Attr { key: "id", value: "0" },
+                            zapfast_ui.wa_binary.Attr { key: "jid", value: "1111@s.whatsapp.net" },
+                        ],
+                        [
+                            zapfast_ui.wa_binary.Node {
+                                tag: "registration",
+                                attrs: [],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes([0u8, 0u8, 0u8, 7u8].to_vec())),
+                            },
+                            zapfast_ui.wa_binary.Node {
+                                tag: "identity",
+                                attrs: [],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes([1u8, 2u8, 3u8, 4u8].to_vec())),
+                            },
+                        ],
+                    ),
+                    device_node(
+                        [
+                            zapfast_ui.wa_binary.Attr { key: "id", value: "2" },
+                            zapfast_ui.wa_binary.Attr { key: "is_hosted", value: "true" },
+                        ],
+                        [
+                            zapfast_ui.wa_binary.Node {
+                                tag: "registration",
+                                attrs: [zapfast_ui.wa_binary.Attr { key: "value", value: "42" }],
+                                content: .None,
+                            },
+                        ],
+                    ),
+                ])),
+            },
+        ])),
+    }
+    let bob = zapfast_ui.wa_binary.Node {
+        tag: "user",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "2222@s.whatsapp.net" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "devices",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "device-list",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                            device_node(
+                                [zapfast_ui.wa_binary.Attr { key: "id", value: "0" }],
+                                [],
+                            ),
+                        ])),
+                    },
+                ])),
+            },
+        ])),
+    }
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "usync",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "list",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([alice, bob])),
+                    },
+                ])),
+            },
+        ])),
+    }
+    let users = parse_device_response(response)
+    assert users.len() == 2
+    assert users[0].jid == "1111@s.whatsapp.net"
+    assert users[0].devices.len() == 2
+    assert users[0].devices[0].jid == "1111@s.whatsapp.net"
+    assert users[0].devices[0].device_id == 0
+    assert users[0].devices[0].registration_id == 7
+    assert std.bytes.eq(users[0].devices[0].identity_key, [1u8, 2u8, 3u8, 4u8])
+    assert !users[0].devices[0].is_hosted
+    assert users[0].devices[1].jid == "1111:2@s.whatsapp.net"
+    assert users[0].devices[1].device_id == 2
+    assert users[0].devices[1].registration_id == 42
+    assert users[0].devices[1].identity_key.len() == 0
+    assert users[0].devices[1].is_hosted
+    assert users[1].jid == "2222@s.whatsapp.net"
+    assert users[1].devices.len() == 1
+    assert users[1].devices[0].jid == "2222@s.whatsapp.net"
+}
+
+test "device response tolerates missing fields" {
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "usync",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "list",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "user",
+                        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "3333@s.whatsapp.net" }],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                            zapfast_ui.wa_binary.Node {
+                                tag: "devices",
+                                attrs: [],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                                    zapfast_ui.wa_binary.Node { tag: "device", attrs: [], content: .None },
+                                ])),
+                            },
+                        ])),
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "user",
+                        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "4444@s.whatsapp.net" }],
+                        content: .None,
+                    },
+                ])),
+            },
+        ])),
+    }
+    let users = parse_device_response(response)
+    assert users.len() == 2
+    assert users[0].devices.len() == 1
+    assert users[0].devices[0].jid == "3333@s.whatsapp.net"
+    assert users[0].devices[0].device_id == 0
+    assert users[0].devices[0].registration_id == 0
+    assert users[0].devices[0].identity_key.len() == 0
+    assert !users[0].devices[0].is_hosted
+    assert users[1].jid == "4444@s.whatsapp.net"
+    assert users[1].devices.len() == 0
+}
+
+test "identity key hex attribute decodes" {
+    let user = zapfast_ui.wa_binary.Node {
+        tag: "user",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "5555@s.whatsapp.net" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "devices",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    device_node(
+                        [
+                            zapfast_ui.wa_binary.Attr { key: "id", value: "1" },
+                            zapfast_ui.wa_binary.Attr { key: "identity_key", value: "0102ff" },
+                        ],
+                        [],
+                    ),
+                ])),
+            },
+        ])),
+    }
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "usync",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "list",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([user])),
+            },
+        ])),
+    }
+    let users = parse_device_response(response)
+    assert users[0].devices[0].identity_key.len() == 3
+    assert users[0].devices[0].identity_key[0] == 1
+    assert users[0].devices[0].identity_key[2] == 255
+}

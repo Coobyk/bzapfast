@@ -576,6 +576,7 @@ pub fn run() -> u8
         std.sys.Random,
         std.sys.TlsRoots,
         http.HostLookup,
+        http.Client,
     } {
     if !prepare() {
         return 1
@@ -603,6 +604,7 @@ fn connect_once(device: StoredDevice) -> u8
         std.sys.Random,
         std.sys.TlsRoots,
         http.HostLookup,
+        http.Client,
     } {
     let static_key = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
     let ephemeral = zapfast_ui.wa_handshake.KeyPair.from_private(array32(random_bytes(32)))
@@ -655,6 +657,66 @@ struct PendingSend {
     pub message_id: str = ""
 }
 
+fn chatstate(to: str, state: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "chatstate",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "to", value: to.clone() }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([zapfast_ui.wa_binary.Node {
+            tag: state.clone(),
+            attrs: [],
+            content: .None,
+        }])),
+    }
+}
+
+fn delivery_receipt(to: str, id: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "receipt",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: to.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "delivery" },
+        ],
+        content: .None,
+    }
+}
+
+fn download_media(info: zapfast_ui.wa_media.MediaInfo) -> Option<Vec<u8>>
+    needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if info.direct_path.is_empty() {
+        return Option.None
+    }
+    let url = "https://mmg.whatsapp.net${info.direct_path}"
+    let response: Option<http.ClientResponse> = try {
+        Option.Some(http.Client.get(url, http.RequestOptions {})?)
+    } catch {
+        _ => Option.None
+    }
+    if response is .Some(reply) {
+        if reply.status == 200 {
+            let downloaded = reply.body.clone()
+            return zapfast_ui.wa_media.decrypt_media(info, downloaded.view_of())
+        }
+    }
+    Option.None
+}
+
+fn save_media(id: str, bytes: Vec<u8>) needs { std.sys.Env, std.sys.Fs } {
+    let folder = std.path.join(dir(), "media")
+    let _ = try {
+        std.sys.Fs.make_dir_all(folder.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let path = std.path.join(folder.clone(), id)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
 fn presence_available() -> zapfast_ui.wa_binary.Node {
     zapfast_ui.wa_binary.Node {
         tag: "presence",
@@ -673,6 +735,86 @@ fn read_receipt(to: str, id: str) -> zapfast_ui.wa_binary.Node {
         ],
         content: .None,
     }
+}
+
+struct SenderKeyEntry {
+    pub group_id: str = ""
+    pub sender: str = ""
+    pub state: zapfast_ui.wa_sender_key.SenderKeyState = zapfast_ui.wa_sender_key.SenderKeyState {}
+}
+
+fn find_sender_key(
+    entries: Vec<SenderKeyEntry>,
+    group_id: str,
+    sender: str,
+) -> Option<zapfast_ui.wa_sender_key.SenderKeyState> {
+    let who = zapfast_ui.wa_recv.non_ad(sender)
+    for entry in entries {
+        if entry.group_id == group_id && entry.sender == who {
+            return Option.Some(entry.state.clone())
+        }
+    }
+    Option.None
+}
+
+fn save_sender_key(
+    entries: Vec<SenderKeyEntry>,
+    group_id: str,
+    sender: str,
+    state: zapfast_ui.wa_sender_key.SenderKeyState,
+) -> Vec<SenderKeyEntry> {
+    let out = entries.clone()
+    let who = zapfast_ui.wa_recv.non_ad(sender)
+    let replaced = false
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].group_id == group_id && out[i].sender == who {
+            out[i].state = state.clone()
+            replaced = true
+        }
+        i += 1
+    }
+    if !replaced {
+        out.push(SenderKeyEntry { group_id: group_id.clone(), sender: who.clone(), state: state })
+    }
+    out
+}
+
+fn extract_skdm(plaintext: [u8]) -> Option<(str, zapfast_ui.wa_sender_key.SenderKeyState)> {
+    let fields = zapfast_ui.wa_proto.field_list(plaintext)?
+    let blob: Option<Vec<u8>> = .None
+    for field in fields {
+        if (field.number == 15 || field.number == 2)
+            && field.wire == zapfast_ui.wa_proto.WIRE_LEN
+        {
+            blob = .Some(field.bytes.clone())
+        }
+    }
+    let inner = blob?
+    let inner_fields = zapfast_ui.wa_proto.field_list(inner.view_of())?
+    let group = ""
+    let axolotl: Option<Vec<u8>> = .None
+    for field in inner_fields {
+        if field.number == 1 && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            let raw: Option<str> = try {
+                Option.Some(std.text.from_utf8(field.bytes.clone())?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            if raw is .Some(value) {
+                group = value
+            }
+        } else if field.number == 2 && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            axolotl = .Some(field.bytes.clone())
+        }
+    }
+    let bytes = axolotl?
+    if zapfast_ui.wa_sender_key.decrypt_skdm(bytes.view_of()) is .Some(state) {
+        if !group.is_empty() {
+            return Option.Some((group, state))
+        }
+    }
+    Option.None
 }
 
 fn wa_device(device: StoredDevice) -> zapfast_ui.wa_live.Device {
@@ -867,6 +1009,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         std.sys.Net,
         std.sys.Poll,
         std.sys.Random,
+        http.Client,
     } {
     let offset: u64 = 0
     let pair = PairCode {}
@@ -875,6 +1018,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let threads: Vec<LiveThread> = []
     let live_state = zapfast_ui.wa_live.SessionSet {}
     let pending: Vec<PendingSend> = []
+    let sender_keys: Vec<SenderKeyEntry> = []
     let announced = false
     loop {
         if !announced {
@@ -968,6 +1112,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                     if env.cmd == "send_text" {
                         let text_in = env.text.trim()
                         if !text_in.is_empty() && !env.chat.is_empty() {
+                            let _ = c.send_node(chatstate(env.chat.clone(), "composing"), deadline)
                             let message_id = std.enc.hex_str(random_bytes(8))
                             let stamp = now_seconds()
                             let content = zapfast_ui.wa_proto.encode_message(
@@ -1003,12 +1148,14 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                     thread_rows(threads.clone(), env.chat.clone()),
                                 ))
                                 emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                let _ = c.send_node(chatstate(env.chat.clone(), "paused"), deadline)
                             } else {
                                 let request_id = "prekey-${message_id}"
                                 let request = zapfast_ui.wa_live.prekey_request(
                                     request_id.clone(),
                                     env.chat.clone(),
                                 )
+                                let _ = c.send_node(chatstate(env.chat.clone(), "paused"), deadline)
                                 if c.send_node(request, deadline) {
                                     pending.push(PendingSend {
                                         id: request_id,
@@ -1036,7 +1183,61 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                         if child.tag == "enc" && !done {
                             let enc_type = node_attr(child.clone(), "type") ?? "msg"
                             let version = parse_u8(node_attr(child.clone(), "v") ?? "2")
-                            if bytes_content(child.clone()) is .Some(ct) {
+                            if bytes_content(child.clone()) is .Some(ct) && !done {
+                                if enc_type == "skmsg" {
+                                    let participant = node_attr(node.clone(), "participant") ?? from.clone()
+                                    if find_sender_key(
+                                        sender_keys.clone(),
+                                        chat_key.clone(),
+                                        participant.clone(),
+                                    ) is .Some(key_state) {
+                                        if zapfast_ui.wa_sender_key.decrypt_skmsg(
+                                            key_state,
+                                            ct.view_of(),
+                                            [],
+                                        ) is .Some(group_plain) {
+                                            sender_keys = save_sender_key(
+                                                sender_keys.clone(),
+                                                chat_key.clone(),
+                                                participant.clone(),
+                                                group_plain.0,
+                                            )
+                                            if zapfast_ui.wa_recv.unpad(
+                                                group_plain.1.view_of(),
+                                                version,
+                                            ) is .Some(stripped) {
+                                                if zapfast_ui.wa_live.content_text(
+                                                    stripped.view_of(),
+                                                ) is .Some(text) {
+                                                    if !text.is_empty() {
+                                                        record_message(
+                                                            mut chats,
+                                                            mut threads,
+                                                            chat_key.clone(),
+                                                            message_id.clone(),
+                                                            false,
+                                                            text.clone(),
+                                                            stamp,
+                                                        )
+                                                        emit_event(zapfast_ui.protocol.messages_event(
+                                                            chat_key.clone(),
+                                                            thread_rows(threads.clone(), chat_key.clone()),
+                                                        ))
+                                                        emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                                                        let ack = zapfast_ui.wa_live.ack_receipt(
+                                                            message_id.clone(),
+                                                            from.clone(),
+                                                        )
+                                                        let _ = c.send_node(ack, deadline)
+                                                        done = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if bytes_content(child.clone()) is .Some(ct) && !done && enc_type != "skmsg" {
                                 let decrypted = zapfast_ui.wa_live.decrypt_raw(
                                     wa_device(device_state.clone()),
                                     live_state.clone(),
@@ -1048,6 +1249,14 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                 )
                                 if decrypted.1 is .Some(plaintext) {
                                     live_state = decrypted.0
+                                    if extract_skdm(plaintext.view_of()) is .Some(skdm) {
+                                        sender_keys = save_sender_key(
+                                            sender_keys.clone(),
+                                            skdm.0.clone(),
+                                            from.clone(),
+                                            skdm.1,
+                                        )
+                                    }
                                     if zapfast_ui.wa_history.decode_inline_history(
                                         plaintext.view_of(),
                                     ) is .Some(history) {
@@ -1070,7 +1279,14 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                         )
                                         let _ = c.send_node(ack, deadline)
                                         done = true
-                                    } else if zapfast_ui.wa_live.content_text(
+                                    } else {
+                                        if zapfast_ui.wa_media.parse_media(plaintext.view_of()) is .Some(info) {
+                                            if download_media(info) is .Some(media_bytes) {
+                                                save_media(message_id.clone(), media_bytes)
+                                            }
+                                        }
+                                    }
+                                    if zapfast_ui.wa_live.content_text(
                                         plaintext.view_of(),
                                     ) is .Some(text) {
                                         if !text.is_empty() {

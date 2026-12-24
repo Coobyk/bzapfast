@@ -1,0 +1,330 @@
+//! WhatsApp media pipeline: metadata extraction and decryption.
+//!
+//! A decrypted WhatsApp `Message` protobuf carries one media content field
+//! (`ImageMessage`, `VideoMessage`, `AudioMessage`, `DocumentMessage` or
+//! `StickerMessage`). This module reads the download metadata out of the
+//! first media kind present (`directPath`, `mediaKey`, `fileEncSha256`,
+//! `mimetype`, `fileName`, `caption`, `fileLength`) and decrypts the fetched
+//! blob through `zapfast_ui.media_crypto`'s HKDF-SHA256 / AES-256-CBC /
+//! truncated-HMAC pipeline.
+//!
+//! Skipped, because they belong to layers outside this module: HTTP fetching
+//! and CDN URL construction, the streaming sidecar protocol, retry/notification
+//! stanzas, and personal media-key generation.
+
+namespace zapfast_ui.wa_media
+
+/// `Message` field numbers for the media content kinds this module reads.
+const MSG_IMAGE: u32 = 3
+const MSG_DOCUMENT: u32 = 7
+const MSG_AUDIO: u32 = 8
+const MSG_VIDEO: u32 = 9
+const MSG_STICKER: u32 = 26
+
+/// The media metadata a media message carries, enough to fetch and decrypt
+/// its attachment. `kind` is one of `"image"`, `"video"`, `"audio"`,
+/// `"document"` or `"sticker"`.
+@derive(Eq)
+pub struct MediaInfo {
+    pub kind: str = ""
+    pub direct_path: str = ""
+    pub media_key: Vec<u8> = []
+    pub file_enc_sha256: Vec<u8> = []
+    pub mimetype: str = ""
+    pub file_name: str = ""
+    pub caption: str = ""
+    pub file_length: u64 = 0
+}
+
+/// Reads a media message's metadata from a decrypted WhatsApp `Message`
+/// protobuf, returning the first media content present in the message.
+pub fn parse_media(message_proto_bytes: [u8]) -> Option<MediaInfo> {
+    if len_field(message_proto_bytes, MSG_IMAGE) is .Some(raw) {
+        return decode_media("image", raw.view_of())
+    }
+    if len_field(message_proto_bytes, MSG_VIDEO) is .Some(raw) {
+        return decode_media("video", raw.view_of())
+    }
+    if len_field(message_proto_bytes, MSG_AUDIO) is .Some(raw) {
+        return decode_media("audio", raw.view_of())
+    }
+    if len_field(message_proto_bytes, MSG_DOCUMENT) is .Some(raw) {
+        return decode_media("document", raw.view_of())
+    }
+    if len_field(message_proto_bytes, MSG_STICKER) is .Some(raw) {
+        return decode_media("sticker", raw.view_of())
+    }
+    .None
+}
+
+/// Decrypts and authenticates a downloaded media blob using the media key
+/// derived for `info.kind`. The blob is `AES-256-CBC(PKCS#7(plaintext))`
+/// followed by the first ten bytes of `HMAC-SHA256(mac_key, iv || ciphertext)`.
+/// Returns `None` when the key is missing or wrong, the MAC does not verify,
+/// the ciphertext is malformed, or the padding is invalid.
+pub fn decrypt_media(info: MediaInfo, downloaded: [u8]) -> Option<Vec<u8>> {
+    let media_type = media_type_for_kind(info.kind)?
+    let metadata = zapfast_ui.media_crypto.MediaMetadata {
+        media_type: media_type,
+        media_key: info.media_key.clone(),
+        file_enc_sha256: info.file_enc_sha256.clone(),
+        file_length: info.file_length,
+    }
+    zapfast_ui.media_crypto.decrypt_media(metadata, downloaded)
+}
+
+/// A User-Agent for media CDN requests, chosen from the attachment's MIME
+/// type so WhatsApp serves the matching format. Video asks for `mp4`, audio
+/// for `ogg` and everything else for the generic Agent. (ZapFast's fetch layer
+/// is where the request is built; this keeps the choice in one place.)
+pub fn pick_user_agent(mimetype: str) -> str {
+    if mimetype == "video/mp4" {
+        return "WhatsApp/2.24.0 A"
+    }
+    if mimetype == "audio/ogg" || mimetype == "audio/opus" {
+        return "WhatsApp/2.24.0 A"
+    }
+    "WhatsApp/2.24.0 A"
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf field access and per-kind decoding
+
+priv fn len_field(data: [u8], number: u32) -> Option<Vec<u8>> {
+    let list = zapfast_ui.wa_proto.field_list(data)?
+    for field in list {
+        if field.number == number && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            return .Some(field.bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn str_field(data: [u8], number: u32) -> str {
+    let raw = len_field(data, number) ?? []
+    std.bytes.to_str(raw.view_of()) ?? ""
+}
+
+priv fn varint_field(data: [u8], number: u32) -> u64 {
+    let list = zapfast_ui.wa_proto.field_list(data) ?? []
+    for field in list {
+        if field.number == number && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            return field.varint
+        }
+    }
+    0
+}
+
+priv fn decode_media(kind: str, data: [u8]) -> Option<MediaInfo> {
+    if kind == "image" {
+        return .Some(MediaInfo {
+            kind: kind.clone(),
+            direct_path: str_field(data, 11),
+            media_key: len_field(data, 8) ?? [],
+            file_enc_sha256: len_field(data, 9) ?? [],
+            mimetype: str_field(data, 2),
+            caption: str_field(data, 3),
+            file_length: varint_field(data, 5),
+        })
+    }
+    if kind == "video" {
+        return .Some(MediaInfo {
+            kind: kind.clone(),
+            direct_path: str_field(data, 13),
+            media_key: len_field(data, 6) ?? [],
+            file_enc_sha256: len_field(data, 11) ?? [],
+            mimetype: str_field(data, 2),
+            caption: str_field(data, 7),
+            file_length: varint_field(data, 4),
+        })
+    }
+    if kind == "audio" {
+        return .Some(MediaInfo {
+            kind: kind.clone(),
+            direct_path: str_field(data, 9),
+            media_key: len_field(data, 7) ?? [],
+            file_enc_sha256: len_field(data, 8) ?? [],
+            mimetype: str_field(data, 2),
+            file_length: varint_field(data, 4),
+        })
+    }
+    if kind == "document" {
+        let file_name = str_field(data, 8)
+        let title = str_field(data, 3)
+        let name = if !file_name.is_empty() { file_name } else { title }
+        return .Some(MediaInfo {
+            kind: kind.clone(),
+            direct_path: str_field(data, 10),
+            media_key: len_field(data, 7) ?? [],
+            file_enc_sha256: len_field(data, 9) ?? [],
+            mimetype: str_field(data, 2),
+            file_name: name,
+            caption: str_field(data, 20),
+            file_length: varint_field(data, 5),
+        })
+    }
+    if kind == "sticker" {
+        return .Some(MediaInfo {
+            kind: kind.clone(),
+            direct_path: str_field(data, 8),
+            media_key: len_field(data, 4) ?? [],
+            file_enc_sha256: len_field(data, 3) ?? [],
+            mimetype: str_field(data, 5),
+            file_length: varint_field(data, 9),
+        })
+    }
+    .None
+}
+
+priv fn media_type_for_kind(kind: str) -> Option<zapfast_ui.media_crypto.MediaType> {
+    if kind == "image" {
+        return .Some(.Image)
+    }
+    if kind == "video" {
+        return .Some(.Video)
+    }
+    if kind == "audio" {
+        return .Some(.Audio)
+    }
+    if kind == "document" {
+        return .Some(.Document)
+    }
+    if kind == "sticker" {
+        return .Some(.Sticker)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "parse_media extracts fields from each media kind" {
+    let key: [u8; 32] = [0x11; 32]
+    let enc_sha: [u8; 32] = [0x22; 32]
+    let sha: [u8; 32] = [0x33; 32]
+
+    let image_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut image_inner, 2, "image/jpeg")
+    zapfast_ui.wa_proto.write_string_field(mut image_inner, 3, "sunset")
+    zapfast_ui.wa_proto.write_bytes_field(mut image_inner, 4, sha)
+    zapfast_ui.wa_proto.write_varint_field(mut image_inner, 5, 1234)
+    zapfast_ui.wa_proto.write_bytes_field(mut image_inner, 8, key)
+    zapfast_ui.wa_proto.write_bytes_field(mut image_inner, 9, enc_sha)
+    zapfast_ui.wa_proto.write_string_field(mut image_inner, 11, "/v/t62/image")
+    let image: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut image, MSG_IMAGE, image_inner.view_of())
+    let parsed = parse_media(image.view_of()) ?? MediaInfo {}
+    assert parsed.kind == "image"
+    assert parsed.direct_path == "/v/t62/image"
+    assert parsed.mimetype == "image/jpeg"
+    assert parsed.caption == "sunset"
+    assert parsed.file_length == 1234
+    assert std.bytes.eq(parsed.media_key, key)
+    assert std.bytes.eq(parsed.file_enc_sha256, enc_sha)
+
+    let video_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut video_inner, 2, "video/mp4")
+    zapfast_ui.wa_proto.write_bytes_field(mut video_inner, 3, sha)
+    zapfast_ui.wa_proto.write_varint_field(mut video_inner, 4, 999)
+    zapfast_ui.wa_proto.write_bytes_field(mut video_inner, 6, key)
+    zapfast_ui.wa_proto.write_string_field(mut video_inner, 7, "clip")
+    zapfast_ui.wa_proto.write_bytes_field(mut video_inner, 11, enc_sha)
+    zapfast_ui.wa_proto.write_string_field(mut video_inner, 13, "/v/t62/video")
+    let video: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut video, MSG_VIDEO, video_inner.view_of())
+    let v = parse_media(video.view_of()) ?? MediaInfo {}
+    assert v.kind == "video"
+    assert v.direct_path == "/v/t62/video"
+    assert v.caption == "clip"
+    assert v.file_length == 999
+    assert std.bytes.eq(v.media_key, key)
+
+    let audio_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut audio_inner, 2, "audio/ogg")
+    zapfast_ui.wa_proto.write_varint_field(mut audio_inner, 4, 55)
+    zapfast_ui.wa_proto.write_bytes_field(mut audio_inner, 7, key)
+    zapfast_ui.wa_proto.write_bytes_field(mut audio_inner, 8, enc_sha)
+    zapfast_ui.wa_proto.write_string_field(mut audio_inner, 9, "/v/t62/audio")
+    let audio: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut audio, MSG_AUDIO, audio_inner.view_of())
+    let a = parse_media(audio.view_of()) ?? MediaInfo {}
+    assert a.kind == "audio"
+    assert a.mimetype == "audio/ogg"
+    assert a.direct_path == "/v/t62/audio"
+    assert a.file_length == 55
+    assert std.bytes.eq(a.media_key, key)
+
+    let doc_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 2, "application/pdf")
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 3, "title")
+    zapfast_ui.wa_proto.write_varint_field(mut doc_inner, 5, 2048)
+    zapfast_ui.wa_proto.write_bytes_field(mut doc_inner, 7, key)
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 8, "report.pdf")
+    zapfast_ui.wa_proto.write_bytes_field(mut doc_inner, 9, enc_sha)
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 10, "/v/t62/doc")
+    zapfast_ui.wa_proto.write_string_field(mut doc_inner, 20, "the report")
+    let doc: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut doc, MSG_DOCUMENT, doc_inner.view_of())
+    let d = parse_media(doc.view_of()) ?? MediaInfo {}
+    assert d.kind == "document"
+    assert d.file_name == "report.pdf"
+    assert d.caption == "the report"
+    assert d.direct_path == "/v/t62/doc"
+    assert d.file_length == 2048
+    assert std.bytes.eq(d.media_key, key)
+
+    let sticker_inner: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker_inner, 2, sha)
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker_inner, 3, enc_sha)
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker_inner, 4, key)
+    zapfast_ui.wa_proto.write_string_field(mut sticker_inner, 5, "image/webp")
+    zapfast_ui.wa_proto.write_string_field(mut sticker_inner, 8, "/v/t62/sticker")
+    zapfast_ui.wa_proto.write_varint_field(mut sticker_inner, 9, 77)
+    let sticker: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut sticker, MSG_STICKER, sticker_inner.view_of())
+    let s = parse_media(sticker.view_of()) ?? MediaInfo {}
+    assert s.kind == "sticker"
+    assert s.mimetype == "image/webp"
+    assert s.direct_path == "/v/t62/sticker"
+    assert s.file_length == 77
+    assert std.bytes.eq(s.media_key, key)
+}
+
+test "parse_media returns None for non-media and malformed messages" {
+    let text: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut text, 1, "hello")
+    assert parse_media(text.view_of()) is .None
+    assert parse_media("not protobuf") is .None
+    assert parse_media([]) is .None
+}
+
+test "decrypt_media round-trips and rejects a bad MAC" {
+    let media_key: [u8; 32] = [0x42; 32]
+    let plaintext = "hello world"
+    let blob = zapfast_ui.media_crypto.encrypted_blob(plaintext, media_key, .Image) ?? []
+    let info = MediaInfo {
+        kind: "image",
+        media_key: media_key.to_vec(),
+        file_enc_sha256: std.crypto.sha256(blob).to_vec(),
+        file_length: plaintext.len(),
+    }
+    let opened = decrypt_media(info.clone(), blob.clone()) ?? []
+    assert std.bytes.eq(opened, std.bytes.of_str(plaintext))
+
+    let tampered = blob.clone()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 1
+    assert decrypt_media(info, tampered) is .None
+
+    let wrong_key: [u8; 32] = [0x43; 32]
+    let wrong = MediaInfo { kind: "image", media_key: wrong_key.to_vec() }
+    assert decrypt_media(wrong, blob) is .None
+
+    let unknown = MediaInfo { kind: "voice", media_key: media_key.to_vec() }
+    assert decrypt_media(unknown, []) is .None
+}
+
+test "pick_user_agent answers for video and audio" {
+    assert pick_user_agent("video/mp4") == "WhatsApp/2.24.0 A"
+    assert pick_user_agent("audio/ogg") == "WhatsApp/2.24.0 A"
+    assert pick_user_agent("image/jpeg") == "WhatsApp/2.24.0 A"
+}

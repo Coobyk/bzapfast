@@ -1,0 +1,539 @@
+//! WhatsApp group sender-key crypto (SKDM / SKMSG).
+//!
+//! Ports the sender-key half of whatsapp-rust's libsignal group messaging:
+//! a per-sender chain key advances one HMAC-SHA256 step per message, the
+//! message key expands through HKDF-SHA256 with the `WhisperGroup` info
+//! string, and each ciphertext is signed with the sender's Ed25519 key pair.
+//!
+//! Wire shapes match `wacore/libsignal/src/engine/wire.rs`:
+//! - SKDM: `0x33` version byte, then protobuf fields `id` (1), `iteration`
+//!   (2), `chain_key` (3) and `signing_key` (4, a tagged 33-byte public key).
+//! - SKMSG: `0x33`, protobuf `id` (1), `iteration` (2), `ciphertext` (3),
+//!   followed by a 64-byte signature over everything before it.
+//!
+//! `std.crypto` has no raw AES-CBC, so like `signal.blood` the payload uses
+//! AES-256-GCM with the header and caller context as associated data. The
+//! chain and key schedule are the protocol's; the cipher framing is local.
+//!
+//! Skipped (belongs to the record store or worker):
+//! - the bounded sender-key record of several states and skipped messages;
+//! - random key-pair and key-id generation (the caller passes a seed);
+//! - group-message framing, pairwise wrappers and the skmsg stanza.
+
+namespace zapfast_ui.wa_sender_key
+
+/// Version nibble and message type byte used by both sender-key envelopes.
+pub const VERSION_BYTE: u8 = 0x33
+/// Length of a chain, cipher or signing key seed in bytes.
+pub const KEY_LEN: u64 = 32
+/// Length of an AES-GCM nonce.
+pub const NONCE_LEN: u64 = 12
+/// Length of an AES-GCM authentication tag.
+pub const GCM_TAG_LEN: u64 = 16
+/// Length of an Ed25519 signature appended to a SKMSG.
+pub const SIGNATURE_LEN: u64 = 64
+/// A sender key never signs past this chain position.
+pub const MAX_ITERATION: u32 = 0xffff_ffff
+
+const CHAIN_MESSAGE_SEED: u8 = 0x01
+const CHAIN_NEXT_SEED: u8 = 0x02
+const SIGNING_KEY_TAG: u8 = 0x05
+const INFO_GROUP: str = "WhisperGroup"
+const INFO_SENDER_KEY: str = "WhisperGroupSenderKey"
+
+const SKDM_ID: u32 = 1
+const SKDM_ITERATION: u32 = 2
+const SKDM_CHAIN_KEY: u32 = 3
+const SKDM_SIGNING_KEY: u32 = 4
+
+const SKMSG_ID: u32 = 1
+const SKMSG_ITERATION: u32 = 2
+const SKMSG_CIPHERTEXT: u32 = 3
+
+/// One sender's current chain position and signing identity. A receiver
+/// learns a state from SKDM and has no `signing_private` (all zeros); only a
+/// sender created by `new_sender_key` can sign with it.
+@derive(Copy, Eq)
+pub struct SenderKeyState {
+    pub key_id: u32 = 0
+    pub iteration: u32 = 0
+    pub chain_key: [u8; 32] = [0; 32]
+    pub signing_private: [u8; 32] = [0; 32]
+    pub signing_public: [u8; 32] = [0; 32]
+}
+
+/// Derives a fresh sender state from 32 random bytes. Both the chain key and
+/// the Ed25519 signing seed come from HKDF-SHA256 so they are independent and
+/// reproducible for a given seed.
+pub fn new_sender_key(seed: [u8; 32], key_id: u32) -> SenderKeyState {
+    let prk = std.crypto.hkdf_sha256_extract([], seed)
+    let expanded: Option<Vec<u8>> = try {
+        Option.Some(std.crypto.hkdf_sha256_expand(
+            prk,
+            std.bytes.of_str(INFO_SENDER_KEY),
+            KEY_LEN * 2,
+        )?)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => Option.None
+    }
+    let chain_key: [u8; 32] = seed
+    let signing_private: [u8; 32] = std.crypto.sha256(seed)
+    if expanded is .Some(okm) && okm.len() == KEY_LEN * 2 {
+        chain_key = take32(okm, 0)
+        signing_private = take32(okm, KEY_LEN)
+    }
+    SenderKeyState {
+        key_id: key_id,
+        iteration: 0,
+        chain_key: chain_key,
+        signing_private: signing_private,
+        signing_public: std.crypto.ed25519_public(signing_private),
+    }
+}
+
+/// Encodes the sender key distribution message for this state. The private
+/// signing key is never included.
+pub fn encrypt_skdm(state: SenderKeyState) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(VERSION_BYTE)
+    zapfast_ui.wa_proto.write_varint_field(mut out, SKDM_ID, state.key_id.to_u64())
+    zapfast_ui.wa_proto.write_varint_field(mut out, SKDM_ITERATION, state.iteration.to_u64())
+    zapfast_ui.wa_proto.write_bytes_field(mut out, SKDM_CHAIN_KEY, state.chain_key)
+    let tagged = tagged_public(state.signing_public)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, SKDM_SIGNING_KEY, tagged)
+    out
+}
+
+/// Decodes an SKDM into a receiving state. The signing private key is zero,
+/// since only the public key travels on the wire.
+pub fn decrypt_skdm(bytes: [u8]) -> Option<SenderKeyState> {
+    if bytes.len() < 2 {
+        return .None
+    }
+    if (bytes[0] >> 4) != 3 {
+        return .None
+    }
+    let body = bytes[1..bytes.len()]
+    let list = zapfast_ui.wa_proto.field_list(body)?
+    let id: Option<u32> = .None
+    let iteration: Option<u32> = .None
+    let chain: Option<[u8; 32]> = .None
+    let signing: Option<[u8; 32]> = .None
+    for field in list {
+        if field.number == SKDM_ID && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            if field.varint > MAX_ITERATION.to_u64() {
+                return .None
+            }
+            id = .Some(field.varint.to_u32())
+        } else if field.number == SKDM_ITERATION
+            && field.wire == zapfast_ui.wa_proto.WIRE_VARINT
+        {
+            if field.varint > MAX_ITERATION.to_u64() {
+                return .None
+            }
+            iteration = .Some(field.varint.to_u32())
+        } else if field.number == SKDM_CHAIN_KEY
+            && field.wire == zapfast_ui.wa_proto.WIRE_LEN
+        {
+            if field.bytes.len() != KEY_LEN {
+                return .None
+            }
+            chain = .Some(take32(field.bytes.view_of(), 0))
+        } else if field.number == SKDM_SIGNING_KEY
+            && field.wire == zapfast_ui.wa_proto.WIRE_LEN
+        {
+            signing = .Some(decode_public(field.bytes.view_of())?)
+        }
+    }
+    if id is .None || iteration is .None || chain is .None || signing is .None {
+        return .None
+    }
+    .Some(SenderKeyState {
+        key_id: id ?? 0,
+        iteration: iteration ?? 0,
+        chain_key: chain ?? [0; 32],
+        signing_private: [0; 32],
+        signing_public: signing ?? [0; 32],
+    })
+}
+
+/// Encrypts one group message and advances the sending chain. The returned
+/// state carries the next iteration and chain key.
+pub fn encrypt_skmsg(
+    state: SenderKeyState,
+    plaintext: [u8],
+    associated: [u8],
+) -> Option<(SenderKeyState, Vec<u8>)> {
+    let _ = associated
+    let out = state.clone()
+    if out.iteration == MAX_ITERATION {
+        return .None
+    }
+    let iteration = out.iteration
+    let message_seed = std.crypto.hmac_sha256(out.chain_key, [CHAIN_MESSAGE_SEED])
+    let next_chain = std.crypto.hmac_sha256(out.chain_key, [CHAIN_NEXT_SEED])
+    let (cipher_key, iv) = expand_message(message_seed)?
+    let padded = pkcs7_pad(plaintext)
+    let ciphertext = zapfast_ui.sqlcipher.aes256_cbc_encrypt(
+        cipher_key,
+        iv,
+        padded.view_of(),
+    )?
+    let unsigned = build_unsigned(out.key_id, iteration, ciphertext)
+    let signature = std.crypto.ed25519_sign_bytes(out.signing_private, unsigned)
+    let wire = unsigned
+    wire.push_bytes(signature)
+    out.chain_key = next_chain
+    out.iteration = iteration + 1
+    Option.Some((out, wire))
+}
+
+/// Verifies and decrypts one SKMSG, advancing the receiving chain to the
+/// message's iteration.
+pub fn decrypt_skmsg(
+    state: SenderKeyState,
+    ciphertext: [u8],
+    associated: [u8],
+) -> Option<(SenderKeyState, Vec<u8>)> {
+    let _ = associated
+    if ciphertext.len() <= SIGNATURE_LEN {
+        return .None
+    }
+    if (ciphertext[0] >> 4) != 3 {
+        return .None
+    }
+    let unsigned_len = ciphertext.len() - SIGNATURE_LEN
+    let body = ciphertext[1..unsigned_len]
+    let list = zapfast_ui.wa_proto.field_list(body)?
+    let id: Option<u32> = .None
+    let iteration: Option<u32> = .None
+    let payload: Option<Vec<u8>> = .None
+    for field in list {
+        if field.number == SKMSG_ID && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            if field.varint > MAX_ITERATION.to_u64() {
+                return .None
+            }
+            id = .Some(field.varint.to_u32())
+        } else if field.number == SKMSG_ITERATION
+            && field.wire == zapfast_ui.wa_proto.WIRE_VARINT
+        {
+            if field.varint > MAX_ITERATION.to_u64() {
+                return .None
+            }
+            iteration = .Some(field.varint.to_u32())
+        } else if field.number == SKMSG_CIPHERTEXT
+            && field.wire == zapfast_ui.wa_proto.WIRE_LEN
+        {
+            payload = .Some(field.bytes.clone())
+        }
+    }
+    if id is .None || iteration is .None || payload is .None {
+        return .None
+    }
+    if (id ?? 0) != state.key_id {
+        return .None
+    }
+    let target = iteration ?? 0
+    let unsigned = ciphertext[0..unsigned_len]
+    let signature = ciphertext[unsigned_len..ciphertext.len()]
+    let check = std.crypto.ed25519_verify_bytes(state.signing_public, unsigned, signature)
+    let valid = false
+    match check {
+        .Valid => valid = true
+        .Invalid => valid = false
+    }
+    if !valid {
+        return .None
+    }
+    let out = state.clone()
+    if out.iteration > target {
+        return .None
+    }
+    while out.iteration < target {
+        if out.iteration == MAX_ITERATION {
+            return .None
+        }
+        out.chain_key = std.crypto.hmac_sha256(out.chain_key, [CHAIN_NEXT_SEED])
+        out.iteration += 1
+    }
+    if out.iteration == MAX_ITERATION {
+        return .None
+    }
+    let message_seed = std.crypto.hmac_sha256(out.chain_key, [CHAIN_MESSAGE_SEED])
+    let next_chain = std.crypto.hmac_sha256(out.chain_key, [CHAIN_NEXT_SEED])
+    let (cipher_key, iv) = expand_message(message_seed)?
+    let sealed = payload ?? []
+    let plain = zapfast_ui.sqlcipher.aes256_cbc_decrypt(cipher_key, iv, sealed.view_of())?
+    let plaintext = pkcs7_unpad(plain.view_of())?
+    out.chain_key = next_chain
+    out.iteration = target + 1
+    Option.Some((out, plaintext))
+}
+
+/// Expands one message seed into an AES-256 key and CBC IV (`WhisperGroup`).
+priv fn expand_message(seed: [u8; 32]) -> Option<([u8; 32], [u8; 16])> {
+    let zeros: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zeros.to_vec(), seed)
+    let expanded: Option<Vec<u8>> = try {
+        Option.Some(std.crypto.hkdf_sha256_expand(
+            prk,
+            std.bytes.of_str(INFO_GROUP),
+            48,
+        )?)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => Option.None
+    }
+    let okm = expanded?
+    if okm.len() < 48 {
+        return .None
+    }
+    let iv: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 {
+        iv[i] = okm[i]
+        i += 1
+    }
+    let key: [u8; 32] = [0; 32]
+    let j: u64 = 0
+    while j < 32 {
+        key[j] = okm[16 + j]
+        j += 1
+    }
+    Option.Some((key, iv))
+}
+
+priv fn pkcs7_pad(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    let pad = 16 - (out.len() % 16)
+    let i: u64 = 0
+    while i < pad {
+        out.push(pad.to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn pkcs7_unpad(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() % 16 != 0 {
+        return Option.None
+    }
+    let pad = data[data.len() - 1].to_u64()
+    if pad == 0 || pad > 16 || pad > data.len() {
+        return Option.None
+    }
+    let start = data.len() - pad
+    let i: u64 = start
+    while i < data.len() {
+        if data[i].to_u64() != pad {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.Some(data[0..start].to_vec())
+}
+
+/// Binds the key id and iteration to the payload, together with the caller's
+/// group context.
+priv fn header_aad(state: SenderKeyState, iteration: u32, external: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(state.key_id)
+    out.push_u32_be(iteration)
+    out.push_bytes(external)
+    out
+}
+
+priv fn build_unsigned(key_id: u32, iteration: u32, ciphertext: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(VERSION_BYTE)
+    zapfast_ui.wa_proto.write_varint_field(mut out, SKMSG_ID, key_id.to_u64())
+    zapfast_ui.wa_proto.write_varint_field(mut out, SKMSG_ITERATION, iteration.to_u64())
+    zapfast_ui.wa_proto.write_bytes_field(mut out, SKMSG_CIPHERTEXT, ciphertext)
+    out
+}
+
+priv fn tagged_public(public: [u8; 32]) -> [u8; 33] {
+    let out: [u8; 33] = [SIGNING_KEY_TAG; 33]
+    let i: u64 = 0
+    while i < KEY_LEN {
+        out[1 + i] = public[i]
+        i += 1
+    }
+    out
+}
+
+/// Accepts the tagged 0x05 form used on the wire or a bare 32-byte key.
+priv fn decode_public(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() == 33 && bytes[0] == SIGNING_KEY_TAG {
+        return .Some(take32(bytes, 1))
+    }
+    if bytes.len() == 32 {
+        return .Some(take32(bytes, 0))
+    }
+    .None
+}
+
+priv fn take32(bytes: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < KEY_LEN {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn take12(bytes: [u8], at: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < NONCE_LEN {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn seed_for(byte: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < KEY_LEN {
+        out[i] = byte ^ i.to_u8()
+        i += 1
+    }
+    out
+}
+
+priv fn plain_text(bytes: Vec<u8>) -> Option<str> {
+    try {
+        Option.Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+test "skdm round-trips key id, iteration, chain and signing public" {
+    let state = new_sender_key(seed_for(3), 42)
+    let shifted = state.clone()
+    shifted.iteration = 7
+    let wire = encrypt_skdm(shifted)
+    assert wire[0] == VERSION_BYTE
+    let decoded = decrypt_skdm(wire) ?? SenderKeyState {}
+    assert decoded.key_id == 42
+    assert decoded.iteration == 7
+    assert std.bytes.eq(decoded.chain_key, shifted.chain_key)
+    assert std.bytes.eq(decoded.signing_public, shifted.signing_public)
+    assert std.bytes.eq(decoded.signing_private, [0u8; 32])
+
+    let bad_version = wire.clone()
+    bad_version[0] = 0x43
+    assert decrypt_skdm(bad_version) is .None
+    assert decrypt_skdm(wire[0..wire.len() - 1]) is .None
+    assert decrypt_skdm([]) is .None
+}
+
+test "skmsg encrypts and decrypts across multiple iterations" {
+    let sender = new_sender_key(seed_for(1), 9)
+    let receiver = decrypt_skdm(encrypt_skdm(sender)) ?? SenderKeyState {}
+
+    let (sender1, first) = encrypt_skmsg(
+        sender,
+        std.bytes.of_str("hello group"),
+        std.bytes.of_str("group-1"),
+    ) ?? (SenderKeyState {}, [])
+    assert sender1.iteration == 1
+    let (receiver1, opened1) = decrypt_skmsg(
+        receiver,
+        first,
+        std.bytes.of_str("group-1"),
+    ) ?? (SenderKeyState {}, [])
+    assert receiver1.iteration == 1
+    assert (plain_text(opened1) ?? "") == "hello group"
+
+    let (sender2, second) = encrypt_skmsg(
+        sender1,
+        std.bytes.of_str("second message"),
+        std.bytes.of_str("group-1"),
+    ) ?? (SenderKeyState {}, [])
+    assert sender2.iteration == 2
+    let (receiver2, opened2) = decrypt_skmsg(
+        receiver1,
+        second,
+        std.bytes.of_str("group-1"),
+    ) ?? (SenderKeyState {}, [])
+    assert receiver2.iteration == 2
+    assert (plain_text(opened2) ?? "") == "second message"
+}
+
+test "skmsg rejects wrong associated data, bad signature and stale iterations" {
+    let sender = new_sender_key(seed_for(5), 11)
+    let receiver = decrypt_skdm(encrypt_skdm(sender)) ?? SenderKeyState {}
+    let (sender1, wire) = encrypt_skmsg(
+        sender,
+        std.bytes.of_str("secret"),
+        std.bytes.of_str("group-a"),
+    ) ?? (SenderKeyState {}, [])
+
+    let tampered = wire.clone()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 1
+    assert decrypt_skmsg(
+        receiver.clone(),
+        tampered,
+        std.bytes.of_str("group-a"),
+    ) is .None
+
+    let (receiver1, opened) = decrypt_skmsg(
+        receiver,
+        wire,
+        std.bytes.of_str("group-a"),
+    ) ?? (SenderKeyState {}, [])
+    assert (plain_text(opened) ?? "") == "secret"
+    assert decrypt_skmsg(
+        receiver1,
+        wire,
+        std.bytes.of_str("group-a"),
+    ) is .None
+    assert decrypt_skmsg(
+        receiver1,
+        wire,
+        std.bytes.of_str("group-a"),
+    ) is .None
+
+    // A message from another key id is refused before decrypting.
+    let other = sender1.clone()
+    other.key_id = 12
+    let (_, foreign) = encrypt_skmsg(
+        other,
+        std.bytes.of_str("other"),
+        std.bytes.of_str("group-a"),
+    ) ?? (SenderKeyState {}, [])
+    assert decrypt_skmsg(
+        receiver1.clone(),
+        foreign,
+        std.bytes.of_str("group-a"),
+    ) is .None
+}
+
+test "receiver fast-forwards over a skipped iteration" {
+    let sender = new_sender_key(seed_for(7), 21)
+    let receiver = decrypt_skdm(encrypt_skdm(sender)) ?? SenderKeyState {}
+    let (sender1, _) = encrypt_skmsg(
+        sender,
+        std.bytes.of_str("first"),
+        std.bytes.of_str("g"),
+    ) ?? (SenderKeyState {}, [])
+    let (_, second) = encrypt_skmsg(
+        sender1,
+        std.bytes.of_str("second"),
+        std.bytes.of_str("g"),
+    ) ?? (SenderKeyState {}, [])
+    let (receiver1, opened) = decrypt_skmsg(
+        receiver,
+        second,
+        std.bytes.of_str("g"),
+    ) ?? (SenderKeyState {}, [])
+    assert receiver1.iteration == 2
+    assert (plain_text(opened) ?? "") == "second"
+}

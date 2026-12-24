@@ -129,9 +129,12 @@ const SIG_PREVIOUS_COUNTER: u32 = 3
 const SIG_CIPHERTEXT: u32 = 4
 
 /// Signal's `PreKeySignalMessage` wire fields.
+const PREKEY_ID: u32 = 1
 const PREKEY_BASE_KEY: u32 = 2
 const PREKEY_IDENTITY_KEY: u32 = 3
 const PREKEY_MESSAGE: u32 = 4
+const PREKEY_REGISTRATION: u32 = 5
+const PREKEY_SIGNED_PREKEY_ID: u32 = 6
 
 // ---------------------------------------------------------------------------
 // Enc node categorisation
@@ -461,6 +464,9 @@ pub struct PreKeyEnvelope {
     pub base_key: Vec<u8> = []
     pub identity_key: Vec<u8> = []
     pub message: zapfast_ui.signal.Message = zapfast_ui.signal.Message {}
+    pub pre_key_id: Option<u32> = .None
+    pub signed_pre_key_id: u32 = 0
+    pub registration_id: u32 = 0
 }
 
 priv fn take32(bytes: [u8]) -> [u8; 32] {
@@ -473,14 +479,25 @@ priv fn take32(bytes: [u8]) -> [u8; 32] {
     out
 }
 
-/// Decodes a Signal `SignalMessage` protobuf into the ratchet message the
-/// `signal` module consumes.
+/// Decodes a Signal `SignalMessage` into the ratchet message the `signal`
+/// module consumes. The wire form is the version byte (`0x33`), protobuf
+/// fields 1..4 (a 33-byte tagged ratchet key, counter, previous counter,
+/// ciphertext) and the trailing 8-byte MAC.
 pub fn decode_signal_message(data: [u8]) -> Option<zapfast_ui.signal.Message> {
+    if data.len() < 9 {
+        return Option.None
+    }
+    let version = data[0] >> 4
+    if version != 3 && version != 4 {
+        return Option.None
+    }
+    let body = data[1..data.len() - 8].to_vec()
+    let mac = data[data.len() - 8..data.len()].to_vec()
     let ratchet: Option<Vec<u8>> = .None
     let ciphertext: Option<Vec<u8>> = .None
     let counter: u64 = 0
     let previous: u64 = 0
-    let list = zapfast_ui.wa_proto.field_list(data)?
+    let list = zapfast_ui.wa_proto.field_list(body.view_of())?
     for field in list {
         if field.number == SIG_RATCHET_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
             ratchet = .Some(field.bytes.clone())
@@ -497,32 +514,34 @@ pub fn decode_signal_message(data: [u8]) -> Option<zapfast_ui.signal.Message> {
     if ratchet is .None || ciphertext is .None {
         return .None
     }
-    let key = ratchet ?? []
+    let raw = ratchet ?? []
+    let key = if raw.len() == 33 && raw[0] == 5 { raw[1..33].to_vec() } else { raw }
     if key.len() != 32 {
         return .None
     }
-    let body = ciphertext ?? []
-    if body.len() == 0 {
+    let body_bytes = ciphertext ?? []
+    if body_bytes.len() == 0 {
         return .None
     }
-    .Some(zapfast_ui.signal.Message {
+    Option.Some(zapfast_ui.signal.Message {
         header: zapfast_ui.signal.Header {
             dh: take32(key.view_of()),
             previous_chain: previous,
             number: counter,
         },
-        ciphertext: body,
+        ciphertext: body_bytes,
+        mac: mac,
     })
 }
 
 /// Encodes a ratchet message in Signal's `SignalMessage` wire shape.
 pub fn encode_signal_message(message: zapfast_ui.signal.Message) -> Vec<u8> {
     let out: Vec<u8> = []
-    zapfast_ui.wa_proto.write_bytes_field(
-        mut out,
-        SIG_RATCHET_KEY,
-        message.header.dh,
-    )
+    out.push(0x33)
+    let tagged: Vec<u8> = []
+    tagged.push(5)
+    tagged.push_bytes(message.header.dh)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, SIG_RATCHET_KEY, tagged.view_of())
     zapfast_ui.wa_proto.write_varint_field(mut out, SIG_COUNTER, message.header.number)
     zapfast_ui.wa_proto.write_varint_field(
         mut out,
@@ -534,42 +553,89 @@ pub fn encode_signal_message(message: zapfast_ui.signal.Message) -> Vec<u8> {
         SIG_CIPHERTEXT,
         message.ciphertext.view_of(),
     )
+    out.push_bytes(message.mac)
     out
 }
 
-/// Decodes a `PreKeySignalMessage`: the inner Signal message plus the pre-key
-/// base and identity keys, which a caller uses to establish the session.
+/// Decodes a `PreKeySignalMessage`: the version byte, pre-key ids, base and
+/// identity keys and the inner Signal message.
 pub fn decode_prekey_message(data: [u8]) -> Option<PreKeyEnvelope> {
-    let list = zapfast_ui.wa_proto.field_list(data)?
+    if data.len() < 2 {
+        return Option.None
+    }
+    let version = data[0] >> 4
+    if version != 3 && version != 4 {
+        return Option.None
+    }
+    let list = zapfast_ui.wa_proto.field_list(data[1..data.len()])?
     let out = PreKeyEnvelope {}
     let inner: Option<zapfast_ui.signal.Message> = .None
     for field in list {
-        if field.number == PREKEY_BASE_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
-            out.base_key = field.bytes.clone()
+        if field.number == PREKEY_ID && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            out.pre_key_id = .Some(field.varint.to_u32())
+        } else if field.number == PREKEY_BASE_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+            out.base_key = untag_key(field.bytes.clone())
         } else if field.number == PREKEY_IDENTITY_KEY && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
-            out.identity_key = field.bytes.clone()
+            out.identity_key = untag_key(field.bytes.clone())
         } else if field.number == PREKEY_MESSAGE && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
             inner = decode_signal_message(field.bytes.view_of())
+        } else if field.number == PREKEY_REGISTRATION && field.wire == zapfast_ui.wa_proto.WIRE_VARINT {
+            out.registration_id = field.varint.to_u32()
+        } else if field.number == PREKEY_SIGNED_PREKEY_ID
+            && field.wire == zapfast_ui.wa_proto.WIRE_VARINT
+        {
+            out.signed_pre_key_id = field.varint.to_u32()
         }
     }
     if inner is .None {
         return .None
     }
     out.message = inner ?? zapfast_ui.signal.Message {}
-    .Some(out)
+    Option.Some(out)
+}
+
+priv fn untag_key(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() > 1 && bytes[0] == 5 {
+        return bytes[1..bytes.len()].to_vec()
+    }
+    bytes.clone()
+}
+
+priv fn tag_key(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(5)
+    out.push_bytes(bytes)
+    out
 }
 
 /// Encodes a `PreKeySignalMessage` around a Signal message.
 pub fn encode_prekey_message(
+    pre_key_id: Option<u32>,
+    signed_pre_key_id: u32,
+    registration_id: u32,
     base_key: [u8],
     identity_key: [u8],
     message: zapfast_ui.signal.Message,
 ) -> Vec<u8> {
     let out: Vec<u8> = []
+    out.push(0x33)
+    if pre_key_id is .Some(id) {
+        zapfast_ui.wa_proto.write_varint_field(mut out, PREKEY_ID, id.to_u64())
+    }
+    zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_BASE_KEY, tag_key(base_key).view_of())
+    zapfast_ui.wa_proto.write_bytes_field(
+        mut out,
+        PREKEY_IDENTITY_KEY,
+        tag_key(identity_key).view_of(),
+    )
     let inner = encode_signal_message(message)
-    zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_BASE_KEY, base_key)
-    zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_IDENTITY_KEY, identity_key)
     zapfast_ui.wa_proto.write_bytes_field(mut out, PREKEY_MESSAGE, inner.view_of())
+    zapfast_ui.wa_proto.write_varint_field(mut out, PREKEY_REGISTRATION, registration_id.to_u64())
+    zapfast_ui.wa_proto.write_varint_field(
+        mut out,
+        PREKEY_SIGNED_PREKEY_ID,
+        signed_pre_key_id.to_u64(),
+    )
     out
 }
 
@@ -1654,9 +1720,11 @@ test "signal message wire encoding round-trips" {
         previous_chain: 4,
         number: 7,
     }
+    let mac: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
     let message = zapfast_ui.signal.Message {
         header: header,
         ciphertext: [9, 8, 7],
+        mac: mac.to_vec(),
     }
     let encoded = encode_signal_message(message.clone())
     let decoded = decode_signal_message(encoded.view_of())
@@ -1686,8 +1754,9 @@ test "a pre-key envelope carries the inner signal message" {
         previous_chain: 0,
         number: 1,
     }
-    let message = zapfast_ui.signal.Message { header: header, ciphertext: [1, 1, 1] }
-    let encoded = encode_prekey_message([3, 3, 3], [4, 4, 4], message.clone())
+    let zeros: [u8; 8] = [0; 8]
+    let message = zapfast_ui.signal.Message { header: header, ciphertext: [1, 1, 1], mac: zeros.to_vec() }
+    let encoded = encode_prekey_message(Option.None, 1, 100, [3, 3, 3], [4, 4, 4], message.clone())
     let decoded = decode_prekey_message(encoded.view_of())
     assert decoded is .Some
     let envelope = decoded ?? PreKeyEnvelope {}
@@ -1769,7 +1838,7 @@ test "receive handles a pre-key envelope with an established session" {
         padded.view_of(),
         associated.view_of(),
     ) ?? (zapfast_ui.signal.Session {}, zapfast_ui.signal.Message {})
-    let prekey = encode_prekey_message([1, 2], [3, 4], outgoing)
+    let prekey = encode_prekey_message(Option.Some(7), 1, 100, [1, 2], [3, 4], outgoing)
     let inbound = inbound_with_enc(
         "alice@s.whatsapp.net",
         "alice@s.whatsapp.net",

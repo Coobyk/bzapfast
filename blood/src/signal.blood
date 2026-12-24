@@ -30,7 +30,7 @@ pub const MAX_SKIP: u64 = 1_000
 /// The serialized session format version.
 pub const SESSION_VERSION: u32 = 1
 
-const INFO_ROOT: str = "WhisperText"
+const INFO_ROOT: str = "WhisperRatchet"
 const INFO_MESSAGE: str = "WhisperMessageKeys"
 const CHAIN_MESSAGE_SEED: u8 = 0x01
 const CHAIN_NEXT_SEED: u8 = 0x02
@@ -61,12 +61,13 @@ pub struct ChainKey {
     pub index: u64 = 0
 }
 
-/// The key material for one message: an AES-256 key, a GCM nonce and the
-/// message number that selected it.
+/// The key material for one message: an AES-256-CBC key, an HMAC-SHA256 key,
+/// the CBC IV and the message number that selected them.
 @derive(Copy, Eq)
 pub struct MessageKeys {
     pub cipher_key: [u8; 32] = [0; 32]
-    pub nonce: [u8; 12] = [0; 12]
+    pub mac_key: [u8; 32] = [0; 32]
+    pub iv: [u8; 16] = [0; 16]
     pub counter: u64 = 0
 }
 
@@ -80,11 +81,12 @@ pub struct Header {
     pub number: u64 = 0
 }
 
-/// A ratchet header and its authenticated ciphertext.
+/// A ratchet header, its CBC ciphertext and the truncated HMAC.
 @derive(Eq)
 pub struct Message {
     pub header: Header = Header {}
     pub ciphertext: Vec<u8> = []
+    pub mac: Vec<u8> = []
 }
 
 /// A message key kept for a delayed or out-of-order message.
@@ -146,9 +148,13 @@ pub fn encrypt(session: Session, plaintext: [u8], associated: [u8]) -> Option<(S
         previous_chain: out.previous_send_chain,
         number: chain.index,
     }
-    let ciphertext = seal_message(keys, header.clone(), plaintext, associated)?
+    let sealed = seal_message(keys, header.clone(), plaintext, associated)?
     out.send_chain = .Some(next_chain)
-    .Some((out, Message { header: header, ciphertext: ciphertext }))
+    .Some((out, Message {
+        header: header,
+        ciphertext: sealed.0,
+        mac: sealed.1,
+    }))
 }
 
 /// Decrypts one message, ratcheting on a new remote DH key and deriving
@@ -185,6 +191,7 @@ pub fn decrypt(
                 keys,
                 message.header.clone(),
                 message.ciphertext.clone(),
+                message.mac.clone(),
                 associated.clone(),
             )?
             out.skipped = kept
@@ -239,15 +246,16 @@ pub fn decrypt(
     let current = out.recv_chain?
     let (keys, next_chain) = message_keys(current)?
     out.recv_chain = .Some(next_chain)
-    let plaintext = open_message(keys, message.header, message.ciphertext, associated)?
+    let plaintext = open_message(keys, message.header, message.ciphertext, message.mac, associated)?
     .Some((out, plaintext))
 }
 
 /// Derives the message keys for `chain` and the chain key one step further.
 priv fn message_keys(chain: ChainKey) -> Option<(MessageKeys, ChainKey)> {
     let message_seed = std.crypto.hmac_sha256(chain.key, [CHAIN_MESSAGE_SEED])
-    let prk = std.crypto.hkdf_sha256_extract([], message_seed)
-    let okm: [u8; 44] = [0; 44]
+    let zeros: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zeros.to_vec(), message_seed)
+    let okm: [u8; 80] = [0; 80]
     let expanded: Option<bool> = try {
         std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str(INFO_MESSAGE), mut okm)?
         Option.Some(true)
@@ -260,7 +268,8 @@ priv fn message_keys(chain: ChainKey) -> Option<(MessageKeys, ChainKey)> {
     let next_seed = std.crypto.hmac_sha256(chain.key, [CHAIN_NEXT_SEED])
     let keys = MessageKeys {
         cipher_key: take32(okm, 0),
-        nonce: take12(okm, 32),
+        mac_key: take32(okm, 32),
+        iv: take16(okm, 64),
         counter: chain.index,
     }
     let next = ChainKey { key: next_seed, index: chain.index + 1 }
@@ -334,53 +343,110 @@ priv fn associated_data(header: Header, external: [u8]) -> Vec<u8> {
     out
 }
 
+priv fn take16(bytes: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    out
+}
+
+priv fn signal_versioned(header: Header, ciphertext: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x33)
+    let tagged: Vec<u8> = []
+    tagged.push(5)
+    tagged.push_bytes(header.dh)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, 1, tagged.view_of())
+    zapfast_ui.wa_proto.write_varint_field(mut out, 2, header.number)
+    zapfast_ui.wa_proto.write_varint_field(mut out, 3, header.previous_chain)
+    zapfast_ui.wa_proto.write_bytes_field(mut out, 4, ciphertext)
+    out
+}
+
+priv fn signal_mac(mac_key: [u8; 32], associated: [u8], header: Header, ciphertext: [u8]) -> [u8; 8] {
+    let input: Vec<u8> = []
+    input.push_bytes(associated)
+    input.push_bytes(signal_versioned(header, ciphertext))
+    let full = std.crypto.hmac_sha256(mac_key.to_vec(), input.view_of())
+    let out: [u8; 8] = [0; 8]
+    let i: u64 = 0
+    while i < 8 {
+        out[i] = full[i]
+        i += 1
+    }
+    out
+}
+
+priv fn pkcs7_pad(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    let pad = 16 - (out.len() % 16)
+    let i: u64 = 0
+    while i < pad {
+        out.push(pad.to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn pkcs7_unpad(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() % 16 != 0 {
+        return Option.None
+    }
+    let pad = data[data.len() - 1].to_u64()
+    if pad == 0 || pad > 16 || pad > data.len() {
+        return Option.None
+    }
+    let start = data.len() - pad
+    let i: u64 = start
+    while i < data.len() {
+        if data[i].to_u64() != pad {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.Some(data[0..start].to_vec())
+}
+
 priv fn seal_message(
     keys: MessageKeys,
     header: Header,
     plaintext: [u8],
     associated: [u8],
-) -> Option<Vec<u8>> {
-    let aad = associated_data(header, associated)
-    let out = std.bytes.Bytes.with_capacity(plaintext.len() + GCM_TAG_LEN)
-    let sealed: Option<bool> = try {
-        std.crypto.aes_gcm_seal(keys.cipher_key, keys.nonce, aad, plaintext, mut out)?
-        Option.Some(true)
-    } catch {
-        std.crypto.AeadError.BadTag => Option.None
-        std.crypto.AeadError.InvalidKeyLength => Option.None
-        std.crypto.AeadError.InvalidNonceLength => Option.None
-        std.crypto.AeadError.InputTooLong => Option.None
-    }
-    if sealed.is_none() {
-        return .None
-    }
-    .Some(out.into_vec())
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let padded = pkcs7_pad(plaintext)
+    let ciphertext = zapfast_ui.sqlcipher.aes256_cbc_encrypt(
+        keys.cipher_key,
+        keys.iv,
+        padded.view_of(),
+    )?
+    let mac = signal_mac(keys.mac_key, associated, header.clone(), ciphertext)
+    Option.Some((ciphertext, mac.to_vec()))
 }
 
 priv fn open_message(
     keys: MessageKeys,
     header: Header,
     ciphertext: [u8],
+    mac: [u8],
     associated: [u8],
 ) -> Option<Vec<u8>> {
-    if ciphertext.len() < GCM_TAG_LEN {
-        return .None
+    if mac.len() != 8 {
+        return Option.None
     }
-    let aad = associated_data(header, associated)
-    let out = std.bytes.Bytes.with_capacity(ciphertext.len() - GCM_TAG_LEN)
-    let opened: Option<bool> = try {
-        std.crypto.aes_gcm_open(keys.cipher_key, keys.nonce, aad, ciphertext, mut out)?
-        Option.Some(true)
-    } catch {
-        std.crypto.AeadError.BadTag => Option.None
-        std.crypto.AeadError.InvalidKeyLength => Option.None
-        std.crypto.AeadError.InvalidNonceLength => Option.None
-        std.crypto.AeadError.InputTooLong => Option.None
+    let expected = signal_mac(keys.mac_key, associated, header.clone(), ciphertext)
+    if !std.bytes.eq(expected.to_vec(), mac.to_vec()) {
+        return Option.None
     }
-    if opened.is_none() {
-        return .None
-    }
-    .Some(out.into_vec())
+    let plain = zapfast_ui.sqlcipher.aes256_cbc_decrypt(
+        keys.cipher_key,
+        keys.iv,
+        ciphertext,
+    )?
+    pkcs7_unpad(plain.view_of())
 }
 
 pub fn encode(session: Session) -> str {
@@ -398,7 +464,8 @@ pub fn encode(session: Session) -> str {
             dh: std.enc.hex_32(entry.dh),
             number: entry.number,
             cipher_key: std.enc.hex_32(entry.keys.cipher_key),
-            nonce: hex12(entry.keys.nonce),
+            mac_key: std.enc.hex_32(entry.keys.mac_key),
+            iv: std.enc.hex_str(entry.keys.iv),
             counter: entry.keys.counter,
         })
     }
@@ -452,7 +519,8 @@ pub fn decode(text: str) -> Option<Session> {
                 number: entry.number,
                 keys: MessageKeys {
                     cipher_key: decode32(entry.cipher_key)?,
-                    nonce: decode12(entry.nonce)?,
+                    mac_key: decode32(entry.mac_key)?,
+                    iv: decode16(entry.iv)?,
                     counter: entry.counter,
                 },
             })
@@ -485,7 +553,8 @@ priv struct StoredSkipped {
     pub dh: str = ""
     pub number: u64 = 0
     pub cipher_key: str = ""
-    pub nonce: str = ""
+    pub mac_key: str = ""
+    pub iv: str = ""
     pub counter: u64 = 0,
 }
 
@@ -523,37 +592,23 @@ priv fn decode32(value: str) -> Option<[u8; 32]> {
     }
 }
 
-priv fn decode12(value: str) -> Option<[u8; 12]> {
+priv fn decode16(value: str) -> Option<[u8; 16]> {
     let bytes: Option<Vec<u8>> = try {
         Option.Some(std.enc.hex_decode_vec(value)?)
     } catch {
         std.Malformed { .. } => Option.None
     }
-    if bytes is .Some(raw) && raw.len() == 12 {
-        .Some(take12(raw, 0))
+    if bytes is .Some(raw) && raw.len() == 16 {
+        .Some(take16(raw, 0))
     } else {
         .None
     }
-}
-
-priv fn hex12(bytes: [u8; 12]) -> str {
-    std.enc.hex_str(bytes)
 }
 
 priv fn take32(bytes: [u8], at: u64) -> [u8; 32] {
     let out: [u8; 32] = [0; 32]
     let i: u64 = 0
     while i < 32 {
-        out[i] = bytes[at + i]
-        i += 1
-    }
-    out
-}
-
-priv fn take12(bytes: [u8], at: u64) -> [u8; 12] {
-    let out: [u8; 12] = [0; 12]
-    let i: u64 = 0
-    while i < 12 {
         out[i] = bytes[at + i]
         i += 1
     }
@@ -657,6 +712,7 @@ test "a message number beyond the skip limit is refused" {
     let forged = Message {
         header: Header { dh: valid.header.dh.clone(), previous_chain: 0, number: MAX_SKIP + 1 },
         ciphertext: valid.ciphertext.clone(),
+        mac: valid.mac.clone(),
     }
     assert decrypt(b0, forged, [], bob_next).is_none()
 }
