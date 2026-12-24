@@ -898,6 +898,138 @@ fn wa_device(device: StoredDevice) -> zapfast_ui.wa_live.Device {
     }
 }
 
+fn appstate_patch_node(request_id: str) -> zapfast_ui.wa_binary.Node {
+    let names: [str; 5] = ["regular", "regular_high", "regular_low", "critical_block", "critical_unblock_low"]
+    let collections: Vec<zapfast_ui.wa_binary.Node> = []
+    for name in names {
+        collections.push(zapfast_ui.wa_binary.Node {
+            tag: "collection",
+            attrs: [
+                zapfast_ui.wa_binary.Attr { key: "name", value: name.clone() },
+                zapfast_ui.wa_binary.Attr { key: "return_snapshot", value: "true" },
+                zapfast_ui.wa_binary.Attr { key: "version", value: "0" },
+            ],
+            content: .None,
+        })
+    }
+    let sync = zapfast_ui.wa_binary.Node {
+        tag: "sync",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(collections)),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "w:sync:app:state" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "set" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([sync])),
+    }
+}
+
+fn value_field(data: Vec<zapfast_ui.wa_proto.Field>, number: u32) -> Option<Vec<u8>> {
+    for field in data {
+        if field.number == number {
+            return Option.Some(field.bytes.clone())
+        }
+    }
+    Option.None
+}
+
+fn bool_field(data: Vec<zapfast_ui.wa_proto.Field>, number: u32) -> Option<bool> {
+    for field in data {
+        if field.number == number {
+            return Option.Some(field.varint != 0)
+        }
+    }
+    Option.None
+}
+
+fn apply_sync_action(
+    mut chats: Vec<zapfast_ui.protocol.ChatRow>,
+    action_value: [u8],
+    action: str,
+    chat_id: str,
+) {
+    let value_fields = zapfast_ui.wa_proto.field_list(action_value)
+        ?? Vec.new<zapfast_ui.wa_proto.Field>()
+    let number: u32 = 0
+    if action == "archive" {
+        number = 17
+    } else if action == "pin" || action == "pin_v1" {
+        number = 5
+    } else if action == "mute" {
+        number = 4
+    } else if action == "markChatAsRead" || action == "mark_chat_as_read" {
+        number = 20
+    }
+    if number == 0 {
+        return
+    }
+    if value_field(value_fields, number) is .Some(bytes) {
+        let sub = zapfast_ui.wa_proto.field_list(bytes.view_of())
+            ?? Vec.new<zapfast_ui.wa_proto.Field>()
+        if bool_field(sub, 1) is .Some(flag) {
+            let index = ensure_chat(mut chats, chat_id.clone())
+            if action == "archive" {
+                chats[index].archived = flag
+            } else if action == "pin" || action == "pin_v1" {
+                chats[index].pinned = flag
+            } else if action == "markChatAsRead" || action == "mark_chat_as_read" {
+                if flag {
+                    chats[index].unread = 0
+                }
+            }
+        }
+    }
+}
+
+fn handle_appstate_response(
+    node: zapfast_ui.wa_binary.Node,
+    app_keys: Vec<zapfast_ui.app_state.AppStateKey>,
+    mut chats: Vec<zapfast_ui.protocol.ChatRow>,
+) -> bool {
+    if zapfast_ui.wa_appstate_live.decode_patch_list(node) is .Some(result) {
+        for collection in result.collections {
+            for patch_bytes in collection.patches {
+                if zapfast_ui.app_state.decode_syncd_patch(patch_bytes.view_of()) is .Ok(patch) {
+                    let key_id = patch.key_id ?? []
+                    if zapfast_ui.app_state.find_key(app_keys.clone(), key_id) is .Some(expanded) {
+                        for mutation in patch.mutations {
+                            if mutation.record is .Some(record) {
+                                if zapfast_ui.wa_appstate_live.decrypt_record_value(
+                                    mutation.operation,
+                                    expanded.clone(),
+                                    record.clone(),
+                                ) is .Some(plain) {
+                                    if zapfast_ui.app_state.decode_sync_action_data(plain.view_of()) is .Ok(action) {
+                                        let index_bytes = action.index ?? []
+                                        let index_parts = zapfast_ui.app_state.parse_index_json(index_bytes.view_of())
+                                        if index_parts.len() >= 2 && action.value is .Some(value_bytes) {
+                                            let action_name = index_parts[0].clone()
+                                            let chat_id = index_parts[1].clone()
+                                            apply_sync_action(
+                                                mut chats,
+                                                value_bytes.view_of(),
+                                                action_name,
+                                                chat_id,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
 fn chat_name(chat: str) -> str {
     let head = chat.split("@")[0]
     let user = head.split(":")[0]
@@ -1093,11 +1225,17 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let sender_keys: Vec<SenderKeyEntry> = []
     let groups: Vec<GroupInfo> = []
     let device_lists: Vec<DeviceList> = []
+    let app_keys: Vec<zapfast_ui.app_state.AppStateKey> = []
+    let appstate_sent = false
     let announced = false
     loop {
         if !announced {
             let _ = c.send_node(presence_available(), next_deadline(5_000))
             announced = true
+        }
+        if !appstate_sent && app_keys.len() > 0 {
+            let _ = c.send_node(appstate_patch_node("appstate-1"), next_deadline(5_000))
+            appstate_sent = true
         }
         if c.closed {
             c.ws.abort()
@@ -1475,6 +1613,16 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                 )
                                 if decrypted.1 is .Some(plaintext) {
                                     live_state = decrypted.0
+                                    for key in zapfast_ui.wa_appstate_live.parse_key_share(
+                                        plaintext.view_of(),
+                                    ) {
+                                        app_keys.push(zapfast_ui.app_state.AppStateKey {
+                                            id: key.key_id.clone(),
+                                            keys: zapfast_ui.app_state.expand_app_state_keys(
+                                                key.key_data.clone(),
+                                            ),
+                                        })
+                                    }
                                     if extract_skdm(plaintext.view_of()) is .Some(skdm) {
                                         sender_keys = save_sender_key(
                                             sender_keys.clone(),
@@ -1551,6 +1699,16 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                     }
                 }
                 consumed = true
+            }
+            if node.tag == "iq" && (node_attr(node.clone(), "xmlns") ?? "") == "w:sync:app:state" {
+                if handle_appstate_response(
+                    node.clone(),
+                    app_keys.clone(),
+                    mut chats,
+                ) {
+                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    consumed = true
+                }
             }
             if !consumed && node.tag == "iq" && (node_attr(node.clone(), "xmlns") ?? "") == "encrypt" {
                 let request_id = node_attr(node.clone(), "id") ?? ""

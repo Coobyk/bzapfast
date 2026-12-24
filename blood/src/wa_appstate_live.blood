@@ -1,0 +1,544 @@
+//! WhatsApp app-state sync bridge: wire bytes and binary nodes to the pure
+//! bookkeeping in `zapfast_ui.app_state`.
+//!
+//! This module ports the three pieces of app-state sync that sit between the
+//! protocol and pure logic:
+//!
+//! - the `appStateSyncKeyShare` inside a `ProtocolMessage` (field 7), whose
+//!   `AppStateSyncKey` entries carry the key id and the master key bytes;
+//! - the `<sync><collection>` node tree that carries raw `SyncdPatch` and
+//!   `SyncdSnapshot` protobuf blobs per collection;
+//! - AES-256-CBC + HMAC-SHA512 record value decryption for mutation and
+//!   snapshot records, using the expanded keys from `app_state`.
+//!
+//! Reference: whatsapp-rust `src/client/app_state.rs`, `wacore/appstate`
+//! (`keys.rs`, `decode.rs`, `processor.rs`, `patch_decode.rs`) and
+//! `waproto/src/whatsapp.proto`.
+
+namespace zapfast_ui.wa_appstate_live
+
+/// One app-state sync key from an `AppStateSyncKeyShare` key share.
+@derive(Eq)
+pub struct AppStateKey {
+    /// `AppStateSyncKeyId.keyId` (field 1).
+    pub key_id: Vec<u8> = []
+    /// `AppStateSyncKeyData.keyData` (field 1): the 32-byte master key.
+    pub key_data: Vec<u8> = []
+}
+
+/// One collection parsed out of a `<sync>` node.
+@derive(Eq)
+pub struct PatchListCollection {
+    /// The `name` attribute of the `<collection>` node.
+    pub name: str = ""
+    /// Raw `SyncdPatch` protobuf blobs, one per `<patch>` child.
+    pub patches: Vec<Vec<u8>> = []
+    /// Raw `SyncdSnapshot` protobuf blob, if the collection carried one.
+    pub snapshot: Option<Vec<u8>> = .None
+    /// The collection `version` attribute from the server, when present.
+    pub version: Option<u64> = .None
+}
+
+/// The collections carried by a `<sync>` response node.
+@derive(Eq)
+pub struct PatchListResult {
+    pub collections: Vec<PatchListCollection> = []
+}
+
+/// `Message.ProtocolMessage.appStateSyncKeyShare` field number.
+const PROTOCOL_APP_STATE_SYNC_KEY_SHARE: u32 = 7
+/// `AppStateSyncKeyShare.keys` field number.
+const KEY_SHARE_KEYS: u32 = 1
+/// `AppStateSyncKey.keyId` field number.
+const SYNC_KEY_KEY_ID: u32 = 1
+/// `AppStateSyncKey.keyData` field number.
+const SYNC_KEY_KEY_DATA: u32 = 2
+/// `AppStateSyncKeyId.keyId` field number.
+const SYNC_KEY_ID_BYTES: u32 = 1
+/// `AppStateSyncKeyData.keyData` field number.
+const SYNC_KEY_DATA_BYTES: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Key share parsing
+// ---------------------------------------------------------------------------
+
+/// Reads the first length-delimited field with `number` from a protobuf message.
+priv fn first_bytes_field(data: [u8], number: u32) -> Option<Vec<u8>> {
+    if zapfast_ui.wa_proto.field_list(data) is .Some(fields) {
+        for field in fields {
+            if field.number == number && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+                return Option.Some(field.bytes.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+/// Decodes one `AppStateSyncKey` message into `(keyId, keyData)`.
+priv fn parse_single_key(bytes: [u8]) -> Option<AppStateKey> {
+    if zapfast_ui.wa_proto.field_list(bytes) is .Some(fields) {
+        let key_id: Option<Vec<u8>> = .None
+        let key_data: Option<Vec<u8>> = .None
+        for field in fields {
+            if field.wire != zapfast_ui.wa_proto.WIRE_LEN {
+                continue
+            }
+            if field.number == SYNC_KEY_KEY_ID {
+                key_id = first_bytes_field(field.bytes.view_of(), SYNC_KEY_ID_BYTES)
+            } else if field.number == SYNC_KEY_KEY_DATA {
+                key_data = first_bytes_field(field.bytes.view_of(), SYNC_KEY_DATA_BYTES)
+            }
+        }
+        if key_id is .Some(id) {
+            if id.len() > 0 {
+                if key_data is .Some(data) {
+                    return Option.Some(AppStateKey { key_id: id, key_data: data })
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Decodes an `AppStateSyncKeyShare` message into its keys.
+priv fn parse_key_share_message(bytes: [u8]) -> Vec<AppStateKey> {
+    let keys: Vec<AppStateKey> = []
+    if zapfast_ui.wa_proto.field_list(bytes) is .Some(fields) {
+        for field in fields {
+            if field.number == KEY_SHARE_KEYS && field.wire == zapfast_ui.wa_proto.WIRE_LEN {
+                if parse_single_key(field.bytes.view_of()) is .Some(key) {
+                    keys.push(key)
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Decodes `ProtocolMessage.appStateSyncKeyShare` (field 7) into its app-state
+/// sync keys. Malformed entries are skipped; an unreadable message yields an
+/// empty list.
+pub fn parse_key_share(message_proto_bytes: [u8]) -> Vec<AppStateKey> {
+    let keys: Vec<AppStateKey> = []
+    if zapfast_ui.wa_proto.field_list(message_proto_bytes) is .Some(fields) {
+        for field in fields {
+            if field.number == PROTOCOL_APP_STATE_SYNC_KEY_SHARE
+                && field.wire == zapfast_ui.wa_proto.WIRE_LEN
+            {
+                for key in parse_key_share_message(field.bytes.view_of()) {
+                    keys.push(key.clone())
+                }
+            }
+        }
+    }
+    keys
+}
+
+// ---------------------------------------------------------------------------
+// Node -> patch list payloads
+// ---------------------------------------------------------------------------
+
+priv fn attr_value(node: zapfast_ui.wa_binary.Node, key: str) -> Option<str> {
+    for attr in node.attrs.clone() {
+        if attr.key == key {
+            return Option.Some(attr.value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn child_node(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+priv fn children_with_tag(
+    node: zapfast_ui.wa_binary.Node,
+    tag: str,
+) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        out.push(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn node_bytes(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return Option.Some(bytes.clone()),
+            zapfast_ui.wa_binary.NodeContent.String(text) => {
+                return Option.Some(std.bytes.of_str(text))
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    Option.Some(value)
+}
+
+priv fn parse_collection(collection: zapfast_ui.wa_binary.Node) -> Option<PatchListCollection> {
+    if attr_value(collection.clone(), "name") is .Some(name) {
+        let patches: Vec<Vec<u8>> = []
+        if child_node(collection.clone(), "patches") is .Some(node) {
+            for patch in children_with_tag(node, "patch") {
+                if node_bytes(patch) is .Some(raw) {
+                    patches.push(raw)
+                }
+            }
+        }
+        let snapshot: Option<Vec<u8>> = .None
+        if child_node(collection.clone(), "snapshot") is .Some(node) {
+            snapshot = node_bytes(node)
+        }
+        let version: Option<u64> = .None
+        if attr_value(collection.clone(), "version") is .Some(text) {
+            version = parse_u64_text(text)
+        }
+        return Option.Some(PatchListCollection {
+            name: name,
+            patches: patches,
+            snapshot: snapshot,
+            version: version,
+        })
+    }
+    Option.None
+}
+
+priv fn parse_sync_collections(sync: zapfast_ui.wa_binary.Node) -> Vec<PatchListCollection> {
+    let out: Vec<PatchListCollection> = []
+    for child in children_with_tag(sync, "collection") {
+        if parse_collection(child) is .Some(collection) {
+            out.push(collection)
+        }
+    }
+    out
+}
+
+/// Parses a `<sync>` node (or a node containing one, or a single `<collection>`)
+/// into its collections' raw `SyncdPatch` and `SyncdSnapshot` payloads.
+pub fn decode_patch_list(node: zapfast_ui.wa_binary.Node) -> Option<PatchListResult> {
+    if node.tag == "sync" {
+        return Option.Some(PatchListResult { collections: parse_sync_collections(node) })
+    }
+    if node.tag == "collection" {
+        if parse_collection(node) is .Some(collection) {
+            return Option.Some(PatchListResult { collections: [collection] })
+        }
+        return .None
+    }
+    if child_node(node, "sync") is .Some(sync) {
+        return Option.Some(PatchListResult { collections: parse_sync_collections(sync) })
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Record value decryption
+// ---------------------------------------------------------------------------
+
+priv fn take16(bytes: [u8], start: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && start + i < bytes.len() {
+        out[i] = bytes[start + i]
+        i += 1
+    }
+    out
+}
+
+priv fn pkcs7_pad(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    let pad = 16 - (out.len() % 16)
+    let i: u64 = 0
+    while i < pad {
+        out.push(pad.to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn pkcs7_unpad(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() % 16 != 0 {
+        return Option.None
+    }
+    let pad = data[data.len() - 1].to_u64()
+    if pad == 0 || pad > 16 || pad > data.len() {
+        return Option.None
+    }
+    let start = data.len() - pad
+    let i: u64 = start
+    while i < data.len() {
+        if data[i].to_u64() != pad {
+            return Option.None
+        }
+        i += 1
+    }
+    Option.Some(data[0..start].to_vec())
+}
+
+/// Decrypts one record's value blob (IV || AES-256-CBC ciphertext || MAC) after
+/// checking the HMAC-SHA512 content MAC. Snapshot records and mutations use the
+/// same key derivation; only the operation byte in the MAC differs.
+pub fn decrypt_record_value(
+    operation: zapfast_ui.app_state.SyncdOperation,
+    keys: zapfast_ui.app_state.ExpandedAppStateKeys,
+    record: zapfast_ui.app_state.SyncdRecord,
+) -> Option<Vec<u8>> {
+    if record.value is .Some(blob) {
+        let mac_len = zapfast_ui.app_state.MAC_LEN
+        let iv_len = zapfast_ui.app_state.IV_LEN
+        if blob.len() < iv_len + mac_len {
+            return .None
+        }
+        let content_end = blob.len() - mac_len
+        let content = blob[0..content_end].to_vec()
+        let stored_mac = blob[content_end..blob.len()].to_vec()
+        let key_id = record.key_id ?? []
+        let expected = zapfast_ui.app_state.generate_content_mac(
+            operation,
+            content.view_of(),
+            key_id,
+            keys.value_mac,
+        )
+        if !std.crypto.ct_eq(expected, stored_mac) {
+            return .None
+        }
+        let iv = take16(blob.view_of(), 0)
+        let ciphertext = blob[iv_len..content_end].to_vec()
+        let padded = zapfast_ui.sqlcipher.aes256_cbc_decrypt(
+            keys.value_encryption,
+            iv,
+            ciphertext.view_of(),
+        )?
+        return pkcs7_unpad(padded.view_of())
+    }
+    Option.None
+}
+
+/// Decrypts a mutation record's encrypted value (the SET operation, the one
+/// WhatsApp uses for app-state record values).
+pub fn decrypt_mutation_value(
+    keys: zapfast_ui.app_state.ExpandedAppStateKeys,
+    record: zapfast_ui.app_state.SyncdRecord,
+) -> Option<Vec<u8>> {
+    decrypt_record_value(zapfast_ui.app_state.SyncdOperation.Set, keys, record)
+}
+
+/// Decrypts a snapshot record's encrypted value. Snapshot records use the same
+/// expanded value key and SET content MAC as mutations.
+pub fn decrypt_snapshot_record_value(
+    keys: zapfast_ui.app_state.ExpandedAppStateKeys,
+    record: zapfast_ui.app_state.SyncdRecord,
+) -> Option<Vec<u8>> {
+    decrypt_record_value(zapfast_ui.app_state.SyncdOperation.Set, keys, record)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn push_key_share_entry(
+    mut share: Vec<u8>,
+    key_id: [u8],
+    key_data: [u8],
+) {
+    let key_id_msg: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut key_id_msg, SYNC_KEY_ID_BYTES, key_id)
+
+    let key_data_msg: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut key_data_msg, SYNC_KEY_DATA_BYTES, key_data)
+    // fingerprint (field 2) and timestamp (field 3) are carried but unused here
+    zapfast_ui.wa_proto.write_varint_field(mut key_data_msg, 3, 1_700_000_000)
+
+    let key_msg: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut key_msg, SYNC_KEY_KEY_ID, key_id_msg.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut key_msg, SYNC_KEY_KEY_DATA, key_data_msg.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut share, KEY_SHARE_KEYS, key_msg.view_of())
+}
+
+/// Builds a `ProtocolMessage` carrying an `appStateSyncKeyShare` (field 7).
+priv fn build_key_share_message() -> Vec<u8> {
+    let share: Vec<u8> = []
+    push_key_share_entry(mut share, [1u8, 2u8, 3u8], [9u8; 32])
+    push_key_share_entry(mut share, [4u8, 5u8], [8u8; 32])
+
+    let message: Vec<u8> = []
+    // MessageKey (field 1) and type (field 2) are irrelevant to the parse.
+    zapfast_ui.wa_proto.write_varint_field(mut message, 2, 4)
+    zapfast_ui.wa_proto.write_bytes_field(
+        mut message,
+        PROTOCOL_APP_STATE_SYNC_KEY_SHARE,
+        share.view_of(),
+    )
+    message
+}
+
+test "key share protocol message parses key id and key data" {
+    let message = build_key_share_message()
+    let keys = parse_key_share(message.view_of())
+    assert keys.len() == 2
+    assert std.bytes.eq(keys[0].key_id, [1u8, 2u8, 3u8])
+    assert std.bytes.eq(keys[0].key_data, [9u8; 32])
+    assert std.bytes.eq(keys[1].key_id, [4u8, 5u8])
+    assert std.bytes.eq(keys[1].key_data, [8u8; 32])
+
+    // No key share field -> empty.
+    let only_type: Vec<u8> = []
+    zapfast_ui.wa_proto.write_varint_field(mut only_type, 2, 4)
+    assert parse_key_share(only_type.view_of()).len() == 0
+    // Garbage -> empty, not a panic.
+    let garbage = [0xffu8, 0xffu8].to_vec()
+    assert parse_key_share(garbage.view_of()).len() == 0
+}
+
+test "sync node decodes collections, patches, snapshot and version" {
+    let sync = zapfast_ui.wa_binary.Node {
+        tag: "sync",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "collection",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "name", value: "regular_high" },
+                    zapfast_ui.wa_binary.Attr { key: "version", value: "42" },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "snapshot",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes([1u8, 2u8, 3u8].to_vec())),
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "patches",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                            zapfast_ui.wa_binary.Node {
+                                tag: "patch",
+                                attrs: [],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes([4u8, 5u8].to_vec())),
+                            },
+                            zapfast_ui.wa_binary.Node {
+                                tag: "patch",
+                                attrs: [],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes([6u8, 7u8].to_vec())),
+                            },
+                        ])),
+                    },
+                ])),
+            },
+        ])),
+    }
+    let result = decode_patch_list(sync) ?? zapfast_ui.wa_appstate_live.PatchListResult {}
+    assert result.collections.len() == 1
+    let collection = result.collections[0]
+    assert collection.name == "regular_high"
+    assert collection.version is .Some(42)
+    assert collection.patches.len() == 2
+    assert std.bytes.eq(collection.patches[0], [4u8, 5u8])
+    assert std.bytes.eq(collection.patches[1], [6u8, 7u8])
+    if collection.snapshot is .Some(snapshot) {
+        assert std.bytes.eq(snapshot, [1u8, 2u8, 3u8])
+    } else {
+        assert false
+    }
+
+    // A node with no sync child is refused.
+    let empty = zapfast_ui.wa_binary.Node { tag: "iq", attrs: [], content: .None }
+    assert decode_patch_list(empty) is .None
+}
+
+test "record value decrypts after MAC check and rejects tampering" {
+    let keys = zapfast_ui.app_state.expand_app_state_keys([7u8; 32])
+    let key_id = std.bytes.of_str("key-1")
+    let plaintext = std.bytes.of_str("{\"index\":\"x\",\"value\":\"y\"}")
+
+    let padded = pkcs7_pad(plaintext.view_of())
+    let iv: [u8; 16] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+    let ciphertext = zapfast_ui.sqlcipher.aes256_cbc_encrypt(
+        keys.value_encryption,
+        iv,
+        padded.view_of(),
+    ) ?? []
+    assert ciphertext.len() > 0
+
+    let content: Vec<u8> = []
+    content.push_bytes(iv)
+    content.push_bytes(ciphertext)
+    let value_mac = zapfast_ui.app_state.generate_content_mac(
+        zapfast_ui.app_state.SyncdOperation.Set,
+        content.view_of(),
+        key_id,
+        keys.value_mac,
+    )
+    let blob: Vec<u8> = []
+    blob.push_bytes(content)
+    blob.push_bytes(value_mac)
+    let record = zapfast_ui.app_state.SyncdRecord {
+        index: .None,
+        value: .Some(blob.clone()),
+        key_id: .Some(key_id.clone()),
+    }
+
+    let decrypted = decrypt_mutation_value(keys.clone(), record.clone()) ?? []
+    assert std.bytes.eq(decrypted, plaintext)
+    let snapshot_decrypted = decrypt_snapshot_record_value(keys.clone(), record.clone()) ?? []
+    assert std.bytes.eq(snapshot_decrypted, plaintext)
+
+    // A flipped ciphertext byte fails the MAC check.
+    let tampered: Vec<u8> = blob.clone()
+    tampered[20] = tampered[20] ^ 1
+    let bad_record = zapfast_ui.app_state.SyncdRecord {
+        index: .None,
+        value: .Some(tampered),
+        key_id: .Some(key_id.clone()),
+    }
+    assert decrypt_mutation_value(keys.clone(), bad_record) is .None
+
+    // A truncated blob is refused.
+    let short = zapfast_ui.app_state.SyncdRecord {
+        index: .None,
+        value: .Some([0u8; 10].to_vec()),
+        key_id: .Some(key_id),
+    }
+    assert decrypt_mutation_value(keys, short) is .None
+}

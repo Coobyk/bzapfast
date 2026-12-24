@@ -1,0 +1,516 @@
+//! Sending WhatsApp media: encrypt a local blob for upload, parse the media
+//! connection IQ, build the upload request, and encode the outgoing media
+//! message protobuf (`ImageMessage`, `VideoMessage`, `AudioMessage`,
+//! `DocumentMessage` or `StickerMessage`).
+//!
+//! Ported from `wacore/src/upload.rs`, `wacore/src/iq/mediaconn.rs` and
+//! `src/media.rs` (whatsapp-rust). Encryption and key derivation come from
+//! `zapfast_ui.media_crypto`; the media key is 32 random bytes the caller
+//! supplies. The upload token is the URL-safe base64 (unpadded) of
+//! `fileEncSha256`, and the host comes from the `media_conn` IQ.
+
+namespace zapfast_ui.wa_media_upload
+
+/// `Message` field numbers for the outgoing media content kinds.
+const MSG_IMAGE: u32 = 3
+const MSG_DOCUMENT: u32 = 7
+const MSG_AUDIO: u32 = 8
+const MSG_VIDEO: u32 = 9
+const MSG_STICKER: u32 = 26
+
+/// The `Origin` header WhatsApp Web sends with upload requests.
+pub const WHATSAPP_WEB_ORIGIN: str = "https://web.whatsapp.com"
+
+/// A media blob encrypted and ready to upload.
+pub struct PreparedUpload {
+    pub media_key: [u8; 32] = [0; 32]
+    pub encrypted: Vec<u8> = []
+    pub file_enc_sha256: [u8; 32] = [0; 32]
+    pub file_sha256: [u8; 32] = [0; 32]
+    pub file_length: u64 = 0
+    pub mimetype: str = ""
+    pub file_name: str = ""
+    pub caption: str = ""
+    pub kind: str = ""
+}
+
+/// The media connection returned by WhatsApp's `media_conn` IQ.
+pub struct MediaConn {
+    pub hostname: str = ""
+    pub auth: str = ""
+    pub ttl: u64 = 0
+    pub max_content_length: u64 = 0
+}
+
+/// The HTTP request that uploads the encrypted blob to a media host.
+pub struct UploadRequest {
+    pub url: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+/// Maps a prepared upload's kind to its `media_crypto` type.
+pub fn media_type_for_kind(kind: str) -> Option<zapfast_ui.media_crypto.MediaType> {
+    if kind == "image" {
+        return .Some(.Image)
+    }
+    if kind == "video" {
+        return .Some(.Video)
+    }
+    if kind == "audio" {
+        return .Some(.Audio)
+    }
+    if kind == "document" {
+        return .Some(.Document)
+    }
+    if kind == "sticker" {
+        return .Some(.Sticker)
+    }
+    .None
+}
+
+/// Encrypts `data` for upload under `media_key` and records the plaintext and
+/// encrypted SHA-256 digests, the plaintext length and the metadata that goes
+/// into the outgoing media message.
+pub fn prepare_upload(
+    kind: str,
+    data: [u8],
+    mimetype: str,
+    file_name: str,
+    caption: str,
+    media_key: [u8; 32],
+) -> Option<PreparedUpload> {
+    let media_type = media_type_for_kind(kind.clone())?
+    let encrypted = zapfast_ui.media_crypto.encrypted_blob(data, media_key, media_type)?
+    let file_sha256 = std.crypto.sha256(data)
+    let file_enc_sha256 = std.crypto.sha256(encrypted)
+    .Some(PreparedUpload {
+        media_key: media_key,
+        encrypted: encrypted,
+        file_enc_sha256: file_enc_sha256,
+        file_sha256: file_sha256,
+        file_length: data.len(),
+        mimetype: mimetype.clone(),
+        file_name: file_name.clone(),
+        caption: caption.clone(),
+        kind: kind.clone(),
+    })
+}
+
+/// Reads the media connection out of a `media_conn` IQ response. The server's
+/// response puts `auth`, `ttl` and `max_content_length` on the `<media_conn>`
+/// child and the upload host on its `<host hostname=...>` child; a node that
+/// carries `hostname` directly on `<media_conn>` is accepted too.
+pub fn parse_media_conn(iq_node: zapfast_ui.wa_binary.Node) -> Option<MediaConn> {
+    let container = if iq_node.tag == "media_conn" {
+        iq_node.clone()
+    } else {
+        child_named(iq_node.clone(), "media_conn")?
+    }
+    let auth = attr_value(container.clone(), "auth") ?? ""
+    if auth.is_empty() {
+        return .None
+    }
+    let hostname = attr_value(container.clone(), "hostname") ?? ""
+    if hostname.is_empty() {
+        hostname = pick_host(container.clone()) ?? ""
+    }
+    if hostname.is_empty() {
+        return .None
+    }
+    let ttl = attr_u64(container.clone(), "ttl") ?? 0
+    let max_content_length = attr_u64(container, "max_content_length") ?? 0
+    .Some(MediaConn {
+        hostname: hostname,
+        auth: auth,
+        ttl: ttl,
+        max_content_length: max_content_length,
+    })
+}
+
+/// Builds the POST that uploads the encrypted blob: the URL carries the
+/// media path, the URL-safe unpadded `fileEncSha256` token and the media
+/// connection's `auth`, with the standard WhatsApp Web headers.
+pub fn build_upload_request(conn: MediaConn, upload: PreparedUpload) -> UploadRequest {
+    let media_type = media_type_for_kind(upload.kind.clone())
+    let upload_path = if media_type is .Some(mt) {
+        mt.upload_path()
+    } else {
+        "/mms/image"
+    }
+    let token = std.enc.base64_str(upload.file_enc_sha256, .UrlNoPad)
+    let url = "https://${conn.hostname}${upload_path}/${token}?auth=${conn.auth}&token=${token}"
+    UploadRequest {
+        url: url,
+        headers: [
+            ("Content-Type".clone(), "application/octet-stream".clone()),
+            ("Origin".clone(), WHATSAPP_WEB_ORIGIN.clone()),
+        ],
+        body: upload.encrypted.clone(),
+    }
+}
+
+/// Encodes the WhatsApp `Message` protobuf carrying the uploaded media in its
+/// kind's field, with the CDN URL and direct path, the media key, the file
+/// digests and length, the MIME type, and the file name and caption where the
+/// kind has them. Returns an empty vec for an unknown kind.
+pub fn build_media_message(upload: PreparedUpload, direct_path: str, url: str) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    let marker: u32 = 0
+
+    if upload.kind == "image" {
+        write_string(mut inner, 1, url.clone())
+        write_string(mut inner, 2, upload.mimetype.clone())
+        write_string(mut inner, 3, upload.caption.clone())
+        write_bytes(mut inner, 4, upload.file_sha256)
+        write_varint(mut inner, 5, upload.file_length)
+        write_bytes(mut inner, 8, upload.media_key)
+        write_bytes(mut inner, 9, upload.file_enc_sha256)
+        write_string(mut inner, 11, direct_path.clone())
+        marker = MSG_IMAGE
+    } else if upload.kind == "video" {
+        write_string(mut inner, 1, url.clone())
+        write_string(mut inner, 2, upload.mimetype.clone())
+        write_bytes(mut inner, 3, upload.file_sha256)
+        write_varint(mut inner, 4, upload.file_length)
+        write_bytes(mut inner, 6, upload.media_key)
+        write_string(mut inner, 7, upload.caption.clone())
+        write_bytes(mut inner, 11, upload.file_enc_sha256)
+        write_string(mut inner, 13, direct_path.clone())
+        marker = MSG_VIDEO
+    } else if upload.kind == "audio" {
+        write_string(mut inner, 1, url.clone())
+        write_string(mut inner, 2, upload.mimetype.clone())
+        write_bytes(mut inner, 3, upload.file_sha256)
+        write_varint(mut inner, 4, upload.file_length)
+        write_bytes(mut inner, 7, upload.media_key)
+        write_bytes(mut inner, 8, upload.file_enc_sha256)
+        write_string(mut inner, 9, direct_path.clone())
+        marker = MSG_AUDIO
+    } else if upload.kind == "document" {
+        write_string(mut inner, 1, url.clone())
+        write_string(mut inner, 2, upload.mimetype.clone())
+        if !upload.file_name.is_empty() {
+            write_string(mut inner, 3, upload.file_name.clone())
+        }
+        write_bytes(mut inner, 4, upload.file_sha256)
+        write_varint(mut inner, 5, upload.file_length)
+        write_bytes(mut inner, 7, upload.media_key)
+        write_string(mut inner, 8, upload.file_name.clone())
+        write_bytes(mut inner, 9, upload.file_enc_sha256)
+        write_string(mut inner, 10, direct_path.clone())
+        write_string(mut inner, 20, upload.caption.clone())
+        marker = MSG_DOCUMENT
+    } else if upload.kind == "sticker" {
+        write_string(mut inner, 1, url.clone())
+        write_bytes(mut inner, 2, upload.file_sha256)
+        write_bytes(mut inner, 3, upload.file_enc_sha256)
+        write_bytes(mut inner, 4, upload.media_key)
+        write_string(mut inner, 5, upload.mimetype.clone())
+        write_string(mut inner, 8, direct_path.clone())
+        write_varint(mut inner, 9, upload.file_length)
+        marker = MSG_STICKER
+    }
+
+    if marker == 0 {
+        return []
+    }
+    let message: Vec<u8> = []
+    write_bytes(mut message, marker, inner.view_of())
+    message
+}
+
+// ---------------------------------------------------------------------------
+// Node helpers
+
+priv fn content_nodes(node: zapfast_ui.wa_binary.Node) -> Vec<zapfast_ui.wa_binary.Node> {
+    if node.content is .Some(content) {
+        if content is .Nodes(list) {
+            return list.clone()
+        }
+    }
+    []
+}
+
+priv fn child_named(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    for child in content_nodes(node) {
+        if child.tag == tag {
+            return .Some(child.clone())
+        }
+    }
+    .None
+}
+
+/// The upload host among the `<host>` children, preferring a primary one.
+priv fn pick_host(container: zapfast_ui.wa_binary.Node) -> Option<str> {
+    let first: Option<str> = .None
+    for child in content_nodes(container) {
+        if child.tag == "host" {
+            let hostname = attr_value(child.clone(), "hostname") ?? ""
+            if hostname.is_empty() {
+                continue
+            }
+            if first is .None {
+                first = .Some(hostname.clone())
+            }
+            let host_type = attr_value(child, "type") ?? ""
+            if host_type.is_empty() || host_type == "primary" {
+                return .Some(hostname)
+            }
+        }
+    }
+    first
+}
+
+priv fn attr_value(node: zapfast_ui.wa_binary.Node, key: str) -> Option<str> {
+    for attr in node.attrs {
+        if attr.key == key {
+            return .Some(attr.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn attr_u64(node: zapfast_ui.wa_binary.Node, key: str) -> Option<u64> {
+    let text = attr_value(node, key)?
+    parse_u64(text)
+}
+
+priv fn parse_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf write helpers (thin wrappers over wa_proto)
+
+priv fn write_string(mut out: Vec<u8>, field: u32, value: str) {
+    zapfast_ui.wa_proto.write_string_field(mut out, field, value)
+}
+
+priv fn write_bytes(mut out: Vec<u8>, field: u32, bytes: [u8]) {
+    zapfast_ui.wa_proto.write_bytes_field(mut out, field, bytes)
+}
+
+priv fn write_varint(mut out: Vec<u8>, field: u32, value: u64) {
+    zapfast_ui.wa_proto.write_varint_field(mut out, field, value)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "prepare_upload encrypts and decrypts back through media_crypto" {
+    let key: [u8; 32] = [0x11; 32]
+    let plaintext = "hello media upload"
+    let upload = prepare_upload(
+        "image",
+        plaintext,
+        "image/jpeg",
+        "photo.jpg",
+        "sunset",
+        key,
+    ) ?? PreparedUpload {}
+    assert upload.kind == "image"
+    assert upload.mimetype == "image/jpeg"
+    assert upload.file_name == "photo.jpg"
+    assert upload.caption == "sunset"
+    assert upload.file_length == plaintext.len()
+    assert std.bytes.eq(upload.file_sha256, std.crypto.sha256(plaintext))
+    assert std.bytes.eq(upload.file_enc_sha256, std.crypto.sha256(upload.encrypted))
+
+    let opened = zapfast_ui.media_crypto.decrypted_blob(
+        upload.encrypted,
+        upload.media_key,
+        .Image,
+    ) ?? []
+    assert std.bytes.eq(opened, std.bytes.of_str(plaintext))
+
+    let wrong_key: [u8; 32] = [0x12; 32]
+    assert zapfast_ui.media_crypto.decrypted_blob(
+        upload.encrypted.clone(),
+        wrong_key,
+        .Image,
+    ) is .None
+
+    assert prepare_upload("voice", plaintext, "", "", "", key) is .None
+}
+
+test "parse_media_conn reads auth, host, ttl and limit" {
+    let iq = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "type", value: "result" }],
+        content: .Some(.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "media_conn",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "auth", value: "secret" },
+                    zapfast_ui.wa_binary.Attr { key: "ttl", value: "3600" },
+                    zapfast_ui.wa_binary.Attr { key: "max_content_length", value: "1048576" },
+                ],
+                content: .Some(.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "host",
+                        attrs: [zapfast_ui.wa_binary.Attr {
+                            key: "hostname",
+                            value: "mmg.whatsapp.net",
+                        }],
+                        content: .None,
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "host",
+                        attrs: [
+                            zapfast_ui.wa_binary.Attr { key: "hostname", value: "fallback.invalid" },
+                            zapfast_ui.wa_binary.Attr { key: "type", value: "fallback" },
+                        ],
+                        content: .None,
+                    },
+                ])),
+            },
+        ])),
+    }
+    let conn = parse_media_conn(iq) ?? MediaConn {}
+    assert conn.hostname == "mmg.whatsapp.net"
+    assert conn.auth == "secret"
+    assert conn.ttl == 3600
+    assert conn.max_content_length == 1048576
+
+    let direct = zapfast_ui.wa_binary.Node {
+        tag: "media_conn",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "hostname", value: "media.example.com" },
+            zapfast_ui.wa_binary.Attr { key: "auth", value: "token" },
+            zapfast_ui.wa_binary.Attr { key: "ttl", value: "60" },
+        ],
+        content: .None,
+    }
+    let direct_conn = parse_media_conn(direct) ?? MediaConn {}
+    assert direct_conn.hostname == "media.example.com"
+    assert direct_conn.auth == "token"
+    assert direct_conn.ttl == 60
+    assert direct_conn.max_content_length == 0
+
+    assert parse_media_conn(zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [],
+        content: .None,
+    }) is .None
+}
+
+test "build_upload_request sets path, token, headers and body" {
+    let key: [u8; 32] = [0x22; 32]
+    let upload = prepare_upload(
+        "image",
+        "picture bytes",
+        "image/jpeg",
+        "photo.jpg",
+        "",
+        key,
+    ) ?? PreparedUpload {}
+    let conn = MediaConn {
+        hostname: "mmg.whatsapp.net",
+        auth: "auth123",
+        ttl: 3600,
+    }
+    let request = build_upload_request(conn, upload.clone())
+    let token = std.enc.base64_str(upload.file_enc_sha256, .UrlNoPad)
+    assert request.url == "https://mmg.whatsapp.net/mms/image/${token}?auth=auth123&token=${token}"
+    assert request.headers.len() == 2
+    let (content_key, content_value) = request.headers[0]
+    assert content_key == "Content-Type"
+    assert content_value == "application/octet-stream"
+    let (origin_key, origin_value) = request.headers[1]
+    assert origin_key == "Origin"
+    assert origin_value == WHATSAPP_WEB_ORIGIN
+    assert std.bytes.eq(request.body, upload.encrypted)
+}
+
+test "build_media_message encodes each kind for parse_media" {
+    let key: [u8; 32] = [0x33; 32]
+
+    let image = prepare_upload("image", "image data", "image/jpeg", "p.jpg", "sunset", key) ?? PreparedUpload {}
+    let encoded_image = build_media_message(image.clone(), "/mms/image/direct", "https://cdn/image")
+    let parsed_image = zapfast_ui.wa_media.parse_media(encoded_image) ?? zapfast_ui.wa_media.MediaInfo {}
+    assert parsed_image.kind == "image"
+    assert parsed_image.direct_path == "/mms/image/direct"
+    assert parsed_image.mimetype == "image/jpeg"
+    assert parsed_image.caption == "sunset"
+    assert parsed_image.file_length == 10
+    assert std.bytes.eq(parsed_image.media_key, image.media_key)
+    assert std.bytes.eq(parsed_image.file_enc_sha256, image.file_enc_sha256)
+
+    let video = prepare_upload("video", "video data", "video/mp4", "v.mp4", "clip", key) ?? PreparedUpload {}
+    let encoded_video = build_media_message(video.clone(), "/mms/video/direct", "https://cdn/video")
+    let parsed_video = zapfast_ui.wa_media.parse_media(encoded_video) ?? zapfast_ui.wa_media.MediaInfo {}
+    assert parsed_video.kind == "video"
+    assert parsed_video.direct_path == "/mms/video/direct"
+    assert parsed_video.mimetype == "video/mp4"
+    assert parsed_video.caption == "clip"
+    assert parsed_video.file_length == 10
+    assert std.bytes.eq(parsed_video.media_key, video.media_key)
+
+    let audio = prepare_upload("audio", "audio data", "audio/ogg", "a.ogg", "", key) ?? PreparedUpload {}
+    let encoded_audio = build_media_message(audio.clone(), "/mms/audio/direct", "https://cdn/audio")
+    let parsed_audio = zapfast_ui.wa_media.parse_media(encoded_audio) ?? zapfast_ui.wa_media.MediaInfo {}
+    assert parsed_audio.kind == "audio"
+    assert parsed_audio.direct_path == "/mms/audio/direct"
+    assert parsed_audio.mimetype == "audio/ogg"
+    assert parsed_audio.file_length == 10
+    assert std.bytes.eq(parsed_audio.media_key, audio.media_key)
+
+    let doc = prepare_upload(
+        "document",
+        "document data",
+        "application/pdf",
+        "report.pdf",
+        "the report",
+        key,
+    ) ?? PreparedUpload {}
+    let encoded_doc = build_media_message(doc.clone(), "/mms/document/direct", "https://cdn/doc")
+    let parsed_doc = zapfast_ui.wa_media.parse_media(encoded_doc) ?? zapfast_ui.wa_media.MediaInfo {}
+    assert parsed_doc.kind == "document"
+    assert parsed_doc.direct_path == "/mms/document/direct"
+    assert parsed_doc.mimetype == "application/pdf"
+    assert parsed_doc.file_name == "report.pdf"
+    assert parsed_doc.caption == "the report"
+    assert parsed_doc.file_length == 13
+    assert std.bytes.eq(parsed_doc.media_key, doc.media_key)
+
+    let sticker = prepare_upload("sticker", "sticker data", "image/webp", "s.webp", "", key) ?? PreparedUpload {}
+    let encoded_sticker = build_media_message(sticker.clone(), "/mms/sticker/direct", "https://cdn/sticker")
+    let parsed_sticker = zapfast_ui.wa_media.parse_media(encoded_sticker) ?? zapfast_ui.wa_media.MediaInfo {}
+    assert parsed_sticker.kind == "sticker"
+    assert parsed_sticker.direct_path == "/mms/sticker/direct"
+    assert parsed_sticker.mimetype == "image/webp"
+    assert parsed_sticker.file_length == 12
+    assert std.bytes.eq(parsed_sticker.media_key, sticker.media_key)
+
+    let unknown = PreparedUpload { kind: "voice" }
+    assert build_media_message(unknown, "", "").len() == 0
+}
+
+test "media message carries url and file sha256 in the right fields" {
+    let key: [u8; 32] = [0x44; 32]
+    let upload = prepare_upload("image", "bytes", "image/jpeg", "", "", key) ?? PreparedUpload {}
+    let encoded = build_media_message(upload.clone(), "/mms/image/d", "https://cdn/u")
+    let outer = zapfast_ui.wa_proto.find_field(encoded, MSG_IMAGE) ?? zapfast_ui.wa_proto.Field {}
+    let inner = outer.bytes.view_of()
+    let url = zapfast_ui.wa_proto.find_field(inner, 1) ?? zapfast_ui.wa_proto.Field {}
+    let url_text = std.text.from_utf8(url.bytes.clone()) ?? ""
+    assert url_text == "https://cdn/u"
+    let sha = zapfast_ui.wa_proto.find_field(inner, 4) ?? zapfast_ui.wa_proto.Field {}
+    assert std.bytes.eq(sha.bytes, upload.file_sha256)
+}
