@@ -99,6 +99,34 @@ fn array32(data: Vec<u8>) -> [u8; 32] {
     out
 }
 
+fn array16(data: Vec<u8>) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && i < data.len() {
+        out[i] = data[i]
+        i += 1
+    }
+    out
+}
+
+fn array12(data: Vec<u8>) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 12 && i < data.len() {
+        out[i] = data[i]
+        i += 1
+    }
+    out
+}
+
+fn save_device(device: StoredDevice) needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.sys.Fs.write(device_path(), std.bytes.of_str(std.json.encode(device)))?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
 fn new_device() -> StoredDevice needs { std.sys.Random } {
     let identity = random_bytes(32)
     let noise = random_bytes(32)
@@ -464,6 +492,15 @@ fn handle_node(
     Option.None
 }
 
+/// The phone-number pairing flow's in-flight state.
+struct PairCode {
+    pub active: bool = false
+    pub phone: str = ""
+    pub code: str = ""
+    pub ephemeral_private: [u8; 32] = [0; 32]
+    pub pairing_ref: Vec<u8> = []
+}
+
 /// Runs the live bridge: connect, handshake, show the QR login and keep
 /// reading commands until shutdown.
 pub fn run() -> u8
@@ -543,6 +580,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         std.sys.Random,
     } {
     let offset: u64 = 0
+    let pair = PairCode {}
+    let device_state = device.clone()
     loop {
         let deadline = next_deadline(50)
         let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
@@ -564,14 +603,155 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                         c.ws.abort()
                         return 0
                     }
+                    if env.cmd == "pair_phone" {
+                        let phone = env.text.trim()
+                        if !phone.is_empty() {
+                            let ephemeral_private = array32(random_bytes(32))
+                            let ephemeral_public = std.crypto.x25519_public(ephemeral_private)
+                            let code = zapfast_ui.wa_pair_code.generate_code(
+                                random_bytes(8).view_of(),
+                            ) ?? ""
+                            let salt = array32(random_bytes(32))
+                            let iv = array16(random_bytes(16))
+                            let wrapped = zapfast_ui.wa_pair_code.encrypt_ephemeral_pub(
+                                ephemeral_public,
+                                code.clone(),
+                                salt,
+                                iv,
+                            )
+                            let noise_public = std.crypto.x25519_public(
+                                array32(device_state.noise.clone()),
+                            )
+                            let hello = zapfast_ui.wa_pair_code.build_companion_hello(
+                                phone.clone(),
+                                noise_public,
+                                wrapped.view_of(),
+                                "1",
+                                "Chrome",
+                                "pair-hello",
+                            )
+                            if c.send_node(hello, deadline) {
+                                pair.active = true
+                                pair.phone = phone.clone()
+                                pair.code = code.clone()
+                                pair.ephemeral_private = ephemeral_private
+                                emit_event(zapfast_ui.protocol.login_event("waiting", ""))
+                            }
+                        }
+                    }
                 }
             }
         }
         if c.recv_node(deadline) is .Some(node) {
-            if handle_node(mut c, device.clone(), node.clone(), deadline) is .Some(event) {
+            let update = handle_pair_code(
+                mut c,
+                device_state.clone(),
+                pair.clone(),
+                node.clone(),
+                deadline,
+            )
+            if update.handled {
+                pair = update.pair
+                if update.event.is_empty() {
+                    if !std.bytes.eq(update.device.adv, device_state.adv) {
+                        device_state.adv = update.device.adv.clone()
+                        save_device(device_state.clone())
+                    }
+                } else {
+                    emit_event(update.event)
+                }
+            } else if handle_node(
+                mut c,
+                device_state.clone(),
+                node.clone(),
+                deadline,
+            ) is .Some(event) {
                 emit_event(event)
             }
         }
     }
 }
 
+struct PairUpdate {
+    pub handled: bool = false
+    pub event: str = ""
+    pub pair: PairCode = PairCode {}
+    pub device: StoredDevice = StoredDevice {}
+}
+
+fn handle_pair_code(
+    mut c: Client,
+    device: StoredDevice,
+    pair_in: PairCode,
+    node: zapfast_ui.wa_binary.Node,
+    deadline: u64,
+) -> PairUpdate
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !pair_in.active {
+        return PairUpdate {}
+    }
+    let pair = pair_in.clone()
+    if node.tag == "iq" {
+        if zapfast_ui.wa_pair_code.parse_companion_hello_ref(node.clone()) is .Some(reference) {
+            pair.pairing_ref = reference
+            return PairUpdate {
+                handled: true,
+                event: zapfast_ui.protocol.login_event("code", pair.code.clone()),
+                pair: pair,
+                device: device.clone(),
+            }
+        }
+    }
+    if node.tag == "notification" {
+        if zapfast_ui.wa_pair_code.parse_primary_hello(node.clone()) is .Some(hello) {
+            if hello.wrapped_ephemeral.len() == 80 {
+                if zapfast_ui.wa_pair_code.decrypt_ephemeral_pub(
+                    hello.wrapped_ephemeral.view_of(),
+                    pair.code.clone(),
+                ) is .Some(primary_ephemeral) {
+                    let identity_private = array32(device.identity.clone())
+                    let identity_public = std.crypto.x25519_public(identity_private)
+                    let bundle_random = array32(random_bytes(32))
+                    let salt = array32(random_bytes(32))
+                    let iv = array12(random_bytes(12))
+                    if zapfast_ui.wa_pair_code.prepare_key_bundle(
+                        identity_private,
+                        identity_public,
+                        pair.ephemeral_private,
+                        primary_ephemeral,
+                        hello.identity_pub,
+                        bundle_random,
+                        salt,
+                        iv,
+                    ) is .Some(result) {
+                        let wrapped_bundle = result.0
+                        let new_adv = result.1
+                        let finish = zapfast_ui.wa_pair_code.build_companion_finish(
+                            pair.phone.clone(),
+                            wrapped_bundle.view_of(),
+                            identity_public,
+                            hello.pairing_ref.view_of(),
+                            "pair-finish",
+                        )
+                        let _ = c.send_node(finish, deadline)
+                        let updated = device.clone()
+                        updated.adv = new_adv.to_vec()
+                        return PairUpdate {
+                            handled: true,
+                            event: "",
+                            pair: pair,
+                            device: updated,
+                        }
+                    }
+                }
+            }
+            return PairUpdate {
+                handled: true,
+                event: zapfast_ui.protocol.login_event("failed", "pair-code"),
+                pair: pair,
+                device: device.clone(),
+            }
+        }
+    }
+    PairUpdate {}
+}

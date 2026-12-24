@@ -1,0 +1,492 @@
+//! Phone-number pairing ("Link with phone number instead").
+//!
+//! Ports the crypto and stanzas of whatsapp-rust's `PairCodeUtils`: an
+//! 8-character Crockford base32 code, PBKDF2-SHA256 key derivation, AES-256-CTR
+//! wrapping of the companion's ephemeral key (`companion_hello`), and the
+//! stage-2 key bundle (`companion_finish`) encrypted with AES-256-GCM from an
+//! HKDF over the two X25519 agreements.
+//!
+//! The socket and the expiry timers stay in the live bridge; the state machine
+//! here is pure so it can be tested against fixed randomness.
+
+namespace zapfast_ui.wa_pair_code
+
+pub const CROCKFORD: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+pub const CODE_LEN: u64 = 8
+pub const PBKDF2_ITERATIONS: u32 = 131_072
+pub const PAIR_CODE_VALIDITY_SECS: u64 = 180
+pub const MAX_PRIMARY_HELLO_ATTEMPTS: u32 = 5
+pub const SALT_SIZE: u64 = 32
+pub const IV_SIZE: u64 = 16
+pub const WRAPPED_LEN: u64 = 80
+
+/// Encodes five bytes as eight Crockford base32 characters.
+pub fn encode_crockford(bytes: [u8; 5]) -> str {
+    let accumulator: u64 = 0
+    let i: u64 = 0
+    while i < 5 {
+        accumulator = (accumulator << 8) | bytes[i].to_u64()
+        i += 1
+    }
+    let out = ""
+    let group: i64 = 7
+    while group >= 0 {
+        let shift = (group.to_u64()) * 5
+        let index = (accumulator >> shift) & 31
+        out.push_byte(CROCKFORD.byte(index))
+        group -= 1
+    }
+    out
+}
+
+/// Builds a pairing code from caller randomness (at least five bytes).
+pub fn generate_code(randomness: [u8]) -> Option<str> {
+    if randomness.len() < 5 {
+        return Option.None
+    }
+    let bytes: [u8; 5] = [0; 5]
+    let i: u64 = 0
+    while i < 5 {
+        bytes[i] = randomness[i]
+        i += 1
+    }
+    Option.Some(encode_crockford(bytes))
+}
+
+/// Whether a code is exactly eight Crockford base32 characters.
+pub fn validate_code(code: str) -> bool {
+    if code.len() != CODE_LEN {
+        return false
+    }
+    let out = true
+    for c in code.chars() {
+        let upper = c.to_u64()
+        let byte = if upper >= 97 && upper <= 122 { (upper - 32).to_u8() } else { upper.to_u8() }
+        let found = false
+        let i: u64 = 0
+        while i < CROCKFORD.len() {
+            if CROCKFORD.byte(i) == byte {
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            return false
+        }
+    }
+    out
+}
+
+fn xor32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = a[i] ^ b[i]
+        i += 1
+    }
+    out
+}
+
+/// PBKDF2-HMAC-SHA256 producing one 32-byte block.
+pub fn pbkdf2_sha256(password: str, salt: [u8], iterations: u32) -> [u8; 32] {
+    let key = std.bytes.of_str(password)
+    let block: Vec<u8> = []
+    block.push_bytes(salt)
+    block.push(0)
+    block.push(0)
+    block.push(0)
+    block.push(1)
+    let first = std.crypto.hmac_sha256(key.view_of(), block.view_of())
+    let acc = first
+    let u = first
+    let round: u32 = 1
+    while round < iterations {
+        u = std.crypto.hmac_sha256(key.view_of(), u.to_vec())
+        acc = xor32(acc, u)
+        round += 1
+    }
+    acc
+}
+
+/// Derives the AES-256-CTR key for a pairing code and salt.
+pub fn derive_key(code: str, salt: [u8]) -> [u8; 32] {
+    pbkdf2_sha256(code, salt, PBKDF2_ITERATIONS)
+}
+
+/// Wraps the companion ephemeral public key for `companion_hello`:
+/// `salt (32) || iv (16) || AES-256-CTR ciphertext (32)`.
+pub fn encrypt_ephemeral_pub(
+    ephemeral_pub: [u8; 32],
+    code: str,
+    salt: [u8; 32],
+    iv: [u8; 16],
+) -> Vec<u8> {
+    let key = derive_key(code, salt.to_vec())
+    let ciphertext = zapfast_ui.srtp.aes256_ctr_xor(key, iv, ephemeral_pub.to_vec())
+    let out: Vec<u8> = []
+    out.push_bytes(salt)
+    out.push_bytes(iv)
+    out.push_bytes(ciphertext)
+    out
+}
+
+/// Decrypts an 80-byte wrapped ephemeral public key.
+pub fn decrypt_ephemeral_pub(wrapped: [u8], code: str) -> Option<[u8; 32]> {
+    if wrapped.len() != WRAPPED_LEN {
+        return Option.None
+    }
+    let salt: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 32 {
+        salt[i] = wrapped[i]
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 16 {
+        iv[j] = wrapped[32 + j]
+        j += 1
+    }
+    let key = derive_key(code, salt.to_vec())
+    let ciphertext = wrapped[48..80].to_vec()
+    let plain = zapfast_ui.srtp.aes256_ctr_xor(key, iv, ciphertext)
+    if plain.len() != 32 {
+        return Option.None
+    }
+    let out: [u8; 32] = [0; 32]
+    let k: u64 = 0
+    while k < 32 {
+        out[k] = plain[k]
+        k += 1
+    }
+    Option.Some(out)
+}
+
+fn bytes_child(tag: str, bytes: [u8]) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: tag.clone(),
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(bytes.to_vec())),
+    }
+}
+
+/// Builds the stage-1 `companion_hello` IQ.
+pub fn build_companion_hello(
+    phone_number: str,
+    noise_static_pub: [u8; 32],
+    wrapped_ephemeral: [u8],
+    platform_id: str,
+    platform_display: str,
+    req_id: str,
+) -> zapfast_ui.wa_binary.Node {
+    let jid = "${phone_number}@s.whatsapp.net"
+    let reg = zapfast_ui.wa_binary.Node {
+        tag: "link_code_companion_reg",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "jid", value: jid },
+            zapfast_ui.wa_binary.Attr { key: "stage", value: "companion_hello" },
+            zapfast_ui.wa_binary.Attr {
+                key: "should_show_push_notification",
+                value: "true",
+            },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            bytes_child(
+                "link_code_pairing_wrapped_companion_ephemeral_pub",
+                wrapped_ephemeral,
+            ),
+            bytes_child("companion_server_auth_key_pub", noise_static_pub.to_vec()),
+            bytes_child("companion_platform_id", std.bytes.of_str(platform_id.clone())),
+            bytes_child(
+                "companion_platform_display",
+                std.bytes.of_str(platform_display.clone()),
+            ),
+            bytes_child("link_code_pairing_nonce", [0u8]),
+        ])),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "md" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "set" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: req_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([reg])),
+    }
+}
+
+fn child_node(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn node_bytes(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    let content = node.content.clone()
+    if content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return Option.Some(bytes),
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+/// The pairing ref from the server's `companion_hello` response.
+pub fn parse_companion_hello_ref(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    let reg = child_node(node, "link_code_companion_reg")?
+    let reference = child_node(reg, "link_code_pairing_ref")?
+    node_bytes(reference)
+}
+
+pub struct PrimaryHello {
+    pub wrapped_ephemeral: Vec<u8> = []
+    pub identity_pub: [u8; 32] = [0; 32]
+    pub pairing_ref: Vec<u8> = [],
+}
+
+/// Parses a `primary_hello` notification's `link_code_companion_reg` child.
+pub fn parse_primary_hello(notification: zapfast_ui.wa_binary.Node) -> Option<PrimaryHello> {
+    let reg = child_node(notification, "link_code_companion_reg")?
+    let wrapped = node_bytes(child_node(reg.clone(), "link_code_pairing_wrapped_primary_ephemeral_pub")?)?
+    if wrapped.len() != WRAPPED_LEN {
+        return Option.None
+    }
+    let identity = node_bytes(child_node(reg.clone(), "primary_identity_pub")?)?
+    if identity.len() != 32 {
+        return Option.None
+    }
+    let reference = node_bytes(child_node(reg, "link_code_pairing_ref")?)?
+    let identity32: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        identity32[i] = identity[i]
+        i += 1
+    }
+    Option.Some(PrimaryHello {
+        wrapped_ephemeral: wrapped,
+        identity_pub: identity32,
+        pairing_ref: reference,
+    })
+}
+
+fn hkdf32(ikm: [u8], salt: [u8], info: [u8]) -> Option<[u8; 32]> {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    let okm: Vec<u8> = try {
+        std.crypto.hkdf_sha256_expand(prk, info, 32)?
+    } catch {
+        _ => Vec.new<u8>()
+    }
+    if okm.len() != 32 {
+        return Option.None
+    }
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = okm[i]
+        i += 1
+    }
+    Option.Some(out)
+}
+
+fn x25519(private: [u8; 32], peer: [u8; 32]) -> Option<[u8; 32]> {
+    let shared: Option<[u8; 32]> = try {
+        Option.Some(std.crypto.x25519_shared(private, peer)?)
+    } catch {
+        _ => Option.None
+    }
+    shared
+}
+
+/// Prepares the stage-2 key bundle and the rotated ADV secret.
+pub fn prepare_key_bundle(
+    identity_private: [u8; 32],
+    identity_public: [u8; 32],
+    ephemeral_private: [u8; 32],
+    primary_ephemeral_pub: [u8; 32],
+    primary_identity_pub: [u8; 32],
+    random_bytes: [u8; 32],
+    salt: [u8; 32],
+    iv: [u8; 12],
+) -> Option<(Vec<u8>, [u8; 32])> {
+    let ephemeral_shared = x25519(ephemeral_private, primary_ephemeral_pub)?
+    let identity_shared = x25519(identity_private, primary_identity_pub)?
+    let combined: Vec<u8> = []
+    combined.push_bytes(ephemeral_shared)
+    combined.push_bytes(identity_shared)
+    combined.push_bytes(random_bytes)
+    let zeros: [u8; 32] = [0; 32]
+    let new_adv_secret = hkdf32(combined.view_of(), zeros.to_vec(), std.bytes.of_str("adv_secret"))?
+    let bundle: Vec<u8> = []
+    bundle.push_bytes(identity_public)
+    bundle.push_bytes(primary_identity_pub)
+    bundle.push_bytes(random_bytes)
+    let enc_key = hkdf32(
+        ephemeral_shared,
+        salt.to_vec(),
+        std.bytes.of_str("link_code_pairing_key_bundle_encryption_key"),
+    )?
+    let out = std.bytes.Bytes.with_capacity(bundle.len() + 16)
+    let sealed: Option<bool> = try {
+        std.crypto.aes_gcm_seal(enc_key, iv, [], bundle.view_of(), mut out)?
+        Option.Some(true)
+    } catch {
+        _ => Option.None
+    }
+    if sealed.is_none() {
+        return Option.None
+    }
+    let wrapped: Vec<u8> = []
+    wrapped.push_bytes(salt)
+    wrapped.push_bytes(iv)
+    wrapped.push_bytes(out.into_vec())
+    Option.Some((wrapped, new_adv_secret))
+}
+
+/// Builds the stage-2 `companion_finish` IQ.
+pub fn build_companion_finish(
+    phone_number: str,
+    wrapped_key_bundle: [u8],
+    identity_public: [u8; 32],
+    pairing_ref: [u8],
+    req_id: str,
+) -> zapfast_ui.wa_binary.Node {
+    let jid = "${phone_number}@s.whatsapp.net"
+    let reg = zapfast_ui.wa_binary.Node {
+        tag: "link_code_companion_reg",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "jid", value: jid },
+            zapfast_ui.wa_binary.Attr { key: "stage", value: "companion_finish" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            bytes_child("link_code_pairing_wrapped_key_bundle", wrapped_key_bundle),
+            bytes_child("companion_identity_public", identity_public.to_vec()),
+            bytes_child("link_code_pairing_ref", pairing_ref.to_vec()),
+        ])),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "md" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "set" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: req_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([reg])),
+    }
+}
+
+test "pair codes are crockford base32 and validate" {
+    let bytes: [u8; 5] = [0, 1, 2, 3, 4]
+    let code = encode_crockford(bytes)
+    assert code.len() == 8
+    assert validate_code(code.clone())
+    assert !validate_code("ABCD-123".clone())
+    assert !validate_code("00000000".clone())
+    let generated = generate_code([7, 8, 9, 10, 11]) ?? ""
+    assert validate_code(generated)
+    assert generate_code([1, 2, 3]).is_none()
+}
+
+test "pbkdf2 matches the hmac-sha256 vectors" {
+    let salt = std.bytes.of_str("salt")
+    let one = pbkdf2_sha256("password", salt.view_of(), 1)
+    assert std.enc.hex_str(one) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    let two = pbkdf2_sha256("password", salt.view_of(), 2)
+    assert std.enc.hex_str(two) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+}
+
+test "wrapped ephemeral keys decrypt back" {
+    let ephemeral: [u8; 32] = [0; 32]
+    let salt: [u8; 32] = [0; 32]
+    let iv: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 32 {
+        ephemeral[i] = (i * 5 + 1).to_u8()
+        salt[i] = (i * 3 + 2).to_u8()
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 16 {
+        iv[j] = (j * 7 + 3).to_u8()
+        j += 1
+    }
+    let wrapped = encrypt_ephemeral_pub(ephemeral, "ABCD1234", salt, iv)
+    assert wrapped.len() == 80
+    let back = decrypt_ephemeral_pub(wrapped.view_of(), "ABCD1234") ?? [0; 32]
+    assert std.bytes.eq(back, ephemeral)
+}
+
+test "the key bundle decrypts to the three keys and derates the adv secret" {
+    let primary_eph_priv: [u8; 32] = [11; 32]
+    let primary_id_priv: [u8; 32] = [22; 32]
+    let companion_id_priv: [u8; 32] = [33; 32]
+    let companion_eph_priv: [u8; 32] = [44; 32]
+    let primary_eph_pub = std.crypto.x25519_public(primary_eph_priv)
+    let primary_id_pub = std.crypto.x25519_public(primary_id_priv)
+    let companion_id_pub = std.crypto.x25519_public(companion_id_priv)
+    let random_bytes: [u8; 32] = [55; 32]
+    let salt: [u8; 32] = [66; 32]
+    let iv: [u8; 12] = [77; 12]
+    if prepare_key_bundle(
+        companion_id_priv,
+        companion_id_pub,
+        companion_eph_priv,
+        primary_eph_pub,
+        primary_id_pub,
+        random_bytes,
+        salt,
+        iv,
+    ) is .Some(result) {
+        let wrapped = result.0
+        let adv_secret = result.1
+        let nonzero = false
+        let m: u64 = 0
+        while m < 32 {
+            if adv_secret[m] != 0 {
+                nonzero = true
+            }
+            m += 1
+        }
+        assert nonzero
+        assert wrapped.len() == 32 + 12 + 96 + 16
+        let shared = x25519(primary_eph_priv, std.crypto.x25519_public(companion_eph_priv)) ?? [0; 32]
+        let enc_key = hkdf32(
+            shared,
+            salt.to_vec(),
+            std.bytes.of_str("link_code_pairing_key_bundle_encryption_key"),
+        ) ?? [0; 32]
+        let ciphertext = wrapped[44..wrapped.len()].to_vec()
+        let out = std.bytes.Bytes.with_capacity(96)
+        let opened: bool = try {
+            std.crypto.aes_gcm_open(enc_key, iv, [], ciphertext.view_of(), mut out)?
+            true
+        } catch {
+            _ => false
+        }
+        if opened {
+            let plain = out.into_vec()
+            assert plain.len() == 96
+            assert std.bytes.eq(plain[0..32].to_vec(), companion_id_pub)
+            assert std.bytes.eq(plain[32..64].to_vec(), primary_id_pub)
+            assert std.bytes.eq(plain[64..96].to_vec(), random_bytes)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
