@@ -700,6 +700,118 @@ fn delivery_receipt(to: str, id: str) -> zapfast_ui.wa_binary.Node {
     }
 }
 
+@derive(std.Json)
+struct UploadReply {
+    pub url: str = ""
+    pub direct_path: str = ""
+}
+
+struct PendingMedia {
+    pub id: str = ""
+    pub chat: str = ""
+    pub upload: zapfast_ui.wa_media_upload.PreparedUpload = zapfast_ui.wa_media_upload.PreparedUpload {
+        media_key: [0; 32],
+        encrypted: [],
+        file_enc_sha256: [0; 32],
+        file_sha256: [0; 32],
+        file_length: 0,
+        mimetype: "",
+        file_name: "",
+        caption: "",
+        kind: "",
+    }
+    pub message_id: str = ""
+}
+
+fn media_conn_request(request_id: str) -> zapfast_ui.wa_binary.Node {
+    let conn = zapfast_ui.wa_binary.Node {
+        tag: "media_conn",
+        attrs: [],
+        content: .None,
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "w:m" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "set" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([conn])),
+    }
+}
+
+fn media_kind(path: str) -> str {
+    let lower = path.lower()
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png")
+        || lower.ends_with(".webp") || lower.ends_with(".gif") {
+        return "image"
+    }
+    if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".3gp") {
+        return "video"
+    }
+    if lower.ends_with(".mp3") || lower.ends_with(".ogg") || lower.ends_with(".opus")
+        || lower.ends_with(".m4a") || lower.ends_with(".wav") {
+        return "audio"
+    }
+    "document".clone()
+}
+
+fn media_mimetype(path: str) -> str {
+    let lower = path.lower()
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".mp4") { return "video/mp4" }
+    if lower.ends_with(".3gp") { return "video/3gpp" }
+    if lower.ends_with(".mp3") { return "audio/mpeg" }
+    if lower.ends_with(".ogg") || lower.ends_with(".opus") { return "audio/ogg" }
+    if lower.ends_with(".m4a") { return "audio/mp4" }
+    if lower.ends_with(".wav") { return "audio/wav" }
+    "application/octet-stream".clone()
+}
+
+fn media_file_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() > 0 {
+        return parts[parts.len() - 1].clone()
+    }
+    path.clone()
+}
+
+fn upload_media(
+    conn: zapfast_ui.wa_media_upload.MediaConn,
+    upload: zapfast_ui.wa_media_upload.PreparedUpload,
+) -> Option<(str, str)> needs { http.Client } {
+    let request = zapfast_ui.wa_media_upload.build_upload_request(conn, upload)
+    let body = http.ClientBody.Bytes { data: request.body.clone() }
+    let options = http.RequestOptions { headers: request.headers.clone() }
+    let response: Option<http.ClientResponse> = try {
+        Option.Some(http.Client.post(request.url.clone(), body, options)?)
+    } catch {
+        _ => Option.None
+    }
+    if response is .Some(reply) && reply.status >= 200 && reply.status < 300 {
+        let text: Option<str> = try {
+            Option.Some(reply.text()?)
+        } catch {
+            _ => Option.None
+        }
+        if text is .Some(json) {
+            let parsed: Option<UploadReply> = try {
+                Option.Some(std.json.decode<UploadReply>(json)?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            if parsed is .Some(result) && !result.url.is_empty() && !result.direct_path.is_empty() {
+                return Option.Some((result.url, result.direct_path))
+            }
+        }
+    }
+    Option.None
+}
+
 fn download_media(info: zapfast_ui.wa_media.MediaInfo) -> Option<Vec<u8>>
     needs { http.Client, std.sys.Env, std.sys.Fs } {
     if info.direct_path.is_empty() {
@@ -1273,6 +1385,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let groups: Vec<GroupInfo> = []
     let device_lists: Vec<DeviceList> = []
     let app_keys: Vec<zapfast_ui.app_state.AppStateKey> = []
+    let pending_media: Vec<PendingMedia> = []
     let appstate_sent = false
     let announced = false
     loop {
@@ -1369,6 +1482,39 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                         clear_chat_unread(mut chats, env.chat.clone())
                         save_archive(chats.clone(), threads.clone())
                         emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    }
+                    if env.cmd == "send_media" {
+                        let path = env.text.trim()
+                        if !path.is_empty() && !env.chat.is_empty() {
+                            let bytes: Option<Vec<u8>> = try {
+                                Option.Some(std.sys.Fs.read(path.clone())?)
+                            } catch {
+                                std.sys.IoError { .. } => Option.None
+                            }
+                            if bytes is .Some(data) {
+                                let kind = media_kind(path.clone())
+                                let mimetype = media_mimetype(path.clone())
+                                if zapfast_ui.wa_media_upload.prepare_upload(
+                                    kind.clone(),
+                                    data.view_of(),
+                                    mimetype,
+                                    media_file_name(path.clone()),
+                                    "",
+                                    array32(random_bytes(32)),
+                                ) is .Some(upload) {
+                                    let media_id = std.enc.hex_str(random_bytes(8))
+                                    let conn_id = "media-conn-${media_id}"
+                                    if c.send_node(media_conn_request(conn_id.clone()), deadline) {
+                                        pending_media.push(PendingMedia {
+                                            id: conn_id,
+                                            chat: env.chat.clone(),
+                                            upload: upload,
+                                            message_id: media_id,
+                                        })
+                                    }
+                                }
+                            }
+                        }
                     }
                     if env.cmd == "send_text" {
                         let text_in = env.text.trim()
@@ -1757,6 +1903,116 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                             done = true
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+                consumed = true
+            }
+            if node.tag == "iq" && (node_attr(node.clone(), "xmlns") ?? "") == "w:m" {
+                let conn_id = node_attr(node.clone(), "id") ?? ""
+                let at: i64 = -1
+                let i: u64 = 0
+                while i < pending_media.len() {
+                    if pending_media[i].id == conn_id {
+                        at = i.to_i64()
+                    }
+                    i += 1
+                }
+                if at >= 0 {
+                    let index = at.to_u64()
+                    let media = pending_media[index].clone()
+                    let rest: Vec<PendingMedia> = []
+                    let j: u64 = 0
+                    while j < pending_media.len() {
+                        if j != index {
+                            rest.push(pending_media[j].clone())
+                        }
+                        j += 1
+                    }
+                    pending_media = rest
+                    if zapfast_ui.wa_media_upload.parse_media_conn(node.clone()) is .Some(conn) {
+                        if upload_media(conn, media.upload.clone()) is .Some(uploaded) {
+                            let message_bytes = zapfast_ui.wa_media_upload.build_media_message(
+                                media.upload.clone(),
+                                uploaded.1,
+                                uploaded.0,
+                            )
+                            let padded = zapfast_ui.wa_live.pad16(message_bytes.view_of())
+                            let label = if media.upload.kind == "image" {
+                                "Photo".clone()
+                            } else if media.upload.kind == "video" {
+                                "Video".clone()
+                            } else if media.upload.kind == "audio" {
+                                "Audio".clone()
+                            } else {
+                                media.upload.file_name.clone()
+                            }
+                            let stamp = now_seconds()
+                            let known = get_devices(device_lists.clone(), media.chat.clone())
+                            let parts: Vec<(str, str, Vec<u8>)> = []
+                            for jid in known.clone() {
+                                if zapfast_ui.wa_live.encrypt_session(
+                                    wa_device(device_state.clone()),
+                                    live_state.clone(),
+                                    jid.clone(),
+                                    padded.view_of(),
+                                ) is .Some(sent) {
+                                    live_state = sent.0
+                                    parts.push((jid.clone(), sent.1, sent.2))
+                                }
+                            }
+                            if parts.len() > 0 {
+                                let stanza = if parts.len() == 1 {
+                                    zapfast_ui.wa_live.message_stanza(
+                                        media.chat.clone(),
+                                        media.message_id.clone(),
+                                        stamp,
+                                        parts[0].1.clone(),
+                                        parts[0].2.view_of(),
+                                    )
+                                } else {
+                                    zapfast_ui.wa_live.participants_stanza(
+                                        media.chat.clone(),
+                                        media.message_id.clone(),
+                                        stamp,
+                                        parts.clone(),
+                                    )
+                                }
+                                let _ = c.send_node(stanza, deadline)
+                                record_message(
+                                    mut chats,
+                                    mut threads,
+                                    media.chat.clone(),
+                                    media.message_id.clone(),
+                                    true,
+                                    label.clone(),
+                                    stamp,
+                                )
+                                save_archive(chats.clone(), threads.clone())
+                                emit_event(zapfast_ui.protocol.messages_event(
+                                    media.chat.clone(),
+                                    thread_rows(threads.clone(), media.chat.clone()),
+                                ))
+                                emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                            } else {
+                                let request_id = "prekey-${media.message_id}"
+                                if c.send_node(
+                                    zapfast_ui.wa_live.prekey_request(
+                                        request_id.clone(),
+                                        media.chat.clone(),
+                                    ),
+                                    deadline,
+                                ) {
+                                    pending.push(PendingSend {
+                                        id: request_id,
+                                        chat: media.chat.clone(),
+                                        text: label.clone(),
+                                        message_id: media.message_id.clone(),
+                                        kind: "media",
+                                        raw: message_bytes.clone(),
+                                    })
                                 }
                             }
                         }
