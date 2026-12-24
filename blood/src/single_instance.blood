@@ -1,0 +1,491 @@
+//! Single-instance request rules, ported from the pure logic of
+//! `src/single_instance.rs`: the verbs another launch may send, what a launch
+//! makes of a running copy's answer, and the wire lines older copies speak.
+//!
+//! Skipped, since they need the filesystem, sockets, threads or a clock:
+//!
+//! - taking and holding the per-user slot (`fastframe_instance::Slot::claim`)
+//!   and releasing it when the process exits;
+//! - sending a request over the slot socket or the fixed legacy port, binding
+//!   the legacy port, and the worker thread that serves it;
+//! - the fixed-port probes (`legacy_instance_answers`, `legacy_instance_answers_ping`),
+//!   whose timeouts and connection results arrive here as plain flags;
+//! - the real `user_of` lookup and the command queue the app drains.
+
+namespace zapfast_ui.single_instance
+
+/// Stable wire identity shared with older copies on the per-user channel.
+pub const NAME: str = "fastsapp"
+/// On the wire every request and reply starts with `fastsapp:`.
+pub const PREFIX: str = "fastsapp:"
+/// What a taken request is answered with, after the prefix.
+pub const OK: str = "ok"
+
+/// Fixed port of copies that predate the lock.
+pub const LEGACY_PORT: u64 = 47_119
+/// Asks the copy on the fixed port which user it runs for.
+pub const WHOSE: str = "whose"
+/// Longest request accepted on the legacy port.
+pub const LEGACY_REQUEST_LIMIT: u64 = 256
+/// Time a client gets to send its whole request on the legacy port, in ms.
+pub const REQUEST_TIME_MS: u64 = 1_000
+/// Time to wait for an older copy's reply, in ms.
+pub const REPLY_TIME_MS: u64 = 5_000
+
+/// The chat a launch asks to open, and the text to start it with.
+@derive(Eq)
+pub struct ChatRequest {
+    pub chat: str = ""
+    pub text: Option<str> = .None
+}
+
+/// Request from another launch.
+@derive(Eq)
+pub enum ControlCommand {
+    /// Shows or creates the window.
+    Show,
+    /// Reloads local theme files without opening the window.
+    ReloadThemes,
+    /// Quits, as the tray's Quit does: from the launcher's Quit action.
+    Quit,
+    /// Confirms an instance is running and changes nothing.
+    Ping,
+    /// Opens the chat a link named, showing the window as it does.
+    OpenChat(ChatRequest),
+    /// Opens the invite dialog for the group a link named.
+    OpenInvite(str),
+}
+
+/// What a launch reports once it knows whether it took the slot.
+@derive(Copy, Eq)
+pub enum Outcome {
+    /// This process owns the instance guard.
+    Only,
+    /// Another instance is running and received the request.
+    Surfaced,
+    /// Another instance is running but could not take the request, so it was
+    /// asked to show its window instead.
+    Outdated,
+    /// Another instance holds the lock but did not answer.
+    Unanswered,
+}
+
+/// How a running copy's claim of the slot answered this launch.
+@derive(Copy, Eq)
+pub enum Claim {
+    /// This launch takes the slot.
+    First,
+    /// Another copy took the request.
+    Running,
+    /// Another copy declined the verb.
+    Declined,
+    /// Another copy closed or ignored the request without a reply.
+    Ignored,
+}
+
+/// What became of a request made of the running copy.
+@derive(Copy, Eq)
+pub enum Sent {
+    /// The running copy took the request.
+    Taken,
+    /// No copy is running.
+    NotRunning,
+    /// A copy is running that does not know the request.
+    Older,
+    /// A copy holds the slot but could not be asked.
+    Failed,
+}
+
+/// The error kind of a request made of the running copy.
+@derive(Copy, Eq)
+pub enum SendError {
+    NotFound,
+    ConnectionRefused,
+    PermissionDenied,
+    InvalidData,
+    UnexpectedEof,
+    Other,
+}
+
+/// The verb a copy from before the lock understands in place of `verb`.
+pub fn legacy_verb(verb: str) -> str {
+    if verb == "ping" {
+        return "ping"
+    }
+    "show"
+}
+
+/// What a launch reports when the copy holding the slot did not take `verb`.
+/// `show_took` is whether the retried `show` was accepted.
+pub fn fall_back(verb: str, show_took: bool) -> Outcome {
+    if verb == "show" || verb == "ping" {
+        return .Unanswered
+    }
+    if show_took {
+        .Outdated
+    } else {
+        .Unanswered
+    }
+}
+
+/// The outcome of taking the slot: `Only` when this launch owns it, the
+/// running copy's answer otherwise.
+pub fn from_claim(claim: Claim, verb: str, show_took: bool) -> Outcome {
+    match claim {
+        .First => .Only,
+        .Running => .Surfaced,
+        _ => fall_back(verb, show_took),
+    }
+}
+
+/// What this launch reports once the legacy fixed port has answered whether
+/// an older copy runs, given `legacy_answers`.
+pub fn legacy_outcome(verb: str, legacy_answers: bool) -> Outcome {
+    if !legacy_answers {
+        return .Only
+    }
+    if legacy_verb(verb) == verb {
+        .Surfaced
+    } else {
+        .Outdated
+    }
+}
+
+/// Reads the result of a request made of the running copy. `legacy` says
+/// whether a copy from before the lock answered on its fixed port.
+pub fn sent(result: Option<SendError>, legacy: bool) -> Sent {
+    let .Some(error) = result else { return .Taken }
+    match error {
+        .NotFound | .ConnectionRefused => {
+            if legacy {
+                .Older
+            } else {
+                .NotRunning
+            }
+        }
+        .PermissionDenied | .InvalidData | .UnexpectedEof => .Older,
+        .Other => .Failed,
+    }
+}
+
+/// Whether a reserved fixed port that cannot be bound holds a running copy,
+/// given whether a connection was accepted and `ask_ok` (the old copy
+/// answered the verb). A silent listener may be an old copy for `ping`.
+pub fn legacy_port_holds_a_copy(verb: str, connected: bool, ask_ok: bool) -> bool {
+    if !connected {
+        return false
+    }
+    ask_ok || verb == "ping"
+}
+
+/// The verbs another launch may send. Anything else is declined.
+pub fn parse(verb: str) -> Option<ControlCommand> {
+    let open = strip_prefix(verb, "open ")
+    if open is .Some(request) {
+        let parsed = chat_request_from_verb(request)
+        if parsed is .Some(request) {
+            return .Some(.OpenChat(request))
+        }
+        return .None
+    }
+    let invite = strip_prefix(verb, "invite ")
+    if invite is .Some(code) {
+        let url = "https://chat.whatsapp.com/${code}"
+        let found = zapfast_ui.safety.group_invite_code(url)
+        if found is .Some(code) {
+            return .Some(.OpenInvite(code))
+        }
+        return .None
+    }
+    if verb == "show" {
+        return .Some(.Show)
+    }
+    if verb == "reload-themes" {
+        return .Some(.ReloadThemes)
+    }
+    if verb == "quit" {
+        return .Some(.Quit)
+    }
+    if verb == "ping" {
+        return .Some(.Ping)
+    }
+    .None
+}
+
+/// The command an older copy's fixed port accepts: only `show` and `ping`.
+pub fn legacy_command(verb: str) -> Option<ControlCommand> {
+    let parsed = parse(verb)
+    if parsed is .Some(command) {
+        match command {
+            .Show => return .Some(.Show),
+            .Ping => return .Some(.Ping),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Reads back what `ChatRequest.verb` wrote, the `open ` already removed.
+pub fn chat_request_from_verb(verb: str) -> Option<ChatRequest> {
+    let tab = find_byte(verb, 0, '\t')
+    let chat: str = ""
+    let text: Option<str> = .None
+    if tab is .Some(at) {
+        chat = verb[0..at].clone()
+        text = .Some(percent_decode(verb[at + 1..verb.len()].clone()))
+    } else {
+        chat = verb.clone()
+    }
+    let number = number_of_jid(chat)
+    if number is .None {
+        return .None
+    }
+    let kept: Option<str> = .None
+    if text is .Some(value) {
+        if !value.trim().is_empty() {
+            kept = .Some(value.clone())
+        }
+    }
+    .Some(ChatRequest { chat: chat.clone(), text: kept })
+}
+
+/// The whole line a client sends on the legacy fixed port.
+pub fn legacy_request_line(verb: str) -> str {
+    "${PREFIX}${verb}\n"
+}
+
+/// The reply a legacy copy gives for a verb it took.
+pub fn ok_reply_line() -> str {
+    "${PREFIX}${OK}\n"
+}
+
+/// The reply a legacy copy gives when asked whose copy it is.
+pub fn whose_reply_line(user: str) -> str {
+    "${PREFIX}${WHOSE} ${user}\n"
+}
+
+/// The verb on a line read by the legacy fixed port, prefix removed.
+pub fn legacy_line_verb(line: str) -> Option<str> {
+    strip_prefix(line.trim_end(), PREFIX)
+}
+
+/// Whether a reply's first line is the legacy `fastsapp:ok`.
+pub fn legacy_reply_ok(reply: str) -> bool {
+    let line = first_line(reply)
+    line == "${PREFIX}${OK}"
+}
+
+/// Whether the copy that answered the fixed port's `whose` question runs for
+/// someone other than `user`. A copy that cannot say counts as ours.
+pub fn another_users_copy(reply: str, user: Option<str>) -> bool {
+    let .Some(user) = user else { return false }
+    let line = first_line(reply)
+    let rest = strip_prefix(line, PREFIX)
+    if rest is .None {
+        return false
+    }
+    let .Some(rest) = rest else { return false }
+    let theirs = strip_prefix(rest, WHOSE)
+    if theirs is .None {
+        return false
+    }
+    let .Some(theirs) = theirs else { return false }
+    let name = theirs.trim()
+    !name.is_empty() && name != user
+}
+
+priv fn first_line(text: str) -> str {
+    let newline = find_byte(text, 0, '\n')
+    let line: str = ""
+    if newline is .Some(at) {
+        line = text[0..at].clone()
+    } else {
+        line = text.clone()
+    }
+    if line.ends_with("\r") {
+        return line[0..line.len() - 1].clone()
+    }
+    line
+}
+
+priv fn find_byte(s: str, start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_prefix(text: str, prefix: str) -> Option<str> {
+    if !text.starts_with(prefix) {
+        return .None
+    }
+    let rest: str = text[prefix.len()..].clone()
+    .Some(rest)
+}
+
+/// The digits of the phone number `id` names, when `id` is a chat filed
+/// under `s.whatsapp.net`, as `target::Request::from_verb` requires.
+priv fn number_of_jid(id: str) -> Option<str> {
+    let at = find_byte(id, 0, '@')
+    let .Some(at) = at else { return .None }
+    let user = id[0..at].clone()
+    let server = id[at + 1..id.len()].clone()
+    if server != "s.whatsapp.net" {
+        return .None
+    }
+    let n = user.len()
+    if n < 6 || n > 15 {
+        return .None
+    }
+    for i in 0..n {
+        let b = user.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    .Some(user.clone())
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+priv fn percent_decode(value: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '%' && i + 2 < value.len() {
+            let hi = hex_digit(value.byte(i + 1))
+            let lo = hex_digit(value.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                bytes.push_byte(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        bytes.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+test "only our own verbs are understood" {
+    let .Some(show) = parse("show") else { assert false; return }
+    assert show == .Show
+    let .Some(ping) = parse("ping") else { assert false; return }
+    assert ping == .Ping
+    let .Some(reload) = parse("reload-themes") else { assert false; return }
+    assert reload == .ReloadThemes
+    let .Some(quit) = parse("quit") else { assert false; return }
+    assert quit == .Quit
+
+    let .Some(opened) = parse("open 20123456789@s.whatsapp.net") else { assert false; return }
+    assert opened is .OpenChat
+    let .OpenChat(request) = opened else { assert false; return }
+    assert request.chat == "20123456789@s.whatsapp.net"
+    assert request.text is .None
+
+    let .Some(with_text) = parse("open 20123456789@s.whatsapp.net\tHello%20there") else { assert false; return }
+    let .OpenChat(request) = with_text else { assert false; return }
+    assert request.chat == "20123456789@s.whatsapp.net"
+    let .Some(text) = request.text else { assert false; return }
+    assert text == "Hello there"
+
+    let .Some(invited) = parse("invite AbCdEf1234567890XyZ") else { assert false; return }
+    let .OpenInvite(code) = invited else { assert false; return }
+    assert code == "AbCdEf1234567890XyZ"
+
+    assert parse("invite ../evil") is .None
+    assert parse("invite short") is .None
+    assert parse("open 20123456789@lid") is .None
+    assert parse("open") is .None
+    assert parse("GET / HTTP/1.1") is .None
+    assert parse("frobnicate") is .None
+    assert parse("") is .None
+}
+
+test "only requests beyond the window fall back to showing it" {
+    assert fall_back("show", true) == .Unanswered
+    assert fall_back("ping", true) == .Unanswered
+    assert fall_back("invite AbCdEf1234567890XyZ", true) == .Outdated
+    assert fall_back("invite AbCdEf1234567890XyZ", false) == .Unanswered
+    assert fall_back("open 20123456789@s.whatsapp.net", true) == .Outdated
+}
+
+test "older copies are asked only what they know" {
+    assert legacy_verb("show") == "show"
+    assert legacy_verb("ping") == "ping"
+    assert legacy_verb("invite AbCdEf1234567890XyZ") == "show"
+    assert legacy_verb("open 20123456789@s.whatsapp.net") == "show"
+}
+
+test "a reserved legacy port does not stop a hidden start" {
+    assert !legacy_port_holds_a_copy("ping", false, false)
+    assert !legacy_port_holds_a_copy("show", false, false)
+    assert legacy_port_holds_a_copy("ping", true, false)
+    assert !legacy_port_holds_a_copy("show", true, false)
+    assert legacy_port_holds_a_copy("show", true, true)
+}
+
+test "older copies may only ask for the window" {
+    assert legacy_command("show") is .Some
+    assert legacy_command("ping") is .Some
+    assert legacy_command("reload-themes") is .None
+    assert legacy_command("quit") is .None
+    assert legacy_line_verb("fastsapp:show\n") is .Some
+    let .Some(verb) = legacy_line_verb("fastsapp:show\n") else { assert false; return }
+    assert verb == "show"
+    assert legacy_line_verb("fastsapp:whose 1000\n") is .Some
+    assert legacy_line_verb("other:show\n") is .None
+    assert legacy_request_line("show") == "fastsapp:show\n"
+    assert ok_reply_line() == "fastsapp:ok\n"
+    assert whose_reply_line("1000") == "fastsapp:whose 1000\n"
+}
+
+test "another user's copy on the fixed port is not ours" {
+    let theirs = "fastsapp:whose 1001\n"
+    assert another_users_copy(theirs, .Some("1000"))
+    assert !another_users_copy(theirs, .Some("1001"))
+    assert !another_users_copy(theirs, .None)
+    assert !another_users_copy("fastsapp:whose\n", .Some("1000"))
+    assert !another_users_copy("fastsapp:ok\n", .Some("1000"))
+    assert !another_users_copy("", .Some("1000"))
+}
+
+test "a request reads who answered" {
+    assert sent(.None, false) == .Taken
+    assert sent(.Some(.NotFound), false) == .NotRunning
+    assert sent(.Some(.ConnectionRefused), false) == .NotRunning
+    assert sent(.Some(.NotFound), true) == .Older
+    assert sent(.Some(.PermissionDenied), false) == .Older
+    assert sent(.Some(.InvalidData), false) == .Older
+    assert sent(.Some(.UnexpectedEof), false) == .Older
+    assert sent(.Some(.Other), false) == .Failed
+    assert legacy_reply_ok("fastsapp:ok\n")
+    assert !legacy_reply_ok("fastsapp!declined\n")
+    assert !legacy_reply_ok("")
+}
+
+test "a running copy that takes the slot surfaces, an outdated one is brought forward" {
+    assert from_claim(.First, "show", false) == .Only
+    assert from_claim(.Running, "show", false) == .Surfaced
+    assert from_claim(.Declined, "invite AbCdEf1234567890XyZ", true) == .Outdated
+    assert from_claim(.Ignored, "quit", false) == .Unanswered
+    assert legacy_outcome("show", false) == .Only
+    assert legacy_outcome("ping", true) == .Surfaced
+    assert legacy_outcome("invite AbCdEf1234567890XyZ", true) == .Outdated
+}

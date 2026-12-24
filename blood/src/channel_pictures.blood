@@ -1,0 +1,295 @@
+//! Channel (newsletter) pictures: the direct paths a channel's metadata
+//! carries, and the bookkeeping that decides what to fetch for one.
+//!
+//! Ported from `src/backend/worker/channel_pictures.rs`. A contact's or a
+//! group's picture comes from a profile-picture lookup, but a channel answers
+//! that lookup with nothing: its picture is part of the channel's metadata,
+//! as direct paths on WhatsApp's media servers, readable without a media key.
+//! The followed channels' metadata arrives in one list after connecting, so a
+//! picture asked for before it arrives waits for that list instead of
+//! querying each channel; a channel missing from the list (one that is not
+//! followed) has its own metadata read.
+//!
+//! Skipped, since they need the network, storage or the protocol:
+//!
+//! - obtaining the followed-channel list (the worker's channel-listing task
+//!   hands [`ChannelPictures.list`] `None` when it failed);
+//! - reading a channel's metadata (`client.newsletter().get_metadata`), the
+//!   JID parse (`Worker::jid_of`) and downloading the picture
+//!   (`download_avatar`);
+//! - the cached avatar file (`Worker::avatar_file`), the freshness check that
+//!   decides whether a lookup is due at all, and emitting `Event::Avatar`.
+//!
+//! The caller drives the rules with the current facts: [`ChannelPictures.decide`]
+//! says whether to wait (recording the request in `pending`), use the
+//! remembered picture, or ask WhatsApp for current metadata.
+
+namespace zapfast_ui.channel_pictures
+
+/// WhatsApp's media host, the first of whatsapp-rust's `DEFAULT_MEDIA_HOSTS`,
+/// from which a picture's direct path is served.
+pub const MEDIA_HOST: str = "mmg.whatsapp.net"
+
+/// A channel's picture: the direct path for the full-size copy and the
+/// smaller preview, either possibly absent.
+@derive(Eq)
+pub struct ChannelPicture {
+    pub full: Option<str> = .None
+    pub preview: Option<str> = .None
+}
+
+/// The direct path for one size, falling back to the other.
+pub fn ChannelPicture.path(p: ChannelPicture, full: bool) -> Option<str> {
+    if full {
+        if p.full is .Some(path) {
+            return .Some(path.clone())
+        }
+        return p.preview.clone()
+    }
+    if p.preview is .Some(path) {
+        return .Some(path.clone())
+    }
+    p.full.clone()
+}
+
+/// The address a channel picture's direct path is fetched from. A path that
+/// already carries `https://` is used as it is; anything else is served by
+/// WhatsApp's media host.
+pub fn picture_url(direct_path: str) -> str {
+    if direct_path.starts_with("https://") {
+        return direct_path.clone()
+    }
+    "https://${MEDIA_HOST}${direct_path}"
+}
+
+/// The remembered channel picture to download, unless the lookup is forced
+/// and must ask WhatsApp for current metadata.
+pub fn remembered_channel_picture(
+    known: Option<ChannelPicture>,
+    force: bool,
+) -> Option<ChannelPicture> {
+    if force {
+        return .None
+    }
+    known.clone()
+}
+
+/// One waiting avatar request: the chat and whether it asks for the full-size
+/// copy.
+@derive(Eq, Hash)
+pub struct PendingKey {
+    pub id: str = ""
+    pub full: bool = false,
+}
+
+/// What a waiting request carries to its retry: the highest failure count
+/// seen, and whether any attempt was forced.
+pub struct PendingAvatar {
+    pub attempts: u32 = 0
+    pub force: bool = false,
+}
+
+/// One channel whose picture changed in a new list. The worker refreshes its
+/// avatar, dropping the cached copy when the new picture has no full-size
+/// path.
+@derive(Eq)
+pub struct Refresh {
+    pub chat: str = ""
+    pub removed: bool = false,
+}
+
+/// What becomes of one channel avatar request right now.
+@derive(Eq)
+pub enum Decision {
+    /// Wait for a connection and the followed-channel list; the request is
+    /// recorded in `pending`.
+    Wait,
+    /// Use the picture remembered from the list, without asking WhatsApp.
+    Remembered(ChannelPicture),
+    /// Ask WhatsApp for the channel's metadata, then take its picture.
+    Fetch,
+}
+
+/// The followed channels' pictures, as last listed, and the avatar requests
+/// waiting for the connection or the list.
+pub struct ChannelPictures {
+    /// The followed channels were listed, or listing them failed.
+    pub listed: bool = false,
+    /// The pictures as last listed, keyed by chat id.
+    pub known: Map<str, ChannelPicture> = Map.new(),
+    /// The requests waiting for the connection and the followed-channel list,
+    /// keyed by chat and size, as the worker keeps them in `pending_avatars`.
+    pub pending: Map<PendingKey, PendingAvatar> = Map.new(),
+}
+
+/// Takes the followed channels' pictures, refreshing any that changed since
+/// the last list. `list` is `None` when listing failed; the wait for the list
+/// is over either way.
+pub fn ChannelPictures.list(
+    mut c: ChannelPictures,
+    list: Option<Vec<(str, ChannelPicture)>>,
+) -> Vec<Refresh> {
+    c.listed = true
+    let refreshes: Vec<Refresh> = []
+    if list is .Some(entries) {
+        for entry in entries {
+            let chat = entry.0
+            let picture = entry.1
+            let changed = if c.known.lookup(chat.clone()) is .Some(previous) {
+                previous != picture
+            } else {
+                false
+            }
+            c.known.insert(chat.clone(), picture.clone())
+            if changed {
+                refreshes.push(Refresh {
+                    chat: chat.clone(),
+                    removed: ChannelPicture.path(picture.clone(), true) is .None,
+                })
+            }
+        }
+    }
+    refreshes
+}
+
+/// Records a waiting request, keeping the highest failure count and whether
+/// any attempt was forced.
+pub fn ChannelPictures.wait(
+    mut c: ChannelPictures,
+    id: str,
+    full: bool,
+    force: bool,
+    attempt: u32,
+) {
+    let key = PendingKey { id: id.clone(), full: full }
+    if c.pending.lookup(key.clone()) is .Some(previous) {
+        c.pending.insert(key, PendingAvatar {
+            attempts: std.num.max(previous.attempts, attempt),
+            force: previous.force || force,
+        })
+    } else {
+        c.pending.insert(key, PendingAvatar {
+            attempts: attempt,
+            force: force,
+        })
+    }
+}
+
+/// Chooses what to do for a channel's picture. `connected` says the client's
+/// socket is up and `has_client` that there is a client at all. A forced
+/// lookup ignores the remembered picture and asks for current metadata.
+pub fn ChannelPictures.decide(
+    mut c: ChannelPictures,
+    id: str,
+    full: bool,
+    force: bool,
+    attempt: u32,
+    connected: bool,
+    has_client: bool,
+) -> Decision {
+    let known = remembered_channel_picture(c.known.lookup(id.clone()), force)
+    if !has_client || !connected || (known is .None && !c.listed) {
+        // Wait for the connection and the list of followed channels.
+        c.wait(id, full, force, attempt)
+        return .Wait
+    }
+    if known is .Some(picture) {
+        return .Remembered(picture)
+    }
+    .Fetch
+}
+
+const CHANNEL: str = "fixture@newsletter"
+
+fn picture(path: str) -> ChannelPicture {
+    ChannelPicture {
+        full: .Some("/${path}"),
+        preview: .Some("/${path}-preview"),
+    }
+}
+
+test "a direct path is fetched from the media host" {
+    assert picture_url("/v/t61.24694-24/fixture.jpg?oh=1&oe=2") == "https://mmg.whatsapp.net/v/t61.24694-24/fixture.jpg?oh=1&oe=2"
+    assert picture_url("https://example.invalid/fixture.jpg") == "https://example.invalid/fixture.jpg"
+}
+
+test "each size falls back to the other" {
+    let both = ChannelPicture {
+        full: .Some("/full"),
+        preview: .Some("/preview"),
+    }
+    assert ChannelPicture.path(both, true) == .Some("/full")
+    assert ChannelPicture.path(both, false) == .Some("/preview")
+    let full_only = ChannelPicture { full: .Some("/full"), preview: .None }
+    assert ChannelPicture.path(full_only, false) == .Some("/full")
+    assert ChannelPicture.path(ChannelPicture {}, true) is .None
+}
+
+test "a forced channel lookup does not use the remembered picture" {
+    let remembered = picture("remembered")
+    assert remembered_channel_picture(.Some(remembered.clone()), false) == .Some(remembered.clone())
+    assert remembered_channel_picture(.Some(remembered), true) is .None
+}
+
+test "a changed channel picture refreshes its avatar" {
+    let c = ChannelPictures {}
+    assert c.list(.Some([(CHANNEL, picture("first"))])).len() == 0
+    assert c.listed
+    assert c.known.lookup(CHANNEL) is .Some
+    // An unchanged list leaves the avatar alone.
+    assert c.list(.Some([(CHANNEL, picture("first"))])).len() == 0
+    // A changed picture refreshes it, keeping the cached copy when the new
+    // picture still has a full-size path.
+    let moved = c.list(.Some([(CHANNEL, picture("second"))]))
+    assert moved.len() == 1
+    assert moved[0] == Refresh { chat: CHANNEL, removed: false }
+    // A channel that lost its picture drops the cached copy.
+    let removed = c.list(.Some([(CHANNEL, ChannelPicture {})]))
+    assert removed.len() == 1
+    assert removed[0].removed
+    // A failed listing ends the wait and leaves what was known.
+    assert c.list(.None).len() == 0
+    assert c.known.lookup(CHANNEL) is .Some
+}
+
+test "a picture waits for the connection and the channel list" {
+    let c = ChannelPictures {}
+    assert c.decide(CHANNEL, false, false, 2, false, true) == .Wait
+    assert c.decide(CHANNEL, false, false, 2, true, false) == .Wait
+    assert c.decide(CHANNEL, false, false, 2, true, true) == .Wait
+    assert c.pending.len() == 1
+    let key = PendingKey { id: CHANNEL, full: false }
+    if c.pending.lookup(key) is .Some(pending) {
+        assert pending.attempts == 2
+        assert !pending.force
+    } else {
+        assert false
+    }
+    // The full-size copy waits on an entry of its own.
+    assert c.decide(CHANNEL, true, false, 1, false, true) == .Wait
+    assert c.pending.len() == 2
+}
+
+test "a listed channel uses its remembered picture unless forced" {
+    let c = ChannelPictures {}
+    assert c.decide(CHANNEL, true, false, 0, true, true) == .Wait
+    c.list(.Some([(CHANNEL, picture("listed"))]))
+    assert c.decide(CHANNEL, true, false, 0, true, true) == .Remembered(picture("listed"))
+    // A forced lookup asks WhatsApp even though the list has a picture.
+    assert c.decide(CHANNEL, false, true, 0, true, true) == .Fetch
+    // A channel the list does not name has its own metadata read.
+    assert c.decide("other@newsletter", false, false, 0, true, true) == .Fetch
+}
+
+test "a waiting request keeps the highest attempt and stays forced" {
+    let c = ChannelPictures {}
+    c.decide(CHANNEL, false, false, 1, false, true)
+    c.decide(CHANNEL, false, true, 0, false, true)
+    let key = PendingKey { id: CHANNEL, full: false }
+    if c.pending.lookup(key) is .Some(pending) {
+        assert pending.attempts == 1
+        assert pending.force
+    } else {
+        assert false
+    }
+}

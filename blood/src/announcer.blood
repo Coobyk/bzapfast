@@ -1,0 +1,294 @@
+//! Spoken announcements for screen readers, ported from `src/announcer.rs`.
+//!
+//! Two hidden live-region nodes take turns, so a repeated message is still a
+//! change worth reading. This module keeps the queue, freshness, retraction,
+//! privacy filtering, ordering, joining and slot alternation rules; callers
+//! pass the current monotonic time in milliseconds (`now`) so the rules have
+//! no clock of their own.
+//!
+//! Skipped (left for the native interface layer because they touch egui's
+//! accessibility tree):
+//! - `announcer_id` (`egui::Id`) and building the two `Role::Label` nodes
+//!   with `Live::Assertive`/`Live::Polite` and their bounds in `show`.
+//! - The `Instant` clock (`say` takes `now` here) and the test-only queue
+//!   ageing wrapper (`age` is a test helper that shifts queued times).
+//! - The egui context tests that inspect the accesskit update; the tests here
+//!   check the same rules against the slot state the nodes are built from.
+
+namespace zapfast_ui.announcer
+
+/// How long an announcement waits to be spoken, matching the info toast's
+/// lifetime (`INFO_TOAST_LIFETIME` in `src/app.rs`). An error waits until it
+/// is spoken.
+pub const FRESH_MS: u64 = 3_200
+
+/// A kind of announcement.
+@derive(Copy, Eq)
+pub enum Category {
+    /// A new message in the open chat.
+    Message,
+    /// Someone started typing or recording in the open chat.
+    Typing,
+    /// One of our messages was sent or could not be.
+    Sent,
+    /// Connection and history state.
+    Status,
+    /// A confirmation shown as a toast.
+    Toast,
+    /// Errors: read before anything else waiting.
+    Error,
+}
+
+/// Whether a `category` item said at `at` is still worth speaking at `now`.
+pub fn fresh(category: Category, at: u64, now: u64) -> bool {
+    if category == .Error {
+        return true
+    }
+    now.saturating_sub(at) < FRESH_MS
+}
+
+/// Categories hidden while locked: messages and typing reveal who wrote or
+/// what, and toasts, errors included, are not drawn on the lock screen and
+/// can name a contact or an account.
+pub fn Category.is_private(category: Category) -> bool {
+    match category {
+        .Message => true,
+        .Typing => true,
+        .Toast => true,
+        .Error => true,
+        _ => false,
+    }
+}
+
+/// One queued announcement, with the time it was said.
+@derive(Eq)
+pub struct Queued {
+    pub category: Category = .Status
+    pub text: str = ""
+    pub at: u64 = 0
+}
+
+/// One live-region slot: the text, whether it is assertive, and whether it
+/// came from a private category.
+@derive(Default, Eq)
+pub struct Slot {
+    pub text: str = ""
+    pub assertive: bool = false
+    pub private: bool = false
+}
+
+@derive(Default)
+pub struct Announcer {
+    pub queue: Vec<Queued> = []
+    pub slots: [Slot; 2] = [Slot {}, Slot {}]
+    /// Which slot the next announcement goes into.
+    pub next: u64 = 0
+}
+
+pub fn Announcer.say(mut a: Announcer, category: Category, text: str, now: u64) {
+    if !text.trim().is_empty() {
+        a.queue.retain { item => fresh(item.category, item.at, now) }
+        a.queue.push(Queued { category: category, text: text.clone(), at: now })
+    }
+}
+
+/// Drops `text` from the queue before it is spoken, when what it said no
+/// longer holds.
+pub fn Announcer.retract(mut a: Announcer, category: Category, text: str) {
+    a.queue.retain { item =>
+        if item.category == category && item.text == text {
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// Drops the private text waiting to be spoken and empties the slots that
+/// hold some, so it is no longer readable in the tree: behind the lock
+/// screen, or once another account is on screen.
+pub fn Announcer.forget_private(mut a: Announcer) {
+    a.queue.retain { item => !item.category.is_private() }
+    let i: u64 = 0
+    while i < 2 {
+        if a.slots[i].private {
+            a.slots[i] = Slot {}
+        }
+        i += 1
+    }
+}
+
+/// Applies one frame: drops stale and (while not allowed) private items,
+/// joins what is left with errors first, and alternates slots, adding a
+/// zero-width space when the chosen slot already holds the same text.
+pub fn Announcer.show(mut a: Announcer, private_allowed: bool, now: u64) {
+    let waiting = a.queue.clone()
+    a.queue = []
+    let items: Vec<Queued> = []
+    for item in waiting {
+        if fresh(item.category, item.at, now) && (private_allowed || !item.category.is_private()) {
+            items.push(item.clone())
+        }
+    }
+    if !private_allowed {
+        a.forget_private()
+    }
+    if !items.is_empty() {
+        // Errors first, each category in the order it was said.
+        let ordered: Vec<Queued> = []
+        for item in items {
+            if item.category == .Error {
+                ordered.push(item.clone())
+            }
+        }
+        for item in items {
+            if item.category != .Error {
+                ordered.push(item.clone())
+            }
+        }
+        let assertive = false
+        let private = false
+        let parts: Vec<str> = []
+        for item in ordered {
+            if item.category.is_private() {
+                private = true
+            }
+            if item.category == .Error {
+                assertive = true
+            }
+            parts.push(item.text.clone())
+        }
+        let text = std.text.join(parts, ". ")
+        let slot = a.next
+        a.next = 1 - a.next
+        // A screen reader only speaks a live region whose text changed, so
+        // an identical text gets an invisible zero-width space.
+        let next_text = if a.slots[slot].text == text {
+            "${text}\u{200B}"
+        } else {
+            text.clone()
+        }
+        a.slots[slot] = Slot {
+            text: next_text.clone(),
+            assertive: assertive,
+            private: private,
+        }
+    }
+}
+
+/// The text both live-region slots hold, in slot order.
+pub fn Announcer.spoken(a: Announcer) -> [str; 2] {
+    [a.slots[0].text.clone(), a.slots[1].text.clone()]
+}
+
+test "a retracted error is not spoken" {
+    let a = Announcer {}
+    a.say(.Error, "Phone silent", 1_000)
+    a.say(.Toast, "Phone silent", 1_000)
+    a.say(.Error, "Could not send", 1_000)
+    a.retract(.Error, "Phone silent")
+    a.show(true, 1_000)
+    // The toast with the same words stays.
+    assert a.spoken()[0] == "Could not send. Phone silent"
+}
+
+test "stale announcements are dropped but errors wait" {
+    let a = Announcer {}
+    let now: u64 = 10_000
+    a.say(.Status, "Connection lost", now)
+    a.say(.Toast, "Copied", now)
+    a.say(.Error, "Could not send", now)
+    a.age(FRESH_MS + 1)
+    a.say(.Status, "Back online", now)
+    a.show(true, now)
+    assert a.spoken()[0] == "Could not send. Back online"
+}
+
+test "stale items do not pile up while no frame speaks" {
+    let a = Announcer {}
+    let now: u64 = 10_000
+    let i: u64 = 0
+    while i < 100 {
+        a.say(.Toast, "Copied", now)
+        a.age(FRESH_MS)
+        i += 1
+    }
+    a.say(.Toast, "Copied", now)
+    assert a.queue.len() == 1
+}
+
+test "alternates slots and repeats identical text" {
+    let a = Announcer {}
+    a.say(.Status, "Copied", 1_000)
+    a.show(true, 1_000)
+    a.say(.Status, "Copied", 2_000)
+    a.show(true, 2_000)
+    a.say(.Status, "Copied", 3_000)
+    a.show(true, 3_000)
+    let spoken = a.spoken()
+    assert spoken[1] == "Copied"
+    assert spoken[0] != "Copied"
+    assert spoken[0] == "Copied\u{200B}"
+}
+
+test "joins a frame's items and escalates errors" {
+    let a = Announcer {}
+    a.say(.Status, "Copied", 1_000)
+    a.say(.Error, "Could not send", 1_000)
+    a.show(true, 1_000)
+    assert a.slots[0].text == "Could not send. Copied"
+    assert a.slots[0].assertive
+    assert a.spoken()[1] == ""
+}
+
+test "locked app drops private announcements" {
+    let a = Announcer {}
+    a.say(.Message, "Ada: secret", 1_000)
+    a.say(.Typing, "Ada is typing", 1_000)
+    a.say(.Toast, "Studio: Contact saved", 1_000)
+    a.say(.Error, "Could not send to Ada", 1_000)
+    a.say(.Status, "Connection lost", 1_000)
+    a.show(false, 1_000)
+    assert a.spoken()[0] == "Connection lost"
+}
+
+test "empty frames keep both slots as they were" {
+    let a = Announcer {}
+    a.say(.Status, "Copied", 1_000)
+    a.show(true, 1_000)
+    a.show(true, 2_000)
+    let spoken = a.spoken()
+    assert spoken[0] == "Copied"
+    assert spoken[1] == ""
+}
+
+test "locking clears text spoken before it" {
+    let a = Announcer {}
+    a.say(.Message, "Ada: secret", 1_000)
+    a.show(true, 1_000)
+    assert a.spoken()[0] == "Ada: secret"
+    a.show(false, 1_000)
+    assert a.spoken()[0] != "Ada: secret"
+    assert a.spoken()[1] != "Ada: secret"
+    // Unlocking does not bring it back.
+    a.show(true, 1_000)
+    assert a.spoken()[0] != "Ada: secret"
+    assert a.spoken()[1] != "Ada: secret"
+}
+
+test "blank text is ignored" {
+    let a = Announcer {}
+    a.say(.Status, "   ", 1_000)
+    assert a.queue.len() == 0
+}
+
+/// Makes everything waiting in the test look `by` older.
+fn Announcer.age(mut a: Announcer, by: u64) {
+    let i: u64 = 0
+    while i < a.queue.len() {
+        if a.queue[i].at >= by {
+            a.queue[i].at = a.queue[i].at - by
+        }
+        i += 1
+    }
+}

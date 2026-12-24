@@ -1,0 +1,646 @@
+//! Login autostart rules, ported from the pure logic of `src/autostart.rs`
+//! and the pure entry/path decisions of `fastframe-autostart` it delegates
+//! to: the Settings switch, the hidden-start request, and where each platform
+//! keeps its login entry and how the entry's text is read back.
+//!
+//! Skipped, since they read or write the platform's login-item record or
+//! block on it:
+//!
+//! - `Autostart::state`/`set`: the XDG file's reads and writes (`std::fs`),
+//!   the Flatpak background portal (D-Bus), `SMAppService`, the registry,
+//!   and the portal's answer; callers hand in the text or bytes they read.
+//! - The `LoginItem` worker thread, channel and `poll`, and the logging.
+//! - Removing the old macOS LaunchAgent file (`move_launch_agent`), the
+//!   `HOME`/`XDG_CONFIG_HOME` environment lookups and the platform's own
+//!   executable lookup. Callers pass those values in.
+
+namespace zapfast_ui.autostart
+
+/// Registration name with the platform: the desktop entry id and icon name.
+pub const APP_ID: str = "zapfast"
+/// Name shown in the platform's own login-item list (Windows Run value, XDG
+/// entry name).
+pub const APP_NAME: str = "ZapFast"
+/// The argument a hidden start passes.
+pub const HIDDEN_ARGUMENT: str = "--start-hidden"
+
+/// The old macOS LaunchAgent ZapFast 0.19 and earlier wrote, under `HOME`.
+pub const OLD_LAUNCH_AGENT: str = "Library/LaunchAgents/me.paolino.zapfast.plist"
+/// XDG autostart entry folder inside the configuration directory.
+pub const XDG_AUTOSTART_FOLDER: str = "autostart"
+/// Folder a macOS bundle carries its hidden-start agent in.
+pub const MACOS_AGENT_FOLDER: str = "Contents/Library/LaunchAgents"
+/// The Windows Run key and Task Manager's switch for it.
+pub const WINDOWS_RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const WINDOWS_APPROVED_KEY: str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+
+/// How the app starts at login.
+@derive(Copy, Eq)
+pub enum Start {
+    /// With its window, as when the person opens it.
+    Window,
+    /// Without a window, in the tray: the command line carries the hidden
+    /// argument.
+    Hidden,
+}
+
+/// What the platform has registered for the app.
+@derive(Copy, Eq)
+pub enum State {
+    /// This installation cannot start at login: an executable outside an
+    /// `.app` bundle or macOS 12 and earlier, no home folder, or another
+    /// operating system.
+    Unsupported,
+    /// Nothing starts the app at login, or the person turned it off in the
+    /// platform's own settings.
+    Off,
+    /// The app starts at login, this way.
+    On(Start),
+    /// Registered this way, but the person has to allow it in System
+    /// Settings, Login Items, before it starts (macOS).
+    NeedsApproval(Start),
+}
+
+/// How the app is registered to start, approved or not.
+pub fn start_of(state: State) -> Option<Start> {
+    match state {
+        .On(start) => .Some(start),
+        .NeedsApproval(start) => .Some(start),
+        _ => .None,
+    }
+}
+
+/// Whether Settings offers the switch, and where it stands: `.None` where
+/// this installation cannot start at login.
+pub fn switch(state: State) -> Option<bool> {
+    match state {
+        .Unsupported => .None,
+        .Off => .Some(false),
+        .On(_) => .Some(true),
+        .NeedsApproval(_) => .Some(true),
+    }
+}
+
+/// What Settings asks the platform for when its switch moves: turning it on
+/// starts in the tray.
+pub fn set_request(enabled: bool) -> Option<Start> {
+    if enabled {
+        .Some(.Hidden)
+    } else {
+        .None
+    }
+}
+
+/// The command line for `start`: `executable`, then the hidden argument for a
+/// hidden start.
+pub fn start_command(executable: str, start: Start) -> Vec<str> {
+    let command = Vec.new<str>()
+    command.push(executable.clone())
+    if start == .Hidden {
+        command.push(HIDDEN_ARGUMENT.clone())
+    }
+    command
+}
+
+/// The old macOS LaunchAgent's path under `home`, if `HOME` was set.
+pub fn old_launch_agent_path(home: Option<str>) -> Option<str> {
+    if home is .Some(dir) {
+        return .Some(std.path.join(dir, OLD_LAUNCH_AGENT))
+    }
+    .None
+}
+
+/// What start-up does with the old macOS LaunchAgent.
+@derive(Copy, Eq)
+pub enum LegacyAgent {
+    /// No old file; nothing to move.
+    Nothing,
+    /// Register the bundled agent, then delete the old file.
+    RegisterThenRemove,
+    /// Registering failed (a copy run outside its bundle); leave the old
+    /// file as it is.
+    KeepOldFile,
+}
+
+/// Decides whether a present legacy LaunchAgent is replaced and removed,
+/// given whether registering the bundled agent succeeded.
+pub fn legacy_agent(present: bool, registered: bool) -> LegacyAgent {
+    if !present {
+        return .Nothing
+    }
+    if registered {
+        .RegisterThenRemove
+    } else {
+        .KeepOldFile
+    }
+}
+
+/// The file name of the launch agent that starts the app hidden, which the
+/// bundle carries in `Contents/Library/LaunchAgents/`:
+/// `<bundle id>.autostart.plist`.
+pub fn macos_agent_plist_name(bundle_id: str) -> str {
+    "${bundle_id}.autostart.plist"
+}
+
+/// Where a bundle at `bundle` carries the hidden-start agent.
+pub fn macos_bundled_agent(bundle: str, bundle_id: str) -> str {
+    let folder = std.path.join(bundle, MACOS_AGENT_FOLDER)
+    std.path.join(folder, macos_agent_plist_name(bundle_id))
+}
+
+/// The launch agent that starts the app with `bundle_id` hidden at login, by
+/// running `open -g -b <bundle id> --args <hidden argument>`.
+pub fn macos_agent_plist(bundle_id: str, hidden_argument: str) -> str {
+    let id = plist_escape(bundle_id)
+    let hidden = plist_escape(hidden_argument)
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out = "${out}<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    out = "${out}<plist version=\"1.0\">\n"
+    out = "${out}<dict>\n"
+    out = "${out}    <key>Label</key>\n"
+    out = "${out}    <string>${id}.autostart</string>\n"
+    out = "${out}    <key>ProgramArguments</key>\n"
+    out = "${out}    <array>\n"
+    out = "${out}        <string>/usr/bin/open</string>\n"
+    out = "${out}        <string>-g</string>\n"
+    out = "${out}        <string>-b</string>\n"
+    out = "${out}        <string>${id}</string>\n"
+    out = "${out}        <string>--args</string>\n"
+    out = "${out}        <string>${hidden}</string>\n"
+    out = "${out}    </array>\n"
+    out = "${out}    <key>RunAtLoad</key>\n"
+    out = "${out}    <true/>\n"
+    out = "${out}    <key>LimitLoadToSessionType</key>\n"
+    out = "${out}    <string>Aqua</string>\n"
+    out = "${out}</dict>\n"
+    "${out}</plist>\n"
+}
+
+priv fn plist_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// What `SMAppService` says about one service, the main app's or the agent's.
+@derive(Copy, Eq)
+pub enum ServiceStatus {
+    NotRegistered,
+    Enabled,
+    RequiresApproval,
+    /// No record of the service: a missing plist, but also an agent that was
+    /// never registered.
+    NotFound,
+}
+
+/// The state the main app's login item and the hidden agent make together.
+/// The agent wins if both are registered, since setting one registers the new
+/// one before it removes the old.
+pub fn service_state(main: ServiceStatus, agent: ServiceStatus) -> State {
+    if agent == .Enabled {
+        return .On(.Hidden)
+    }
+    if main == .Enabled {
+        return .On(.Window)
+    }
+    if agent == .RequiresApproval {
+        return .NeedsApproval(.Hidden)
+    }
+    if main == .RequiresApproval {
+        return .NeedsApproval(.Window)
+    }
+    .Off
+}
+
+/// `$XDG_CONFIG_HOME`, or `$HOME/.config` when it is unset or not absolute.
+pub fn linux_config_home(xdg_config_home: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_config_home is .Some(dir) {
+        if dir.starts_with("/") {
+            return .Some(dir.clone())
+        }
+    }
+    if home is .Some(dir) {
+        if dir.starts_with("/") {
+            return .Some(std.path.join(dir, ".config"))
+        }
+    }
+    .None
+}
+
+/// The XDG autostart entry for `app_id`: `<config>/autostart/<id>.desktop`.
+pub fn xdg_entry_path(app_id: str, config_home: Option<str>) -> Option<str> {
+    if config_home is .Some(config) {
+        let folder = std.path.join(config.clone(), XDG_AUTOSTART_FOLDER)
+        return .Some(std.path.join(folder, "${app_id}.desktop"))
+    }
+    .None
+}
+
+/// The autostart entry (Linux) that runs `command` at login.
+pub fn desktop_entry(name: str, id: str, command: Vec<str>) -> str {
+    "[Desktop Entry]\nType=Application\nName=${single_line(name)}\nExec=${desktop_exec(command)}\nIcon=${single_line(id)}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+}
+
+priv fn single_line(text: str) -> str {
+    text.replace("\r", " ").replace("\n", " ")
+}
+
+/// `arguments` as a desktop entry's `Exec` value: an argument with anything
+/// but plain path characters is quoted, with `"`, `` ` ``, `$` and `\`
+/// escaped, and `%` doubled, since a single one starts a field code.
+pub fn desktop_exec(arguments: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < arguments.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(desktop_quote(arguments[i].clone()))
+        i += 1
+    }
+    out
+}
+
+priv fn desktop_plain(argument: str) -> bool {
+    if argument.is_empty() {
+        return false
+    }
+    for c in argument.chars() {
+        if is_ascii_alphanumeric(c)
+            || c == '/'
+            || c == '.'
+            || c == '_'
+            || c == '-'
+            || c == '+'
+            || c == ','
+            || c == '='
+            || c == ':'
+        {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn desktop_quote(argument: str) -> str {
+    if desktop_plain(argument) {
+        return argument.clone()
+    }
+    let quoted = "\""
+    for c in argument.chars() {
+        if c == '"' || c == '`' || c == '$' || c == '\\' {
+            quoted.push("\\")
+        }
+        if c == '%' {
+            quoted.push("%")
+        }
+        quoted.push_scalar(c)
+    }
+    quoted.push("\"")
+    quoted
+}
+
+/// The arguments of a desktop entry's `Exec` value, unquoted: the reverse of
+/// [`desktop_exec`]. Field codes other than `%%` are dropped.
+pub fn desktop_split(exec: str) -> Vec<str> {
+    let arguments = Vec.new<str>()
+    let current: str = ""
+    let started = false
+    let quoted = false
+    let len: u64 = exec.len()
+    let i: u64 = 0
+    while i < len {
+        let b = exec.byte(i)
+        if b == '"' {
+            quoted = !quoted
+            started = true
+        } else if b == '\\' && quoted {
+            i += 1
+            if i < len {
+                current.push_byte(exec.byte(i))
+            }
+        } else if b == '%' {
+            i += 1
+            if i < len && exec.byte(i) == '%' {
+                current.push_byte('%')
+                started = true
+            }
+        } else if is_space(b) && !quoted {
+            if started || !current.is_empty() {
+                arguments.push(current.clone())
+                current = ""
+            }
+            started = false
+        } else {
+            current.push_byte(b)
+            started = true
+        }
+        i += 1
+    }
+    if started || !current.is_empty() {
+        arguments.push(current.clone())
+    }
+    arguments
+}
+
+/// What an autostart entry's text (Linux) says: off when it is hidden or
+/// disabled (the way desktops turn one off without deleting it) or runs
+/// nothing, and otherwise a hidden start when its command carries
+/// `hidden_argument`.
+pub fn desktop_state(text: str, hidden_argument: str) -> State {
+    let in_entry = false
+    let exec: Option<str> = .None
+    let off = false
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("[") {
+            in_entry = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry {
+            continue
+        }
+        if split_once(line.clone(), "=") is .Some(kv) {
+            let key = kv.0.trim()
+            let value = kv.1.trim()
+            if key == "Exec" {
+                exec = .Some(value.clone())
+            } else if key == "Hidden" && value == "true" {
+                off = true
+            } else if key == "X-GNOME-Autostart-enabled" && value == "false" {
+                off = true
+            }
+        }
+    }
+    if off {
+        return .Off
+    }
+    if exec is .Some(command) {
+        let arguments = desktop_split(command)
+        if arguments.is_empty() {
+            return .Off
+        }
+        let i: u64 = 1
+        while i < arguments.len() {
+            if arguments[i] == hidden_argument {
+                return .On(.Hidden)
+            }
+            i += 1
+        }
+        return .On(.Window)
+    }
+    .Off
+}
+
+/// `arguments` as a Windows Run value: the executable always in quotes, the
+/// arguments after it, each a plain word.
+pub fn windows_command(arguments: Vec<str>) -> str {
+    if arguments.is_empty() {
+        return ""
+    }
+    let executable = arguments[0].clone()
+    if executable.starts_with("\\\\?\\") {
+        executable = executable[4..executable.len()].clone()
+    }
+    let command = "\"${executable}\""
+    let i: u64 = 1
+    while i < arguments.len() {
+        command = "${command} ${arguments[i]}"
+        i += 1
+    }
+    command
+}
+
+/// The arguments after the executable in a Run value, which may or may not
+/// quote the executable.
+pub fn windows_arguments(command: str) -> Vec<str> {
+    let trimmed = command.trim_start()
+    let rest = ""
+    if trimmed.starts_with("\"") {
+        let after = trimmed[1..trimmed.len()].clone()
+        if split_once(after, "\"") is .Some(pair) {
+            rest = pair.1
+        }
+    } else {
+        let words = trimmed.split_whitespace()
+        if words.len() > 0 {
+            rest = trimmed[words[0].len()..trimmed.len()].clone()
+        }
+    }
+    let arguments = Vec.new<str>()
+    for word in rest.split_whitespace() {
+        arguments.push(trim_quotes(word.clone()))
+    }
+    arguments
+}
+
+priv fn trim_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = text.len()
+    while start < end && text.byte(start) == '"' {
+        start += 1
+    }
+    while end > start && text.byte(end - 1) == '"' {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+/// How a Run value starts the app.
+pub fn run_state(command: str, hidden_argument: str) -> State {
+    if command.trim().is_empty() {
+        return .Off
+    }
+    for argument in windows_arguments(command.clone()) {
+        if argument == hidden_argument {
+            return .On(.Hidden)
+        }
+    }
+    .On(.Window)
+}
+
+/// Whether Task Manager turned the entry off: its value's first byte is odd
+/// (3 or 7) for off and even (2 or 6) for on. No value is on.
+pub fn approval_disabled(value: Option<Vec<u8>>) -> bool {
+    if value is .Some(bytes) {
+        if bytes.len() > 0 {
+            return (bytes[0] & 1) == 1
+        }
+    }
+    false
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_ascii_alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn split_once(text: str, sep: str) -> Option<(str, str)> {
+    let at: Option<u64> = try {
+        .Some(text.find(sep)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(index) = at else {
+        return .None
+    }
+    .Some((
+        text[0..index].clone(),
+        text[index + sep.len()..text.len()].clone(),
+    ))
+}
+
+test "the switch shows only where zapfast can start at login" {
+    assert switch(.Unsupported) is .None
+    assert switch(.Off) == .Some(false)
+    assert switch(.On(.Hidden)) == .Some(true)
+    assert switch(.NeedsApproval(.Hidden)) == .Some(true)
+    assert switch(.On(.Window)) == .Some(true)
+}
+
+test "a registration knows how it starts" {
+    assert start_of(.On(.Hidden)) == .Some(.Hidden)
+    assert start_of(.NeedsApproval(.Window)) == .Some(.Window)
+    assert start_of(.Off) == .None
+    assert start_of(.Unsupported) == .None
+    assert set_request(true) == .Some(.Hidden)
+    assert set_request(false) == .None
+}
+
+test "a hidden start adds the hidden argument" {
+    assert start_command("/usr/bin/zapfast", .Hidden) == ["/usr/bin/zapfast", "--start-hidden"]
+    assert start_command("/usr/bin/zapfast", .Window) == ["/usr/bin/zapfast"]
+}
+
+test "the old launch agent lives under home" {
+    assert old_launch_agent_path(.Some("/Users/a"))
+        == .Some("/Users/a/Library/LaunchAgents/me.paolino.zapfast.plist")
+    assert old_launch_agent_path(.None) == .None
+    assert legacy_agent(false, false) == .Nothing
+    assert legacy_agent(true, true) == .RegisterThenRemove
+    assert legacy_agent(true, false) == .KeepOldFile
+}
+
+test "the agent is named after the bundle" {
+    assert macos_agent_plist_name("rocks.spotifast.Spotifast")
+        == "rocks.spotifast.Spotifast.autostart.plist"
+    assert macos_bundled_agent("/Applications/Spotifast.app", "rocks.spotifast.Spotifast")
+        == "/Applications/Spotifast.app/Contents/Library/LaunchAgents/rocks.spotifast.Spotifast.autostart.plist"
+    let plist = macos_agent_plist("rocks.spotifast.Spotifast", "--start-hidden")
+    assert plist.contains("<string>rocks.spotifast.Spotifast.autostart</string>")
+    assert plist.contains("<string>--start-hidden</string>")
+    assert plist.contains("<key>RunAtLoad</key>")
+    assert !plist.contains("KeepAlive")
+    let escaped = macos_agent_plist("a&b", "--x<y>")
+    assert escaped.contains("<string>a&amp;b</string>")
+    assert escaped.contains("<string>--x&lt;y&gt;</string>")
+}
+
+test "the macos services say together how the app starts" {
+    assert service_state(.NotRegistered, .NotRegistered) == .Off
+    assert service_state(.NotRegistered, .NotFound) == .Off
+    assert service_state(.NotFound, .NotFound) == .Off
+    assert service_state(.Enabled, .NotFound) == .On(.Window)
+    assert service_state(.NotRegistered, .Enabled) == .On(.Hidden)
+    assert service_state(.Enabled, .Enabled) == .On(.Hidden)
+    assert service_state(.RequiresApproval, .NotRegistered) == .NeedsApproval(.Window)
+    assert service_state(.NotRegistered, .RequiresApproval) == .NeedsApproval(.Hidden)
+    assert service_state(.Enabled, .RequiresApproval) == .On(.Window)
+}
+
+test "the entry lives in the autostart folder under the app id" {
+    assert linux_config_home(.Some("/home/a/.cfg"), .Some("/home/a"))
+        == .Some("/home/a/.cfg")
+    assert linux_config_home(.Some("relative"), .Some("/home/a"))
+        == .Some("/home/a/.config")
+    assert linux_config_home(.None, .Some("/home/a")) == .Some("/home/a/.config")
+    assert linux_config_home(.None, .Some("relative")) == .None
+    assert linux_config_home(.None, .None) == .None
+    assert xdg_entry_path("spotifast", .Some("/home/a/.config"))
+        == .Some("/home/a/.config/autostart/spotifast.desktop")
+    assert xdg_entry_path("spotifast", .None) == .None
+}
+
+test "the entry runs the command and reads back how it starts" {
+    let hidden = desktop_entry("Spotifast", "spotifast", ["/usr/bin/spotifast", "--start-hidden"])
+    assert hidden.contains("Name=Spotifast\n")
+    assert hidden.contains("Exec=/usr/bin/spotifast --start-hidden\n")
+    assert hidden.contains("Icon=spotifast\n")
+    assert desktop_state(hidden, "--start-hidden") == .On(.Hidden)
+    let window = desktop_entry("Spotifast", "spotifast", ["/opt/My Apps/spotifast"])
+    assert window.contains("Exec=\"/opt/My Apps/spotifast\"\n")
+    assert desktop_state(window, "--start-hidden") == .On(.Window)
+    let quoted = desktop_entry(
+        "ZapFast",
+        "zapfast",
+        ["/opt/Zap Fast/100%/zap\"fa$$t", "--start-hidden"],
+    )
+    assert quoted.contains("Exec=\"/opt/Zap Fast/100%%/zap\\\"fa\\$$t\" --start-hidden\n")
+    assert desktop_state(quoted, "--start-hidden") == .On(.Hidden)
+    let multiline = desktop_entry("Two\nLines", "zapfast", ["zapfast"])
+    assert multiline.contains("Name=Two Lines\n")
+}
+
+test "an entry the desktop turned off reads as off" {
+    let base = desktop_entry("Spotifast", "spotifast", ["spotifast"])
+    let disabled = base.replace("X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false")
+    assert desktop_state(disabled, "--start-hidden") == .Off
+    assert desktop_state("${base}Hidden=true\n", "--start-hidden") == .Off
+    assert desktop_state("[Desktop Entry]\nType=Application\n", "--start-hidden") == .Off
+    assert desktop_state("", "--start-hidden") == .Off
+}
+
+test "only the entry group and arguments after the program count" {
+    let text = "[Desktop Entry]\nExec=/usr/bin/--start-hidden\n[Desktop Action quiet]\nExec=spotifast --start-hidden\n"
+    assert desktop_state(text, "--start-hidden") == .On(.Window)
+    assert desktop_state("[Desktop Entry]\nExec=spotifast %u\n", "--start-hidden") == .On(.Window)
+    assert desktop_state("[Desktop Entry]\nExec=flatpak run --command=spotifast rocks.spotifast.Spotifast --start-hidden\n", "--start-hidden") == .On(.Hidden)
+}
+
+test "a desktop entry's command splits as written" {
+    assert desktop_split("/usr/bin/spotifast --start-hidden")
+        == ["/usr/bin/spotifast", "--start-hidden"]
+    assert desktop_split("spotifast %u") == ["spotifast"]
+    assert desktop_split("  app   \"\"  x ") == ["app", "", "x"]
+    assert desktop_split("flatpak run --command=spotifast rocks.spotifast.Spotifast --start-hidden")
+        == ["flatpak", "run", "--command=spotifast", "rocks.spotifast.Spotifast", "--start-hidden"]
+}
+
+test "a run value quotes the executable" {
+    assert windows_command(["\\\\?\\C:\\Program Files\\Spotifast\\spotifast.exe", "--start-hidden"])
+        == "\"C:\\Program Files\\Spotifast\\spotifast.exe\" --start-hidden"
+    assert windows_command(["C:\\Apps\\spotifast.exe"]) == "\"C:\\Apps\\spotifast.exe\""
+    assert windows_command([]) == ""
+}
+
+test "a run value reads back its arguments" {
+    assert windows_arguments("\"C:\\Program Files\\Spotifast\\spotifast.exe\" --start-hidden")
+        == ["--start-hidden"]
+    assert windows_arguments("\"C:\\Program Files\\Spotifast\\spotifast.exe\"").is_empty()
+    assert windows_arguments("C:\\Apps\\spotifast.exe --start-hidden") == ["--start-hidden"]
+    assert windows_arguments("C:\\Apps\\spotifast.exe").is_empty()
+}
+
+test "a run value says how the app starts" {
+    let executable = "\"C:\\Program Files\\Spotifast\\spotifast.exe\""
+    assert run_state("${executable} --start-hidden", HIDDEN_ARGUMENT) == .On(.Hidden)
+    assert run_state(executable.clone(), HIDDEN_ARGUMENT) == .On(.Window)
+    assert run_state("  ", HIDDEN_ARGUMENT) == .Off
+}
+
+test "task manager turns an entry off with an odd first byte" {
+    let empty: Vec<u8> = []
+    assert !approval_disabled(.None)
+    assert !approval_disabled(.Some(empty))
+    let on: Vec<u8> = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let also_on: Vec<u8> = [6, 0, 0, 0]
+    let off: Vec<u8> = [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let also_off: Vec<u8> = [7]
+    assert !approval_disabled(.Some(on))
+    assert !approval_disabled(.Some(also_on))
+    assert approval_disabled(.Some(off))
+    assert approval_disabled(.Some(also_off))
+}

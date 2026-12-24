@@ -1,0 +1,185 @@
+//! Crop and scale rules for a picture on its way out, ported from
+//! `src/backend/picture_edit.rs`.
+//!
+//! The pure rules here cover how a staged picture is turned and cropped,
+//! the size of its review texture, the size a pasted RGBA buffer must have,
+//! and the format an encoded result takes.
+//!
+//! Skipped, because they are image codecs or filesystem work rather than
+//! rules: decoding a staged file or memory buffer (`image::load_from_memory`),
+//! the blocking preview resize and premultiply of see-through colours
+//! (`preview`), encoding the crop as PNG or JPEG (`PngEncoder`, `JpegEncoder`)
+//! and writing the result beside the other media under its content hash
+//! (`write`).
+
+namespace zapfast_ui.picture_edit
+
+/// Quality of an opaque picture written back. The send path passes a JPEG
+/// through untouched, so this is the only lossy step for one.
+pub const QUALITY: u8 = 92
+
+/// Largest side of a staged picture's review texture.
+pub const PREVIEW_SIDE: u32 = 1024
+
+/// A picture's pixel dimensions.
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: u32 = 0
+    pub height: u32 = 0,
+}
+
+/// The quarter turns that apply, keeping whole turns modulo four.
+pub fn quarter_turns(turns: u8) -> u8 {
+    turns % 4
+}
+
+/// The size of a picture after turning by whole quarter turns clockwise.
+pub fn turned_size(width: u32, height: u32, turns: u8) -> Size {
+    if quarter_turns(turns) % 2 == 0 {
+        Size { width: width, height: height }
+    } else {
+        Size { width: height, height: width }
+    }
+}
+
+/// The crop measured in the turned picture, kept inside it. The crop is
+/// measured in the turned picture, which is what the editor showed.
+pub fn turned_crop(
+    width: u32,
+    height: u32,
+    crop: zapfast_ui.model.PictureCrop,
+    turns: u8,
+) -> zapfast_ui.model.PictureCrop {
+    let size = turned_size(width, height, turns)
+    crop.clamped(size.width, size.height)
+}
+
+/// The scale applied to a picture for its review texture: at most
+/// [`PREVIEW_SIDE`] on its longest side, and never enlarged.
+pub fn preview_scale(width: u32, height: u32) -> f32 {
+    let longest = std.num.max(width, height)
+    if longest == 0 {
+        return 1.0
+    }
+    std.f32.min(PREVIEW_SIDE.to_f32() / longest.to_f32(), 1.0)
+}
+
+/// The review texture's size for a picture, at least one pixel each way.
+pub fn preview_size(width: u32, height: u32) -> Size {
+    let scale = preview_scale(width, height)
+    let scaled_width = (width.to_f32() * scale).to_u32()
+    let scaled_height = (height.to_f32() * scale).to_u32()
+    Size {
+        width: std.num.max(scaled_width, 1),
+        height: std.num.max(scaled_height, 1),
+    }
+}
+
+/// Plans a pasted RGBA buffer's review: its size and scaled preview size,
+/// or `None` when the sides are zero, exceed `u32` or the buffer does not
+/// hold exactly `width * height * 4` bytes.
+pub fn preview_plan(width: u64, height: u64, rgba_len: u64) -> Option<Size> {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    if width > std.u32.MAX.to_u64() || height > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let pixels = width * height
+    if rgba_len % 4 != 0 || rgba_len / 4 != pixels {
+        return .None
+    }
+    .Some(preview_size(width.to_u32(), height.to_u32()))
+}
+
+/// The size of a pasted picture after clamping its sides to at least one
+/// pixel, or `None` when the buffer does not hold exactly `width * height
+/// * 4` bytes.
+pub fn pasted_size(width: u32, height: u32, rgba_len: u64) -> Option<Size> {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let pixels = w.to_u64() * h.to_u64()
+    if rgba_len % 4 != 0 || rgba_len / 4 != pixels {
+        return .None
+    }
+    .Some(Size { width: w, height: h })
+}
+
+/// The extension an encoded picture goes by: PNG when any pixel is
+/// see-through, so the crop keeps its transparency, and JPEG otherwise.
+pub fn extension(transparent: bool) -> str {
+    if transparent {
+        "png"
+    } else {
+        "jpg"
+    }
+}
+
+test "a preview is bounded, never enlarged, and refuses bad buffers" {
+    assert QUALITY == 92
+    assert PREVIEW_SIDE == 1024
+    assert preview_size(2048, 1024) == Size { width: 1024, height: 512 }
+    assert preview_size(1024, 2048) == Size { width: 512, height: 1024 }
+    assert preview_size(8, 4) == Size { width: 8, height: 4 }
+    // A one-pixel side never vanishes.
+    assert preview_size(2048, 1) == Size { width: 1024, height: 1 }
+    assert preview_scale(2048, 1024) == 0.5
+    assert preview_scale(8, 4) == 1.0
+    // Zero sides, oversized sides and a short buffer are refused before
+    // allocating.
+    assert preview_plan(0, 1, 0) is .None
+    assert preview_plan(2, 2, 4) is .None
+    assert preview_plan(18446744073709551615, 2, 4) is .None
+    // A full RGBA buffer plans the bounded preview both ways round.
+    assert preview_plan(2048, 1024, 2048 * 1024 * 4) == .Some(Size { width: 1024, height: 512 })
+    assert preview_plan(1024, 2048, 1024 * 2048 * 4) == .Some(Size { width: 512, height: 1024 })
+}
+
+test "turning swaps the sides for odd quarter turns" {
+    assert quarter_turns(0) == 0
+    assert quarter_turns(1) == 1
+    assert quarter_turns(4) == 0
+    assert quarter_turns(5) == 1
+    assert turned_size(4, 2, 0) == Size { width: 4, height: 2 }
+    assert turned_size(4, 2, 1) == Size { width: 2, height: 4 }
+    assert turned_size(4, 2, 2) == Size { width: 4, height: 2 }
+    assert turned_size(4, 2, 3) == Size { width: 2, height: 4 }
+    // Four quarter turns come back to where it started.
+    assert turned_size(4, 2, 4) == Size { width: 4, height: 2 }
+}
+
+test "the crop is clamped in the turned picture" {
+    let crop = zapfast_ui.model.PictureCrop { x: 1, y: 0, width: 1, height: 2 }
+    // A 4x2 picture turned clockwise is 2x4, and this region is inside it.
+    assert turned_crop(4, 2, crop, 1) == crop
+    // A region larger than the turned picture shrinks to it from the corner.
+    let huge = zapfast_ui.model.PictureCrop { x: 100, y: 100, width: 100, height: 100 }
+    assert turned_crop(4, 2, huge, 1) == zapfast_ui.model.PictureCrop {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 4,
+    }
+    // Without a turn the crop is measured in the original picture.
+    let off = zapfast_ui.model.PictureCrop { x: 3, y: 1, width: 2, height: 2 }
+    assert turned_crop(4, 2, off, 0) == zapfast_ui.model.PictureCrop {
+        x: 2,
+        y: 0,
+        width: 2,
+        height: 2,
+    }
+}
+
+test "pasted pixels must be four bytes per point and clamp to one" {
+    assert pasted_size(4, 4, 4 * 4 * 4) == .Some(Size { width: 4, height: 4 })
+    // A zero side becomes one pixel before the buffer length is checked.
+    assert pasted_size(0, 4, 1 * 4 * 4) == .Some(Size { width: 1, height: 4 })
+    // A pasted picture that is not RGBA is refused.
+    assert pasted_size(4, 4, 3) is .None
+    assert pasted_size(4, 4, 4 * 4 * 4 - 1) is .None
+}
+
+test "see-through pixels keep a PNG and opaque ones become a JPEG" {
+    assert extension(true) == "png"
+    assert extension(false) == "jpg"
+}

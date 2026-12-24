@@ -1,0 +1,199 @@
+//! Sticker conversion rules ported from `src/backend/sticker_maker.rs`.
+//!
+//! A sticker is a square crop of a picture scaled to WhatsApp's 512 pixels,
+//! encoded as a still WebP under its 100 KB limit, and tagged with the chosen
+//! emojis in its metadata. This module holds the pure rules: the dimensions
+//! and limit, the crop clamping, seeing through alpha, flattening see-through
+//! areas onto white, the quality ladder that picks an encoding under the
+//! limit, and the sticker metadata.
+//!
+//! Skipped, because they are image codecs rather than rules: decoding the
+//! source picture (`image::load_from_memory`) and encoding the WebP with
+//! libwebp (`WebPEncodeRGBA` / `WebPFree`).
+
+namespace zapfast_ui.sticker_maker
+
+/// WhatsApp's sticker side, in pixels.
+pub const SIDE: u32 = 512
+
+/// WhatsApp rejects still stickers larger than this.
+pub const LIMIT: u64 = 100 * 1024
+
+/// The WebP qualities tried in order until one fits under [`LIMIT`].
+pub const QUALITIES: [f32; 5] = [85.0, 70.0, 55.0, 40.0, 25.0]
+
+/// The pack every sticker made here is tagged with.
+pub const PACK_ID: str = "zapfast"
+
+/// The pack name every sticker made here is tagged with.
+pub const PACK_NAME: str = "ZapFast"
+
+/// The square of the picture that gets scaled to [`SIDE`], kept inside the
+/// picture even when the requested crop is out of bounds.
+pub fn source_crop(
+    crop: zapfast_ui.model.StickerCrop,
+    width: u32,
+    height: u32,
+) -> zapfast_ui.model.StickerCrop {
+    crop.clamped(width, height)
+}
+
+/// Whether an RGBA buffer has any see-through pixel.
+pub fn has_transparency(rgba: Vec<u8>) -> bool {
+    let at: u64 = 3
+    while at < rgba.len() {
+        if rgba[at] < 255 {
+            return true
+        }
+        at += 4
+    }
+    false
+}
+
+/// One RGBA pixel flattened over white, the way a sticker made without
+/// transparency turns its see-through areas white.
+pub fn flatten_pixel(pixel: [u8; 4]) -> [u8; 4] {
+    let alpha = pixel[3].to_f32() / 255.0
+    let over = 255.0 * (1.0 - alpha)
+    let red = (pixel[0].to_f32() * alpha + over).round().to_u8()
+    let green = (pixel[1].to_f32() * alpha + over).round().to_u8()
+    let blue = (pixel[2].to_f32() * alpha + over).round().to_u8()
+    [red, green, blue, 255]
+}
+
+/// Flattens every RGBA pixel in `rgba` over white, leaving a trailing
+/// partial pixel untouched.
+pub fn flatten(rgba: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= rgba.len() {
+        let pixel = flatten_pixel([rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]])
+        out.push(pixel[0])
+        out.push(pixel[1])
+        out.push(pixel[2])
+        out.push(pixel[3])
+        at += 4
+    }
+    while at < rgba.len() {
+        out.push(rgba[at])
+        at += 1
+    }
+    out
+}
+
+/// Whether an encoded sticker is within WhatsApp's size limit.
+pub fn fits(size: u64) -> bool {
+    size <= LIMIT
+}
+
+/// Which encoding from [`QUALITIES`] to keep: the first whose size fits
+/// under [`LIMIT`], or the last (lowest quality) when none does.
+pub fn pick_quality(sizes: Vec<u64>) -> u64 {
+    let index: u64 = 0
+    while index < sizes.len() {
+        if fits(sizes[index]) {
+            return index
+        }
+        index += 1
+    }
+    if sizes.is_empty() {
+        0
+    } else {
+        sizes.len() - 1
+    }
+}
+
+/// The metadata attached to a sticker made here.
+pub fn info(emojis: Vec<str>) -> zapfast_ui.sticker_meta.StickerInfo {
+    zapfast_ui.sticker_meta.StickerInfo {
+        pack_id: PACK_ID,
+        pack_name: PACK_NAME,
+        emojis: emojis.clone(),
+    }
+}
+
+/// A WebP with the chosen emojis in its sticker metadata. When the metadata
+/// cannot be written (the bytes are not a WebP it can read), the plain WebP
+/// is kept.
+pub fn with_metadata(webp: Vec<u8>, emojis: Vec<str>) -> Vec<u8> {
+    if zapfast_ui.sticker_meta.write(webp, info(emojis)) is .Some(tagged) {
+        tagged
+    } else {
+        webp.clone()
+    }
+}
+
+/// A minimal WebP around one pixel, for tests.
+priv fn plain_webp() -> Vec<u8> {
+    let vp8: Vec<u8> = []
+    vp8.push_bytes(b"\x00\x00\x00\x9d\x01\x2a")
+    vp8.push_u16_le(1)
+    vp8.push_u16_le(1)
+    let body: Vec<u8> = []
+    body.push_bytes(b"VP8 ")
+    body.push_u32_le(vp8.len().to_u32())
+    body.push_bytes(vp8)
+    let file: Vec<u8> = []
+    file.push_bytes(b"RIFF")
+    file.push_u32_le((body.len() + 4).to_u32())
+    file.push_bytes(b"WEBP")
+    file.push_bytes(body)
+    file
+}
+
+test "conversion parameters match WhatsApp's sticker limits" {
+    assert SIDE == 512
+    assert LIMIT == 102_400
+    assert QUALITIES.len() == 5
+    assert QUALITIES[0] == 85.0
+    assert QUALITIES[4] == 25.0
+    assert fits(LIMIT)
+    assert !fits(LIMIT + 1)
+}
+
+test "the source crop is kept inside the picture" {
+    let crop = zapfast_ui.model.StickerCrop { x: 400, y: 400, side: 600 }
+    let inside = source_crop(crop, 800, 600)
+    assert inside == zapfast_ui.model.StickerCrop { x: 200, y: 0, side: 600 }
+    let centered = source_crop(zapfast_ui.model.StickerCrop.centered(800, 600), 800, 600)
+    assert centered == zapfast_ui.model.StickerCrop { x: 100, y: 0, side: 600 }
+}
+
+test "transparency is seen in any pixel" {
+    assert !has_transparency([200, 10, 40, 255, 1, 2, 3, 255])
+    assert has_transparency([200, 10, 40, 255, 1, 2, 3, 0])
+    assert has_transparency([0, 0, 0, 254])
+    assert !has_transparency([])
+}
+
+test "see-through pixels flatten onto white" {
+    assert flatten_pixel([200, 10, 40, 255]) == [200, 10, 40, 255]
+    assert flatten_pixel([200, 10, 40, 0]) == [255, 255, 255, 255]
+    assert flatten_pixel([0, 0, 0, 128]) == [127, 127, 127, 255]
+    let flat = flatten([200, 10, 40, 0, 9, 8, 7, 255])
+    assert flat == [255, 255, 255, 255, 9, 8, 7, 255]
+}
+
+test "the quality ladder picks the first encoding under the limit" {
+    assert pick_quality([150_000, 120_000, 90_000, 60_000, 30_000]) == 2
+    assert pick_quality([90_000, 80_000]) == 0
+    // None fit: the lowest quality is kept.
+    assert pick_quality([150_000, 140_000, 130_000, 120_000, 110_000]) == 4
+    assert pick_quality([]) == 0
+}
+
+test "metadata carries the ZapFast pack and chosen emojis" {
+    let tagged = with_metadata(plain_webp(), ["🎨"])
+    let back = zapfast_ui.sticker_meta.read(tagged) ?? zapfast_ui.sticker_meta.StickerInfo {}
+    assert back.pack_id == "zapfast"
+    assert back.pack_name == "ZapFast"
+    assert back.publisher == ""
+    assert back.emojis == ["🎨"]
+    assert zapfast_ui.sticker_meta.emojis(tagged) == ["🎨"]
+}
+
+test "a webp metadata cannot be written to is kept as is" {
+    let original = std.bytes.of_str("not a webp")
+    let kept = with_metadata(original, ["🎨"])
+    assert kept == original
+}

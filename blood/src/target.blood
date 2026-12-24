@@ -1,0 +1,584 @@
+//! The chat a launch argument names, and the text it asks to start with.
+//!
+//! Ported from the pure logic of `src/target.rs`: a number on its own, a
+//! `wa.me` link, the web send link and the `whatsapp://send?phone=` URI the
+//! desktop entry passes, each with an optional `text=` template, plus the
+//! single-instance verb that carries one.
+//!
+//! Skipped:
+//! - `Request::display_name`, which formats the number through
+//!   `crate::util::phone`; the phonenumber-backed helpers are not carried by
+//!   `zapfast_ui.util` yet.
+//! - the launch-argument dispatch and window opening in `src/app.rs`, which
+//!   stay in Rust until the shell moves to Blood.
+
+namespace zapfast_ui.target
+
+/// Where a one-to-one chat is filed. A chat behind a privacy id keeps that id
+/// in the archive until the mapping is known, so a link opens the phone-number
+/// chat, which the archive merges once WhatsApp answers.
+pub const PHONE_SERVER: str = "s.whatsapp.net"
+
+/// Fewest digits a number may have. E.164 allows up to fifteen; the lower
+/// bound keeps a year, a short code, or a stray digit out of a chat.
+pub const MIN_DIGITS: u64 = 6
+/// Most digits E.164 allows.
+pub const MAX_DIGITS: u64 = 15
+
+/// What a launch argument asks for.
+@derive(Eq)
+pub struct Request {
+    /// The chat to open, as `<digits>@s.whatsapp.net`.
+    pub chat: str = ""
+    /// The template to start the conversation with, from `text=`. `None`
+    /// when the argument carries none, or carries only blanks.
+    pub text: Option<str> = .None
+}
+
+/// The single-instance verb another launch sends this as.
+///
+/// `open <chat>`, then a tab and the escaped template when there is one.
+/// The request is one line, so the text is escaped rather than written
+/// out: a space would end the verb and a newline would end the line.
+/// A blank template is left off, as [`parse`] leaves it out.
+pub fn Request.verb(r: Request) -> str {
+    let text = r.text.clone()
+    if text is .Some(raw) {
+        if !raw.trim().is_empty() {
+            return "open ${r.chat}\t${encode(raw)}"
+        }
+    }
+    "open ${r.chat}"
+}
+
+/// Reads back what [`Request.verb`] wrote, the `open ` already removed.
+///
+/// The chat is held to the same rule [`parse`] applies, so a request from
+/// another launch cannot name an id this one would not have opened.
+pub fn Request.from_verb(verb: str) -> Option<Request> {
+    let chat: str = ""
+    let text: Option<str> = .None
+    if split_once_byte(verb, '\t') is .Some(pair) {
+        let (head, raw) = pair
+        chat = head.clone()
+        text = .Some(decode(raw))
+    } else {
+        chat = verb.clone()
+    }
+    if number_of_jid(chat) is .None {
+        return .None
+    }
+    let kept: Option<str> = .None
+    if text is .Some(value) {
+        if !value.trim().is_empty() {
+            kept = .Some(value.clone())
+        }
+    }
+    .Some(Request { chat: chat.clone(), text: kept })
+}
+
+/// Reads what `target` asks for.
+///
+/// Takes a number on its own in any formatting, a `wa.me` or
+/// `api.whatsapp.com/send?phone=` link, and the `whatsapp://send?phone=` URI
+/// the desktop entry passes, with an optional `text=` template on any of them.
+/// Anything that does not carry a number where one of those keeps it is
+/// refused, so a launch argument that is not a chat opens nothing rather than
+/// the wrong one.
+pub fn parse(target: str) -> Option<Request> {
+    let trimmed = target.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let (_, query) = split_query(trimmed)
+    let .Some(number) = number_of(trimmed) else { return .None }
+    let text: Option<str> = .None
+    if parameter(query, "text") is .Some(raw) {
+        let decoded = decode(raw)
+        if !decoded.trim().is_empty() {
+            text = .Some(decoded.clone())
+        }
+    }
+    .Some(Request {
+        chat: "${number}@${PHONE_SERVER}",
+        text: text,
+    })
+}
+
+/// The number `target` names, read where its own shape keeps it.
+///
+/// The shape decides where to look: a `wa.me` link keeps its number in the
+/// path, the web send link and the `whatsapp:` URI keep it in the query, and a
+/// number on its own is the whole argument. A link of any other shape names no
+/// chat, however its query is spelled.
+priv fn number_of(target: str) -> Option<str> {
+    let (head, query) = split_query(target)
+    let lower = std.text.ascii_lower_str(head)
+    if lower.starts_with("whatsapp:") || lower.starts_with("whatsapp-send:") {
+        if parameter(query, "phone") is .Some(raw) {
+            return number_in(raw)
+        }
+        return .None
+    }
+    if http_host_path(head) is .Some(pair) {
+        let (host, path) = pair
+        let host_lower = std.text.ascii_lower_str(host)
+        if host_lower == "wa.me" || host_lower == "www.wa.me" {
+            if last_segment(path) is .Some(segment) {
+                if number_in(segment) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            if parameter(query, "phone") is .Some(raw) {
+                return number_in(raw)
+            }
+            return .None
+        }
+        if host_lower == "api.whatsapp.com" || host_lower == "web.whatsapp.com" {
+            if parameter(query, "phone") is .Some(raw) {
+                return number_in(raw)
+            }
+            return .None
+        }
+        return .None
+    }
+    // A number on its own, or a `wa.me` link typed without its scheme.
+    let bare = if lower.starts_with("wa.me/") {
+        head[6..head.len()].clone()
+    } else {
+        head.clone()
+    }
+    number_in(bare)
+}
+
+/// Splits a target at its query, so a query never lends its digits to a
+/// number that lives in the path.
+///
+/// A fragment is neither path nor query and is dropped first, so
+/// `wa.me/20123456789#section` names its chat and a `#` after a template does
+/// not reach the composer. A `#` inside a template is written `%23`, as a
+/// link must write it.
+priv fn split_query(target: str) -> (str, str) {
+    let end = target.len()
+    let i: u64 = 0
+    while i < target.len() {
+        if target.byte(i) == '#' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let trimmed = target[0..end].clone()
+    if split_once_byte(trimmed, '?') is .Some(pair) {
+        return pair
+    }
+    (trimmed, "")
+}
+
+/// The host and path of an `http(s)` link, the scheme off.
+priv fn http_host_path(target: str) -> Option<(str, str)> {
+    let rest = if target.starts_with("https://") {
+        target[8..target.len()].clone()
+    } else if target.starts_with("http://") {
+        target[7..target.len()].clone()
+    } else {
+        return .None
+    }
+    if split_once_byte(rest, '/') is .Some(pair) {
+        return .Some(pair)
+    }
+    .Some((rest, ""))
+}
+
+/// The last segment of a path, which is where a `wa.me` link keeps its number.
+priv fn last_segment(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = path[0..end].clone()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == '/' {
+            start = i + 1
+        }
+        i += 1
+    }
+    let segment = trimmed[start..trimmed.len()].clone()
+    if segment.is_empty() {
+        .None
+    } else {
+        .Some(segment)
+    }
+}
+
+/// The digits of the number written in `text`, when every other character is
+/// formatting a phone number may wear.
+///
+/// A letter, a slash, or anything else is refused rather than dropped, so
+/// `call 20123456789` names no chat instead of one nobody asked for.
+priv fn number_in(text: str) -> Option<str> {
+    let decoded = decode(text)
+    let digits = std.text.with_capacity(decoded.len())
+    for character in decoded.chars() {
+        if character >= '0' && character <= '9' {
+            digits.push_char(character)
+        } else if character == '+'
+            || character == ' '
+            || character == '-'
+            || character == '('
+            || character == ')'
+            || character == '.'
+        {
+            continue
+        } else {
+            return .None
+        }
+    }
+    if is_a_number(digits) {
+        .Some(digits.clone())
+    } else {
+        .None
+    }
+}
+
+/// Whether `digits` can be a phone number's user part.
+priv fn is_a_number(digits: str) -> bool {
+    digits.len() >= MIN_DIGITS && digits.len() <= MAX_DIGITS
+}
+
+/// The digits of the phone number `id` names, when `id` is one. A JID whose
+/// user part is not all digits, or whose server is another one, is not.
+priv fn number_of_jid(id: str) -> Option<str> {
+    if split_once_byte(id, '@') is .Some(pair) {
+        let (user, server) = pair
+        if server != PHONE_SERVER {
+            return .None
+        }
+        if !is_a_number(user) {
+            return .None
+        }
+        let i: u64 = 0
+        while i < user.len() {
+            let b = user.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            i += 1
+        }
+        return .Some(user.clone())
+    }
+    .None
+}
+
+/// One parameter of a query, still escaped.
+priv fn parameter(query: str, key: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    for pair in query.split("&") {
+        if split_once_byte(pair, '=') is .Some(kv) {
+            let (name, value) = kv
+            if name == key {
+                return .Some(value)
+            }
+        }
+    }
+    .None
+}
+
+/// Percent-decodes one query value.
+///
+/// `+` stays a plus rather than becoming a space: a number writes it as
+/// `%2B`, so this query is escaped, not form-encoded. An escape that is not
+/// two hex digits is kept as written, so a malformed link still opens its
+/// chat and still carries whatever template it could.
+priv fn decode(value: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(value.len())
+    let index: u64 = 0
+    while index < value.len() {
+        let b = value.byte(index)
+        if b == '%' && index + 2 < value.len() {
+            let high = hex_digit(value.byte(index + 1))
+            let low = hex_digit(value.byte(index + 2))
+            if high is .Some(h) {
+                if low is .Some(l) {
+                    bytes.push_byte(h * 16 + l)
+                    index += 3
+                    continue
+                }
+            }
+        }
+        bytes.push_byte(b)
+        index += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Percent-encodes what a one-line verb cannot carry verbatim.
+priv fn encode(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_ascii_alphanumeric_byte(b)
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+        {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            out.push(upper_hex_byte(b))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_ascii_alphanumeric_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+priv fn upper_hex_byte(value: u8) -> str {
+    let high = value / 16
+    let low = value % 16
+    let out = std.text.with_capacity(2)
+    if high < 10 {
+        out.push_scalar((48 + high).to_u32())
+    } else {
+        out.push_scalar((55 + high).to_u32())
+    }
+    if low < 10 {
+        out.push_scalar((48 + low).to_u32())
+    } else {
+        out.push_scalar((55 + low).to_u32())
+    }
+    out
+}
+
+priv fn split_once_byte(text: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == sep {
+            return .Some((
+                text[0..i].clone(),
+                text[i + 1..text.len()].clone(),
+            ))
+        }
+        i += 1
+    }
+    .None
+}
+
+const CHAT: str = "20123456789@s.whatsapp.net"
+
+test "a number in any formatting names one chat" {
+    for target in [
+        "20123456789",
+        "+20123456789",
+        "+20 123 456 789",
+        "+20 (123) 456-789",
+        "  20123456789  ",
+    ] {
+        let parsed = parse(target) ?? Request {}
+        assert parsed.chat == CHAT
+    }
+}
+
+test "a wa.me link names the same chat" {
+    for target in [
+        "https://wa.me/20123456789",
+        "http://wa.me/20123456789",
+        "https://wa.me/20123456789/",
+        "https://www.wa.me/20123456789",
+        "wa.me/20123456789",
+        "https://wa.me/%2B20123456789",
+    ] {
+        let parsed = parse(target) ?? Request {}
+        assert parsed.chat == CHAT
+    }
+}
+
+test "the uri the desktop entry passes names the chat" {
+    for target in [
+        "whatsapp://send?phone=20123456789",
+        "whatsapp-send://?phone=20123456789",
+        "whatsapp://send?phone=20123456789&text=hello",
+        "whatsapp://send?phone=%2B20123456789",
+        "https://api.whatsapp.com/send?phone=20123456789",
+    ] {
+        let parsed = parse(target) ?? Request {}
+        assert parsed.chat == CHAT
+    }
+}
+
+test "a link that only looks like one is refused" {
+    for target in [
+        "",
+        "   ",
+        "hello",
+        "reload-themes",
+        "--verbose",
+        "https://wa.me/",
+        "https://wa.me",
+        "https://example.com/20123456789",
+        "https://example.com/wa.me/20123456789",
+        "whatsapp://send?text=hello",
+        "https://example.com/?phone=20123456789",
+        "https://evil.test/send?phone=20123456789",
+        "phone=20123456789",
+    ] {
+        assert parse(target) is .None
+    }
+}
+
+test "digits among words are not a number" {
+    for target in [
+        "call 20123456789",
+        "20123456789 please",
+        "https://wa.me/abc20123456789",
+        "wa.me/20123456789abc",
+    ] {
+        assert parse(target) is .None
+    }
+}
+
+test "a query never lends its digits to the number" {
+    assert parse("https://wa.me/?text=20123456789") is .None
+    assert parse("https://wa.me/2012?text=999999") is .None
+    let chosen = parse("https://wa.me/20123456789?phone=999999999") ?? Request {}
+    assert chosen.chat == CHAT
+}
+
+test "a fragment is not part of the number or the template" {
+    let first = parse("https://wa.me/20123456789#section") ?? Request {}
+    assert first.chat == CHAT
+    let second = parse("20123456789#section") ?? Request {}
+    assert second.chat == CHAT
+    let third = parse("https://wa.me/20123456789?text=Hello#section") ?? Request {}
+    assert (third.text ?? "") == "Hello"
+    let fourth = parse("whatsapp://send?phone=20123456789&text=a%23b") ?? Request {}
+    assert (fourth.text ?? "") == "a#b"
+}
+
+test "a bare number takes formatting but not words" {
+    for target in ["+20 (123) 456-789", "+20-123-456-789", "+20.123.456.789"] {
+        let parsed = parse(target) ?? Request {}
+        assert parsed.chat == CHAT
+    }
+}
+
+test "a number that cannot be one is refused" {
+    for target in ["2026", "12345", "1234567890123456"] {
+        assert parse(target) is .None
+    }
+}
+
+test "the bounds of e_164 are inclusive" {
+    assert parse("123456") is .Some
+    assert parse("123456789012345") is .Some
+}
+
+test "a template arrives decoded" {
+    let first = parse("whatsapp://send?phone=20123456789&text=Hello%20there") ?? Request {}
+    assert (first.text ?? "") == "Hello there"
+    let second = parse("https://wa.me/20123456789?text=Hi%2C%20how%20are%20you%3F") ?? Request {}
+    assert (second.text ?? "") == "Hi, how are you?"
+    let third = parse("whatsapp://send?phone=20123456789&text=Caf%C3%A9%20%2B%2020") ?? Request {}
+    assert (third.text ?? "") == "Café + 20"
+}
+
+test "the template is read wherever it sits" {
+    let first = parse("whatsapp://send?text=Hi&phone=20123456789") ?? Request {}
+    assert (first.text ?? "") == "Hi"
+    let second = parse("https://wa.me/20123456789?text=%E2%9C%93") ?? Request {}
+    assert (second.text ?? "") == "✓"
+}
+
+test "a blank template is no template" {
+    for target in [
+        "whatsapp://send?phone=20123456789&text=",
+        "whatsapp://send?phone=20123456789&text=%20%20",
+        "20123456789",
+    ] {
+        let parsed = parse(target) ?? Request {}
+        assert parsed.text is .None
+    }
+}
+
+test "a malformed escape does not lose the text" {
+    let parsed = parse("whatsapp://send?phone=20123456789&text=a%ZZb") ?? Request {}
+    assert (parsed.text ?? "") == "a%ZZb"
+}
+
+test "a request survives the wire" {
+    let requests: Vec<Request> = [
+        Request { chat: CHAT, text: .None },
+        Request { chat: CHAT, text: .Some("Hello there") },
+        Request {
+            chat: CHAT,
+            text: .Some("Café ✓ +20, 100% sure\ttabbed\nnewline"),
+        },
+    ]
+    for request in requests {
+        let verb = request.verb()
+        assert !verb.contains("\n")
+        let back = Request.from_verb(verb[5..verb.len()].clone())
+        assert back == .Some(request.clone())
+    }
+}
+
+test "a blank template is not carried" {
+    let request = Request { chat: CHAT, text: .Some("  \t ") }
+    let verb = request.verb()
+    assert verb == "open ${CHAT}"
+    let back = Request.from_verb(verb[5..verb.len()].clone())
+    assert back == .Some(Request { chat: CHAT, text: .None })
+}
+
+test "a template never breaks the line" {
+    let request = Request { chat: CHAT, text: .Some("a\tb\nc d") }
+    let verb = request.verb()
+    let lines = verb.lines()
+    assert lines.len() == 1
+    let tabs: u64 = 0
+    let i: u64 = 0
+    while i < verb.len() {
+        if verb.byte(i) == '\t' {
+            tabs += 1
+        }
+        i += 1
+    }
+    assert tabs == 1
+}
+
+test "a verb naming anything else is refused" {
+    for verb in [
+        "",
+        "20123456789",
+        "12345@s.whatsapp.net",
+        "1234567890123456@s.whatsapp.net",
+        "notadigits@s.whatsapp.net",
+        "20123456789@lid",
+        "20123456789@s.whatsapp.net.evil",
+        "\u{2028}20123456789@s.whatsapp.net",
+    ] {
+        assert Request.from_verb(verb) is .None
+    }
+}

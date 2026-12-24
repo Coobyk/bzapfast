@@ -1,0 +1,87 @@
+//! Keeps the clipboard readable after the window closes.
+//!
+//! Ported from the pure logic of `src/clipboard.rs`: which clipboard MIME
+//! types carry a selection this process made, and whether that selection
+//! should be handed to a background source when the window goes away.
+//!
+//! Wayland gives the selection to a client, and the client answers every
+//! paste request itself. Closing the window to the tray destroyed it while
+//! eframe's loop kept running, so a selection winit still owned was never
+//! answered. The Rust module hands our text to a wl-clipboard-rs source of
+//! its own.
+//!
+//! Skipped, since they need the OS clipboard, threads or logging:
+//!
+//! - `keep_after_window`, which spawns the hand-off thread;
+//! - `hand_off`'s wl-clipboard-rs calls (reading the offered types, loading
+//!   our text and re-offering it as `text/plain` on the Regular clipboard);
+//! - the log lines. [`should_keep`] keeps the guards that decide whether the
+//!   hand-off happens at all.
+
+namespace zapfast_ui.clipboard
+
+/// The MIME type winit offers with a selection of its own, so it recognises
+/// it when the offer comes back and reads it from memory instead of waiting
+/// on an event loop that may not be running.
+pub const WINIT_SELECTION_PREFIX: str = "application/x-winit-selection;pid="
+
+/// Whether one MIME type names a selection `pid` made. Winit appends the
+/// display pointer after the pid, so only the start of the type identifies
+/// the process.
+pub fn is_ours_mime(mime: str, pid: u32) -> bool {
+    let marker = "${WINIT_SELECTION_PREFIX}${pid};"
+    mime.starts_with(marker)
+}
+
+/// Whether `types` carries a selection `pid` made.
+pub fn ours(types: Vec<str>, pid: u32) -> bool {
+    for mime in types {
+        if is_ours_mime(mime.clone(), pid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the window's selection is taken over when it goes: only while
+/// this process still owns it (another app may have copied since, and its
+/// own event loop answers for its selection) and only when it has text.
+pub fn should_keep(types: Vec<str>, pid: u32, text: str) -> bool {
+    if !ours(types, pid) {
+        return false
+    }
+    !text.is_empty()
+}
+
+priv fn types(mimes: str) -> Vec<str> {
+    mimes.split(" ")
+}
+
+test "a selection this process made is ours" {
+    let offered = types(
+        "text/plain application/x-winit-selection;pid=42;display=7f6d6e1a0c80",
+    )
+    assert ours(offered, 42)
+    assert !ours(offered, 41)
+}
+
+test "another process selection is not ours" {
+    let offered = types(
+        "text/plain application/x-winit-selection;pid=7;display=7f6d6e1a0c80",
+    )
+    assert !ours(offered, 42)
+}
+
+test "an ordinary selection is not ours" {
+    let offered = types("text/plain text/plain;charset=utf-8")
+    assert !ours(offered, 42)
+}
+
+test "only our own non-empty text is handed off" {
+    let mine = types("text/plain application/x-winit-selection;pid=42;display=7f6d6e1a0c80")
+    // Another app copied since this window did.
+    let theirs = types("text/plain application/x-winit-selection;pid=7;display=7f6d6e1a0c80")
+    assert should_keep(mine, 42, "hello")
+    assert !should_keep(mine, 42, "")
+    assert !should_keep(theirs, 42, "hello")
+}

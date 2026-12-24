@@ -1,0 +1,351 @@
+//! Wallpaper fitting and doodle tint, and the pure window-backdrop rules.
+//!
+//! Ported from the pure parts of the Rust `src/wallpaper.rs` (cover-fitting
+//! an image rectangle, and the doodle tile's tint over a background) and
+//! `src/backdrop.rs` (when the window is translucent, which compositor blurs
+//! it, and how an opaque window clears).
+//!
+//! Skipped, because they need egui, the desktop or image crates:
+//! - painting the wallpaper and tiling the doodle tile (`paint`, `paint_rect`,
+//!   `doodle_ink`'s painter loop);
+//! - the `Look` type, texture caching and upload (`image_texture`,
+//!   `forget_image`, `texture`, `rasterize`);
+//! - image decoding, copying and deleting (`decode`, `import`, `remove`,
+//!   `CustomImage`, `bounded`, `encode`);
+//! - per-platform window materials (`macos::vibrancy`, DWM Mica, window
+//!   handles) and logging; the platform predicates take the host values as
+//!   arguments instead.
+
+namespace zapfast_ui.backdrop
+
+/// A 2D vector, as `egui::Vec2` in the amount/area helpers.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+/// A rectangle in image UV space, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Vec2 = Vec2 {}
+    pub max: Vec2 = Vec2 {}
+}
+
+pub fn Rect.from_min_max(min: Vec2, max: Vec2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    r.max.x - r.min.x
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    r.max.y - r.min.y
+}
+
+/// The longest side a wallpaper image keeps.
+pub const MAX_SIDE: u32 = 2560;
+
+/// The extensions a copied wallpaper image may have.
+pub const EXTENSIONS: [str; 4] = ["jpg", "png", "webp", "gif"]
+
+/// The part of an image of `image` size that covers `area` while keeping its
+/// aspect ratio: the whole of its shorter dimension, centred on the longer.
+pub fn cover_uv(image: Vec2, area: Vec2) -> Rect {
+    let full = Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(1.0, 1.0))
+    if image.x <= 0.0 || image.y <= 0.0 || area.x <= 0.0 || area.y <= 0.0 {
+        return full
+    }
+    let image_aspect = image.x / image.y
+    let area_aspect = area.x / area.y
+    if image_aspect > area_aspect {
+        let visible = area_aspect / image_aspect
+        let left = (1.0 - visible) / 2.0
+        Rect.from_min_max(Vec2.new(left, 0.0), Vec2.new(left + visible, 1.0))
+    } else {
+        let visible = image_aspect / area_aspect
+        let top = (1.0 - visible) / 2.0
+        Rect.from_min_max(Vec2.new(0.0, top), Vec2.new(1.0, top + visible))
+    }
+}
+
+/// How far a doodle line's luma stands below a light background, as in
+/// WhatsApp Web's default light wallpaper: its beige doodle tile (ink
+/// rgb(156, 105, 72)) at opacity 0.1 over #F5F1EB.
+const DARK_INK_STEP: f32 = 12.8;
+
+/// How far a doodle line's luma stands above a dark background, as in
+/// WhatsApp Web's default dark wallpaper: its white doodle tile at opacity
+/// 0.06 over #161717.
+const LIGHT_INK_STEP: f32 = 14.0;
+
+const DARK_INK: u8 = 30;
+const LIGHT_INK: u8 = 255;
+
+/// The doodles' tint over `background`: whichever of near-black or white
+/// stands further from it, as opaque as it takes to differ from the
+/// background by WhatsApp's own step. Any theme colour then shows the doodles
+/// as faintly as WhatsApp's default wallpapers do, mid-tones included.
+pub fn doodle_ink(background: zapfast_ui.theme.Color32) -> zapfast_ui.theme.Color32 {
+    let luma = 0.2126 * background.r().to_f32()
+        + 0.7152 * background.g().to_f32()
+        + 0.0722 * background.b().to_f32();
+    let ink = if luma - DARK_INK.to_f32() > LIGHT_INK.to_f32() - luma {
+        DARK_INK
+    } else {
+        LIGHT_INK
+    };
+    let step = if ink == DARK_INK {
+        -DARK_INK_STEP
+    } else {
+        LIGHT_INK_STEP
+    };
+    // The ink chosen is always the further one, at least half of 225 away,
+    // so the alpha stays under a tenth.
+    let ideal = step / (ink.to_f32() - luma) * 255.0;
+    // egui stores and blends the tint premultiplied, rounded to a byte, so a
+    // step this small is kept by whichever neighbouring alpha draws closer.
+    let lower = zapfast_ui.theme.Color32.from_rgba_unmultiplied(
+        ink,
+        ink,
+        ink,
+        std.f32.floor(ideal).to_u8(),
+    );
+    let upper = zapfast_ui.theme.Color32.from_rgba_unmultiplied(
+        ink,
+        ink,
+        ink,
+        std.f32.ceil(ideal).to_u8(),
+    );
+    if (doodle_drawn(lower, luma) - step).abs() <= (doodle_drawn(upper, luma) - step).abs() {
+        lower
+    } else {
+        upper
+    }
+}
+
+/// How far a premultiplied tint's luma stands above the background's once
+/// blended as egui blends it.
+priv fn doodle_drawn(tint: zapfast_ui.theme.Color32, background_luma: f32) -> f32 {
+    tint.r().to_f32() - tint.a().to_f32() / 255.0 * background_luma
+}
+
+/// The platforms whose windows can ask to show the desktop through them.
+@derive(Copy, Eq)
+pub enum Platform {
+    MacOs,
+    Windows,
+    Linux,
+    Other,
+}
+
+/// Whether a theme whose window colour has alpha can make a transparent
+/// window here: macOS and Linux only. On an opaque surface its translucent
+/// pixels are never composited and leave trails (#593).
+pub fn see_through_supported(platform: Platform) -> bool {
+    platform == .MacOs || platform == .Linux
+}
+
+/// Whether to make the window transparent when it is created. The Messages
+/// theme needs it where the platform can show the desktop through it; a
+/// theme whose window colour has alpha also needs it on macOS and Linux.
+/// Other themes keep the opaque window they had.
+pub fn transparent_window(
+    messages: bool,
+    see_through: bool,
+    may_show_through: bool,
+    platform: Platform,
+) -> bool {
+    (messages && may_show_through) || (see_through && see_through_supported(platform))
+}
+
+/// Whether the session's compositor blurs translucent windows by itself:
+/// Hyprland, when both its instance signature and the desktop name say so,
+/// since either alone can be left over from another session.
+pub fn blurs(signature: bool, desktop: Option<str>) -> bool {
+    if !signature {
+        return false
+    }
+    if desktop is .Some(name) {
+        for part in name.split(":") {
+            if std.text.ascii_lower_str(part) == "hyprland" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The colour a frame clears to: `window`, made opaque on an opaque window,
+/// where alpha would leave the last frame's pixels behind.
+pub fn clear_color(window: zapfast_ui.theme.Color32, window_transparent: bool) -> zapfast_ui.theme.Color32 {
+    if window_transparent {
+        window
+    } else {
+        zapfast_ui.theme.Color32.from_rgb(window.r(), window.g(), window.b())
+    }
+}
+
+/// The per-window backdrop state that the Rust module keeps in atomics: the
+/// material is active this frame, and whether the window was made
+/// transparent.
+pub struct WindowState {
+    pub active: bool = false,
+    pub window_transparent: bool = false,
+}
+
+/// Records whether the window just made is transparent.
+pub fn WindowState.set_window_transparent(mut w: WindowState, transparent: bool) {
+    w.window_transparent = transparent
+}
+
+/// Clears to the window colour, keeping alpha only on a transparent window.
+pub fn WindowState.clear_color(w: WindowState, window: zapfast_ui.theme.Color32) -> zapfast_ui.theme.Color32 {
+    if w.window_transparent {
+        window
+    } else {
+        zapfast_ui.theme.Color32.from_rgb(window.r(), window.g(), window.b())
+    }
+}
+
+/// Records whether the platform accepted the material this frame.
+pub fn WindowState.apply(mut w: WindowState, accepted: bool) -> bool {
+    w.active = accepted
+    accepted
+}
+
+priv fn rect_close(a: Rect, b: Rect) -> bool {
+    (a.min.x - b.min.x).abs() < 1e-5
+        && (a.min.y - b.min.y).abs() < 1e-5
+        && (a.max.x - b.max.x).abs() < 1e-5
+        && (a.max.y - b.max.y).abs() < 1e-5
+}
+
+test "cover fit fills the area and crops the centre" {
+    let full = Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(1.0, 1.0))
+    assert rect_close(cover_uv(Vec2.new(1600.0, 900.0), Vec2.new(800.0, 450.0)), full)
+    // A wide image in a square keeps its middle square.
+    assert rect_close(
+        cover_uv(Vec2.new(2000.0, 1000.0), Vec2.new(500.0, 500.0)),
+        Rect.from_min_max(Vec2.new(0.25, 0.0), Vec2.new(0.75, 1.0)),
+    )
+    // A tall image in a wide area keeps its middle band.
+    assert rect_close(
+        cover_uv(Vec2.new(1000.0, 2000.0), Vec2.new(800.0, 400.0)),
+        Rect.from_min_max(Vec2.new(0.0, 0.375), Vec2.new(1.0, 0.625)),
+    )
+    // The shown part always has the area's aspect ratio.
+    let uv = cover_uv(Vec2.new(1234.0, 567.0), Vec2.new(300.0, 700.0))
+    let shown_x = uv.width() * 1234.0
+    let shown_y = uv.height() * 567.0
+    assert (shown_x / shown_y - 300.0 / 700.0).abs() < 1e-4
+    assert rect_close(cover_uv(Vec2.new(0.0, 10.0), Vec2.new(10.0, 10.0)), full)
+    assert rect_close(cover_uv(Vec2.new(10.0, 10.0), Vec2.new(0.0, 0.0)), full)
+}
+
+priv fn doodle_over(channel: u8, ink: u8, alpha: f32) -> f32 {
+    ink.to_f32() + channel.to_f32() * (1.0 - alpha)
+}
+
+/// How far a doodle line's luma moves from `background` once its tint is
+/// drawn over it as egui draws it: premultiplied, blended in gamma space.
+priv fn doodle_step(background: zapfast_ui.theme.Color32) -> f32 {
+    let tint = doodle_ink(background)
+    let alpha = tint.a().to_f32() / 255.0
+    let before = 0.2126 * background.r().to_f32()
+        + 0.7152 * background.g().to_f32()
+        + 0.0722 * background.b().to_f32()
+    let after = 0.2126 * doodle_over(background.r(), tint.r(), alpha)
+        + 0.7152 * doodle_over(background.g(), tint.g(), alpha)
+        + 0.0722 * doodle_over(background.b(), tint.b(), alpha)
+    after - before
+}
+
+priv fn doodle_close(background: zapfast_ui.theme.Color32, whatsapp: f32) -> bool {
+    (doodle_step(background) - whatsapp).abs() <= 0.5
+}
+
+test "doodles show equally faintly on every background" {
+    for level in 0..256 {
+        let v = level.to_u8()
+        for background in [
+            zapfast_ui.theme.Color32.from_rgb(v, v, v),
+            zapfast_ui.theme.Color32.from_rgb(v, 0, 0),
+            zapfast_ui.theme.Color32.from_rgb(0, v, v / 2),
+        ] {
+            let step = doodle_step(background)
+            // Dark lines on light colours, light lines on dark ones, each
+            // within the half step of alpha a byte cannot resolve.
+            let light = 0.2126 * background.r().to_f32()
+                + 0.7152 * background.g().to_f32()
+                + 0.0722 * background.b().to_f32();
+            let wanted = if light > 142.5 { -DARK_INK_STEP } else { LIGHT_INK_STEP }
+            assert (step - wanted).abs() <= 0.5
+        }
+    }
+}
+
+test "doodles match whatsapp web's default wallpapers" {
+    assert doodle_close(zapfast_ui.theme.Color32.from_rgb(0x16, 0x17, 0x17), 13.9)
+    assert doodle_close(zapfast_ui.theme.Color32.from_rgb(0x0B, 0x14, 0x1A), 14.2)
+    assert doodle_close(zapfast_ui.theme.Color32.from_rgb(0xF5, 0xF1, 0xEB), -12.8)
+    // Our light theme keeps WhatsApp's earlier #EFEAE2, at the same step.
+    assert doodle_close(zapfast_ui.theme.Color32.from_rgb(0xEF, 0xEA, 0xE2), -12.8)
+    assert doodle_ink(zapfast_ui.theme.Color32.from_rgb(22, 23, 23)).a() == 15
+    assert doodle_ink(zapfast_ui.theme.Color32.from_rgb(11, 20, 26)).a() == 15
+    assert doodle_ink(zapfast_ui.theme.Color32.from_rgb(245, 241, 235)).a() == 16
+    assert doodle_ink(zapfast_ui.theme.Color32.from_rgb(239, 234, 226)).a() == 16
+}
+
+test "only a blurring compositor gets translucency" {
+    assert blurs(true, .Some("Hyprland"))
+    assert blurs(true, .Some("Hyprland:wlroots"))
+    // A signature left over, or a desktop name alone, is not enough.
+    assert !blurs(true, .Some("GNOME"))
+    assert !blurs(true, .None)
+    assert !blurs(false, .Some("Hyprland"))
+    assert !blurs(false, .Some("KDE"))
+}
+
+test "opaque themes use an opaque window" {
+    assert !transparent_window(false, false, true, .Linux)
+    assert !transparent_window(false, false, true, .MacOs)
+    assert transparent_window(true, false, true, .Linux)
+    assert transparent_window(true, false, true, .MacOs)
+    // Where the platform cannot show through, Messages stays opaque.
+    assert !transparent_window(true, false, false, .Linux)
+    assert !transparent_window(true, false, false, .Windows)
+}
+
+test "a see-through theme gets a transparent window on macos and linux" {
+    assert see_through_supported(.Linux)
+    assert see_through_supported(.MacOs)
+    assert !see_through_supported(.Windows)
+    assert !see_through_supported(.Other)
+    assert transparent_window(false, true, false, .Linux)
+    assert transparent_window(false, true, false, .MacOs)
+    assert !transparent_window(false, true, false, .Windows)
+    assert !transparent_window(false, true, false, .Other)
+
+    let glass = zapfast_ui.theme.Color32.from_rgba_premultiplied(0, 0, 0, 0)
+    let state = WindowState {}
+    assert state.clear_color(glass).a() == 255
+    state.set_window_transparent(true)
+    assert state.clear_color(glass) == glass
+    state.set_window_transparent(false)
+    assert state.clear_color(glass).a() == 255
+}
+
+test "only the accepted material turns the backdrop on" {
+    let state = WindowState {}
+    assert !state.active
+    assert state.apply(true)
+    assert state.active
+    assert !state.apply(false)
+    assert !state.active
+}

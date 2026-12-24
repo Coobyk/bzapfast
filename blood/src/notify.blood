@@ -1,0 +1,790 @@
+//! Notification content shaping and suppression decisions.
+//!
+//! Ported from the pure logic of `src/notify.rs`: the title and body a
+//! notification carries (including the hidden ones while the app is locked),
+//! the unread badge description, the per-chat/per-account notification
+//! throttle, and the pending-notification wait list that closes or releases
+//! notifications when a chat is read, the app locks, or newer notifications
+//! exceed the waiting limit.
+//!
+//! Timestamps are supplied by the caller in seconds (`now`), and stopping a
+//! pending notification is recorded in [`Notifications`] rather than sent
+//! through a one-shot channel. [`Notifications.before_showing`] answers what a
+//! delivery thread asked the channel afterwards: show and wait, show without
+//! waiting because it was released, or do not show because its chat was read.
+//!
+//! Skipped (platform and worker work that stays in the native shell):
+//!
+//! - platform delivery (`Notifications.show`, `deliver`, the thread and
+//!   runtime per notification, `fastframe-notifications` adapters, the
+//!   desktop app identity and the `include_bytes!` icon);
+//! - activation-token handoff to the next window (`hand_to_next_window`),
+//!   because Blood owns no window environment here;
+//! - playing notification sounds (`play_sound`, `native_sound`,
+//!   `played_by_notification`, the bundled Pidgin WAV files and the
+//!   platform's system sound);
+//! - build and packaging checks (`Info.plist`, `bundle.sh`, the Windows
+//!   installer) and the real-desktop test.
+
+namespace zapfast_ui.notify
+
+/// Notifications that may still wait for a click. Each waiting notification
+/// holds a thread and a desktop connection, so the oldest is released first
+/// when this limit is reached.
+pub const WAITING_LIMIT: u64 = 32
+
+/// How long a limited chat stays quiet after a notification, in seconds.
+pub const THROTTLE_WINDOW_SECS: i64 = 10 * 60
+
+/// Chat and message a clicked notification opens. The message id travels
+/// with the click, so the reader lands on what was announced instead of on
+/// the end of the chat. An incoming call has no message.
+@derive(Eq)
+pub struct NotificationTarget {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub chat: str = ""
+    pub message: Option<str> = .None
+}
+
+/// The xdg-activation token a notification server sends with a click
+/// (GNOME and KDE do), for the window raised in answer. Each is single use,
+/// and it is never shown or logged.
+@derive(Eq)
+pub struct ActivationToken {
+    priv token: str
+}
+
+pub fn ActivationToken.new(token: str) -> ActivationToken {
+    ActivationToken { token: token.clone() }
+}
+
+/// A clicked notification: what it opens, and the token for the window that
+/// comes up for it, when the server sent one. An empty token is no token.
+@derive(Eq)
+pub struct Click {
+    pub target: NotificationTarget = NotificationTarget {}
+    pub activation: Option<ActivationToken> = .None
+}
+
+pub fn Click.new(target: NotificationTarget, activation_token: Option<str>) -> Click {
+    let activation: Option<ActivationToken> = .None
+    if activation_token is .Some(token) {
+        if !token.is_empty() {
+            activation = .Some(ActivationToken.new(token))
+        }
+    }
+    Click {
+        target: target.clone(),
+        activation: activation,
+    }
+}
+
+pub fn Click.from_target(target: NotificationTarget) -> Click {
+    Click.new(target, .None)
+}
+
+/// The key a call's notification waits under, apart from the chat's message
+/// notifications: answering a call takes back its own notification and
+/// leaves a message that arrived meanwhile on the desktop.
+priv fn call_key(chat: str) -> str {
+    "call:${chat}"
+}
+
+/// The account and chat a pending notification or throttle belongs to.
+@derive(Eq, Hash)
+pub struct ChatKey {
+    pub account: str = ""
+    pub chat: str = ""
+}
+
+/// How a notification stops waiting for a click.
+@derive(Copy, Eq)
+pub enum Stop {
+    /// The chat was read: take the notification off the desktop.
+    Close,
+    /// Newer notifications took its place: leave it on the desktop, but stop
+    /// waiting, so a click on it no longer opens the chat.
+    Release,
+}
+
+/// What a still-waiting notification is doing.
+@derive(Copy, Eq)
+pub enum WaitState {
+    /// Still waiting for a click; show it and wait.
+    waiting,
+    /// Released by the waiting limit; show it, but do not wait.
+    released,
+    /// Its chat was read or the app locked; do not show it.
+    closed,
+    /// Shown and consumed, or the caller let it go.
+    done,
+}
+
+/// A registered notification, matching one entry in [`Notifications`].
+pub struct Wait {
+    pub key: ChatKey = ChatKey {}
+    pub order: u64 = 0
+}
+
+/// One notification the delivery thread still holds.
+pub struct Waiter {
+    pub key: ChatKey = ChatKey {}
+    pub order: u64 = 0
+    pub state: WaitState = .waiting
+}
+
+/// The per-chat throttle and the pending notifications. Throttle times are
+/// monotonic seconds supplied by the caller.
+pub struct Notifications {
+    pub waiters: Vec<Waiter> = []
+    /// Registration order, so the oldest waiting notification is released
+    /// first.
+    pub registered: u64 = 0
+    /// When each limited chat last showed a notification. A failed delivery
+    /// undoes the wait through [`Notifications.undo_throttle`].
+    pub throttle: Map<ChatKey, i64> = Map.new()
+}
+
+/// A captured throttle start, so a failed delivery can end the wait it
+/// started without ending a newer one that has replaced it.
+pub struct ThrottleUndo {
+    pub key: ChatKey = ChatKey {}
+    pub started: Option<i64> = .None
+}
+
+priv fn key_of(account: zapfast_ui.model.AccountId, chat: str) -> ChatKey {
+    ChatKey {
+        account: account.as_str(),
+        chat: chat.clone(),
+    }
+}
+
+/// How many notifications are still waiting for a click.
+pub fn Notifications.waiting(n: Notifications) -> u64 {
+    let count: u64 = 0
+    for waiter in n.waiters {
+        if waiter.state == .waiting {
+            count += 1
+        }
+    }
+    count
+}
+
+fn Notifications.prune_done(mut n: Notifications) {
+    let kept: Vec<Waiter> = []
+    for waiter in n.waiters {
+        if waiter.state != .done {
+            kept.push(waiter.clone())
+        }
+    }
+    n.waiters = kept
+}
+
+fn Notifications.release_oldest(mut n: Notifications) -> bool {
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].state == .waiting {
+            n.waiters[index].state = .released
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+/// Registers a notification before delivery starts, so reading a chat while
+/// its notification is still being delivered cannot leave a stale one.
+pub fn Notifications.register(
+    mut n: Notifications,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+) -> Wait {
+    n.prune_done()
+    while n.waiting() >= WAITING_LIMIT {
+        if !n.release_oldest() {
+            break
+        }
+    }
+    n.registered += 1
+    let key = key_of(account, chat)
+    let wait = Wait {
+        key: key.clone(),
+        order: n.registered,
+    }
+    n.waiters.push(Waiter {
+        key: key,
+        order: n.registered,
+        state: .waiting,
+    })
+    wait
+}
+
+/// Closes every waiting notification for `chat` on `account`.
+pub fn Notifications.clear(
+    mut n: Notifications,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+) {
+    let id = account.as_str()
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].key.account == id
+            && n.waiters[index].key.chat == chat
+            && n.waiters[index].state == .waiting
+        {
+            n.waiters[index].state = .closed
+        }
+        index += 1
+    }
+}
+
+/// Takes back a call's notification, and only that one.
+pub fn Notifications.clear_call(
+    mut n: Notifications,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+) {
+    n.clear(account, call_key(chat))
+}
+
+/// Whether a notification for this chat may be shown at `now`. A chat whose
+/// notifications are `limited` is allowed once, then refused for
+/// [`THROTTLE_WINDOW_SECS`] counted from the notification that was shown;
+/// refused messages do not extend the wait. The wait starts here, so a burst
+/// of messages shows one notification.
+pub fn Notifications.allow(
+    mut n: Notifications,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+    now: i64,
+    limited: bool,
+) -> bool {
+    if !limited {
+        return true
+    }
+    let key = key_of(account, chat)
+    if n.throttle.lookup(key.clone()) is .Some(last) {
+        let elapsed = if now > last { now - last } else { 0 }
+        if elapsed < THROTTLE_WINDOW_SECS {
+            return false
+        }
+    }
+    n.throttle.insert(key, now)
+    true
+}
+
+/// Lets the chat's next message notify at once, because the chat was looked
+/// at.
+pub fn Notifications.reset_throttle(
+    mut n: Notifications,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+) {
+    let _ = n.throttle.remove(key_of(account, chat))
+}
+
+/// Captures the throttle start for `chat`, so a delivery that failed can end
+/// the wait it started.
+pub fn Notifications.undo_throttle(
+    n: Notifications,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+) -> ThrottleUndo {
+    let key = key_of(account, chat)
+    ThrottleUndo {
+        key: key.clone(),
+        started: n.throttle.lookup(key),
+    }
+}
+
+/// Ends the wait captured by [`Notifications.undo_throttle`], unless a newer
+/// one has replaced it.
+pub fn Notifications.undo(mut n: Notifications, undo: ThrottleUndo) {
+    if undo.started is .Some(started) {
+        let current: Option<i64> = n.throttle.lookup(undo.key.clone())
+        if current is .Some(value) {
+            let same = value == started
+            if same {
+                let _ = n.throttle.remove(undo.key.clone())
+            }
+        }
+    }
+}
+
+/// Closes an account's notifications and forgets its throttle times.
+pub fn Notifications.clear_account(
+    mut n: Notifications,
+    account: zapfast_ui.model.AccountId,
+) {
+    let id = account.as_str()
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].key.account == id && n.waiters[index].state == .waiting {
+            n.waiters[index].state = .closed
+        }
+        index += 1
+    }
+    let fresh: Map<ChatKey, i64> = Map.new()
+    for key in n.throttle.keys_view() {
+        if key.account != id {
+            if n.throttle.lookup(key.clone()) is .Some(at) {
+                fresh.insert(key.clone(), at)
+            }
+        }
+    }
+    n.throttle = fresh
+}
+
+/// Closes every waiting notification, keeping the throttle waits (locking
+/// the app closes notifications but keeps the waits).
+pub fn Notifications.clear_all(mut n: Notifications) {
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].state == .waiting {
+            n.waiters[index].state = .closed
+        }
+        index += 1
+    }
+}
+
+/// Marks a notification finished, so it no longer counts against
+/// [`WAITING_LIMIT`] (the delivery thread dropped its receiver).
+pub fn Notifications.finish(mut n: Notifications, wait: Wait) {
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].order == wait.order {
+            n.waiters[index].state = .done
+            return
+        }
+        index += 1
+    }
+}
+
+/// What a still waiting notification was told meanwhile: `.None` when its
+/// chat was read (don't show it), else whether it may wait for a click. A
+/// notification released in a burst before it appeared is still shown.
+pub fn Notifications.before_showing(mut n: Notifications, wait: Wait) -> Option<bool> {
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].order == wait.order {
+            if n.waiters[index].state == .waiting {
+                return .Some(true)
+            }
+            if n.waiters[index].state == .released {
+                n.waiters[index].state = .done
+                return .Some(false)
+            }
+            n.waiters[index].state = .done
+            return .None
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The stop recorded for a notification, or `.None` while it is still
+/// waiting.
+pub fn Notifications.stop(n: Notifications, wait: Wait) -> Option<Stop> {
+    let index: u64 = 0
+    while index < n.waiters.len() {
+        if n.waiters[index].order == wait.order {
+            if n.waiters[index].state == .released {
+                return .Some(.Release)
+            }
+            if n.waiters[index].state == .closed {
+                return .Some(.Close)
+            }
+            return .None
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The title and body of a notification while the app lock is on, or with
+/// notification content turned off, which name neither the chat nor the
+/// sender and carry none of the message. The body has a context of its own:
+/// without one, catalogs gave it the composer placeholder's translation.
+pub fn locked_lines(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> (str, str) {
+    (
+        "ZapFast",
+        zapfast_ui.i18n.pgettext(catalog, locale, "notification", "New message"),
+    )
+}
+
+/// Fills each `{name}` of a translated template with the value given for
+/// `name`, in a single pass over the template. A value that itself contains
+/// `{name}` is never filled again, and braces that name no value stay as
+/// written.
+priv fn fill(template: str, names: [str], values: [str]) -> str {
+    let out = std.text.with_capacity(template.len())
+    let rest = template.clone()
+    loop {
+        let open: Option<u64> = try {
+            Option.Some(rest.find("{")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let .Some(at) = open else {
+            out.push(rest.clone())
+            break
+        }
+        out.push(rest[0..at].clone())
+        let after = rest[at + 1..].clone()
+        let close: Option<u64> = try {
+            Option.Some(after.find("}")?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        let matched = false
+        if close is .Some(end) {
+            let name = after[0..end].clone()
+            let index: u64 = 0
+            while index < names.len() {
+                if names[index] == name {
+                    out.push(values[index].clone())
+                    rest = after[end + 1..].clone()
+                    matched = true
+                    break
+                }
+                index += 1
+            }
+        }
+        if !matched {
+            out.push("{")
+            rest = after
+        }
+    }
+    out
+}
+
+/// Builds the notification title and body, including the group sender.
+pub fn lines(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    chat_name: str,
+    is_group: bool,
+    sender: str,
+    summary: str,
+    account: Option<str>,
+) -> (str, str) {
+    let body = if is_group {
+        fill(
+            zapfast_ui.i18n.gettext(catalog, locale, "{sender}: {summary}"),
+            ["sender", "summary"],
+            [sender.clone(), summary.clone()],
+        )
+    } else {
+        summary.clone()
+    }
+    let title = if account is .Some(name) {
+        fill(
+            zapfast_ui.i18n.gettext(catalog, locale, "{chat_name} · {account}"),
+            ["chat_name", "account"],
+            [chat_name.clone(), name.clone()],
+        )
+    } else {
+        chat_name.clone()
+    }
+    (title, body)
+}
+
+/// The localized accessible text for the Windows unread overlay.
+pub fn badge_description(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    count: u64,
+) -> str {
+    let phrase = zapfast_ui.i18n.ngettext(
+        catalog,
+        locale,
+        "{} unread message",
+        "{} unread messages",
+        count,
+    )
+    phrase.replace("{}", "${count}")
+}
+
+/// The name of the sound file packaged with the app, when the notification
+/// itself plays it.
+pub fn sound_file(sound: zapfast_ui.settings.NotificationSound) -> Option<str> {
+    match sound {
+        .receive => .Some("zapfast-receive.wav"),
+        .alert => .Some("zapfast-alert.wav"),
+        _ => .None,
+    }
+}
+
+test "hidden notification says new message in every language" {
+    let english = zapfast_ui.i18n.Catalog {}
+    assert locked_lines(english, zapfast_ui.i18n.Locale.English) == ("ZapFast", "New message")
+
+    let translations: Vec<(zapfast_ui.i18n.Locale, str, str)> = [
+        (zapfast_ui.i18n.Locale.PortugueseBrazil, "Nova mensagem", "pt-BR"),
+        (zapfast_ui.i18n.Locale.German, "Neue Nachricht", "de"),
+        (zapfast_ui.i18n.Locale.Spanish, "Mensaje nuevo", "es"),
+        (zapfast_ui.i18n.Locale.French, "Nouveau message", "fr"),
+        (zapfast_ui.i18n.Locale.ChineseSimplified, "新消息", "zh-Hans"),
+    ]
+    for entry in translations {
+        let entries: Map<str, Vec<str>> = Map.new()
+        entries.insert(
+            zapfast_ui.i18n.contextual_key("notification", "New message"),
+            [entry.1.clone()],
+        )
+        let catalog = zapfast_ui.i18n.Catalog { entries: entries }
+        assert locked_lines(catalog, entry.0).1 == entry.1
+    }
+}
+
+test "badge description agrees with the count" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert badge_description(catalog, zapfast_ui.i18n.Locale.English, 1) == "1 unread message"
+    assert badge_description(catalog, zapfast_ui.i18n.Locale.English, 3) == "3 unread messages"
+}
+
+test "a group names the sender and a chat does not" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert lines(
+        catalog,
+        zapfast_ui.i18n.Locale.English,
+        "Rust Berlin",
+        true,
+        "Mira",
+        "Save me a seat",
+        .None,
+    ) == ("Rust Berlin", "Mira: Save me a seat")
+    assert lines(
+        catalog,
+        zapfast_ui.i18n.Locale.English,
+        "Ada Lovelace",
+        false,
+        "Ada Lovelace",
+        "Photo",
+        .Some("Work"),
+    ).0 == "Ada Lovelace · Work"
+    assert lines(
+        catalog,
+        zapfast_ui.i18n.Locale.English,
+        "Ada Lovelace",
+        false,
+        "Ada Lovelace",
+        "Photo",
+        .None,
+    ) == ("Ada Lovelace", "Photo")
+}
+
+test "a name that reads like a placeholder is put in as it is" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    assert lines(
+        catalog,
+        zapfast_ui.i18n.Locale.English,
+        "{account}",
+        true,
+        "{summary}",
+        "Hello",
+        .Some("Work"),
+    ) == ("{account} · Work", "{summary}: Hello")
+}
+
+test "bundled sounds are named for the notification" {
+    assert sound_file(.receive) == .Some("zapfast-receive.wav")
+    assert sound_file(.alert) == .Some("zapfast-alert.wav")
+    assert sound_file(.system) is .None
+    assert sound_file(.none) is .None
+    assert sound_file(.custom("/a.wav")) is .None
+}
+
+test "answering a call leaves its chat's message notifications alone" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let message = notes.register(one, "a")
+    let call = notes.register(one, "call:a")
+    notes.clear_call(one, "a")
+    assert notes.stop(call) == .Some(.Close)
+    assert notes.stop(message) is .None
+}
+
+test "reading cancels delivered and pending notifications for only that chat" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let first = notes.register(one, "a")
+    let second = notes.register(one, "a")
+    let other = notes.register(one, "b")
+    notes.clear(one, "a")
+    assert notes.stop(first) == .Some(.Close)
+    assert notes.stop(second) == .Some(.Close)
+    assert notes.stop(other) is .None
+    let next = notes.register(one, "a")
+    assert notes.stop(next) is .None
+    notes.clear_all()
+    assert notes.stop(other) == .Some(.Close)
+    assert notes.stop(next) == .Some(.Close)
+}
+
+test "a limited chat notifies once then waits ten minutes" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let start: i64 = 1000
+    assert notes.allow(one, "a", start, true)
+    assert !notes.allow(one, "a", start + 1, true)
+    // Refused messages do not push the end of the wait back.
+    assert !notes.allow(one, "a", start + 599, true)
+    assert notes.allow(one, "a", start + THROTTLE_WINDOW_SECS, true)
+    assert !notes.allow(one, "a", start + THROTTLE_WINDOW_SECS, true)
+}
+
+test "a notification that was not shown does not start the wait" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let start: i64 = 1000
+    assert notes.allow(one, "a", start, true)
+    let undo = notes.undo_throttle(one, "a")
+    notes.undo(undo)
+    assert notes.allow(one, "a", start, true)
+
+    // A wait that has since been replaced is left alone.
+    let undo = notes.undo_throttle(one, "a")
+    notes.reset_throttle(one, "a")
+    let later = start + THROTTLE_WINDOW_SECS
+    assert notes.allow(one, "a", later, true)
+    notes.undo(undo)
+    assert !notes.allow(one, "a", later, true)
+}
+
+test "unlimited chats always notify and leave no state" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let start: i64 = 1000
+    assert notes.allow(one, "a", start, false)
+    assert notes.allow(one, "a", start, false)
+    assert notes.throttle.len() == 0
+}
+
+test "opening a chat lets its next message notify" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let start: i64 = 1000
+    assert notes.allow(one, "a", start, true)
+    assert notes.allow(one, "b", start, true)
+    notes.reset_throttle(one, "a")
+    assert notes.allow(one, "a", start, true)
+    assert !notes.allow(one, "b", start, true)
+}
+
+test "the wait is kept per account and chat" {
+    let notes = Notifications {}
+    let start: i64 = 1000
+    assert notes.allow(zapfast_ui.model.AccountId { value: "1" }, "a", start, true)
+    assert notes.allow(zapfast_ui.model.AccountId { value: "2" }, "a", start, true)
+    assert notes.allow(zapfast_ui.model.AccountId { value: "1" }, "b", start, true)
+    assert !notes.allow(zapfast_ui.model.AccountId { value: "1" }, "a", start, true)
+    notes.clear_account(zapfast_ui.model.AccountId { value: "1" })
+    assert notes.allow(zapfast_ui.model.AccountId { value: "1" }, "a", start, true)
+    assert !notes.allow(zapfast_ui.model.AccountId { value: "2" }, "a", start, true)
+    // Locking the app closes notifications but keeps the waits.
+    notes.clear_all()
+    assert !notes.allow(zapfast_ui.model.AccountId { value: "2" }, "a", start, true)
+}
+
+test "expired notifications do not accumulate" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let dead = notes.register(one, "a")
+    notes.finish(dead)
+    let _next = notes.register(one, "b")
+    assert notes.waiting() == 1
+}
+
+test "the oldest waiting notification is released without closing it" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let waiting: Vec<Wait> = []
+    let index: u64 = 0
+    while index < WAITING_LIMIT {
+        waiting.push(notes.register(one, "chat ${index % 3}"))
+        index += 1
+    }
+    let newest = notes.register(one, "chat 0")
+    assert notes.stop(waiting[0]) == .Some(.Release)
+    let later = 1
+    while later < waiting.len() {
+        assert notes.stop(waiting[later]) is .None
+        later += 1
+    }
+    assert notes.stop(newest) is .None
+    assert notes.waiting() == WAITING_LIMIT
+
+    // Reading a chat still closes what is left of it.
+    notes.clear(one, "chat 0")
+    assert notes.stop(newest) == .Some(.Close)
+    assert notes.stop(waiting[3]) == .Some(.Close)
+    assert notes.stop(waiting[1]) is .None
+}
+
+test "a notification released before it appears is still shown" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let first = notes.register(one, "a")
+    let read = notes.register(one, "b")
+    let waiting: Vec<Wait> = []
+    let index: u64 = 0
+    while index < WAITING_LIMIT - 1 {
+        waiting.push(notes.register(one, "chat ${index}"))
+        index += 1
+    }
+    notes.clear(one, "b")
+    assert notes.before_showing(first) == .Some(false)
+    assert notes.before_showing(read) is .None
+    let fresh = notes.register(one, "c")
+    assert notes.before_showing(fresh) == .Some(true)
+}
+
+test "finished notifications do not count against the limit" {
+    let notes = Notifications {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let index: u64 = 0
+    while index < WAITING_LIMIT * 2 {
+        let wait = notes.register(one, "chat ${index}")
+        notes.finish(wait)
+        index += 1
+    }
+    assert notes.waiting() == 0
+    let waiting: Vec<Wait> = []
+    let later: u64 = 0
+    while later < WAITING_LIMIT {
+        waiting.push(notes.register(one, "chat ${later}"))
+        later += 1
+    }
+    for wait in waiting {
+        assert notes.stop(wait) is .None
+    }
+}
+
+test "a click carries its activation token without showing it" {
+    let target = NotificationTarget {
+        account: zapfast_ui.model.AccountId { value: "1" },
+        chat: "1@s.whatsapp.net",
+        message: .Some("m1"),
+    }
+    let click = Click.new(target, .Some("gnome-shell/ZapFast/42"))
+    assert click.target.chat == "1@s.whatsapp.net"
+    assert click.target.message == .Some("m1")
+    assert click.activation is .Some
+    assert Click.new(target, .Some("")).activation is .None
+    assert Click.from_target(target).activation is .None
+}
+
+test "reading one account leaves the same chat on another" {
+    let notes = Notifications {}
+    let first = zapfast_ui.model.AccountId { value: "1" }
+    let second = zapfast_ui.model.AccountId { value: "2" }
+    let theirs = notes.register(second, "shared")
+    notes.clear(first, "shared")
+    assert notes.stop(theirs) is .None
+    notes.clear(second, "shared")
+    assert notes.stop(theirs) == .Some(.Close)
+}

@@ -1,0 +1,369 @@
+//! Sticker store bookkeeping and content-hash naming rules.
+//!
+//! Ported from `src/backend/sticker_store.rs`: lowercase content hashes and
+//! WebP file names, local pack manifests, pack selection and ordering, and
+//! saved sticker ordering.
+//!
+//! Skipped: filesystem reads and writes, directory scans, modification-time
+//! lookups, folder creation, copying and deleting WebP files, and reading or
+//! writing `pack.json`. Callers supply those facts through `PackEntry` and
+//! `SavedEntry`.
+
+namespace zapfast_ui.sticker_store
+
+/// The file that describes a pack's name, kind, and sticker order.
+pub const MANIFEST: str = "pack.json"
+
+/// A pack's `pack.json`. Imported packs written before it existed have none.
+@derive(Eq, Default)
+pub struct Manifest {
+    pub name: str = ""
+    /// Put together in ZapFast rather than imported.
+    pub local: bool = false
+    /// Creation time in Unix seconds, which orders local packs.
+    pub created: i64 = 0
+    /// File names in the order the stickers were added.
+    pub stickers: Vec<str> = []
+}
+
+/// One pack folder's contents as read by the caller.
+pub struct PackEntry {
+    pub dir: str = ""
+    /// The folder's own name, used when the manifest has no name.
+    pub dir_name: str = ""
+    /// The full paths of the files found in the folder.
+    pub files: Vec<str> = []
+    pub manifest: Option<Manifest> = .None
+    /// The folder's modification time in Unix seconds.
+    pub modified: i64 = 0,
+}
+
+/// One saved sticker file and its modification time.
+pub struct SavedEntry {
+    pub path: str = ""
+    pub modified: i64 = 0,
+}
+
+priv struct RankedPack {
+    when: i64,
+    name: str,
+    pack: zapfast_ui.model.StickerPack,
+}
+
+/// Lowercase hex SHA-256 of a sticker's bytes, its identity everywhere.
+pub fn content_hash(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// The file name a sticker with this content hash is stored under.
+pub fn sticker_file_name(hash: str) -> str {
+    "${hash}.webp"
+}
+
+/// Whether a path has a `webp` extension.
+pub fn is_webp(path: str) -> bool {
+    if std.path.extension_view(path) is .Some(extension) {
+        extension == "webp"
+    } else {
+        false
+    }
+}
+
+/// The last path component, ignoring trailing separators.
+priv fn base_name(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        if path.byte(at) == '/' || path.byte(at) == '\\' {
+            start = at + 1
+        }
+        at += 1
+    }
+    if start >= end {
+        .None
+    } else {
+        .Some(path[start..end].clone())
+    }
+}
+
+priv fn display_name(dir_name: str, manifest: Option<Manifest>) -> str {
+    if manifest is .Some(m) {
+        if !m.name.trim().is_empty() {
+            return m.name.clone()
+        }
+    }
+    dir_name.clone()
+}
+
+priv fn member_rank(manifest: Manifest, path: str) -> Option<u64> {
+    let name = base_name(path) ?? ""
+    for index in 0..manifest.stickers.len() {
+        if manifest.stickers[index] == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn member_order(manifest: Manifest, a: str, b: str) -> std.Ordering {
+    let a_rank = member_rank(manifest.clone(), a)
+    let b_rank = member_rank(manifest, b)
+    if a_rank is .Some(a_index) {
+        if b_rank is .Some(b_index) {
+            return a_index.cmp(b_index)
+        }
+        return std.Ordering.Less
+    }
+    if b_rank is .Some(_) {
+        return std.Ordering.Greater
+    }
+    a.cmp(b)
+}
+
+/// Every pack, newest first. Local packs keep their creation order even as
+/// stickers are added, and an empty local pack still lists so it can receive
+/// its first sticker. Imported empty packs are hidden. Equal times sort by
+/// name. The caller supplies each folder's manifest, files and modification
+/// time.
+pub fn packs(entries: Vec<PackEntry>) -> Vec<zapfast_ui.model.StickerPack> {
+    let ranked: Vec<RankedPack> = []
+    for entry in entries {
+        let manifest = entry.manifest.clone()
+        let local = false
+        if manifest is .Some(m) {
+            local = m.local
+        }
+        let stickers: Vec<str> = []
+        for file in entry.files {
+            if is_webp(file) {
+                stickers.push(file.clone())
+            }
+        }
+        stickers.sort_by { a, b => a.cmp(b) }
+        if manifest is .Some(m) {
+            stickers.sort_by { a, b => member_order(m.clone(), a, b) }
+        }
+        if stickers.is_empty() && !local {
+            continue
+        }
+        let when = entry.modified
+        if manifest is .Some(m) {
+            if m.local {
+                when = m.created
+            }
+        }
+        let name = display_name(entry.dir_name, manifest)
+        ranked.push(RankedPack {
+            when: when,
+            name: name.clone(),
+            pack: zapfast_ui.model.StickerPack {
+                name: name,
+                dir: entry.dir.clone(),
+                stickers: stickers,
+                local: local,
+            },
+        })
+    }
+    ranked.sort_by { a, b =>
+        match b.when.cmp(a.when) {
+            .Equal => a.name.cmp(b.name),
+            other => other,
+        }
+    }
+    let out: Vec<zapfast_ui.model.StickerPack> = []
+    for item in ranked {
+        out.push(item.pack.clone())
+    }
+    out
+}
+
+/// A local pack's fresh manifest. Returns `None` when the trimmed name is
+/// empty. Creating the folder under a unique name stays with the filesystem
+/// caller.
+pub fn create_local_manifest(name: str, now: i64) -> Option<Manifest> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(Manifest {
+        name: trimmed.clone(),
+        local: true,
+        created: now,
+        stickers: [],
+    })
+}
+
+/// Files a sticker into a local pack's manifest under its content hash, or
+/// takes it out. Imported packs cannot change, so this returns false for
+/// them. Copying or deleting the WebP file stays with the filesystem caller.
+pub fn set_member(mut manifest: Manifest, bytes: [u8], member: bool) -> bool {
+    if !manifest.local {
+        return false
+    }
+    let file = sticker_file_name(content_hash(bytes))
+    if member {
+        let present = false
+        for listed in manifest.stickers {
+            if listed == file {
+                present = true
+            }
+        }
+        if !present {
+            manifest.stickers.push(file.clone())
+        }
+    } else {
+        let kept: Vec<str> = []
+        for listed in manifest.stickers {
+            if listed != file {
+                kept.push(listed.clone())
+            }
+        }
+        manifest.stickers = kept
+    }
+    true
+}
+
+/// Saved sticker files, newest first. Non-WebP files are ignored. The caller
+/// supplies each file's modification time.
+pub fn saved(entries: Vec<SavedEntry>) -> Vec<str> {
+    let kept: Vec<SavedEntry> = []
+    for entry in entries {
+        if is_webp(entry.path) {
+            kept.push(entry.clone())
+        }
+    }
+    kept.sort_by { a, b => b.modified.cmp(a.modified) }
+    let paths: Vec<str> = []
+    for entry in kept {
+        paths.push(entry.path.clone())
+    }
+    paths
+}
+
+test "sticker content hashes name files in lowercase hex" {
+    let hash = content_hash(b"sun")
+    assert hash == "27756f050e14a1cb1c1ee867f0eace9ea4d9fcb81b8bee089469f1ebd5fd7b17"
+    assert hash.len() == 64
+    assert sticker_file_name(hash.clone()) == "${hash}.webp"
+    assert content_hash(b"sun") != content_hash(b"moon")
+    assert content_hash(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "only lowercase webp extensions count" {
+    assert is_webp("/cache/sticker.webp")
+    assert is_webp("sticker.webp")
+    assert !is_webp("sticker.WEBP")
+    assert !is_webp("sticker.png")
+    assert !is_webp("webp")
+}
+
+test "a sticker joins a local pack once by its content" {
+    let manifest = create_local_manifest("  Bom dia  ", 10) ?? Manifest {}
+    assert manifest.name == "Bom dia"
+    assert manifest.local
+    assert manifest.created == 10
+    assert manifest.stickers.is_empty()
+
+    assert set_member(mut manifest, b"sun", true)
+    assert set_member(mut manifest, b"sun", true)
+    assert set_member(mut manifest, b"moon", true)
+    assert manifest.stickers == [
+        sticker_file_name(content_hash(b"sun")),
+        sticker_file_name(content_hash(b"moon")),
+    ]
+    assert set_member(mut manifest, b"sun", false)
+    assert manifest.stickers == [sticker_file_name(content_hash(b"moon"))]
+    assert create_local_manifest("   ", 20) is .None
+}
+
+test "imported packs do not change" {
+    let imported = Manifest { name: "Frogs" }
+    assert !set_member(mut imported, b"frog", true)
+    assert imported.stickers.is_empty()
+}
+
+test "packs filter empty imports and order by creation then name" {
+    let futebol = create_local_manifest("Futebol", 10) ?? Manifest {}
+    let trabalho = create_local_manifest("Trabalho", 20) ?? Manifest {}
+    let tie = create_local_manifest("Tie", 20) ?? Manifest {}
+    let entries: Vec<PackEntry> = [
+        PackEntry {
+            dir: "/packs/Futebol",
+            dir_name: "Futebol",
+            files: ["/packs/Futebol/one.webp"],
+            manifest: .Some(futebol),
+            modified: 999,
+        },
+        PackEntry {
+            dir: "/packs/Trabalho",
+            dir_name: "Trabalho",
+            manifest: .Some(trabalho),
+            modified: 998,
+        },
+        PackEntry {
+            dir: "/packs/Tie",
+            dir_name: "Tie",
+            manifest: .Some(tie),
+            modified: 997,
+        },
+        PackEntry {
+            dir: "/packs/Frogs",
+            dir_name: "Frogs",
+            files: ["/packs/Frogs/frog.webp", "/packs/Frogs/readme.txt"],
+            modified: 15,
+        },
+        PackEntry {
+            dir: "/packs/Empty",
+            dir_name: "Empty",
+            modified: 99,
+        },
+    ]
+    let listed = packs(entries)
+    let names: Vec<str> = [pack.name.clone() for pack in listed]
+    assert names == ["Tie", "Trabalho", "Frogs", "Futebol"]
+    assert listed[0].local
+    assert listed[1].stickers.is_empty()
+    assert !listed[2].local
+    assert listed[2].stickers == ["/packs/Frogs/frog.webp"]
+    assert listed[3].stickers == ["/packs/Futebol/one.webp"]
+}
+
+test "listed pack stickers keep manifest order and unlisted ones follow" {
+    let manifest = Manifest {
+        name: "Ducks",
+        local: true,
+        created: 10,
+        stickers: ["b.webp", "c.webp"],
+    }
+    let entries: Vec<PackEntry> = [PackEntry {
+        dir: "/packs/Ducks",
+        dir_name: "Ducks",
+        files: ["/packs/Ducks/c.webp", "/packs/Ducks/a.webp", "/packs/Ducks/b.webp"],
+        manifest: .Some(manifest),
+        modified: 1,
+    }]
+    let listed = packs(entries)
+    assert listed.len() == 1
+    assert listed[0].stickers == [
+        "/packs/Ducks/b.webp",
+        "/packs/Ducks/c.webp",
+        "/packs/Ducks/a.webp",
+    ]
+}
+
+test "saved stickers are webp only and newest first" {
+    let entries: Vec<SavedEntry> = [
+        SavedEntry { path: "/saved/old.webp", modified: 10 },
+        SavedEntry { path: "/saved/note.txt", modified: 40 },
+        SavedEntry { path: "/saved/new.webp", modified: 30 },
+        SavedEntry { path: "/saved/mid.webp", modified: 20 },
+    ]
+    assert saved(entries) == ["/saved/new.webp", "/saved/mid.webp", "/saved/old.webp"]
+}

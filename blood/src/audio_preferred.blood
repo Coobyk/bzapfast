@@ -1,0 +1,91 @@
+//! The microphone and speaker picked in Settings, ported from the pure logic
+//! of `src/audio/preferred.rs`.
+//!
+//! The app's settings stay the source of truth; this is the snapshot sound
+//! threads read when they open a device. Choosing an empty id means the
+//! system default, as an unplugged device should fall back to the default.
+//!
+//! Skipped from the Rust module (kept in the native side because they touch
+//! the audio backend, process-wide state and the running output):
+//! - the process-wide `PREFERRED` mutex and `preferred()`/`set_preferred`'s
+//!   lock and `super::output::retarget` call;
+//! - `fastframe_audio::Device` / `DeviceId`, replaced here by the local
+//!   [`AudioDevice`] choice the backend opens;
+//! - opening devices, the developer-theme audio output and the real audio
+//!   tests in `src/audio.rs` and `src/audio/output.rs`.
+
+namespace zapfast_ui.audio_preferred
+
+/// The sound devices picked in Settings; `.None` is the system default.
+@derive(Eq)
+pub struct Preferred {
+    pub microphone: Option<str> = .None
+    pub speaker: Option<str> = .None
+}
+
+/// The device a sound thread should open for a choice.
+@derive(Eq)
+pub enum AudioDevice {
+    /// The system default.
+    Default,
+    /// That device, by the system's own id.
+    Id(str),
+}
+
+/// Applies a new choice to the snapshot and reports whether the speaker
+/// changed, which is when the shared output must move once it has finished
+/// playing. A recording already running keeps its microphone, and nothing
+/// is cut off mid-sound.
+pub fn apply_choice(current: Preferred, choice: Preferred) -> (Preferred, bool) {
+    let speaker_changed = current.speaker != choice.speaker
+    (choice.clone(), speaker_changed)
+}
+
+/// The device to open for a choice. An empty id counts as no choice and
+/// opens the system default.
+pub fn device(choice: Option<str>) -> AudioDevice {
+    if choice is .Some(id) {
+        if !id.is_empty() {
+            return .Id(id.clone())
+        }
+    }
+    .Default
+}
+
+/// Whether the choice names a specific device, so the caller knows to use
+/// its id instead of the system default.
+pub fn uses_device_id(choice: Option<str>) -> bool {
+    device(choice) != .Default
+}
+
+test "no choice opens the system default" {
+    assert device(.None) == .Default
+    assert device(.Some("")) == .Default
+    assert !uses_device_id(.None)
+    assert !uses_device_id(.Some(""))
+}
+
+test "a choice opens that device by its id" {
+    let chosen = device(.Some("alsa_input.usb-mic"))
+    assert chosen == .Id("alsa_input.usb-mic")
+    assert uses_device_id(.Some("alsa_input.usb-mic"))
+}
+
+test "only a speaker change asks the output to move" {
+    let current = Preferred { microphone: .Some("alsa_input.usb-mic"), speaker: .Some("alsa_output.speakers") }
+    let same = apply_choice(current, Preferred { microphone: .Some("alsa_input.other"), speaker: .Some("alsa_output.speakers") })
+    assert !same.1
+    assert same.0.microphone == .Some("alsa_input.other")
+    let moved = apply_choice(Preferred { speaker: .Some("alsa_output.speakers") }, Preferred { speaker: .Some("alsa_output.headphones") })
+    assert moved.1
+    assert moved.0.speaker == .Some("alsa_output.headphones")
+}
+
+test "a default snapshot starts with no devices chosen" {
+    let none = Preferred {}
+    assert none.microphone == .None
+    assert none.speaker == .None
+    let (next, changed) = apply_choice(none, Preferred {})
+    assert !changed
+    assert next == Preferred {}
+}

@@ -1,0 +1,310 @@
+//! The phone's own read receipts and reactions that name a message not
+//! archived yet. During the offline drain, messages wait in the library's
+//! commit batch while receipts are dispatched at once, and a message can also
+//! reach us later through history sync. These events wait here, in memory,
+//! until their message is filed, and are dropped after [`MAX_AGE_SECS`] or
+//! beyond [`MAX_WAITING`] of a kind.
+//!
+//! Ported from `src/backend/worker/early_events.rs`. Nothing here keeps a
+//! clock: the caller passes monotonic seconds (`now`), as `read_sync` does,
+//! so the `Instant`-based age checks and the `VecDeque`s become plain `Vec`s
+//! with a passed-in timestamp. Everything else is the same logic.
+
+namespace zapfast_ui.early_events
+
+/// How long an event may wait for its message, in monotonic seconds.
+pub const MAX_AGE_SECS: i64 = 60 * 60
+
+/// How many events of a kind may wait; the oldest go first.
+pub const MAX_WAITING: u64 = 512
+
+pub struct WaitingRead {
+    pub chat: str = ""
+    pub id: str = ""
+    /// The phone played it, a voice message, as well as reading it.
+    pub played: bool = false,
+    /// Monotonic seconds when it started waiting.
+    pub queued: i64 = 0,
+}
+
+/// A reaction, or its removal, whose target has not been filed yet.
+@derive(Eq)
+pub enum HistoryReactionBody {
+    Plain(str),
+    Encrypted {
+        payload: Vec<u8>,
+        iv: Vec<u8>,
+    },
+}
+
+pub struct WaitingReaction {
+    pub chat: str = ""
+    pub target: str = ""
+    pub sender: str = ""
+    pub from_me: bool = false,
+    pub body: HistoryReactionBody = .Plain(""),
+    /// When the reactor sent it, in milliseconds; the newest per sender wins.
+    pub sent_at: i64 = 0,
+    /// Monotonic seconds when it started waiting.
+    pub queued: i64 = 0,
+}
+
+pub fn WaitingReaction.new(
+    chat: str,
+    target: str,
+    sender: str,
+    from_me: bool,
+    body: HistoryReactionBody,
+    sent_at: i64,
+    now: i64,
+) -> WaitingReaction {
+    WaitingReaction {
+        chat: chat.clone(),
+        target: target.clone(),
+        sender: sender.clone(),
+        from_me: from_me,
+        body: body.clone(),
+        sent_at: sent_at,
+        queued: now,
+    }
+}
+
+pub struct EarlyEvents {
+    pub reads: Vec<WaitingRead> = []
+    pub reactions: Vec<WaitingReaction> = []
+}
+
+/// Keeps the phone's read, or play, of a message we do not have yet.
+pub fn EarlyEvents.wait_read(mut e: EarlyEvents, chat: str, id: str, played: bool, now: i64) {
+    e.prune(now)
+    for i in 0..e.reads.len() {
+        if e.reads[i].chat == chat && e.reads[i].id == id {
+            e.reads[i].played = e.reads[i].played || played
+            return
+        }
+    }
+    if e.reads.len() >= MAX_WAITING {
+        let _ = try { e.reads.remove(0)?; () } catch { std.NotFound { .. } => () }
+    }
+    e.reads.push(WaitingRead {
+        chat: chat.clone(),
+        id: id.clone(),
+        played: played,
+        queued: now,
+    })
+}
+
+/// Keeps a reaction for a message we do not have yet. A sender's newer
+/// reaction replaces an older one; an older one arriving late is ignored.
+pub fn EarlyEvents.wait_reaction(mut e: EarlyEvents, reaction: WaitingReaction, now: i64) {
+    e.prune(now)
+    for i in 0..e.reactions.len() {
+        if e.reactions[i].chat == reaction.chat
+            && e.reactions[i].target == reaction.target
+            && e.reactions[i].sender == reaction.sender
+        {
+            if e.reactions[i].sent_at <= reaction.sent_at {
+                e.reactions[i] = WaitingReaction {
+                    chat: reaction.chat.clone(),
+                    target: reaction.target.clone(),
+                    sender: reaction.sender.clone(),
+                    from_me: reaction.from_me,
+                    body: reaction.body.clone(),
+                    sent_at: reaction.sent_at,
+                    queued: reaction.queued,
+                }
+            }
+            return
+        }
+    }
+    if e.reactions.len() >= MAX_WAITING {
+        let _ = try { e.reactions.remove(0)?; () } catch { std.NotFound { .. } => () }
+    }
+    e.reactions.push(reaction.clone())
+}
+
+/// Whether the phone read this message before we had it, and if so whether
+/// it played it too.
+/// A privacy id's chat moved under its phone number can leave two entries for
+/// one message; both are taken, and a play in either counts.
+pub fn EarlyEvents.take_read(mut e: EarlyEvents, chat: str, id: str) -> Option<bool> {
+    let found: Option<bool> = .None
+    let kept: Vec<WaitingRead> = []
+    for read in e.reads {
+        if read.chat == chat && read.id == id {
+            found = .Some((found ?? false) || read.played)
+        } else {
+            kept.push(read.clone())
+        }
+    }
+    e.reads = kept
+    found
+}
+
+/// The reactions waiting for this message, oldest first.
+pub fn EarlyEvents.take_reactions(mut e: EarlyEvents, chat: str, id: str) -> Vec<WaitingReaction> {
+    let taken: Vec<WaitingReaction> = []
+    let kept: Vec<WaitingReaction> = []
+    for reaction in e.reactions {
+        if reaction.chat == chat && reaction.target == id {
+            taken.push(reaction.clone())
+        } else {
+            kept.push(reaction.clone())
+        }
+    }
+    e.reactions = kept
+    taken.sort_by { a, b => a.sent_at.cmp(b.sent_at) }
+    taken
+}
+
+/// Files events kept under a privacy id under the id it now maps to, and
+/// returns the messages they wait for in that chat.
+pub fn EarlyEvents.rekey(mut e: EarlyEvents, from: str, to: str) -> Vec<str> {
+    if from == to {
+        return []
+    }
+    for i in 0..e.reads.len() {
+        if e.reads[i].chat == from {
+            e.reads[i].chat = to.clone()
+        }
+    }
+    for i in 0..e.reactions.len() {
+        if e.reactions[i].chat == from {
+            e.reactions[i].chat = to.clone()
+        }
+        if e.reactions[i].sender == from {
+            e.reactions[i].sender = to.clone()
+        }
+    }
+    let ids: Vec<str> = []
+    for read in e.reads {
+        if read.chat == to {
+            ids.push(read.id.clone())
+        }
+    }
+    for reaction in e.reactions {
+        if reaction.chat == to {
+            ids.push(reaction.target.clone())
+        }
+    }
+    ids.sort_by { a, b => a.cmp(b) }
+    let unique: Vec<str> = []
+    for id in ids {
+        if !unique.contains(id) {
+            unique.push(id.clone())
+        }
+    }
+    unique
+}
+
+/// Drops events whose message never came.
+pub fn EarlyEvents.prune(mut e: EarlyEvents, now: i64) {
+    let reads: Vec<WaitingRead> = []
+    for read in e.reads {
+        if now.saturating_sub(read.queued) < MAX_AGE_SECS {
+            reads.push(read.clone())
+        }
+    }
+    e.reads = reads
+    let reactions: Vec<WaitingReaction> = []
+    for reaction in e.reactions {
+        if now.saturating_sub(reaction.queued) < MAX_AGE_SECS {
+            reactions.push(reaction.clone())
+        }
+    }
+    e.reactions = reactions
+}
+
+pub fn EarlyEvents.clear(mut e: EarlyEvents) {
+    e.reads.clear()
+    e.reactions.clear()
+}
+
+fn plain(sender: str, emoji: str, sent_at: i64, now: i64) -> WaitingReaction {
+    WaitingReaction.new(
+        "chat",
+        "m",
+        sender,
+        false,
+        .Plain(emoji.clone()),
+        sent_at,
+        now,
+    )
+}
+
+fn emoji(reaction: WaitingReaction) -> str {
+    let .Plain(text) = reaction.body else {
+        return ""
+    }
+    text.clone()
+}
+
+test "the newest reaction per sender waits" {
+    let early = EarlyEvents {}
+    let now = 1_000
+    early.wait_reaction(plain("a", "👍", 200, now), now)
+    early.wait_reaction(plain("a", "❤️", 100, now), now)
+    early.wait_reaction(plain("b", "😂", 150, now), now)
+    early.wait_reaction(plain("b", "", 300, now), now)
+    let taken = early.take_reactions("chat", "m")
+    assert taken.len() == 2
+    assert emoji(taken[0].clone()) == "👍"
+    assert emoji(taken[1].clone()) == ""
+    assert early.take_reactions("chat", "m").is_empty()
+}
+
+test "waiting is bounded by count and age" {
+    let early = EarlyEvents {}
+    let now = 1_000
+    for n in 0..(MAX_WAITING + 1) {
+        early.wait_read("chat", "${n}", false, now)
+    }
+    assert early.take_read("chat", "0") is .None
+    assert early.take_read("chat", "${MAX_WAITING}") is .Some
+    early.wait_reaction(plain("a", "👍", 1, now), now)
+    early.prune(now + MAX_AGE_SECS)
+    assert early.take_read("chat", "1") is .None
+    assert early.take_reactions("chat", "m").is_empty()
+}
+
+test "a play waits with the read" {
+    let early = EarlyEvents {}
+    let now = 1_000
+    early.wait_read("chat", "voice", false, now)
+    early.wait_read("chat", "voice", true, now)
+    early.wait_read("chat", "voice", false, now)
+    assert early.take_read("chat", "voice") == .Some(true)
+    assert early.take_read("chat", "voice") == .None
+}
+
+test "a play under a privacy id joins the read under the number" {
+    let early = EarlyEvents {}
+    let now = 1_000
+    early.wait_read("15550000001@s.whatsapp.net", "voice", false, now)
+    early.wait_read("1001@lid", "voice", true, now)
+    early.rekey("1001@lid", "15550000001@s.whatsapp.net")
+    assert early.take_read("15550000001@s.whatsapp.net", "voice") == .Some(true)
+    assert early.take_read("15550000001@s.whatsapp.net", "voice") == .None
+}
+
+test "a privacy id moves to its phone number" {
+    let early = EarlyEvents {}
+    let now = 1_000
+    early.wait_read("1@lid", "r", false, now)
+    early.wait_reaction(
+        WaitingReaction.new(
+            "1@lid",
+            "m",
+            "1@lid",
+            false,
+            .Plain("👍"),
+            1,
+            now,
+        ),
+        now,
+    )
+    assert early.rekey("1@lid", "2@s.whatsapp.net") == ["m", "r"]
+    assert early.take_read("2@s.whatsapp.net", "r") == .Some(false)
+    let taken = early.take_reactions("2@s.whatsapp.net", "m")
+    assert taken[0].sender == "2@s.whatsapp.net"
+}

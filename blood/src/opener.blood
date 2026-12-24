@@ -1,0 +1,342 @@
+//! Opening a local file whose opening must be seen to work, such as the log.
+//!
+//! Ported from the pure logic of `src/opener.rs`: the checks on the target
+//! before opening it, the order in which the ways of opening are tried, the
+//! rule that stops at the first that works, the `file://` URI builder, the
+//! activation-token wait for links, and the web/mail check before a link is
+//! handed to the desktop.
+//!
+//! Skipped from the Rust module (kept in the native side because it spawns
+//! processes, talks to the desktop or owns threads):
+//! - `show_in_folder`'s `Path::metadata` probe and the `explorer.exe`,
+//!   `open -R`, `gio open`, `xdg-open` and `open::that_detached` spawning,
+//!   `linux::launch`'s grace wait and child reaping, and the D-Bus
+//!   `org.freedesktop.FileManager1.ShowItems` call;
+//! - `first_success`'s closure execution (only its decision is ported);
+//! - `DetachedLinks`, `Links::drive` and `SystemLinks`, the egui plugins that
+//!   take `OpenUrl` out of the frame and start threads, and `open_link`'s
+//!   `Command` environment handling for activation tokens;
+//! - Windows' COM `ShellExecuteExW` and `open_or_reveal`'s localized error
+//!   message through `crate::i18n`.
+
+namespace zapfast_ui.opener
+
+/// How long a launcher gets to fail before it counts as started.
+pub const LAUNCH_GRACE_MS: u64 = 3000
+
+/// How long a link waits for its activation token.
+pub const TOKEN_WAIT_MS: u64 = 500
+
+/// Reported when no way of opening files was tried or none explained itself.
+pub const NO_LAUNCHER: str = "no way to open files was found"
+
+/// Reported for a path that exists but is not a regular file.
+pub const FILE_UNAVAILABLE: str = "The file is unavailable"
+
+/// Why a reveal could not open its target.
+@derive(Eq)
+pub enum RevealError {
+    Missing,
+    Other(str),
+}
+
+/// What a look at a path found, before any attempt to open it.
+@derive(Eq)
+pub enum Target {
+    /// The file exists and can be opened or revealed.
+    File,
+    /// Nothing is at that path.
+    Missing,
+    /// Something is there, but not a file.
+    Unavailable,
+}
+
+/// Classifies a path from the metadata the caller read, keeping the check
+/// off the filesystem.
+pub fn classify_target(exists: bool, is_file: bool) -> Target {
+    if !exists {
+        return .Missing
+    }
+    if !is_file {
+        return .Unavailable
+    }
+    .File
+}
+
+/// The error a failed target check reports; `.None` when the file can open.
+pub fn target_error(target: Target) -> Option<RevealError> {
+    if target is .Missing {
+        return .Some(.Missing)
+    }
+    if target is .Unavailable {
+        return .Some(.Other(FILE_UNAVAILABLE))
+    }
+    .None
+}
+
+/// One way of opening or revealing a file.
+@derive(Eq)
+pub enum Attempt {
+    /// Ask GLib to open the file in its default application.
+    GioOpen,
+    /// Ask the file manager to show the file selected.
+    ShowItems,
+    /// Open the containing folder.
+    OpenFolder,
+    /// Open the file (or folder) through the platform's `open` helper.
+    OpenDefault,
+}
+
+/// The attempts in the order [`attempts`] tries them.
+///
+/// Linux tries GLib, then selects the file in its file manager, then opens
+/// the folder. Elsewhere the platform's `open` opens the file and then the
+/// folder. A file with no parent folder has no folder attempt.
+pub fn attempts(unix: bool, has_folder: bool) -> Vec<Attempt> {
+    let plan = Vec.new<Attempt>()
+    if unix {
+        plan.push(.GioOpen)
+        plan.push(.ShowItems)
+        if has_folder {
+            plan.push(.OpenFolder)
+        }
+    } else {
+        plan.push(.OpenDefault)
+        if has_folder {
+            plan.push(.OpenDefault)
+        }
+    }
+    plan
+}
+
+/// The outcome of one open attempt.
+@derive(Eq)
+pub enum OpenResult {
+    Opened,
+    Failed(str),
+}
+
+/// Stops at the first attempt that works; otherwise the last failure is
+/// reported, or [`NO_LAUNCHER`] when nothing failed either.
+pub fn first_success(outcomes: Vec<OpenResult>) -> OpenResult {
+    let last: str = NO_LAUNCHER
+    for outcome in outcomes {
+        if outcome is .Opened {
+            return .Opened
+        }
+        if outcome is .Failed(error) {
+            last = error.clone()
+        }
+    }
+    .Failed(last)
+}
+
+/// The environment variable a Wayland browser reads its activation token
+/// from, and X11's name for the same thing.
+pub const ACTIVATION_VARS: [str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+
+/// A link queue's state while it waits for one activation token.
+@derive(Eq)
+pub struct LinkQueue {
+    pub waiting: Vec<str> = []
+    pub asked: Option<u64> = .None
+}
+
+/// What the link queue wants done this pass.
+@derive(Eq)
+pub enum LinkStep {
+    Idle,
+    /// Ask the window for an activation token.
+    Ask,
+    /// Wait for the token this many milliseconds at most.
+    Wait(u64),
+    /// Open these links, with the token if one came.
+    Open(Vec<str>, Option<str>),
+}
+
+/// One pass of the activation-token wait. Compositors answer within a frame;
+/// one without the protocol never does, so the links open without a token
+/// after [`TOKEN_WAIT_MS`]. A token that arrives after its links opened is
+/// dropped rather than kept for the next ones.
+pub fn link_step(queue: LinkQueue, token: Option<str>, now: u64) -> (LinkQueue, LinkStep) {
+    let waiting = queue.waiting.clone()
+    if waiting.is_empty() {
+        return (LinkQueue { waiting: waiting.clone(), asked: .None }, .Idle)
+    }
+    let asked = queue.asked
+    if asked is .None {
+        return (LinkQueue { waiting: waiting.clone(), asked: .Some(now) }, .Ask)
+    }
+    let since = asked ?? now
+    let waited = if now > since { now - since } else { 0 }
+    if token is .None && waited < TOKEN_WAIT_MS {
+        return (LinkQueue { waiting: waiting.clone(), asked: asked }, .Wait(TOKEN_WAIT_MS - waited))
+    }
+    let links = waiting.clone()
+    let cleared: Vec<str> = Vec.new()
+    (LinkQueue { waiting: cleared, asked: .None }, .Open(links, token.clone()))
+}
+
+/// A web or mail address the desktop shell may open, from an `OpenUrl`
+/// request. Windows' shell would start a program or open a file just as
+/// well, so local paths and other schemes are refused here.
+pub fn shell_link(url: str) -> Option<str> {
+    zapfast_ui.safety.external_url(url)
+}
+
+/// Filters a window's queued links down to the ones the shell may open.
+pub fn shell_links(urls: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for url in urls {
+        if shell_link(url) is .Some(clean) {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+/// A `file://` URI for an absolute path, percent-encoding every byte
+/// outside the characters a path segment may carry as they are.
+pub fn file_uri(path: str) -> str {
+    let uri = "file://"
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if uri_byte(b) {
+            uri.push_scalar(b.to_u32())
+        } else {
+            uri.push("%")
+            uri.push_scalar(hex_upper(b >> 4).to_u32())
+            uri.push_scalar(hex_upper(b & 0xf).to_u32())
+        }
+        i += 1
+    }
+    uri
+}
+
+priv fn uri_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+        || b == '/'
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 {
+        '0' + n
+    } else {
+        'A' - 10 + n
+    }
+}
+
+/// The arguments for `explorer.exe` that select the file in its folder.
+pub fn explorer_args(path: str) -> (str, str) {
+    ("/select,", path.clone())
+}
+
+test "a target is missing, unavailable or openable" {
+    assert classify_target(false, false) == .Missing
+    assert classify_target(true, false) == .Unavailable
+    assert classify_target(true, true) == .File
+    assert target_error(.Missing) == .Some(.Missing)
+    assert target_error(.Unavailable) == .Some(.Other("The file is unavailable"))
+    assert target_error(.File).is_none()
+}
+
+test "the first attempt that works ends the chain" {
+    let recovered = Vec.new<OpenResult>()
+    recovered.push(.Failed("no handler"))
+    recovered.push(.Opened)
+    assert first_success(recovered) == .Opened
+    let already_open = Vec.new<OpenResult>()
+    already_open.push(.Opened)
+    already_open.push(.Failed("not tried"))
+    assert first_success(already_open) == .Opened
+}
+
+test "when nothing works the last reason is reported" {
+    let outcomes = Vec.new<OpenResult>()
+    outcomes.push(.Failed("gio failed"))
+    outcomes.push(.Failed("no file manager"))
+    assert first_success(outcomes) == .Failed("no file manager")
+    let none = Vec.new<OpenResult>()
+    assert first_success(none) == .Failed(NO_LAUNCHER)
+}
+
+test "the attempt plan names the file then its folder" {
+    let linux = attempts(true, true)
+    assert linux.len() == 3
+    assert linux[0] == .GioOpen
+    assert linux[1] == .ShowItems
+    assert linux[2] == .OpenFolder
+    let linux_no_folder = attempts(true, false)
+    assert linux_no_folder.len() == 2
+    let mac = attempts(false, true)
+    assert mac.len() == 2
+    assert mac[0] == .OpenDefault
+    assert mac[1] == .OpenDefault
+    let mac_no_folder = attempts(false, false)
+    assert mac_no_folder.len() == 1
+}
+
+test "file uris escape what a path segment cannot carry" {
+    assert file_uri("/home/ada/.local/state/zapfast/zapfast.log") == "file:///home/ada/.local/state/zapfast/zapfast.log"
+    assert file_uri("/home/José Ω/a#b%c.log") == "file:///home/Jos%C3%A9%20%CE%A9/a%23b%25c.log"
+}
+
+test "a link waits for a fresh token and opens without one" {
+    let queue = LinkQueue {}
+    let (queue, step) = link_step(queue, .None, 1000)
+    assert step == .Idle
+    assert queue.asked.is_none()
+
+    let waiting = LinkQueue { waiting: ["https://example.invalid/a"] }
+    let (waiting, step) = link_step(waiting, .None, 1000)
+    assert step == .Ask
+    assert waiting.asked == .Some(1000)
+
+    let (waiting, step) = link_step(waiting, .None, 1100)
+    assert step == .Wait(400)
+
+    let (waiting, step) = link_step(waiting, .Some("token-1"), 1100)
+    assert step == .Open(["https://example.invalid/a"], .Some("token-1"))
+    assert waiting.waiting.is_empty()
+    assert waiting.asked.is_none()
+
+    let (waiting, step) = link_step(waiting, .None, 1100)
+    assert step == .Idle
+
+    let waiting = LinkQueue { waiting: ["https://example.invalid/b"] }
+    let (waiting, step) = link_step(waiting, .None, 1100)
+    assert step == .Ask
+    let (waiting, step) = link_step(waiting, .None, 1600)
+    assert step == .Open(["https://example.invalid/b"], .None)
+    // A token arriving after its links opened is dropped.
+    let (_, step) = link_step(waiting, .Some("late"), 1600)
+    assert step == .Idle
+}
+
+test "the shell is handed web and mail links only" {
+    let urls = Vec.new<str>()
+    urls.push("https://example.invalid/a")
+    urls.push("file:///C:/Windows/System32/calc.exe")
+    urls.push("mailto:ada@example.invalid")
+    urls.push("ms-settings:")
+    let filtered = shell_links(urls)
+    assert filtered.len() == 2
+    assert filtered[0] == "https://example.invalid/a"
+    assert filtered[1] == "mailto:ada@example.invalid"
+    assert shell_link("https://example.invalid/a") == .Some("https://example.invalid/a")
+    assert shell_link(r"C:\Windows\System32\calc.exe").is_none()
+}
+
+test "explorer selects the full file path" {
+    let path = r"C:\Users\Example User\Documents\lesson, 1.pptx"
+    let (flag, target) = explorer_args(path)
+    assert flag == "/select,"
+    assert target == path
+}

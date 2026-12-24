@@ -1,0 +1,256 @@
+//! Meta AI rich replies as the text they read as.
+//!
+//! Ported from the pure parts of the Rust `src/backend/worker/bot_replies.rs`:
+//! a `rich_response_message` is a list of parts (text, code, a table, a
+//! formula, an image, or a map), and the parts with readable text become one
+//! text message separated by blank lines. Code reads in a WhatsApp monospace
+//! block; a reply with no readable part is an unsupported placeholder rather
+//! than vanishing.
+//!
+//! Skipped because they are protocol or worker side:
+//! - `invoked`: unwrapping `bot_invoke_message` through the library's
+//!   `FutureProofMessage` and `base_message`;
+//! - decoding `AIRichResponseMessage` / `AIRichResponseSubMessage`,
+//!   `CodeMetadata`, `TableMetadata`, `LatexMetadata`, `ImageMetadata` and
+//!   `MessageField` protobufs;
+//! - the worker's `classify`, `context_of`, `mentioned_of` and quote-context
+//!   plumbing, and storing the message;
+//! - the translated placeholder text and `metaMap` rendering in the worker's
+//!   presentation pass (`map_metadata` carries no readable text here, so a
+//!   map-only reply is the placeholder).
+
+namespace zapfast_ui.bot_replies
+
+/// What an unreadable reply is called in its placeholder.
+pub const UNREADABLE: str = "Meta AI reply"
+
+/// One code block of a rich reply's code metadata.
+pub struct CodeBlock {
+    pub content: Option<str> = .None
+}
+
+/// One row of a rich reply's table.
+pub struct TableRow {
+    pub items: Vec<str> = []
+}
+
+/// A rich reply's table part.
+pub struct Table {
+    pub title: Option<str> = .None
+    pub rows: Vec<TableRow> = []
+}
+
+/// One part of a Meta AI rich reply (`AIRichResponseSubMessage`), in
+/// protocol-neutral form. `None` metadata fields mean the part had none.
+pub struct Part {
+    pub message_text: Option<str> = .None
+    /// Present when the part had code metadata; empty blocks read as none.
+    pub code_blocks: Option<Vec<CodeBlock>> = .None
+    pub table: Option<Table> = .None
+    pub latex_text: Option<str> = .None
+    pub image_text: Option<str> = .None
+}
+
+/// A rich response as the text it reads as: the readable pieces of each part
+/// in order, parts separated by blank lines, or `Unsupported` when none read.
+pub fn content(parts: Vec<Part>) -> zapfast_ui.model.Content {
+    let pieces: Vec<str> = []
+    for p in parts {
+        if part(p) is .Some(text) {
+            pieces.push(text.clone())
+        }
+    }
+    if pieces.is_empty() {
+        return zapfast_ui.model.Content.Unsupported { what: UNREADABLE.clone() }
+    }
+    zapfast_ui.model.Content.Text {
+        text: std.text.join(pieces, "\n\n"),
+        preview: .None,
+    }
+}
+
+/// The readable text of one part: its message text (trimmed of trailing
+/// whitespace), a monospace code block, table rows, formula or image text,
+/// each separated by a blank line. A map part has no readable text here.
+priv fn part(p: Part) -> Option<str> {
+    let pieces: Vec<str> = []
+    if p.message_text is .Some(text) {
+        if !text.trim().is_empty() {
+            pieces.push(text.trim_end().clone())
+        }
+    }
+    if p.code_blocks is .Some(blocks) {
+        let body = std.text.with_capacity(0)
+        for block in blocks {
+            if block.content is .Some(code) {
+                body.push(code.clone())
+            }
+        }
+        let trimmed = trim_newlines(body)
+        if !trimmed.trim().is_empty() {
+            pieces.push("```\n${trimmed}\n```")
+        }
+    }
+    if p.table is .Some(table) {
+        let rows: Vec<str> = []
+        if table.title is .Some(title) {
+            if !title.trim().is_empty() {
+                rows.push(title.clone())
+            }
+        }
+        for row in table.rows {
+            if !row.items.is_empty() {
+                rows.push(std.text.join(row.items, " | "))
+            }
+        }
+        if !rows.is_empty() {
+            pieces.push(std.text.join(rows, "\n"))
+        }
+    }
+    if p.latex_text is .Some(text) {
+        if !text.trim().is_empty() {
+            pieces.push(text.trim_end().clone())
+        }
+    }
+    if p.image_text is .Some(text) {
+        if !text.trim().is_empty() {
+            pieces.push(text.trim_end().clone())
+        }
+    }
+    if pieces.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(pieces, "\n\n"))
+    }
+}
+
+/// Trims leading and trailing newlines, like Rust's `trim_matches('\n')`;
+/// the body's internal whitespace stays as written.
+priv fn trim_newlines(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == 10 {
+        start += 1
+    }
+    while end > start && text.byte(end - 1) == 10 {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+test "a rich reply reads as one text message" {
+    let reply: Vec<Part> = [
+        Part { message_text: .Some("Here you go:\n") },
+        Part {
+            code_blocks: .Some([
+                CodeBlock { content: .Some("fn main() ") },
+                CodeBlock { content: .Some("{}") },
+                CodeBlock { content: .Some("\n") },
+            ]),
+        },
+        Part {
+            table: .Some(Table {
+                title: .Some("Planets"),
+                rows: [
+                    TableRow { items: ["Name", "Moons"] },
+                    TableRow { items: ["Mars", "2"] },
+                ],
+            }),
+        },
+        // A map part carries no readable text.
+        Part {},
+    ]
+    let result = content(reply)
+    if result is .Text { text, .. } {
+        assert text == "Here you go:\n\n```\nfn main() {}\n```\n\nPlanets\nName | Moons\nMars | 2"
+    } else {
+        assert false
+    }
+}
+
+test "a reply without readable parts is a placeholder" {
+    let none: Vec<Part> = []
+    let empty = content(none)
+    assert empty is .Unsupported
+    if empty is .Unsupported { what } {
+        assert what == UNREADABLE
+    } else {
+        assert false
+    }
+    let map_and_blank = content([
+        Part {},
+        Part { message_text: .Some("  ") },
+    ])
+    assert map_and_blank is .Unsupported
+}
+
+test "formula and image text join with blank lines" {
+    let reply: Vec<Part> = [
+        Part { latex_text: .Some("a^2 + b^2 = c^2 \n") },
+        Part { image_text: .Some("a right triangle ") },
+    ]
+    let result = content(reply)
+    if result is .Text { text, .. } {
+        assert text == "a^2 + b^2 = c^2\n\na right triangle"
+    } else {
+        assert false
+    }
+}
+
+test "blank tables, sparse code and whitespace text add nothing" {
+    let reply: Vec<Part> = [
+        Part {
+            table: .Some(Table {
+                title: .Some("  "),
+                rows: [TableRow { items: [] }],
+            }),
+        },
+        Part {
+            code_blocks: .Some([
+                CodeBlock { content: .None },
+                CodeBlock { content: .Some("\n\n") },
+            ]),
+        },
+        Part { latex_text: .Some("   ") },
+    ]
+    let result = content(reply)
+    assert result is .Unsupported
+}
+
+test "table titles keep their spacing and missing rows are skipped" {
+    let reply: Vec<Part> = [
+        Part {
+            table: .Some(Table {
+                title: .Some("Planets "),
+                rows: [
+                    TableRow { items: [] },
+                    TableRow { items: ["Mars", "2"] },
+                ],
+            }),
+        },
+    ]
+    let result = content(reply)
+    if result is .Text { text, .. } {
+        assert text == "Planets \nMars | 2"
+    } else {
+        assert false
+    }
+}
+
+test "code blocks keep internal newlines and blank lines" {
+    let reply: Vec<Part> = [
+        Part {
+            code_blocks: .Some([
+                CodeBlock { content: .Some("\nlet a = 1;\n") },
+                CodeBlock { content: .Some("\nlet b = 2;") },
+                CodeBlock { content: .Some("\n\n") },
+            ]),
+        },
+    ]
+    let result = content(reply)
+    if result is .Text { text, .. } {
+        assert text == "```\nlet a = 1;\n\nlet b = 2;\n```"
+    } else {
+        assert false
+    }
+}

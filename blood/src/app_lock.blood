@@ -1,0 +1,663 @@
+//! The app lock's pure rules, ported from `src/app_lock.rs`: the salted
+//! PBKDF2-HMAC-SHA256 verifier format, password-form validation, the retry
+//! backoff after wrong passwords, and the lock's inactivity and attempt state.
+//!
+//! The app lock hides the whole window behind a password after a while
+//! without input, at start, or on request. The password is never stored: the
+//! settings keep `pbkdf2-sha256$rounds$salt$hash` with salt and hash in hex.
+//!
+//! Skipped, because they are OS or runtime integration rather than state:
+//! - `verifier`'s salt comes from the system random generator; callers pass a
+//!   salt to [`verifier_with_salt`] instead.
+//! - the background checking thread (`spawn`, `job`, `Receiver`, `poll`,
+//!   `wait`, the wake callback) and the real `Instant` clock. The caller
+//!   drives checks synchronously: take the password with [`begin_unlock`],
+//!   run [`verifies`] off the interface thread, then pass the result to
+//!   [`unlocked`] with the current monotonic milliseconds.
+//! - the settings form's worker (`submit_form` spawning `run`) is split into
+//!   the pure [`submit_form`] state transition and [`run_form`], which the
+//!   caller runs on a thread with a fresh salt.
+//! - deferred opens (clicked notifications, links, invites) are tied to the
+//!   Rust notification and launch-target types, which the Blood frontend does
+//!   not carry yet.
+
+namespace zapfast_ui.app_lock
+
+/// The shortest password Settings accepts, in characters.
+pub const MIN_PASSWORD_CHARS: u64 = 6
+
+/// PBKDF2-HMAC-SHA256 rounds for new verifiers, OWASP's current advice for
+/// this function. About 60 ms in Rust, paid once per unlock attempt.
+pub const ROUNDS: u32 = 600_000
+
+/// The scheme name leading a stored verifier, so a later scheme can be told
+/// apart and the rounds can change without breaking stored ones.
+pub const SCHEME: str = "pbkdf2-sha256"
+
+/// Consecutive wrong passwords allowed before each try has to wait.
+pub const FREE_TRIES: u32 = 3
+
+/// The longest wait between tries after repeated wrong passwords, in
+/// milliseconds.
+pub const MAX_WAIT_MS: u64 = 30_000
+
+/// A stored verifier for `password`: `pbkdf2-sha256$rounds$salt$hash`, with
+/// salt and hash in hex. Slow on purpose; call it off the interface thread.
+/// The salt is supplied by the caller because the system random generator is
+/// OS integration.
+pub fn verifier_with_salt(password: str, rounds: u32, salt: Vec<u8>) -> str {
+    verifier_with_rounds(password, rounds, salt)
+}
+
+priv fn verifier_with_rounds(password: str, rounds: u32, salt: Vec<u8>) -> str {
+    let actual = if rounds < 1 { 1u32 } else { rounds }
+    let hash = pbkdf2_sha256(password, salt.clone(), actual)
+    let salt_hex = std.text.to_hex(salt)
+    let hash_hex = std.text.to_hex(hash.to_vec())
+    "${SCHEME}$$${actual}$$${salt_hex}$$${hash_hex}"
+}
+
+/// The pieces of a stored verifier after format validation.
+pub struct Verifier {
+    pub rounds: u32 = 0,
+    pub salt: Vec<u8> = [],
+    pub hash: Vec<u8> = [],
+}
+
+/// Whether `password` matches a stored verifier. Slow on purpose; call it off
+/// the interface thread.
+pub fn verifies(stored: str, password: str) -> bool {
+    if parse_verifier(stored) is .Some(verifier) {
+        if verifier.hash.len() != 32 {
+            return false
+        }
+        let derived = pbkdf2_sha256(password, verifier.salt.clone(), verifier.rounds)
+        return std.crypto.ct_eq(derived, verifier.hash)
+    }
+    false
+}
+
+/// Reads a stored verifier, refusing a foreign scheme, a round count that
+/// could hang the checking thread, or broken hex.
+pub fn parse_verifier(stored: str) -> Option<Verifier> {
+    let parts = stored.split("$")
+    if parts.len() != 4 {
+        return .None
+    }
+    if parts[0] != SCHEME {
+        return .None
+    }
+    let rounds = parse_rounds(parts[1])
+    if rounds is .None {
+        return .None
+    }
+    let salt: Option<Vec<u8>> = try {
+        Option.Some(std.text.from_hex(parts[2])?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let hash: Option<Vec<u8>> = try {
+        Option.Some(std.text.from_hex(parts[3])?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if salt is .Some(salt_bytes) && hash is .Some(hash_bytes) && rounds is .Some(rounds_value) {
+        .Some(Verifier {
+            rounds: rounds_value,
+            salt: salt_bytes,
+            hash: hash_bytes,
+        })
+    } else {
+        .None
+    }
+}
+
+/// A hand-edited round count must not hang the checking thread for hours.
+priv fn parse_rounds(text: str) -> Option<u32> {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 10 * ROUNDS.to_u64() {
+            return .None
+        }
+        i += 1
+    }
+    if value == 0 {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+/// PBKDF2-HMAC-SHA256 with a single 32-byte output block.
+priv fn pbkdf2_sha256(password: str, salt: Vec<u8>, rounds: u32) -> [u8; 32] {
+    let key = std.bytes.of_str(password)
+    let data = Vec.new<u8>()
+    for byte in salt {
+        data.push(byte)
+    }
+    data.push(0)
+    data.push(0)
+    data.push(0)
+    data.push(1)
+    let first = std.crypto.hmac_sha256(key, data)
+    let acc = first.clone()
+    let previous = first
+    let i: u32 = 1
+    while i < rounds {
+        previous = std.crypto.hmac_sha256(std.bytes.of_str(password), previous)
+        let j: u64 = 0
+        while j < 32 {
+            acc[j] = acc[j] ^ previous[j]
+            j += 1
+        }
+        i += 1
+    }
+    acc
+}
+
+/// How long the next try waits after `failures` wrong passwords in a row:
+/// nothing for the first few, then one second doubling up to half a minute.
+pub fn wait_after(failures: u32) -> u64 {
+    if failures < FREE_TRIES {
+        return 0
+    }
+    let extra = failures - FREE_TRIES
+    let shift = std.num.min(extra, 5).to_u64()
+    let seconds = 1u64 << shift
+    std.num.min(seconds, MAX_WAIT_MS / 1000) * 1000
+}
+
+/// What a Settings form does with the password.
+@derive(Copy, Eq)
+pub enum FormMode {
+    /// Turns the app lock on with a new password.
+    Set,
+    /// Replaces the password; the current one is asked first.
+    Change,
+    /// Turns the app lock off; the current password is asked first.
+    TurnOff,
+}
+
+/// Why a Settings form was refused.
+@derive(Copy, Eq)
+pub enum FormError {
+    TooShort,
+    Mismatch,
+    WrongCurrent,
+}
+
+/// The password form on the Settings page. Its fields belong to the view.
+@derive(Eq)
+pub struct Form {
+    pub mode: FormMode = .Set,
+    pub current: str = "",
+    pub new: str = "",
+    pub confirm: str = "",
+    pub error: Option<FormError> = .None,
+    /// A check or a new verifier is being worked out.
+    pub busy: bool = false,
+}
+
+pub fn Form.new(mode: FormMode) -> Form {
+    Form {
+        mode: mode,
+        current: "",
+        new: "",
+        confirm: "",
+        error: .None,
+        busy: false,
+    }
+}
+
+pub fn Form.check(form: Form) -> Result<(), FormError> {
+    if form.mode == .TurnOff {
+        return .Ok(())
+    }
+    if form.new.char_count() < MIN_PASSWORD_CHARS {
+        .Err(.TooShort)
+    } else if form.new != form.confirm {
+        .Err(.Mismatch)
+    } else {
+        .Ok(())
+    }
+}
+
+/// Where "Forgot password?" on the lock screen has got to.
+@derive(Copy, Eq)
+pub enum Forgetting {
+    No,
+    /// Asking whether to unlink.
+    Confirming,
+    /// Unlinking was asked for; the lock lifts once WhatsApp confirms it.
+    Unlinking,
+}
+
+/// What the checking thread worked out.
+@derive(Eq)
+pub enum Outcome {
+    /// The lock screen's password matched, or did not.
+    Unlock(bool),
+    /// The form's current password did not match.
+    WrongCurrent,
+    /// A new verifier for the form's new password.
+    Set(str),
+    /// The current password matched: turn the lock off.
+    TurnOff,
+}
+
+/// Work for the checking thread, minus the stored verifier it checks against.
+@derive(Eq)
+pub struct FormWork {
+    pub mode: FormMode = .Set,
+    pub current: str = "",
+    pub new: str = "",
+}
+
+/// The lock's state while the app runs. Timestamps are monotonic milliseconds
+/// supplied by the caller.
+pub struct AppLock {
+    locked: bool = false,
+    last_input: u64 = 0,
+    failures: u32 = 0,
+    retry_at: Option<u64> = .None,
+    /// The lock screen's password field.
+    pub entry: str = "",
+    /// The last try was wrong.
+    pub wrong: bool = false,
+    pub forgetting: Forgetting = .No,
+    /// The Settings password form, when open.
+    pub form: Option<Form> = .None,
+    /// A password check is being worked out by the caller.
+    pub checking: bool = false,
+}
+
+pub fn AppLock.new(locked: bool, now_ms: u64) -> AppLock {
+    AppLock {
+        locked: locked,
+        last_input: now_ms,
+        failures: 0,
+        retry_at: .None,
+        entry: "",
+        wrong: false,
+        forgetting: .No,
+        form: .None,
+        checking: false,
+    }
+}
+
+pub fn AppLock.is_locked(lock: AppLock) -> bool {
+    lock.locked
+}
+
+/// Someone used the window: the inactivity count starts again.
+pub fn AppLock.note_input(mut lock: AppLock, now_ms: u64) {
+    lock.last_input = now_ms
+}
+
+/// How long until `after_ms` of inactivity has passed; zero once it has.
+pub fn AppLock.idle_left(lock: AppLock, after_ms: u64, now_ms: u64) -> u64 {
+    let idle = now_ms.saturating_sub(lock.last_input)
+    after_ms.saturating_sub(idle)
+}
+
+/// Locks, forgetting anything half typed on a previous lock screen.
+pub fn AppLock.lock(mut lock: AppLock) {
+    lock.locked = true
+    lock.entry = ""
+    lock.wrong = false
+    lock.forgetting = .No
+    lock.form = .None
+}
+
+/// Lifts the lock without a password: when the password itself is gone,
+/// after unlinking or when it was turned off.
+pub fn AppLock.release(mut lock: AppLock, now_ms: u64) {
+    lock.locked = false
+    lock.entry = ""
+    lock.wrong = false
+    lock.forgetting = .No
+    lock.failures = 0
+    lock.retry_at = .None
+    lock.last_input = now_ms
+}
+
+/// How long until another password may be tried, if it must wait.
+pub fn AppLock.wait_left(lock: AppLock, now_ms: u64) -> Option<u64> {
+    if lock.retry_at is .Some(at) {
+        let left = at.saturating_sub(now_ms)
+        if left > 0 {
+            return .Some(left)
+        }
+    }
+    .None
+}
+
+/// Whether the lock screen may try its password now.
+pub fn AppLock.can_try(lock: AppLock, now_ms: u64) -> bool {
+    lock.locked
+        && !lock.checking
+        && lock.wait_left(now_ms).is_none()
+        && !lock.entry.is_empty()
+}
+
+/// Takes the lock screen's password for checking when a try is allowed. The
+/// caller runs [`verifies`] off the interface thread and passes the result to
+/// [`unlocked`].
+pub fn AppLock.begin_unlock(mut lock: AppLock, now_ms: u64) -> Option<str> {
+    if !lock.can_try(now_ms) {
+        return .None
+    }
+    let password = lock.entry.clone()
+    lock.entry = ""
+    lock.wrong = false
+    lock.checking = true
+    .Some(password)
+}
+
+/// Applies the lock screen's answer.
+pub fn AppLock.unlocked(mut lock: AppLock, matched: bool, now_ms: u64) {
+    lock.checking = false
+    if matched {
+        lock.release(now_ms)
+        return
+    }
+    lock.failures = lock.failures.saturating_add(1)
+    lock.wrong = true
+    let wait = wait_after(lock.failures)
+    if wait > 0 {
+        lock.retry_at = .Some(now_ms.saturating_add(wait))
+    } else {
+        lock.retry_at = .None
+    }
+}
+
+/// Submits the Settings form's pure state transition: validates it and takes
+/// its fields for [`run_form`]. Returns `.None` when refused or busy.
+pub fn AppLock.submit_form(mut lock: AppLock) -> Option<FormWork> {
+    if lock.checking {
+        return .None
+    }
+    let stored_form = lock.form.clone()
+    if stored_form is .Some(form) {
+        let checked = form.check()
+        if checked is .Err(error) {
+            let refused = form.clone()
+            refused.error = .Some(error)
+            lock.form = .Some(refused)
+            return .None
+        }
+        let busy = form.clone()
+        busy.error = .None
+        busy.busy = true
+        let work = FormWork {
+            mode: busy.mode,
+            current: busy.current.clone(),
+            new: busy.new.clone(),
+        }
+        busy.current = ""
+        busy.new = ""
+        busy.confirm = ""
+        lock.form = .Some(busy)
+        return .Some(work)
+    }
+    .None
+}
+
+/// Checks the form's current password and makes the new verifier. Run off the
+/// interface thread; the salt is supplied by the caller.
+pub fn run_form(work: FormWork, stored: Option<str>, salt: Vec<u8>) -> Outcome {
+    run_form_with_rounds(work, stored, salt, ROUNDS)
+}
+
+priv fn run_form_with_rounds(
+    work: FormWork,
+    stored: Option<str>,
+    salt: Vec<u8>,
+    rounds: u32,
+) -> Outcome {
+    // Changing or turning off needs the current password first.
+    if work.mode != .Set {
+        if stored is .Some(stored_verifier) {
+            if !verifies(stored_verifier, work.current) {
+                return .WrongCurrent
+            }
+        }
+    }
+    if work.mode == .TurnOff {
+        .TurnOff
+    } else {
+        .Set(verifier_with_rounds(work.new, rounds, salt))
+    }
+}
+
+test "verifier salting, format and password matching" {
+    let salt: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let first = verifier_with_salt("correct horse", 1_000, salt)
+    let salt2: Vec<u8> = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    let second = verifier_with_salt("correct horse", 1_000, salt2)
+    assert first != second
+    assert first.starts_with("pbkdf2-sha256$1000$")
+    assert !first.contains("correct horse")
+    assert verifies(first, "correct horse")
+    assert verifies(second, "correct horse")
+    assert !verifies(first, "correct hors")
+    assert !verifies(first, "correct horse ")
+    assert !verifies(first, "")
+}
+
+test "pbkdf2-hmac-sha256 matches published vectors" {
+    let salt = std.bytes.of_str("salt")
+    let one = pbkdf2_sha256("password", salt.clone(), 1)
+    assert std.text.to_hex(one.to_vec())
+        == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    let two = pbkdf2_sha256("password", salt, 2)
+    assert std.text.to_hex(two.to_vec())
+        == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+}
+
+test "new verifiers use the full round count" {
+    let stored = verifier_with_salt("secret-password", ROUNDS, [7, 7, 7, 7])
+    assert stored.starts_with("pbkdf2-sha256$600000$")
+    let parsed = parse_verifier(stored)
+    assert parsed is .Some
+    if parsed is .Some(v) {
+        assert v.rounds == ROUNDS
+        assert v.salt.len() == 4
+        assert v.hash.len() == 32
+    }
+}
+
+test "malformed or foreign verifiers match nothing" {
+    let salt: Vec<u8> = [1, 2, 3, 4]
+    let good = verifier_with_salt("password", 10, salt)
+    let parts = good.split("$")
+    for stored in [
+        "",
+        "password",
+        "scrypt$$${parts[1]}$$${parts[2]}$$${parts[3]}",
+        "pbkdf2-sha256$0$$${parts[2]}$$${parts[3]}",
+        "pbkdf2-sha256$99999999$$${parts[2]}$$${parts[3]}",
+        "pbkdf2-sha256$10$$zz$$${parts[3]}",
+        "${good}$$extra",
+    ] {
+        assert !verifies(stored, "password")
+    }
+}
+
+test "repeated failures wait longer up to a limit" {
+    assert wait_after(1) == 0
+    assert wait_after(2) == 0
+    assert wait_after(3) == 1_000
+    assert wait_after(4) == 2_000
+    assert wait_after(5) == 4_000
+    assert wait_after(8) == MAX_WAIT_MS
+    assert wait_after(4_294_967_295) == MAX_WAIT_MS
+}
+
+test "inactivity is counted on the supplied clock" {
+    let lock = AppLock.new(false, 10_000)
+    let after = 60_000
+    assert lock.idle_left(after, 10_000) == after
+    assert lock.idle_left(after, 55_000) == 15_000
+    lock.note_input(55_000)
+    assert lock.idle_left(after, 55_000) == after
+    assert lock.idle_left(after, 116_000) == 0
+}
+
+test "wrong passwords back off and a right one resets" {
+    let stored = verifier_with_salt("right-password", 10, [9, 9, 9, 9])
+    let lock = AppLock.new(true, 0)
+    let attempt: u32 = 1
+    while attempt <= 3 {
+        lock.entry = "wrong-password"
+        assert lock.can_try(0)
+        let password = lock.begin_unlock(0)
+        assert password is .Some
+        assert lock.entry.is_empty()
+        if password is .Some(submitted) {
+            assert !verifies(stored, submitted)
+        }
+        lock.unlocked(false, 0)
+        assert lock.is_locked() && lock.wrong
+        attempt += 1
+    }
+    // The third wrong password makes the next try wait a second.
+    lock.entry = "right-password"
+    assert lock.wait_left(0) == .Some(1_000)
+    assert !lock.can_try(0)
+    assert lock.begin_unlock(0) is .None
+    assert !lock.checking
+    assert lock.entry == "right-password"
+    assert lock.can_try(1_000)
+    let password = lock.begin_unlock(1_000)
+    assert password is .Some
+    if password is .Some(submitted) {
+        assert verifies(stored, submitted)
+    }
+    lock.unlocked(true, 1_000)
+    assert !lock.is_locked()
+    assert !lock.wrong
+    assert lock.wait_left(1_000) is .None
+    // The count starts over for the next lock.
+    lock.lock()
+    lock.unlocked(false, 1_000)
+    assert lock.wait_left(1_000) is .None
+}
+
+test "a new password needs six characters typed twice" {
+    let form = Form.new(.Set)
+    form.new = "five5"
+    form.confirm = "five5"
+    let checked = form.check()
+    if checked is .Err(error) {
+        assert error == .TooShort
+    } else {
+        assert false
+    }
+    form.new = "sixsix"
+    let checked = form.check()
+    if checked is .Err(error) {
+        assert error == .Mismatch
+    } else {
+        assert false
+    }
+    form.confirm = "sixsix"
+    assert form.check() is .Ok(_)
+    // Characters, not bytes.
+    form.new = "ééééé"
+    form.confirm = "ééééé"
+    let checked = form.check()
+    if checked is .Err(error) {
+        assert error == .TooShort
+    } else {
+        assert false
+    }
+}
+
+test "changing or turning off requires the current password" {
+    let stored = verifier_with_salt("old-password", 10, [1, 1, 1, 1])
+    let lock = AppLock.new(false, 0)
+    lock.form = .Some(Form {
+        mode: .TurnOff,
+        current: "not-it",
+    })
+    let work = lock.submit_form()
+    assert work is .Some
+    if work is .Some(running) {
+        assert lock.form is .Some
+        if lock.form is .Some(busy) {
+            assert busy.busy
+        }
+        assert run_form_with_rounds(running, .Some(stored.clone()), [2, 2, 2, 2], 10)
+            == .WrongCurrent
+    }
+    lock.form = .Some(Form {
+        mode: .TurnOff,
+        current: "old-password",
+    })
+    let work = lock.submit_form()
+    if work is .Some(running) {
+        assert run_form_with_rounds(running, .Some(stored.clone()), [2, 2, 2, 2], 10)
+            == .TurnOff
+    } else {
+        assert false
+    }
+
+    lock.form = .Some(Form {
+        mode: .Change,
+        current: "not-it",
+        new: "new-password",
+        confirm: "new-password",
+    })
+    let work = lock.submit_form()
+    if work is .Some(running) {
+        assert run_form_with_rounds(running, .Some(stored.clone()), [2, 2, 2, 2], 10)
+            == .WrongCurrent
+    } else {
+        assert false
+    }
+    lock.form = .Some(Form {
+        mode: .Change,
+        current: "old-password",
+        new: "new-password",
+        confirm: "new-password",
+    })
+    let work = lock.submit_form()
+    if work is .Some(running) {
+        let outcome = run_form_with_rounds(running, .Some(stored), [2, 2, 2, 2], 10)
+        if outcome is .Set(new_verifier) {
+            assert verifies(new_verifier, "new-password")
+            assert !verifies(new_verifier, "old-password")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if lock.form is .Some(form) {
+        assert form.current.is_empty() && form.new.is_empty() && form.confirm.is_empty()
+    } else {
+        assert false
+    }
+}
+
+test "an invalid form is refused without a check" {
+    let lock = AppLock.new(false, 0)
+    lock.form = .Some(Form {
+        mode: .Set,
+        new: "short",
+        confirm: "short",
+    })
+    assert lock.submit_form() is .None
+    assert !lock.checking
+    if lock.form is .Some(form) {
+        assert form.error == .Some(.TooShort)
+    } else {
+        assert false
+    }
+}
