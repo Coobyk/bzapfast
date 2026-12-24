@@ -1,0 +1,1307 @@
+//! AAC-LC decoding pieces ported from the framing and synthesis of
+//! ISO/IEC 14496-3 (and the reference algorithms Symphonia uses).
+//!
+//! Covers ADTS headers, AudioSpecificConfig (AAC-LC, HE-AAC's AAC-LC core,
+//! the 960/1024 frame length flag and the sync extension), the sine and
+//! Kaiser-Bessel derived window shapes, the inverse MDCT, the four window
+//! sequences with overlap-add, per-frame decoder state and PCM output.
+//!
+//! Skipped for now, because they need the entropy decoder and codec DSP:
+//! - raw data block entropy decoding (Huffman codebooks, section data,
+//!   scalefactors and requantization, pulse data, TNS, gain control, stereo
+//!   tools);
+//! - SBR and PS synthesis (HE-AAC only contributes its AAC-LC core here);
+//! - program config elements (channel configuration 0) and channel layouts
+//!   beyond 7.1;
+//! - multiple raw data blocks in one ADTS frame, CRC verification and the
+//!   bit reservoir;
+//! - fast transforms (the IMDCT here is the direct O(N^2) sum).
+//!
+//! [`spectral_decode`] validates a raw data block and returns silent
+//! coefficients of the block's length; [`parse_adts`] and [`Decoder`] then
+//! run the real windowing and overlap-add path over them, so the framing and
+//! synthesis are exercised while the entropy decoder is still to come.
+
+namespace zapfast_ui.aac
+
+/// Sampling rates by `samplingFrequencyIndex` (ISO 14496-3, Table 1.18).
+pub const SAMPLING_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000,
+    12_000, 11_025, 8_000, 7_350,
+]
+
+/// Samples per channel in a long AAC-LC frame.
+pub const FRAME_LENGTH: u64 = 1024
+/// Samples per channel in a long frame when the 960 flag is set.
+pub const FRAME_LENGTH_960: u64 = 960
+/// Spectral coefficients in one of the eight short blocks.
+pub const SHORT_FRAME_LENGTH: u64 = 128
+
+/// ADTS header without CRC.
+pub const ADTS_HEADER_LEN: u64 = 7
+/// ADTS header with its 16-bit CRC.
+pub const ADTS_CRC_HEADER_LEN: u64 = 9
+/// Largest frame length an ADTS header's 13-bit field can carry.
+pub const ADTS_MAX_FRAME_LEN: u64 = 8_191
+/// `adts_buffer_fullness` when the frame is variable bitrate.
+pub const ADTS_VBR_FULLNESS: u16 = 2_047
+
+pub const OBJECT_MAIN: u8 = 1
+pub const OBJECT_LC: u8 = 2
+pub const OBJECT_SSR: u8 = 3
+pub const OBJECT_LTP: u8 = 4
+pub const OBJECT_SBR: u8 = 5
+pub const OBJECT_PS: u8 = 29
+
+/// The sampling rate for a 4-bit table index, or `.None` when it names the
+/// explicit rate escape or is reserved.
+pub fn sample_rate_for_index(index: u8) -> Option<u32> {
+    if index.to_u64() >= SAMPLING_RATES.len() {
+        return .None
+    }
+    .Some(SAMPLING_RATES[index.to_u64()])
+}
+
+/// Channel count for an AudioSpecificConfig/ADTS channel configuration, or 0
+/// when the configuration is a program config element or reserved.
+pub fn channels_for_config(config: u8) -> u32 {
+    if config == 7 {
+        return 8
+    }
+    if config >= 1 && config <= 6 {
+        return config.to_u32()
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Bit reader
+// ---------------------------------------------------------------------------
+
+/// Reads audio bitstream fields most-significant bit first.
+pub struct BitReader {
+    pub data: Vec<u8> = [],
+    pub bit: u64 = 0,
+}
+
+pub fn BitReader.new(bytes: [u8]) -> BitReader {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    BitReader { data: data, bit: 0 }
+}
+
+pub fn BitReader.remaining(r: BitReader) -> u64 {
+    r.data.len() * 8 - r.bit
+}
+
+pub fn BitReader.read_bit(mut r: BitReader) -> Option<u64> {
+    if r.bit >= r.data.len() * 8 {
+        return .None
+    }
+    let index = r.bit / 8
+    let shift = 7 - (r.bit % 8)
+    let value = (r.data[index].to_u64() >> shift) & 1
+    r.bit += 1
+    .Some(value)
+}
+
+pub fn BitReader.read_bits(mut r: BitReader, count: u64) -> Option<u64> {
+    if count > 32 || count > r.remaining() {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let .Some(bit) = r.read_bit() else { return .None }
+        value = (value << 1) | bit
+        i += 1
+    }
+    .Some(value)
+}
+
+pub fn BitReader.skip_bits(mut r: BitReader, count: u64) -> bool {
+    if count > r.remaining() {
+        return false
+    }
+    r.bit += count
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ADTS framing
+// ---------------------------------------------------------------------------
+
+/// One ADTS frame header, as defined in ISO 14496-3 1.A.2.2.
+@derive(Copy, Eq)
+pub struct AdtsHeader {
+    /// `ID` bit: true for MPEG-2, false for MPEG-4.
+    pub mpeg2: bool = false,
+    /// True when `protection_absent` is 0 and a 16-bit CRC follows the header.
+    pub has_crc: bool = false,
+    /// The two-bit profile (object type minus one).
+    pub profile: u8 = 0,
+    /// The object type the profile names: 1 Main, 2 LC, 3 SSR, 4 LTP.
+    pub object_type: u8 = 0,
+    pub freq_index: u8 = 0,
+    pub sample_rate: u32 = 0,
+    pub channel_config: u8 = 0,
+    /// Channel count, or 0 when the channel configuration is a program
+    /// config element or reserved.
+    pub channels: u32 = 0,
+    /// Bytes in the frame, including the header, CRC and payload.
+    pub frame_length: u32 = 0,
+    pub buffer_fullness: u16 = 0,
+    /// Raw data blocks in the frame (the header field stores the count minus 1).
+    pub raw_blocks: u8 = 0,
+    /// Seven bytes, or nine when the frame carries a CRC.
+    pub header_len: u64 = ADTS_HEADER_LEN,
+    /// Payload bytes after the header (and CRC).
+    pub payload_len: u64 = 0,
+}
+
+/// Parses and validates an ADTS header. The buffer only needs to hold the
+/// header; use [`AdtsHeader.payload`] to cut out a complete frame's payload.
+pub fn parse_adts(bytes: [u8]) -> Option<AdtsHeader> {
+    if bytes.len() < ADTS_HEADER_LEN {
+        return .None
+    }
+    if bytes[0] != 0xFF || (bytes[1] & 0xF0) != 0xF0 {
+        return .None
+    }
+    if (bytes[1] & 0x06) != 0 {
+        return .None
+    }
+    let has_crc = (bytes[1] & 0x01) == 0
+    let mpeg2 = (bytes[1] & 0x08) != 0
+    let profile = (bytes[2] >> 6) & 0x03
+    let object_type = profile + 1
+    let freq_index = (bytes[2] >> 2) & 0x0F
+    let .Some(sample_rate) = sample_rate_for_index(freq_index) else { return .None }
+    let channel_config = ((bytes[2] & 0x01) << 2) | ((bytes[3] >> 6) & 0x03)
+    let channels = channels_for_config(channel_config)
+    let frame_length = ((bytes[3] & 0x03).to_u32() << 11)
+        | (bytes[4].to_u32() << 3)
+        | ((bytes[5] >> 5).to_u32() & 0x07)
+    let header_len = if has_crc { ADTS_CRC_HEADER_LEN } else { ADTS_HEADER_LEN }
+    if frame_length.to_u64() < header_len {
+        return .None
+    }
+    let buffer_fullness = (((bytes[5] & 0x1F).to_u32() << 6)
+        | ((bytes[6] >> 2) & 0x3F).to_u32())
+        .to_u16()
+    let raw_blocks = (bytes[6] & 0x03) + 1
+    .Some(AdtsHeader {
+        mpeg2: mpeg2,
+        has_crc: has_crc,
+        profile: profile,
+        object_type: object_type,
+        freq_index: freq_index,
+        sample_rate: sample_rate,
+        channel_config: channel_config,
+        channels: channels,
+        frame_length: frame_length,
+        buffer_fullness: buffer_fullness,
+        raw_blocks: raw_blocks,
+        header_len: header_len,
+        payload_len: frame_length.to_u64() - header_len,
+    })
+}
+
+/// The decoder configuration an ADTS header implies. ADTS carries no
+/// GASpecificConfig, so the frame length is the long 1024-sample default.
+pub fn AdtsHeader.config(h: AdtsHeader) -> AudioSpecificConfig {
+    AudioSpecificConfig {
+        object_type: h.object_type,
+        core_object_type: h.object_type,
+        freq_index: h.freq_index,
+        sample_rate: h.sample_rate,
+        channel_config: h.channel_config,
+        channels: h.channels,
+        extension_rate: .None,
+        frame_length: FRAME_LENGTH.to_u16(),
+        sbr: false,
+        ps: false,
+        raw: [],
+    }
+}
+
+/// Cuts the payload bytes out of a buffer holding the whole frame.
+pub fn AdtsHeader.payload(h: AdtsHeader, data: [u8]) -> Option<Vec<u8>> {
+    let end = h.frame_length.to_u64()
+    if data.len() < end || end < h.header_len {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(data[h.header_len..end])
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// AudioSpecificConfig
+// ---------------------------------------------------------------------------
+
+/// The AudioSpecificConfig an `esds` box or an ADTS stream's parameters give.
+pub struct AudioSpecificConfig {
+    /// The first object type in the configuration (5 or 29 for HE-AAC).
+    pub object_type: u8 = 0,
+    /// The object type the decoder runs: AAC-LC (2) for HE-AAC's core.
+    pub core_object_type: u8 = 0,
+    pub freq_index: u8 = 0,
+    /// The core sampling rate.
+    pub sample_rate: u32 = 0,
+    pub channel_config: u8 = 0,
+    /// Channel count, or 0 when the configuration uses a program config
+    /// element (which is not parsed here).
+    pub channels: u32 = 0,
+    /// The SBR extension's sampling rate, when the configuration carries one.
+    pub extension_rate: Option<u32> = .None,
+    /// 1024, or 960 when GASpecificConfig's frameLengthFlag is set.
+    pub frame_length: u16 = 0,
+    pub sbr: bool = false,
+    pub ps: bool = false,
+    /// The original AudioSpecificConfig bytes.
+    pub raw: Vec<u8> = [],
+}
+
+/// Parses an AudioSpecificConfig (ISO 14496-3 1.6.2.1).
+pub fn parse_audio_specific(specific: [u8]) -> Option<AudioSpecificConfig> {
+    let r = BitReader.new(specific)
+    let .Some(object_bits) = r.read_bits(5) else { return .None }
+    let .Some(object_type) = read_object_type(object_bits, mut r) else { return .None }
+    let .Some(freq_bits) = r.read_bits(4) else { return .None }
+    let .Some(freq) = read_sampling_frequency(freq_bits, mut r) else { return .None }
+    let freq_index = freq.0
+    let sample_rate = freq.1
+    let .Some(channel_bits) = r.read_bits(4) else { return .None }
+    let channel_config = channel_bits.to_u8()
+    let channels = channels_for_config(channel_config)
+    let core_object_type: u8 = object_type
+    let extension_rate: Option<u32> = .None
+    let sbr = false
+    let ps = false
+    if object_type == OBJECT_SBR || object_type == OBJECT_PS {
+        sbr = true
+        ps = object_type == OBJECT_PS
+        let .Some(ext_bits) = r.read_bits(4) else { return .None }
+        let .Some(ext) = read_sampling_frequency(ext_bits, mut r) else { return .None }
+        extension_rate = .Some(ext.1)
+        let .Some(core_bits) = r.read_bits(5) else { return .None }
+        let .Some(core) = read_object_type(core_bits, mut r) else { return .None }
+        core_object_type = core
+    }
+    let frame_length: u16 = FRAME_LENGTH.to_u16()
+    if is_ga_object_type(core_object_type) {
+        let .Some(frame_flag) = r.read_bit() else { return .None }
+        frame_length = if frame_flag == 1 {
+            FRAME_LENGTH_960.to_u16()
+        } else {
+            FRAME_LENGTH.to_u16()
+        }
+        let .Some(has_core_coder) = r.read_bit() else { return .None }
+        if has_core_coder == 1 {
+            if !r.skip_bits(14) {
+                return .None
+            }
+        }
+        if r.read_bit() is .None {
+            return .None
+        }
+        if channel_config == 0 {
+            return .None
+        }
+    }
+    if !sbr && r.remaining() >= 16 {
+        let .Some(sync) = r.read_bits(11) else { return .None }
+        if sync == 0x2B7 {
+            let .Some(ext_object_bits) = r.read_bits(5) else { return .None }
+            let ext_object = ext_object_bits.to_u8()
+            if ext_object == OBJECT_SBR || ext_object == OBJECT_PS {
+                let .Some(present) = r.read_bit() else { return .None }
+                if present == 1 {
+                    sbr = true
+                    if ext_object == OBJECT_PS {
+                        ps = true
+                    }
+                    let .Some(ext_freq_bits) = r.read_bits(4) else { return .None }
+                    let .Some(ext_freq) = read_sampling_frequency(ext_freq_bits, mut r) else { return .None }
+                    extension_rate = .Some(ext_freq.1)
+                }
+            }
+        }
+    }
+    let raw: Vec<u8> = []
+    raw.push_bytes(specific)
+    .Some(AudioSpecificConfig {
+        object_type: object_type,
+        core_object_type: core_object_type,
+        freq_index: freq_index,
+        sample_rate: sample_rate,
+        channel_config: channel_config,
+        channels: channels,
+        extension_rate: extension_rate,
+        frame_length: frame_length,
+        sbr: sbr,
+        ps: ps,
+        raw: raw,
+    })
+}
+
+priv fn read_object_type(first: u64, mut r: BitReader) -> Option<u8> {
+    if first == 31 {
+        let .Some(escape) = r.read_bits(6) else { return .None }
+        return .Some((32 + escape).to_u8())
+    }
+    .Some(first.to_u8())
+}
+
+/// Reads a four-bit sampling frequency index, including the explicit 24-bit
+/// sample rate when the index is 15.
+priv fn read_sampling_frequency(index_bits: u64, mut r: BitReader) -> Option<(u8, u32)> {
+    if index_bits == 15 {
+        let .Some(rate) = r.read_bits(24) else { return .None }
+        if rate == 0 {
+            return .None
+        }
+        return .Some((15, rate.to_u32()))
+    }
+    let .Some(rate) = sample_rate_for_index(index_bits.to_u8()) else { return .None }
+    .Some((index_bits.to_u8(), rate))
+}
+
+priv fn is_ga_object_type(object_type: u8) -> bool {
+    object_type == 1 || object_type == 2 || object_type == 3 || object_type == 4
+        || object_type == 6 || object_type == 7 || object_type == 17
+        || object_type == 19 || object_type == 20 || object_type == 21
+        || object_type == 22 || object_type == 23
+}
+
+// ---------------------------------------------------------------------------
+// Windows
+// ---------------------------------------------------------------------------
+
+/// The four window sequences in an ICS.
+@derive(Copy, Eq)
+pub enum WindowSequence {
+    OnlyLong,
+    LongStart,
+    EightShort,
+    LongStop,
+}
+
+pub fn window_sequence(code: u8) -> Option<WindowSequence> {
+    if code == 0 {
+        return .Some(.OnlyLong)
+    }
+    if code == 1 {
+        return .Some(.LongStart)
+    }
+    if code == 2 {
+        return .Some(.EightShort)
+    }
+    if code == 3 {
+        return .Some(.LongStop)
+    }
+    .None
+}
+
+/// The two window shapes an ICS can select.
+@derive(Copy, Eq)
+pub enum WindowShape {
+    Sine,
+    Kbd,
+}
+
+/// The rising half of the long window (1024 points for a 1024-sample frame).
+pub fn long_window(shape: WindowShape, frame_length: u64) -> Vec<f32> {
+    if shape == .Kbd {
+        return kbd_window(4.0, frame_length)
+    }
+    sine_window(frame_length)
+}
+
+/// The rising half of a short window (128 points for a 1024-sample frame).
+pub fn short_window(shape: WindowShape, frame_length: u64) -> Vec<f32> {
+    let size = frame_length / 8
+    if shape == .Kbd {
+        return kbd_window(6.0, size)
+    }
+    sine_window(size)
+}
+
+priv fn sine_window(size: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if size == 0 {
+        return out
+    }
+    let scale = std.f64.PI / (2.0 * size.to_f64())
+    for n in 0..size {
+        let angle = (n.to_f64() + 0.5) * scale
+        out.push(std.f64.sin(angle).to_f32())
+    }
+    out
+}
+
+/// The Kaiser-Bessel derived half-window with the given alpha (4 for long
+/// windows, 6 for short), as in NihAV/Symphonia.
+priv fn kbd_window(alpha: f64, size: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if size == 0 {
+        return out
+    }
+    let dlen = size.to_f64()
+    let ratio = alpha * std.f64.PI / dlen
+    let alpha2 = ratio * ratio
+    let cumulative: Vec<f64> = []
+    let total: f64 = 0.0
+    for n in 0..size {
+        let kernel = bessel_i0(n.to_f64() * (size - n).to_f64() * alpha2)
+        total += kernel
+        cumulative.push(total)
+    }
+    let denominator = total + 1.0
+    for n in 0..size {
+        out.push(std.f64.sqrt(cumulative[n] / denominator).to_f32())
+    }
+    out
+}
+
+priv fn bessel_i0(value: f64) -> f64 {
+    let sum: f64 = 1.0
+    let n: u64 = 64
+    while n > 1 {
+        n -= 1
+        sum *= value / (n * n).to_f64()
+        sum += 1.0
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// IMDCT
+// ---------------------------------------------------------------------------
+
+/// The inverse MDCT: `N` spectral coefficients become `2N` time samples,
+/// scaled by `1 / (2N)` as AAC's synthesis expects.
+///
+/// `x[n] = sum_k X[k] cos(pi * (2n + 1 + N)(2k + 1) / (4N)) / (2N)`
+pub fn imdct(coefficients: [f32]) -> Vec<f32> {
+    let n = coefficients.len()
+    let out: Vec<f32> = []
+    if n == 0 {
+        return out
+    }
+    let period = 8 * n
+    let step = std.f64.PI / (4 * n).to_f64()
+    let cosine: Vec<f64> = []
+    for m in 0..period {
+        cosine.push(std.f64.cos(m.to_f64() * step))
+    }
+    let scale = 1.0 / (2 * n).to_f64()
+    for i in 0..(2 * n) {
+        let left = 2 * i + 1 + n
+        let sum: f64 = 0.0
+        for k in 0..n {
+            let index = (left * (2 * k + 1)) % period
+            sum += coefficients[k].to_f64() * cosine[index]
+        }
+        out.push((sum * scale).to_f32())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Windowing and overlap-add
+// ---------------------------------------------------------------------------
+
+/// One synthesized channel frame: its output samples and the delay the next
+/// frame overlaps with.
+pub struct Synthesized {
+    pub samples: Vec<f32> = [],
+    pub delay: Vec<f32> = [],
+}
+
+/// Runs the IMDCT, window sequence and overlap-add for one channel frame.
+///
+/// `coefficients` always holds `frame_length` values: either one long block
+/// or eight short blocks of `frame_length / 8` coefficients each. `delay` is
+/// the previous frame's saved second half.
+pub fn synthesize(
+    coefficients: [f32],
+    delay: [f32],
+    sequence: WindowSequence,
+    shape: WindowShape,
+    previous_shape: WindowShape,
+    frame_length: u64,
+) -> Synthesized {
+    let n = frame_length
+    if n == 0 {
+        return Synthesized { samples: [], delay: [] }
+    }
+    let long_win = long_window(shape, n)
+    let short_win = short_window(shape, n)
+    let previous_long = long_window(previous_shape, n)
+    let previous_short = short_window(previous_shape, n)
+    let short_len = n / 8
+    let point0 = n / 2 - short_len / 2
+    let point1 = n / 2 + short_len / 2
+
+    let delay_buf: Vec<f32> = []
+    for i in 0..n {
+        if i < delay.len() {
+            delay_buf.push(delay[i])
+        } else {
+            delay_buf.push(0.0)
+        }
+    }
+
+    let pcm_long: Vec<f32> = []
+    if sequence != .EightShort {
+        let block: Vec<f32> = []
+        for i in 0..n {
+            if i < coefficients.len() {
+                block.push(coefficients[i])
+            } else {
+                block.push(0.0)
+            }
+        }
+        for sample in imdct(block) {
+            pcm_long.push(sample)
+        }
+    } else {
+        for w in 0..8 {
+            let block: Vec<f32> = []
+            let start = w * short_len
+            for i in 0..short_len {
+                if start + i < coefficients.len() {
+                    block.push(coefficients[start + i])
+                } else {
+                    block.push(0.0)
+                }
+            }
+            for sample in imdct(block) {
+                pcm_long.push(sample)
+            }
+        }
+    }
+
+    let pcm_short: Vec<f32> = []
+    if sequence == .EightShort {
+        for _ in 0..(9 * short_len) {
+            pcm_short.push(0.0)
+        }
+        for w in 0..8 {
+            let source = w * 2 * short_len
+            for i in 0..short_len {
+                let left_win = if w == 0 {
+                    previous_short[i]
+                } else {
+                    short_win[i]
+                }
+                pcm_short[w * short_len + i] += pcm_long[source + i] * left_win
+                pcm_short[w * short_len + i + short_len] +=
+                    pcm_long[source + short_len + i] * short_win[short_len - 1 - i]
+            }
+        }
+    }
+
+    let out: Vec<f32> = []
+    let saved: Vec<f32> = []
+    for _ in 0..n {
+        out.push(0.0)
+        saved.push(0.0)
+    }
+
+    if sequence == .EightShort {
+        for i in 0..point0 {
+            out[i] = delay_buf[i]
+        }
+        for i in point0..n {
+            out[i] = delay_buf[i] + pcm_short[i - point0]
+        }
+        for i in 0..point1 {
+            saved[i] = pcm_short[i + point1]
+        }
+    } else if sequence == .LongStop {
+        for i in 0..point0 {
+            out[i] = delay_buf[i]
+        }
+        for i in point0..point1 {
+            out[i] = delay_buf[i] + pcm_long[i] * previous_short[i - point0]
+        }
+        for i in point1..n {
+            out[i] = delay_buf[i] + pcm_long[i]
+        }
+        for i in 0..n {
+            saved[i] = pcm_long[i + n] * long_win[n - 1 - i]
+        }
+    } else if sequence == .LongStart {
+        for i in 0..n {
+            out[i] = delay_buf[i] + pcm_long[i] * previous_long[i]
+        }
+        for i in 0..point0 {
+            saved[i] = pcm_long[i + n]
+        }
+        for i in point0..point1 {
+            saved[i] =
+                pcm_long[i + n] * short_win[short_len - 1 - (i - point0)]
+        }
+    } else {
+        for i in 0..n {
+            out[i] = delay_buf[i] + pcm_long[i] * previous_long[i]
+        }
+        for i in 0..n {
+            saved[i] = pcm_long[i + n] * long_win[n - 1 - i]
+        }
+    }
+    Synthesized { samples: out, delay: saved }
+}
+
+// ---------------------------------------------------------------------------
+// Spectral decode scaffolding and decoder state
+// ---------------------------------------------------------------------------
+
+/// Decodes one raw data block into a channel's spectral coefficients.
+///
+/// Entropy decoding (Huffman codebooks, scalefactors, requantization and the
+/// stereo tools) is not ported yet: the block is accepted and returns silence
+/// of `frame_length` coefficients so the synthesis path can run.
+pub fn spectral_decode(raw_block: [u8], frame_length: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..frame_length {
+        out.push(0.0)
+    }
+    out
+}
+
+/// Per-stream decoder state carried from frame to frame.
+pub struct Decoder {
+    pub config: AudioSpecificConfig = AudioSpecificConfig {},
+    pub rate: u32 = 0,
+    pub channels: u64 = 1,
+    pub frame_length: u64 = FRAME_LENGTH,
+    pub previous_shape: WindowShape = .Sine,
+    /// One `frame_length` overlap buffer per channel.
+    pub delay: Vec<Vec<f32>> = [],
+    pub decoded_frames: u64 = 0,
+}
+
+/// A decoder for the given AudioSpecificConfig.
+pub fn Decoder.new(config: AudioSpecificConfig) -> Decoder {
+    let channels = std.num.max(config.channels.to_u64(), 1)
+    let frame_length = if config.frame_length == 0 {
+        FRAME_LENGTH
+    } else {
+        config.frame_length.to_u64()
+    }
+    let delay: Vec<Vec<f32>> = []
+    for _ in 0..channels {
+        delay.push(zeros(frame_length))
+    }
+    let rate = config.sample_rate
+    Decoder {
+        config: config.clone(),
+        rate: rate,
+        channels: channels,
+        frame_length: frame_length,
+        previous_shape: .Sine,
+        delay: delay,
+        decoded_frames: 0,
+    }
+}
+
+/// A decoder configured from an ADTS header.
+pub fn Decoder.from_adts(header: AdtsHeader) -> Decoder {
+    Decoder.new(header.config())
+}
+
+/// Runs one composed frame (1024 or 960 coefficients per channel) through
+/// the IMDCT, windowing and overlap-add.
+pub fn Decoder.decode_frame(
+    mut d: Decoder,
+    spectra: Vec<Vec<f32>>,
+    sequence: WindowSequence,
+    shape: WindowShape,
+) -> Pcm {
+    let rendered: Vec<Vec<f32>> = []
+    let delays: Vec<Vec<f32>> = []
+    let frame_length = d.frame_length
+    for channel in 0..d.channels {
+        let coefficients: Vec<f32> = if channel < spectra.len() {
+            spectra[channel].clone()
+        } else {
+            zeros(frame_length)
+        }
+        let delay: Vec<f32> = if channel < d.delay.len() {
+            d.delay[channel].clone()
+        } else {
+            zeros(frame_length)
+        }
+        let output = synthesize(
+            coefficients,
+            delay,
+            sequence,
+            shape,
+            d.previous_shape,
+            frame_length,
+        )
+        rendered.push(output.samples)
+        delays.push(output.delay)
+    }
+    let samples: Vec<f32> = []
+    for i in 0..frame_length {
+        for channel in 0..d.channels {
+            if channel < rendered.len() && i < rendered[channel].len() {
+                samples.push(rendered[channel][i])
+            } else {
+                samples.push(0.0)
+            }
+        }
+    }
+    d.delay = delays
+    d.previous_shape = shape
+    d.decoded_frames += 1
+    Pcm {
+        rate: d.rate,
+        channels: d.channels,
+        samples: samples,
+    }
+}
+
+/// Decodes one complete ADTS frame. The header must match the decoder's
+/// stream, the frame must hold a single raw data block, and all of its bytes
+/// must be present.
+pub fn Decoder.decode_adts(mut d: Decoder, bytes: [u8]) -> Option<Pcm> {
+    let header = parse_adts(bytes)?
+    if header.raw_blocks != 1 {
+        return .None
+    }
+    if header.frame_length.to_u64() > bytes.len() {
+        return .None
+    }
+    if header.payload_len == 0 {
+        return .None
+    }
+    if d.rate != 0 && d.rate != header.sample_rate {
+        return .None
+    }
+    if header.channels.to_u64() != d.channels {
+        return .None
+    }
+    let spectra: Vec<Vec<f32>> = []
+    let payload = bytes[header.header_len..header.frame_length.to_u64()]
+    for _ in 0..d.channels {
+        spectra.push(spectral_decode(payload, d.frame_length))
+    }
+    let pcm = d.decode_frame(spectra, .OnlyLong, .Sine)
+    .Some(pcm)
+}
+
+/// Decodes one complete ADTS frame with a fresh decoder built from its header.
+pub fn decode_adts(bytes: [u8]) -> Option<Pcm> {
+    let header = parse_adts(bytes)?
+    let decoder = Decoder.from_adts(header)
+    decoder.decode_adts(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// PCM output
+// ---------------------------------------------------------------------------
+
+/// Interleaved float PCM at a known rate and channel count.
+pub struct Pcm {
+    pub rate: u32 = 0,
+    pub channels: u64 = 1,
+    pub samples: Vec<f32> = [],
+}
+
+pub fn Pcm.new(rate: u32, channels: u64) -> Pcm {
+    Pcm {
+        rate: rate,
+        channels: std.num.max(channels, 1),
+        samples: [],
+    }
+}
+
+/// Frames (sample groups across channels) in a PCM buffer.
+pub fn Pcm.frame_count(p: Pcm) -> u64 {
+    if p.channels == 0 {
+        return 0
+    }
+    p.samples.len() / p.channels
+}
+
+/// Length of a PCM buffer in whole milliseconds.
+pub fn Pcm.duration_ms(p: Pcm) -> u64 {
+    if p.rate == 0 {
+        return 0
+    }
+    p.frame_count() * 1000 / p.rate.to_u64()
+}
+
+/// Converts PCM to interleaved 16-bit samples, clamping to full scale.
+pub fn Pcm.to_i16(p: Pcm) -> Vec<i16> {
+    pcm_to_i16(p.samples)
+}
+
+/// Clamps one float sample to full scale; NaN and infinities become silence.
+pub fn clamp_sample(sample: f32) -> f32 {
+    if !std.f32.is_finite(sample) {
+        return 0.0
+    }
+    std.f32.clamp(sample, -1.0, 1.0)
+}
+
+/// Converts interleaved float PCM to 16-bit samples.
+pub fn pcm_to_i16(samples: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for sample in samples {
+        out.push((clamp_sample(sample) * 32767.0).to_i16())
+    }
+    out
+}
+
+priv fn zeros(count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..count {
+        out.push(0.0)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "the sampling rate table covers every index" {
+    let rate0 = sample_rate_for_index(0) ?? 0
+    let rate3 = sample_rate_for_index(3) ?? 0
+    let rate4 = sample_rate_for_index(4) ?? 0
+    let rate12 = sample_rate_for_index(12) ?? 0
+    assert rate0 == 96_000
+    assert rate3 == 48_000
+    assert rate4 == 44_100
+    assert rate12 == 7_350
+    assert sample_rate_for_index(13) is .None
+    assert sample_rate_for_index(15) is .None
+
+    assert channels_for_config(0) == 0
+    assert channels_for_config(1) == 1
+    assert channels_for_config(2) == 2
+    assert channels_for_config(6) == 6
+    assert channels_for_config(7) == 8
+    assert channels_for_config(8) == 0
+}
+
+test "ADTS headers decode profile rate channels and length" {
+    let header = parse_adts([0xFF, 0xF1, 0x50, 0x80, 0x20, 0x1F, 0xFC])
+    let .Some(h) = header else {
+        assert false
+        return
+    }
+    assert !h.mpeg2
+    assert !h.has_crc
+    assert h.profile == 1
+    assert h.object_type == 2
+    assert h.freq_index == 4
+    assert h.sample_rate == 44_100
+    assert h.channel_config == 2
+    assert h.channels == 2
+    assert h.frame_length == 256
+    assert h.buffer_fullness == 2_047
+    assert h.raw_blocks == 1
+    assert h.header_len == 7
+    assert h.payload_len == 249
+
+    let crc = parse_adts([0xFF, 0xF8, 0x4C, 0x40, 0x0C, 0x84, 0x8D, 0x00, 0x00])
+    let .Some(c) = crc else {
+        assert false
+        return
+    }
+    assert c.mpeg2
+    assert c.has_crc
+    assert c.profile == 1
+    assert c.object_type == 2
+    assert c.freq_index == 3
+    assert c.sample_rate == 48_000
+    assert c.channel_config == 1
+    assert c.channels == 1
+    assert c.frame_length == 100
+    assert c.buffer_fullness == 291
+    assert c.raw_blocks == 2
+    assert c.header_len == 9
+    assert c.payload_len == 91
+
+    let config = c.config()
+    assert config.object_type == 2
+    assert config.sample_rate == 48_000
+    assert config.channels == 1
+    assert config.frame_length == 1024
+}
+
+test "malformed ADTS headers are refused" {
+    assert parse_adts([]) is .None
+    assert parse_adts([0xFF, 0xF1, 0x50, 0x80, 0x20, 0x1F]) is .None
+    assert parse_adts([0xFF, 0xF3, 0x50, 0x80, 0x20, 0x1F, 0xFC]) is .None
+    assert parse_adts([0xFE, 0xF1, 0x50, 0x80, 0x20, 0x1F, 0xFC]) is .None
+    assert parse_adts([0xFF, 0xF1, 0x74, 0x80, 0x20, 0x1F, 0xFC]) is .None
+    assert parse_adts([0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC]) is .None
+
+    let eight = parse_adts([0xFF, 0xF1, 0x51, 0xC0, 0x20, 0x1F, 0xFC])
+    let .Some(e) = eight else {
+        assert false
+        return
+    }
+    assert e.channel_config == 7
+    assert e.channels == 8
+}
+
+test "audio specific config parses LC HE-AAC and explicit rates" {
+    let lc = parse_audio_specific([0x12, 0x10])
+    let .Some(a) = lc else {
+        assert false
+        return
+    }
+    assert a.object_type == 2
+    assert a.core_object_type == 2
+    assert a.freq_index == 4
+    assert a.sample_rate == 44_100
+    assert a.channel_config == 2
+    assert a.channels == 2
+    assert a.frame_length == 1024
+    assert !a.sbr
+    assert !a.ps
+    assert a.extension_rate is .None
+    assert a.raw.len() == 2
+
+    // HE-AAC: object type 5 (SBR), 24 kHz core at index 6, 48 kHz extension,
+    // and the AAC-LC core at object type 2.
+    let he = parse_audio_specific([0x2B, 0x11, 0x88, 0x00])
+    let .Some(h) = he else {
+        assert false
+        return
+    }
+    assert h.object_type == 5
+    assert h.core_object_type == 2
+    assert h.freq_index == 6
+    assert h.sample_rate == 24_000
+    assert h.channels == 2
+    assert h.frame_length == 1024
+    assert h.sbr
+    assert !h.ps
+    let he_extension = h.extension_rate ?? 0
+    assert he_extension == 48_000
+
+    // GASpecificConfig's frameLengthFlag selects 960-sample frames.
+    let short_frame = parse_audio_specific([0x12, 0x14])
+    let .Some(s) = short_frame else {
+        assert false
+        return
+    }
+    assert s.object_type == 2
+    assert s.frame_length == 960
+    assert s.sample_rate == 44_100
+
+    // The 15 index escape carries a 24-bit explicit rate.
+    let explicit = parse_audio_specific([0x17, 0x80, 0x5D, 0xC0, 0x10])
+    let .Some(e) = explicit else {
+        assert false
+        return
+    }
+    assert e.freq_index == 15
+    assert e.sample_rate == 48_000
+    assert e.channels == 2
+    assert e.frame_length == 1024
+}
+
+test "malformed audio specific configs are refused" {
+    assert parse_audio_specific([]) is .None
+    assert parse_audio_specific([0x11]) is .None
+    assert parse_audio_specific([0x2B]) is .None
+    assert parse_audio_specific([0x16, 0x90]) is .None
+    assert parse_audio_specific([0x12, 0x00]) is .None
+}
+
+test "window sequences map codes" {
+    let only_long = window_sequence(0)
+    let .Some(a) = only_long else {
+        assert false
+        return
+    }
+    assert a == .OnlyLong
+    let long_start = window_sequence(1)
+    let .Some(b) = long_start else {
+        assert false
+        return
+    }
+    assert b == .LongStart
+    let eight_short = window_sequence(2)
+    let .Some(c) = eight_short else {
+        assert false
+        return
+    }
+    assert c == .EightShort
+    let long_stop = window_sequence(3)
+    let .Some(d) = long_stop else {
+        assert false
+        return
+    }
+    assert d == .LongStop
+    assert window_sequence(4) is .None
+    assert window_sequence(255) is .None
+}
+
+test "sine and KBD half windows satisfy perfect reconstruction" {
+    let shapes: [WindowShape; 2] = [.Sine, .Kbd]
+    for shape in shapes {
+        let long = long_window(shape, 1024)
+        assert long.len() == 1024
+        assert long[0] < 0.01
+        assert long[1023] > 0.99
+        for i in 0..1024 {
+            let pair = long[i] * long[i] + long[1023 - i] * long[1023 - i]
+            assert std.f32.abs(pair - 1.0) < 0.0005
+        }
+        assert long[0] < long[512]
+        assert long[512] < long[1023]
+        let short = short_window(shape, 1024)
+        assert short.len() == 128
+        for i in 0..128 {
+            let pair = short[i] * short[i] + short[127 - i] * short[127 - i]
+            assert std.f32.abs(pair - 1.0) < 0.0005
+        }
+    }
+    let sine = long_window(.Sine, 1024)
+    assert std.f32.abs(sine[511] - 0.7071068) < 0.001
+    let kbd = long_window(.Kbd, 1024)
+    assert kbd[0] < sine[0]
+}
+
+test "imdct matches the analytic inverse MDCT" {
+    let impulse = imdct([1.0, 0.0, 0.0, 0.0])
+    assert impulse.len() == 8
+    let expected: [f32; 8] = [
+        0.0694463, 0.0243863, -0.0243863, -0.0694463,
+        -0.1039337, -0.1225982, -0.1225982, -0.1039337,
+    ]
+    for i in 0..8 {
+        assert std.f32.abs(impulse[i] - expected[i]) < 0.00001
+    }
+
+    let coeffs: [f32; 8] = [1.0, -0.5, 0.25, 0.0, 0.75, -0.125, 0.0, 0.5]
+    let actual = imdct(coeffs)
+    assert actual.len() == 16
+    let step = std.f64.PI / 32.0
+    for i in 0..16 {
+        let sum: f64 = 0.0
+        for k in 0..8 {
+            let angle = step * ((2 * i + 1 + 8) * (2 * k + 1)).to_f64()
+            sum += coeffs[k].to_f64() * std.f64.cos(angle)
+        }
+        let expected_sample = (sum / 16.0).to_f32()
+        assert std.f32.abs(actual[i] - expected_sample) < 0.00001
+    }
+    for sample in imdct([0.0, 0.0, 0.0, 0.0]) {
+        assert sample == 0.0
+    }
+    assert imdct([]).len() == 0
+}
+
+test "overlap-add continues the previous frame" {
+    let frame_length: u64 = 16
+    let coeffs: Vec<f32> = []
+    for i in 0..frame_length {
+        coeffs.push((i + 1).to_f32() * 0.1)
+    }
+    let silent = zeros(frame_length)
+    let first = synthesize(coeffs, silent, .OnlyLong, .Sine, .Sine, frame_length)
+    assert first.samples.len() == frame_length
+    assert first.delay.len() == frame_length
+    let nonzero = false
+    for i in 0..frame_length {
+        if std.f32.abs(first.delay[i]) > 0.0001 {
+            nonzero = true
+        }
+    }
+    assert nonzero
+    let second = synthesize(
+        coeffs,
+        first.delay,
+        .OnlyLong,
+        .Sine,
+        .Sine,
+        frame_length,
+    )
+    for i in 0..frame_length {
+        let expected = first.delay[i] + first.samples[i]
+        assert std.f32.abs(second.samples[i] - expected) < 0.00001
+    }
+}
+
+test "windowed overlap-add reconstructs a long block" {
+    let n: u64 = 16
+    let signal: Vec<f32> = []
+    for i in 0..(3 * n) {
+        let t = i.to_f64() / 32.0
+        signal.push((std.f64.sin(t * 3.0) + 0.5 * std.f64.sin(t * 7.0)).to_f32())
+    }
+    let window = long_window(.Sine, n)
+    let block0: Vec<f32> = []
+    let block1: Vec<f32> = []
+    for i in 0..(2 * n) {
+        let win = if i < n { window[i] } else { window[2 * n - 1 - i] }
+        block0.push(signal[i] * win)
+        block1.push(signal[n + i] * win)
+    }
+    let coeffs0: Vec<f32> = []
+    let coeffs1: Vec<f32> = []
+    for k in 0..n {
+        let sum0: f64 = 0.0
+        let sum1: f64 = 0.0
+        for i in 0..(2 * n) {
+            let angle = std.f64.PI / (4 * n).to_f64()
+                * ((2 * i + 1 + n) * (2 * k + 1)).to_f64()
+            let cosine = std.f64.cos(angle)
+            sum0 += block0[i].to_f64() * cosine
+            sum1 += block1[i].to_f64() * cosine
+        }
+        coeffs0.push((4.0 * sum0).to_f32())
+        coeffs1.push((4.0 * sum1).to_f32())
+    }
+    let silent = zeros(n)
+    let a = synthesize(coeffs0, silent, .OnlyLong, .Sine, .Sine, n)
+    let b = synthesize(coeffs1, a.delay, .OnlyLong, .Sine, .Sine, n)
+    for i in 0..n {
+        assert std.f32.abs(b.samples[i] - signal[n + i]) < 0.001
+    }
+}
+
+test "long start stop and short sequences keep their layouts" {
+    let n: u64 = 16
+    let coeffs: Vec<f32> = []
+    for i in 0..n {
+        coeffs.push((i + 1).to_f32() * 0.25)
+    }
+    let silent = zeros(n)
+    let point0 = n / 2 - (n / 8) / 2
+    let point1 = n / 2 + (n / 8) / 2
+
+    let short = synthesize(coeffs, silent, .EightShort, .Sine, .Sine, n)
+    assert short.samples.len() == n
+    assert short.delay.len() == n
+    for i in point1..n {
+        assert short.delay[i] == 0.0
+    }
+
+    let start = synthesize(coeffs, silent, .LongStart, .Sine, .Sine, n)
+    for i in point1..n {
+        assert start.delay[i] == 0.0
+    }
+    for i in 0..point0 {
+        assert start.delay[i] != 0.0
+    }
+
+    let stop = synthesize(coeffs, start.delay, .LongStop, .Sine, .Sine, n)
+    assert stop.samples.len() == n
+    assert stop.delay.len() == n
+    for i in 0..point0 {
+        assert stop.samples[i] == start.delay[i]
+    }
+    for i in 0..n {
+        assert std.f32.is_finite(stop.samples[i])
+    }
+}
+
+test "decoder turns an ADTS frame into shaped PCM" {
+    // AAC-LC, 44.1 kHz stereo, 11-byte frame: 7-byte header and 4-byte payload.
+    let frame: Vec<u8> = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x7F, 0xFC, 0x11, 0x22, 0x33, 0x44]
+    let header = parse_adts(frame) ?? AdtsHeader {}
+    assert header.frame_length == 11
+    assert header.payload_len == 4
+    let payload = header.payload(frame) ?? []
+    assert payload.len() == 4
+    assert payload[0] == 0x11
+
+    let spectral = spectral_decode(payload, 1024)
+    assert spectral.len() == 1024
+    for coefficient in spectral {
+        assert coefficient == 0.0
+    }
+
+    let pcm = decode_adts(frame) ?? Pcm {}
+    assert pcm.rate == 44_100
+    assert pcm.channels == 2
+    assert pcm.samples.len() == 2 * 1024
+    for sample in pcm.samples {
+        assert sample == 0.0
+    }
+    assert pcm.frame_count() == 1024
+    assert pcm.duration_ms() == 23
+
+    let decoder = Decoder.from_adts(header)
+    assert decoder.rate == 44_100
+    assert decoder.channels == 2
+    assert decoder.frame_length == 1024
+    assert decoder.delay.len() == 2
+    let first = decoder.decode_adts(frame)
+    assert first is .Some
+    let second = decoder.decode_adts(frame)
+    assert second is .Some
+    assert decoder.decoded_frames == 2
+}
+
+test "decoder refuses truncated mismatched and multi-block frames" {
+    // Truncated frame: the header declares 11 bytes, only 7 are present.
+    let short: Vec<u8> = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x7F, 0xFC]
+    assert decode_adts(short) is .None
+
+    // Two raw data blocks in one ADTS frame: parsed but not decoded yet.
+    let prefix: [u8; 9] = [0xFF, 0xF8, 0x4C, 0x40, 0x0C, 0x84, 0x8D, 0x00, 0x00]
+    let data: Vec<u8> = []
+    for byte in prefix {
+        data.push(byte)
+    }
+    for _ in 0..91 {
+        data.push(0x00)
+    }
+    let header = parse_adts(data) ?? AdtsHeader {}
+    assert header.raw_blocks == 2
+    assert header.frame_length == 100
+    let decoder = Decoder.from_adts(header)
+    assert decoder.decode_adts(data) is .None
+
+    // A decoder configured for another rate refuses the frame.
+    let frame: Vec<u8> = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x7F, 0xFC, 0x11, 0x22, 0x33, 0x44]
+    let other = Decoder.new(AudioSpecificConfig {
+        object_type: 2,
+        core_object_type: 2,
+        freq_index: 3,
+        sample_rate: 48_000,
+        channel_config: 2,
+        channels: 2,
+        frame_length: 1024,
+    })
+    assert other.decode_adts(frame) is .None
+}
+
+test "pcm clamps and converts to 16-bit" {
+    let pcm = Pcm {
+        rate: 44_100,
+        channels: 2,
+        samples: [0.0, 1.5, -1.5, std.f32.NAN, 0.5, -0.5],
+    }
+    assert pcm.frame_count() == 3
+    assert pcm.duration_ms() == 0
+    let ints = pcm.to_i16()
+    assert ints.len() == 6
+    assert ints[0] == 0
+    assert ints[1] == 32767
+    assert ints[2] == -32767
+    assert ints[3] == 0
+    assert ints[4] > 16000
+    assert ints[4] < 17000
+    assert ints[5] > -17000
+    assert ints[5] < -16000
+    assert clamp_sample(2.0) == 1.0
+    assert clamp_sample(-2.0) == -1.0
+    assert clamp_sample(std.f32.INFINITY) == 0.0
+}

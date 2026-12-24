@@ -1,0 +1,3239 @@
+//! WhatsApp app-state sync: collections, patch versions, mutations, syncd
+//! patches and the snapshot/recovery wire format.
+//!
+//! This is the pure bookkeeping layer of WhatsApp's app-state sync, ported
+//! from the logic in `wacore/appstate` (whatsapp-rust) and the collection
+//! recovery rules in `wacore`: the collection names, the expanded key split,
+//! the LtHash accumulator, patch and snapshot authentication, strict patch
+//! version sequencing, snapshot folding and recovery admission, and the
+//! protobuf encoding/decoding of syncd patches, snapshots and snapshot
+//! recovery payloads.
+//!
+//! Skipped, because they need the protocol runtime, storage or a cipher:
+//!
+//! - the SQLite persistence of versions, mutation MACs, and app-state keys,
+//!   and the reservation/lock around syncs and sends;
+//! - network sync requests, external blob downloads and the XML node tree
+//!   that `PatchList` is decoded from (the caller supplies the collection
+//!   attributes and already-unframed protobuf blobs);
+//! - AES-256-CBC encryption/decryption of `SyncdRecord` values and the
+//!   `SyncActionValue` action schemas: encrypted record values are opaque
+//!   bytes here, while content and index MACs, index JSON parsing and
+//!   operation handling are implemented;
+//! - the peer recovery message exchange: the payload encoder/decoder and the
+//!   pure admission, staleness and deduplication rules are here; the caller
+//!   performs the key lookups and applies the returned plan;
+//! - logging and metrics.
+
+namespace zapfast_ui.app_state
+
+/// Collection name for app-state collections.
+pub const NAME_CRITICAL_BLOCK: str = "critical_block"
+pub const NAME_CRITICAL_UNBLOCK_LOW: str = "critical_unblock_low"
+pub const NAME_REGULAR: str = "regular"
+pub const NAME_REGULAR_HIGH: str = "regular_high"
+pub const NAME_REGULAR_LOW: str = "regular_low"
+pub const NAME_UNKNOWN: str = "unknown"
+
+/// The HKDF info used to expand app-state sync keys.
+pub const MUTATION_KEYS_INFO: str = "WhatsApp Mutation Keys"
+/// The HKDF info used by the LtHash accumulator.
+pub const WAPATCH_INTEGRITY_INFO: str = "WhatsApp Patch Integrity"
+/// The LtHash output size in bytes.
+pub const WAPATCH_INTEGRITY_SIZE: u64 = 128
+/// The number of bytes of key material expanded for one app-state sync key.
+pub const EXPANDED_KEYS_LEN: u64 = 160
+/// The length of a MAC produced for a record, patch or snapshot.
+pub const MAC_LEN: u64 = 32
+/// The length of the IV prefixed to an encrypted record's value blob.
+pub const IV_LEN: u64 = 16
+/// The default maximum number of records a recovery may carry.
+pub const DEFAULT_RECOVERY_MAX_MUTATIONS: i64 = 2000
+/// The largest decompressed recovery payload accepted by default (64 MiB).
+pub const MAX_RECOVERY_PAYLOAD: u64 = 64 * 1024 * 1024
+
+/// The app-state collections WhatsApp names in `<collection name=...>`.
+@derive(Copy, Eq)
+pub enum WAPatchName {
+    CriticalBlock,
+    CriticalUnblockLow,
+    Regular,
+    RegularHigh,
+    RegularLow,
+    Unknown,
+}
+
+/// Reads a collection name, mapping anything unrecognized to `Unknown`.
+pub fn patch_name(wire: str) -> WAPatchName {
+    if wire == NAME_CRITICAL_BLOCK {
+        return .CriticalBlock
+    }
+    if wire == NAME_CRITICAL_UNBLOCK_LOW {
+        return .CriticalUnblockLow
+    }
+    if wire == NAME_REGULAR {
+        return .Regular
+    }
+    if wire == NAME_REGULAR_HIGH {
+        return .RegularHigh
+    }
+    if wire == NAME_REGULAR_LOW {
+        return .RegularLow
+    }
+    .Unknown
+}
+
+/// The collection name as WhatsApp spells it on the wire.
+pub fn WAPatchName.wire(n: WAPatchName) -> str {
+    match n {
+        .CriticalBlock => NAME_CRITICAL_BLOCK,
+        .CriticalUnblockLow => NAME_CRITICAL_UNBLOCK_LOW,
+        .Regular => NAME_REGULAR,
+        .RegularHigh => NAME_REGULAR_HIGH,
+        .RegularLow => NAME_REGULAR_LOW,
+        .Unknown => NAME_UNKNOWN,
+    }
+}
+
+/// The total reservation order, sorted by the exact wire name.
+pub fn WAPatchName.rank(n: WAPatchName) -> u8 {
+    match n {
+        .CriticalBlock => 0,
+        .CriticalUnblockLow => 1,
+        .Regular => 2,
+        .RegularHigh => 3,
+        .RegularLow => 4,
+        .Unknown => 5,
+    }
+}
+
+/// Whether this is a real WhatsApp collection.
+pub fn WAPatchName.known(n: WAPatchName) -> bool {
+    n != .Unknown
+}
+
+/// A syncd mutation's operation. The wire enum is SET = 0, REMOVE = 1.
+@derive(Copy, Eq)
+pub enum SyncdOperation {
+    Set,
+    Remove,
+}
+
+/// Parses a syncd operation's wire value; unknown values are rejected.
+pub fn operation_from_wire(value: u64) -> Result<SyncdOperation, AppStateError> {
+    if value == 0 {
+        return .Ok(.Set)
+    }
+    if value == 1 {
+        return .Ok(.Remove)
+    }
+    .Err(.UnsupportedOperation)
+}
+
+/// The wire value of a syncd operation.
+pub fn SyncdOperation.wire(op: SyncdOperation) -> u64 {
+    match op {
+        .Set => 0,
+        .Remove => 1,
+    }
+}
+
+/// The opcode byte used in content MACs (WA Web adds one to the wire value).
+pub fn SyncdOperation.mac_byte(op: SyncdOperation) -> u8 {
+    match op {
+        .Set => 1,
+        .Remove => 2,
+    }
+}
+
+/// What an app-state check or decode refused to do.
+@derive(Eq)
+pub enum AppStateError {
+    PatchVersionMismatch { expected: u64, got: u64 },
+    MismatchingContentMac,
+    MismatchingIndexMac,
+    MissingValueBlob,
+    ValueBlobTooShort,
+    MissingIndexMac,
+    MissingKeyId,
+    MissingPatchMac,
+    MissingPatchSnapshotMac,
+    SnapshotMacMissing,
+    SnapshotMacMismatch,
+    PatchMacMismatch,
+    PatchSnapshotMacMismatch,
+    DuplicateIndexInPatch,
+    UnsupportedOperation,
+    DecodeFailed,
+    Truncated,
+    InvalidVarint,
+    UnknownWireType,
+    DecodeMessageFailed,
+    MissingCollectionName,
+    CollectionMismatch,
+    MissingVersion,
+    MissingLtHash,
+    InvalidLtHashLength,
+    MissingRecordKeyId,
+    MissingRecordValue,
+    MissingRecordActionValue,
+    MissingRecordMac,
+    InvalidRecordMacLength,
+    MissingRecordIndex,
+    UnreadableRecordIndex,
+    EmptyRecordIndex,
+    KeyNotFound,
+    InflateFailed,
+    CorruptCompressedPayload,
+}
+
+/// A key id message (`KeyId { id = 1 }`).
+pub struct KeyId {
+    pub id: Option<Vec<u8>> = .None,
+}
+
+/// An external blob reference used for snapshots or large patch lists.
+@derive(Eq)
+pub struct ExternalBlobReference {
+    pub media_key: Option<Vec<u8>> = .None,
+    pub direct_path: Option<str> = .None,
+    pub handle: Option<str> = .None,
+    pub file_size_bytes: Option<u64> = .None,
+    pub file_sha256: Option<Vec<u8>> = .None,
+    pub file_enc_sha256: Option<Vec<u8>> = .None,
+}
+
+/// A `SyncdRecord`: an encrypted value addressed by its index MAC.
+@derive(Eq)
+pub struct SyncdRecord {
+    /// `SyncdIndex.blob`: the HMAC of the plaintext index, or `None`.
+    pub index: Option<Vec<u8>> = .None,
+    /// `SyncdValue.blob`: IV || ciphertext || value MAC, or `None`.
+    pub value: Option<Vec<u8>> = .None,
+    /// `KeyId.id`: the app-state sync key that encrypted the value.
+    pub key_id: Option<Vec<u8>> = .None,
+}
+
+/// A `SyncdMutation`: one SET or REMOVE in a patch.
+@derive(Eq)
+pub struct SyncdMutation {
+    pub operation: SyncdOperation = .Set,
+    pub record: Option<SyncdRecord> = .None,
+}
+
+/// A `SyncdPatch`: one version step for a collection.
+@derive(Eq)
+pub struct SyncdPatch {
+    pub version: Option<u64> = .None,
+    pub mutations: Vec<SyncdMutation> = [],
+    pub external_mutations: Option<ExternalBlobReference> = .None,
+    pub snapshot_mac: Option<Vec<u8>> = .None,
+    pub patch_mac: Option<Vec<u8>> = .None,
+    pub key_id: Option<Vec<u8>> = .None,
+    pub device_index: Option<u32> = .None,
+    pub client_debug_data: Option<Vec<u8>> = .None,
+}
+
+/// A `SyncdSnapshot`: the full record set for a collection at one version.
+@derive(Eq)
+pub struct SyncdSnapshot {
+    pub version: Option<u64> = .None,
+    pub records: Vec<SyncdRecord> = [],
+    pub mac: Option<Vec<u8>> = .None,
+    pub key_id: Option<Vec<u8>> = .None,
+}
+
+/// One plaintext record in a peer snapshot recovery.
+@derive(Eq)
+pub struct SyncdPlainTextRecord {
+    /// The encoded `SyncActionData` (its index and action value).
+    pub value: Option<Vec<u8>> = .None,
+    pub key_id: Option<Vec<u8>> = .None,
+    /// The value MAC the primary computed over the encrypted form.
+    pub mac: Option<Vec<u8>> = .None,
+}
+
+/// A `SyncdSnapshotRecovery`: a whole collection sent back by the primary.
+@derive(Eq)
+pub struct SyncdSnapshotRecovery {
+    pub version: Option<u64> = .None,
+    pub collection_name: Option<str> = .None,
+    pub mutation_records: Vec<SyncdPlainTextRecord> = [],
+    pub collection_lthash: Option<Vec<u8>> = .None,
+}
+
+/// The `SyncActionData` envelope around a mutation's action value.
+@derive(Eq)
+pub struct SyncActionData {
+    /// The JSON array of index components, as raw bytes.
+    pub index: Option<Vec<u8>> = .None,
+    /// The opaque encoded `SyncActionValue` message.
+    pub value: Option<Vec<u8>> = .None,
+    pub padding: Option<Vec<u8>> = .None,
+    pub version: Option<i32> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf wire helpers
+// ---------------------------------------------------------------------------
+
+fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data[start..end])
+    out
+}
+
+fn read_varint(bytes: [u8], pos: u64) -> Result<(u64, u64), AppStateError> {
+    let value: u64 = 0
+    let p = pos
+    let shift: u64 = 0
+    while shift < 10 {
+        if p >= bytes.len() {
+            return .Err(.Truncated)
+        }
+        let byte = bytes[p]
+        let part = (byte & 0x7f).to_u64()
+        if shift == 9 && part > 1 {
+            return .Err(.InvalidVarint)
+        }
+        value |= part << (shift * 7)
+        p += 1
+        if (byte & 0x80) == 0 {
+            return .Ok((value, p))
+        }
+        shift += 1
+    }
+    .Err(.InvalidVarint)
+}
+
+fn push_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+fn push_tag(mut out: Vec<u8>, field: u64, wire: u64) {
+    push_varint(mut out, (field << 3) | wire)
+}
+
+fn read_tag(bytes: [u8], pos: u64) -> Result<(u64, u64, u64), AppStateError> {
+    let (tag, p) = read_varint(bytes, pos)?
+    let field = tag >> 3
+    if field == 0 {
+        return .Err(.DecodeMessageFailed)
+    }
+    .Ok((field, tag & 7, p))
+}
+
+fn read_bytes_field(bytes: [u8], pos: u64) -> Result<(Vec<u8>, u64), AppStateError> {
+    let (length, p) = read_varint(bytes, pos)?
+    if p > bytes.len() || length > bytes.len() - p {
+        return .Err(.Truncated)
+    }
+    let end = p + length
+    .Ok((copy_slice(bytes, p, end), end))
+}
+
+fn read_str_field(bytes: [u8], pos: u64) -> Result<(str, u64), AppStateError> {
+    let (chunk, p) = read_bytes_field(bytes, pos)?
+    let text: Option<str> = try {
+        Option.Some(std.text.from_utf8(chunk)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(value) {
+        .Ok((value, p))
+    } else {
+        .Err(.DecodeMessageFailed)
+    }
+}
+
+fn skip_field(bytes: [u8], pos: u64, wire: u64) -> Result<u64, AppStateError> {
+    let p = pos
+    if wire == 0 {
+        let (_, next) = read_varint(bytes, p)?
+        p = next
+    } else if wire == 1 {
+        p += 8
+    } else if wire == 2 {
+        let (_, next) = read_bytes_field(bytes, p)?
+        p = next
+    } else if wire == 5 {
+        p += 4
+    } else {
+        return .Err(.UnknownWireType)
+    }
+    if p > bytes.len() {
+        return .Err(.Truncated)
+    }
+    .Ok(p)
+}
+
+fn push_bytes_field(mut out: Vec<u8>, field: u64, data: [u8]) {
+    push_tag(mut out, field, 2)
+    push_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+fn push_str_field(mut out: Vec<u8>, field: u64, value: str) {
+    push_bytes_field(mut out, field, std.bytes.of_str(value))
+}
+
+fn push_u64_field(mut out: Vec<u8>, field: u64, value: u64) {
+    push_tag(mut out, field, 0)
+    push_varint(mut out, value)
+}
+
+fn push_u32_field(mut out: Vec<u8>, field: u64, value: u32) {
+    push_tag(mut out, field, 0)
+    push_varint(mut out, value.to_u64())
+}
+
+/// Encodes a `KeyId` message.
+pub fn encode_key_id(id: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_bytes_field(mut out, 1, id)
+    out
+}
+
+/// Decodes a `KeyId` message; a missing id stays `None`.
+pub fn decode_key_id(bytes: [u8]) -> Result<Option<Vec<u8>>, AppStateError> {
+    let id: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            id = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(id)
+}
+
+/// Encodes a `SyncdVersion` message.
+pub fn encode_version(version: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u64_field(mut out, 1, version)
+    out
+}
+
+/// Decodes a `SyncdVersion` message.
+pub fn decode_version(bytes: [u8]) -> Result<Option<u64>, AppStateError> {
+    let version: Option<u64> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 0 {
+            let (value, next) = read_varint(bytes, pos)?
+            pos = next
+            version = .Some(value)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(version)
+}
+
+/// Encodes a `SyncdRecord` message.
+pub fn encode_syncd_record(record: SyncdRecord) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if record.index is .Some(index) {
+        let inner: Vec<u8> = []
+        push_bytes_field(mut inner, 1, index)
+        push_bytes_field(mut out, 1, inner)
+    }
+    if record.value is .Some(value) {
+        let inner: Vec<u8> = []
+        push_bytes_field(mut inner, 1, value)
+        push_bytes_field(mut out, 2, inner)
+    }
+    if record.key_id is .Some(key_id) {
+        push_bytes_field(mut out, 3, encode_key_id(key_id))
+    }
+    out
+}
+
+/// Decodes a `SyncdRecord` message.
+pub fn decode_syncd_record(bytes: [u8]) -> Result<SyncdRecord, AppStateError> {
+    let index: Option<Vec<u8>> = .None
+    let value: Option<Vec<u8>> = .None
+    let key_id: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            index = decode_index_blob(chunk)?
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            value = decode_value_blob(chunk)?
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            key_id = decode_key_id(chunk)?
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncdRecord {
+        index: index,
+        value: value,
+        key_id: key_id,
+    })
+}
+
+fn decode_index_blob(bytes: [u8]) -> Result<Option<Vec<u8>>, AppStateError> {
+    let blob: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            blob = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(blob)
+}
+
+fn decode_value_blob(bytes: [u8]) -> Result<Option<Vec<u8>>, AppStateError> {
+    let blob: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            blob = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(blob)
+}
+
+/// Encodes a `SyncdMutation` message.
+pub fn encode_syncd_mutation(mutation: SyncdMutation) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u64_field(mut out, 1, SyncdOperation.wire(mutation.operation))
+    if mutation.record is .Some(record) {
+        push_bytes_field(mut out, 2, encode_syncd_record(record))
+    }
+    out
+}
+
+/// Decodes a `SyncdMutation` message.
+pub fn decode_syncd_mutation(bytes: [u8]) -> Result<SyncdMutation, AppStateError> {
+    let operation = SyncdOperation.Set
+    let record: Option<SyncdRecord> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 0 {
+            let (value, next) = read_varint(bytes, pos)?
+            pos = next
+            operation = operation_from_wire(value)?
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            record = .Some(decode_syncd_record(chunk)?)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncdMutation {
+        operation: operation,
+        record: record,
+    })
+}
+
+/// Encodes a `SyncdPatch` message, the blob stored in a `<patch>` node.
+pub fn encode_syncd_patch(patch: SyncdPatch) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if patch.version is .Some(version) {
+        push_bytes_field(mut out, 1, encode_version(version))
+    }
+    for mutation in patch.mutations {
+        push_bytes_field(mut out, 2, encode_syncd_mutation(mutation))
+    }
+    if patch.external_mutations is .Some(external) {
+        push_bytes_field(mut out, 3, encode_external_blob_reference(external))
+    }
+    if patch.snapshot_mac is .Some(mac) {
+        push_bytes_field(mut out, 4, mac)
+    }
+    if patch.patch_mac is .Some(mac) {
+        push_bytes_field(mut out, 5, mac)
+    }
+    if patch.key_id is .Some(key_id) {
+        push_bytes_field(mut out, 6, encode_key_id(key_id))
+    }
+    if patch.device_index is .Some(index) {
+        push_u32_field(mut out, 8, index)
+    }
+    if patch.client_debug_data is .Some(data) {
+        push_bytes_field(mut out, 9, data)
+    }
+    out
+}
+
+/// Decodes a `SyncdPatch` message.
+pub fn decode_syncd_patch(bytes: [u8]) -> Result<SyncdPatch, AppStateError> {
+    let version: Option<u64> = .None
+    let mutations: Vec<SyncdMutation> = []
+    let external_mutations: Option<ExternalBlobReference> = .None
+    let snapshot_mac: Option<Vec<u8>> = .None
+    let patch_mac: Option<Vec<u8>> = .None
+    let key_id: Option<Vec<u8>> = .None
+    let device_index: Option<u32> = .None
+    let client_debug_data: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            version = decode_version(chunk)?
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            mutations.push(decode_syncd_mutation(chunk)?)
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            external_mutations = .Some(decode_external_blob_reference(chunk)?)
+        } else if field == 4 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            snapshot_mac = .Some(chunk)
+        } else if field == 5 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            patch_mac = .Some(chunk)
+        } else if field == 6 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            key_id = decode_key_id(chunk)?
+        } else if field == 8 && wire == 0 {
+            let (value, next) = read_varint(bytes, pos)?
+            pos = next
+            device_index = .Some(value.to_u32())
+        } else if field == 9 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            client_debug_data = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncdPatch {
+        version: version,
+        mutations: mutations,
+        external_mutations: external_mutations,
+        snapshot_mac: snapshot_mac,
+        patch_mac: patch_mac,
+        key_id: key_id,
+        device_index: device_index,
+        client_debug_data: client_debug_data,
+    })
+}
+
+/// Encodes a `SyncdSnapshot` message.
+pub fn encode_syncd_snapshot(snapshot: SyncdSnapshot) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if snapshot.version is .Some(version) {
+        push_bytes_field(mut out, 1, encode_version(version))
+    }
+    for record in snapshot.records {
+        push_bytes_field(mut out, 2, encode_syncd_record(record))
+    }
+    if snapshot.mac is .Some(mac) {
+        push_bytes_field(mut out, 3, mac)
+    }
+    if snapshot.key_id is .Some(key_id) {
+        push_bytes_field(mut out, 4, encode_key_id(key_id))
+    }
+    out
+}
+
+/// Decodes a `SyncdSnapshot` message.
+pub fn decode_syncd_snapshot(bytes: [u8]) -> Result<SyncdSnapshot, AppStateError> {
+    let version: Option<u64> = .None
+    let records: Vec<SyncdRecord> = []
+    let mac: Option<Vec<u8>> = .None
+    let key_id: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            version = decode_version(chunk)?
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            records.push(decode_syncd_record(chunk)?)
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            mac = .Some(chunk)
+        } else if field == 4 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            key_id = decode_key_id(chunk)?
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncdSnapshot {
+        version: version,
+        records: records,
+        mac: mac,
+        key_id: key_id,
+    })
+}
+
+/// Encodes a `SyncdPlainTextRecord` message.
+pub fn encode_syncd_plaintext_record(record: SyncdPlainTextRecord) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if record.value is .Some(value) {
+        push_bytes_field(mut out, 1, value)
+    }
+    if record.key_id is .Some(key_id) {
+        push_bytes_field(mut out, 2, key_id)
+    }
+    if record.mac is .Some(mac) {
+        push_bytes_field(mut out, 3, mac)
+    }
+    out
+}
+
+/// Decodes a `SyncdPlainTextRecord` message.
+pub fn decode_syncd_plaintext_record(bytes: [u8]) -> Result<SyncdPlainTextRecord, AppStateError> {
+    let value: Option<Vec<u8>> = .None
+    let key_id: Option<Vec<u8>> = .None
+    let mac: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            value = .Some(chunk)
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            key_id = .Some(chunk)
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            mac = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncdPlainTextRecord {
+        value: value,
+        key_id: key_id,
+        mac: mac,
+    })
+}
+
+/// Encodes a `SyncdSnapshotRecovery` message.
+pub fn encode_syncd_snapshot_recovery(recovery: SyncdSnapshotRecovery) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if recovery.version is .Some(version) {
+        push_bytes_field(mut out, 1, encode_version(version))
+    }
+    if recovery.collection_name is .Some(name) {
+        push_str_field(mut out, 2, name)
+    }
+    for record in recovery.mutation_records {
+        push_bytes_field(mut out, 3, encode_syncd_plaintext_record(record))
+    }
+    if recovery.collection_lthash is .Some(lthash) {
+        push_bytes_field(mut out, 4, lthash)
+    }
+    out
+}
+
+/// Decodes a `SyncdSnapshotRecovery` message.
+pub fn decode_syncd_snapshot_recovery(
+    bytes: [u8],
+) -> Result<SyncdSnapshotRecovery, AppStateError> {
+    let version: Option<u64> = .None
+    let collection_name: Option<str> = .None
+    let mutation_records: Vec<SyncdPlainTextRecord> = []
+    let collection_lthash: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            version = decode_version(chunk)?
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_str_field(bytes, pos)?
+            pos = next
+            collection_name = .Some(chunk)
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            mutation_records.push(decode_syncd_plaintext_record(chunk)?)
+        } else if field == 4 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            collection_lthash = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncdSnapshotRecovery {
+        version: version,
+        collection_name: collection_name,
+        mutation_records: mutation_records,
+        collection_lthash: collection_lthash,
+    })
+}
+
+/// Encodes an `ExternalBlobReference` message.
+pub fn encode_external_blob_reference(blob: ExternalBlobReference) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if blob.media_key is .Some(key) {
+        push_bytes_field(mut out, 1, key)
+    }
+    if blob.direct_path is .Some(path) {
+        push_str_field(mut out, 2, path)
+    }
+    if blob.handle is .Some(handle) {
+        push_str_field(mut out, 3, handle)
+    }
+    if blob.file_size_bytes is .Some(size) {
+        push_u64_field(mut out, 4, size)
+    }
+    if blob.file_sha256 is .Some(hash) {
+        push_bytes_field(mut out, 5, hash)
+    }
+    if blob.file_enc_sha256 is .Some(hash) {
+        push_bytes_field(mut out, 6, hash)
+    }
+    out
+}
+
+/// Decodes an `ExternalBlobReference` message.
+pub fn decode_external_blob_reference(
+    bytes: [u8],
+) -> Result<ExternalBlobReference, AppStateError> {
+    let media_key: Option<Vec<u8>> = .None
+    let direct_path: Option<str> = .None
+    let handle: Option<str> = .None
+    let file_size_bytes: Option<u64> = .None
+    let file_sha256: Option<Vec<u8>> = .None
+    let file_enc_sha256: Option<Vec<u8>> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            media_key = .Some(chunk)
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_str_field(bytes, pos)?
+            pos = next
+            direct_path = .Some(chunk)
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_str_field(bytes, pos)?
+            pos = next
+            handle = .Some(chunk)
+        } else if field == 4 && wire == 0 {
+            let (value, next) = read_varint(bytes, pos)?
+            pos = next
+            file_size_bytes = .Some(value)
+        } else if field == 5 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            file_sha256 = .Some(chunk)
+        } else if field == 6 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            file_enc_sha256 = .Some(chunk)
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(ExternalBlobReference {
+        media_key: media_key,
+        direct_path: direct_path,
+        handle: handle,
+        file_size_bytes: file_size_bytes,
+        file_sha256: file_sha256,
+        file_enc_sha256: file_enc_sha256,
+    })
+}
+
+/// Encodes a `SyncActionData` envelope.
+pub fn encode_sync_action_data(data: SyncActionData) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if data.index is .Some(index) {
+        push_bytes_field(mut out, 1, index)
+    }
+    if data.value is .Some(value) {
+        push_bytes_field(mut out, 2, value)
+    }
+    if data.padding is .Some(padding) {
+        push_bytes_field(mut out, 3, padding)
+    }
+    if data.version is .Some(version) {
+        push_tag(mut out, 4, 0)
+        if version < 0 {
+            push_varint(mut out, version.to_i64().to_u64())
+        } else {
+            push_varint(mut out, version.to_u64())
+        }
+    }
+    out
+}
+
+/// Decodes a `SyncActionData` envelope.
+pub fn decode_sync_action_data(bytes: [u8]) -> Result<SyncActionData, AppStateError> {
+    let index: Option<Vec<u8>> = .None
+    let value: Option<Vec<u8>> = .None
+    let padding: Option<Vec<u8>> = .None
+    let version: Option<i32> = .None
+    let pos = 0
+    while pos < bytes.len() {
+        let (field, wire, p) = read_tag(bytes, pos)?
+        pos = p
+        if field == 1 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            index = .Some(chunk)
+        } else if field == 2 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            value = .Some(chunk)
+        } else if field == 3 && wire == 2 {
+            let (chunk, next) = read_bytes_field(bytes, pos)?
+            pos = next
+            padding = .Some(chunk)
+        } else if field == 4 && wire == 0 {
+            let (raw, next) = read_varint(bytes, pos)?
+            pos = next
+            version = .Some(int32_from_varint(raw))
+        } else {
+            pos = skip_field(bytes, pos, wire)?
+        }
+    }
+    .Ok(SyncActionData {
+        index: index,
+        value: value,
+        padding: padding,
+        version: version,
+    })
+}
+
+priv fn int32_from_varint(raw: u64) -> i32 {
+    let low = raw & 0xffff_ffff
+    if low > 0x7fff_ffff {
+        let distance = 0x1_0000_0000 - low
+        let signed = 0i64 - distance.to_i64()
+        signed.to_i32()
+    } else {
+        low.to_i32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recovery payload compression
+// ---------------------------------------------------------------------------
+
+fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffff
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// Wraps raw deflate output in a zlib stream with an Adler-32 trailer.
+pub fn zlib_compress(raw: [u8]) -> Vec<u8> {
+    let body = std.compress.deflate.deflate(raw)
+    let out: Vec<u8> = [0x78, 0x01]
+    out.push_bytes(body)
+    let sum = adler32(raw)
+    out.push_u32_be(sum)
+    out
+}
+
+/// Inflates a zlib stream, refusing trailing bytes, a bad checksum or an
+/// output larger than `max_out`.
+pub fn zlib_decompress(bytes: [u8], max_out: u64) -> Result<Vec<u8>, AppStateError> {
+    if bytes.len() < 6 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    let cmf = bytes[0].to_u64()
+    let flg = bytes[1].to_u64()
+    if (cmf & 0x0f) != 8 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    if ((cmf * 256 + flg) % 31) != 0 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    if (flg & 0x20) != 0 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    let end = bytes.len() - 4
+    let body = bytes[2..end]
+    let plain: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_raw(body, max_out + 1)?)
+    } catch {
+        _ => Option.None
+    }
+    if plain is .None {
+        return .Err(.InflateFailed)
+    }
+    let inflated = plain ?? []
+    if inflated.len() > max_out {
+        return .Err(.InflateFailed)
+    }
+    let expected = std.bytes.load_u32_be(bytes, end)
+    if adler32(inflated) != expected {
+        return .Err(.CorruptCompressedPayload)
+    }
+    .Ok(inflated)
+}
+
+/// Inflates a gzip stream, with the same checks as [`zlib_decompress`].
+pub fn gzip_decompress(bytes: [u8], max_out: u64) -> Result<Vec<u8>, AppStateError> {
+    if bytes.len() < 18 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    if bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 8 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    let flags = bytes[3]
+    let start: u64 = 10
+    let pos = start
+    if (flags & 0x04) != 0 {
+        if pos + 2 > bytes.len() - 8 {
+            return .Err(.CorruptCompressedPayload)
+        }
+        let extra = std.bytes.load_u16_le(bytes, pos).to_u64()
+        pos += 2 + extra
+    }
+    if (flags & 0x08) != 0 {
+        while pos < bytes.len() - 8 && bytes[pos] != 0 {
+            pos += 1
+        }
+        pos += 1
+    }
+    if (flags & 0x10) != 0 {
+        while pos < bytes.len() - 8 && bytes[pos] != 0 {
+            pos += 1
+        }
+        pos += 1
+    }
+    if (flags & 0x02) != 0 {
+        pos += 2
+    }
+    if pos > bytes.len() - 8 {
+        return .Err(.CorruptCompressedPayload)
+    }
+    let end = bytes.len() - 8
+    let body = bytes[pos..end]
+    let plain: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_raw(body, max_out + 1)?)
+    } catch {
+        _ => Option.None
+    }
+    if plain is .None {
+        return .Err(.InflateFailed)
+    }
+    let inflated = plain ?? []
+    if inflated.len() > max_out {
+        return .Err(.InflateFailed)
+    }
+    let expected_crc = std.bytes.load_u32_le(bytes, end)
+    let expected_size = std.bytes.load_u32_le(bytes, end + 4)
+    if crc32(inflated) != expected_crc {
+        return .Err(.CorruptCompressedPayload)
+    }
+    if (inflated.len() & 0xffff_ffff) != expected_size.to_u64() {
+        return .Err(.CorruptCompressedPayload)
+    }
+    .Ok(inflated)
+}
+
+/// Decodes a snapshot recovery payload, inflating zlib (or a complete gzip
+/// stream) first when `compressed` is set.
+pub fn decode_snapshot_recovery_payload(
+    payload: [u8],
+    compressed: bool,
+    max_out: u64,
+) -> Result<SyncdSnapshotRecovery, AppStateError> {
+    if !compressed {
+        return decode_syncd_snapshot_recovery(payload)
+    }
+    let zlib = zlib_decompress(payload, max_out)
+    if zlib is .Ok(plain) {
+        return decode_syncd_snapshot_recovery(plain)
+    }
+    let gzip = gzip_decompress(payload, max_out)
+    if gzip is .Ok(plain) {
+        return decode_syncd_snapshot_recovery(plain)
+    }
+    .Err(.InflateFailed)
+}
+
+/// Encodes a snapshot recovery payload, zlib-compressing it when asked.
+pub fn encode_snapshot_recovery_payload(
+    recovery: SyncdSnapshotRecovery,
+    compressed: bool,
+) -> Vec<u8> {
+    let raw = encode_syncd_snapshot_recovery(recovery)
+    if compressed {
+        zlib_compress(raw)
+    } else {
+        raw
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key expansion
+// ---------------------------------------------------------------------------
+
+/// The five 32-byte subkeys expanded from one app-state sync key.
+@derive(Eq)
+pub struct ExpandedAppStateKeys {
+    pub index: [u8; 32] = [0; 32]
+    pub value_encryption: [u8; 32] = [0; 32]
+    pub value_mac: [u8; 32] = [0; 32]
+    pub snapshot_mac: [u8; 32] = [0; 32]
+    pub patch_mac: [u8; 32] = [0; 32]
+}
+
+/// One app-state sync key known to the caller, by its wire key id.
+@derive(Eq)
+pub struct AppStateKey {
+    pub id: Vec<u8> = []
+    pub keys: ExpandedAppStateKeys = ExpandedAppStateKeys {}
+}
+
+priv fn take32(data: [u8], start: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && start + i < data.len() {
+        out[i] = data[start + i]
+        i += 1
+    }
+    out
+}
+
+/// HKDF-SHA256 with no salt: extract with a zero block, then expand `out_len`
+/// bytes under `info`.
+pub fn hkdf_sha256(key: [u8], info: [u8], out_len: u64) -> Vec<u8> {
+    let prk = std.crypto.hmac_sha256([0u8; 32], key)
+    let out: Vec<u8> = []
+    let previous: Vec<u8> = []
+    let counter: u64 = 1
+    while out.len() < out_len {
+        let data: Vec<u8> = []
+        data.push_bytes(previous.clone())
+        data.push_bytes(info)
+        data.push_byte(counter.to_u8())
+        let block = std.crypto.hmac_sha256(prk, data)
+        previous = block.to_vec()
+        out.push_bytes(block)
+        counter += 1
+    }
+    out.slice(0, out_len)
+}
+
+/// Expands a 32-byte master app-state key into its five subkeys, in the order
+/// WA Web uses: index, value encryption, value MAC, snapshot MAC, patch MAC.
+pub fn expand_app_state_keys(key_data: [u8]) -> ExpandedAppStateKeys {
+    let okm = hkdf_sha256(
+        key_data,
+        std.bytes.of_str(MUTATION_KEYS_INFO),
+        EXPANDED_KEYS_LEN,
+    )
+    ExpandedAppStateKeys {
+        index: take32(okm.clone(), 0),
+        value_encryption: take32(okm.clone(), 32),
+        value_mac: take32(okm.clone(), 64),
+        snapshot_mac: take32(okm.clone(), 96),
+        patch_mac: take32(okm, 128),
+    }
+}
+
+/// Looks up an expanded key by its raw key id.
+pub fn find_key(keys: Vec<AppStateKey>, key_id: Vec<u8>) -> Option<ExpandedAppStateKeys> {
+    for entry in keys {
+        if entry.id == key_id {
+            return .Some(entry.keys.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// LtHash
+// ---------------------------------------------------------------------------
+
+/// One LtHash accumulator configuration.
+@derive(Eq)
+pub struct LTHash {
+    pub info: str = WAPATCH_INTEGRITY_INFO,
+    pub size: u64 = WAPATCH_INTEGRITY_SIZE,
+}
+
+/// The WhatsApp Patch Integrity LtHash (128 bytes over HKDF-SHA256).
+pub fn wapatch_integrity() -> LTHash {
+    LTHash {}
+}
+
+/// Adds or subtracts little-endian 16-bit lanes, wrapping each lane.
+pub fn lthash_pointwise(mut base: Vec<u8>, input: [u8], subtract: bool) -> Vec<u8> {
+    let i: u64 = 0
+    while i + 1 < base.len() && i + 1 < input.len() {
+        let x = base[i].to_u64() | (base[i + 1].to_u64() << 8)
+        let y = input[i].to_u64() | (input[i + 1].to_u64() << 8)
+        let r = if subtract {
+            (x + 65_536 - y) & 0xffff
+        } else {
+            (x + y) & 0xffff
+        }
+        base[i] = (r & 0xff).to_u8()
+        base[i + 1] = (r >> 8).to_u8()
+        i += 2
+    }
+    base.clone()
+}
+
+/// Subtracts every `subtract` operand, then adds every `add` operand.
+pub fn LTHash.subtract_then_add(
+    h: LTHash,
+    base: [u8],
+    subtract: Vec<Vec<u8>>,
+    add: Vec<Vec<u8>>,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(base)
+    for item in subtract {
+        let derived = hkdf_sha256(
+            item,
+            std.bytes.of_str(h.info.clone()),
+            h.size,
+        )
+        out = lthash_pointwise(mut out, derived, true)
+    }
+    for item in add {
+        let derived = hkdf_sha256(
+            item,
+            std.bytes.of_str(h.info.clone()),
+            h.size,
+        )
+        out = lthash_pointwise(mut out, derived, false)
+    }
+    out
+}
+
+/// Adds every operand to the accumulator.
+pub fn LTHash.add(h: LTHash, base: [u8], add: Vec<Vec<u8>>) -> Vec<u8> {
+    LTHash.subtract_then_add(h, base, [], add)
+}
+
+// ---------------------------------------------------------------------------
+// Hash state and MACs
+// ---------------------------------------------------------------------------
+
+/// A stored index MAC paired with the most recent value MAC for it.
+@derive(Eq)
+pub struct IndexValue {
+    pub index_mac: Vec<u8> = [],
+    pub value_mac: Vec<u8> = [],
+}
+
+/// Counts from folding a snapshot's records into the LtHash.
+@derive(Eq)
+pub struct FoldReport {
+    pub folded: u64 = 0,
+    pub unkeyed: u64 = 0,
+    pub valueless: u64 = 0,
+}
+
+/// Per-collection app-state bookkeeping.
+@derive(Eq)
+pub struct HashState {
+    /// The last version applied.
+    pub version: u64 = 0,
+    /// The 128-byte LtHash over all current values.
+    pub hash: [u8; 128] = [0; 128],
+    /// index MAC -> value MAC, as the archive stores it.
+    pub index_value_map: Vec<IndexValue> = [],
+    /// The collection's aggregate hash diverged once; skip snapshot MAC checks.
+    pub mac_mismatch_fatal: bool = false,
+    /// A bootstrap reached its terminal page.
+    pub bootstrapped: bool = false,
+}
+
+/// Whether there is a real LtHash to apply patches on top of.
+pub fn HashState.has_baseline(s: HashState) -> bool {
+    s.bootstrapped || s.version > 0
+}
+
+priv fn take_hash(data: [u8]) -> [u8; 128] {
+    let out: [u8; 128] = [0; 128]
+    let i: u64 = 0
+    while i < 128 && i < data.len() {
+        out[i] = data[i]
+        i += 1
+    }
+    out
+}
+
+fn is_zero_hash(hash: [u8; 128]) -> bool {
+    let i: u64 = 0
+    while i < 128 {
+        if hash[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// True for a fresh, never-synced collection: version 0 and an all-zero hash.
+pub fn had_no_prior_state(state: HashState) -> bool {
+    state.version == 0 && is_zero_hash(state.hash)
+}
+
+/// Encodes a collection version as WA Web's `to64BitNetworkOrder` does: eight
+/// bytes with the low 32 bits of the version big-endian in the last four.
+pub fn version_to_64_bit_network_order(version: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    let low = version & 0xffff_ffff
+    out[4] = ((low >> 24) & 0xff).to_u8()
+    out[5] = ((low >> 16) & 0xff).to_u8()
+    out[6] = ((low >> 8) & 0xff).to_u8()
+    out[7] = (low & 0xff).to_u8()
+    out
+}
+
+/// Where a value blob's trailing MAC starts, matching WA Web's slice
+/// arithmetic even for blobs shorter than 32 bytes.
+pub fn value_mac_start(len: u64) -> u64 {
+    if len >= MAC_LEN {
+        len - MAC_LEN
+    } else if len * 2 > MAC_LEN {
+        len * 2 - MAC_LEN
+    } else {
+        0
+    }
+}
+
+/// The trailing bytes of a value blob that its MAC covers.
+pub fn value_mac_tail(blob: [u8]) -> Vec<u8> {
+    let start = value_mac_start(blob.len())
+    copy_slice(blob, start, blob.len())
+}
+
+/// Generates a snapshot MAC over hash || version || collection name.
+pub fn generate_snapshot_mac(
+    state: HashState,
+    name: str,
+    key: [u8],
+) -> [u8; 32] {
+    let data: Vec<u8> = []
+    data.push_bytes(state.hash)
+    data.push_bytes(version_to_64_bit_network_order(state.version))
+    data.push_bytes(std.bytes.of_str(name))
+    std.crypto.hmac_sha256(key, data)
+}
+
+/// Generates a patch MAC over snapshotMac || value MAC tails || version || name.
+pub fn generate_patch_mac(
+    patch: SyncdPatch,
+    name: str,
+    key: [u8],
+    version: u64,
+) -> [u8; 32] {
+    let data: Vec<u8> = []
+    if patch.snapshot_mac is .Some(snapshot_mac) {
+        data.push_bytes(snapshot_mac)
+    }
+    for mutation in patch.mutations {
+        if mutation.record is .Some(record) {
+            if record.value is .Some(blob) {
+                data.push_bytes(value_mac_tail(blob))
+            }
+        }
+    }
+    data.push_bytes(version_to_64_bit_network_order(version))
+    data.push_bytes(std.bytes.of_str(name))
+    std.crypto.hmac_sha256(key, data)
+}
+
+/// Generates a content MAC over the encrypted value blob (IV || ciphertext),
+/// using WA Web's operation byte, key id and low-byte length trailer.
+pub fn generate_content_mac(
+    operation: SyncdOperation,
+    data: [u8],
+    key_id: [u8],
+    key: [u8],
+) -> [u8; 32] {
+    let input: Vec<u8> = []
+    input.push_byte(SyncdOperation.mac_byte(operation))
+    input.push_bytes(key_id)
+    input.push_bytes(data)
+    let length_byte = (key_id.len() + 1) & 0xff
+    input.push_u64_be(length_byte)
+    let digest = std.crypto.hmac_sha512(key, input)
+    take32(digest, 0)
+}
+
+/// Generates the HMAC-SHA256 index MAC over the raw JSON index bytes.
+pub fn generate_index_mac(index_json: [u8], key: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, index_json)
+}
+
+/// Checks an index MAC in constant time.
+pub fn validate_index_mac(index_json: [u8], expected: [u8], key: [u8]) -> bool {
+    std.crypto.ct_eq(generate_index_mac(index_json, key), expected)
+}
+
+/// Checks a patch's version is exactly the local version plus one. A fresh
+/// collection accepts whatever version the first patch carries.
+pub fn check_patch_version(
+    state: HashState,
+    patch: SyncdPatch,
+) -> Result<(), AppStateError> {
+    let got = patch.version ?? 0
+    if had_no_prior_state(state) {
+        return .Ok(())
+    }
+    let expected = if state.version == std.u64.MAX {
+        std.u64.MAX
+    } else {
+        state.version + 1
+    }
+    if got != expected {
+        return .Err(.PatchVersionMismatch {
+            expected: expected,
+            got: got,
+        })
+    }
+    .Ok(())
+}
+
+/// Whether a snapshot offered for a collection that already holds
+/// `persisted_version` is stale and must be discarded.
+pub fn snapshot_is_stale(persisted_version: u64, snapshot_version: u64) -> bool {
+    persisted_version > 0 && snapshot_version <= persisted_version
+}
+
+/// What applying a patch's mutations changed in the hash state.
+pub struct HashUpdate {
+    pub has_missing_remove: bool = false,
+    pub added: Vec<Vec<u8>> = [],
+    pub removed: Vec<Vec<u8>> = [],
+}
+
+fn list_contains(list: Vec<Vec<u8>>, key: Vec<u8>) -> bool {
+    for item in list {
+        if item == key {
+            return true
+        }
+    }
+    false
+}
+
+fn lookup_index_value(map: Vec<IndexValue>, key: Vec<u8>) -> Option<Vec<u8>> {
+    let i = map.len()
+    while i > 0 {
+        i -= 1
+        if map[i].index_mac == key {
+            return .Some(map[i].value_mac.clone())
+        }
+    }
+    .None
+}
+
+fn set_index_value(mut map: Vec<IndexValue>, key: Vec<u8>, value: Vec<u8>) {
+    let i = map.len()
+    while i > 0 {
+        i -= 1
+        if map[i].index_mac == key {
+            map[i].value_mac = value.clone()
+            return
+        }
+    }
+    map.push(IndexValue {
+        index_mac: key.clone(),
+        value_mac: value.clone(),
+    })
+}
+
+/// Applies one patch's mutations to the LtHash, replacing previous values with
+/// the supplied store map. Returns the operands added and removed.
+pub fn apply_patch_mutations(
+    mut state: HashState,
+    patch: SyncdPatch,
+    prev_macs: Vec<IndexValue>,
+) -> HashUpdate {
+    let index_mode = true
+    for mutation in patch.mutations.clone() {
+        if mutation.record is .Some(record) {
+            if record.index is .None {
+                index_mode = false
+            }
+        } else {
+            index_mode = false
+        }
+    }
+
+    let removed_in_patch: Vec<Vec<u8>> = []
+    if index_mode {
+        for mutation in patch.mutations.clone() {
+            if mutation.operation == .Remove {
+                if mutation.record is .Some(record) {
+                    if record.index is .Some(index) {
+                        removed_in_patch.push(index.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let added: Vec<Vec<u8>> = []
+    let removed: Vec<Vec<u8>> = []
+    let in_patch: Vec<IndexValue> = []
+    let has_missing_remove = false
+
+    for mutation in patch.mutations {
+        let is_set = mutation.operation == .Set
+        let record: Option<SyncdRecord> = mutation.record.clone()
+        if is_set {
+            if record is .Some(record_value) {
+                if record_value.value is .Some(blob) {
+                    added.push(value_mac_tail(blob))
+                }
+            }
+        }
+
+        let index_mac: Option<Vec<u8>> = .None
+        if record is .Some(record_value) {
+            if record_value.index is .Some(index_value) {
+                index_mac = .Some(index_value.clone())
+            }
+        }
+        if index_mac is .Some(index) {
+            if is_set && index_mode && list_contains(removed_in_patch.clone(), index.clone()) {
+                continue
+            }
+            let prev: Option<Vec<u8>> = .None
+            if is_set {
+                let from_patch = lookup_index_value(in_patch.clone(), index.clone())
+                if from_patch is .Some(value) {
+                    prev = .Some(value.clone())
+                } else {
+                    prev = lookup_index_value(prev_macs.clone(), index.clone())
+                }
+            } else {
+                prev = lookup_index_value(prev_macs.clone(), index.clone())
+            }
+            if prev is .Some(value) {
+                removed.push(value.clone())
+            } else if !is_set {
+                has_missing_remove = true
+            }
+
+            if is_set {
+                if record is .Some(record_value) {
+                    if record_value.value is .Some(blob) {
+                        set_index_value(mut in_patch, index, value_mac_tail(blob))
+                    }
+                }
+            }
+        }
+    }
+
+    let updated = LTHash.subtract_then_add(
+        wapatch_integrity(),
+        state.hash,
+        removed.clone(),
+        added.clone(),
+    )
+    state.hash = take_hash(updated)
+    HashUpdate {
+        has_missing_remove: has_missing_remove,
+        added: added,
+        removed: removed,
+    }
+}
+
+/// The records a keyed snapshot describes: one winner per index MAC, the last
+/// record for it, skipping records with no value blob.
+pub fn snapshot_winners(records: Vec<SyncdRecord>) -> Vec<SyncdRecord> {
+    let seen: Vec<Vec<u8>> = []
+    let reversed: Vec<SyncdRecord> = []
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        let record = records[i].clone()
+        if record.value is .None {
+            continue
+        }
+        let index: Vec<u8> = if record.index is .Some(value) {
+            value.clone()
+        } else {
+            []
+        }
+        if !list_contains(seen.clone(), index.clone()) {
+            seen.push(index)
+            reversed.push(record)
+        }
+    }
+    let out: Vec<SyncdRecord> = []
+    let j = reversed.len()
+    while j > 0 {
+        j -= 1
+        out.push(reversed[j].clone())
+    }
+    out
+}
+
+/// Folds a snapshot's winning records into the LtHash, counting records with
+/// no index and records with no value blob.
+pub fn fold_snapshot(
+    mut state: HashState,
+    records: Vec<SyncdRecord>,
+) -> FoldReport {
+    let unkeyed: u64 = 0
+    let valueless: u64 = 0
+    for record in records.clone() {
+        if record.value is .None {
+            valueless += 1
+        } else {
+            let empty_index = if record.index is .Some(index) {
+                index.is_empty()
+            } else {
+                true
+            }
+            if empty_index {
+                unkeyed += 1
+            }
+        }
+    }
+    let winners = snapshot_winners(records.clone())
+    let operands: Vec<Vec<u8>> = []
+    for winner in winners {
+        if winner.value is .Some(blob) {
+            operands.push(value_mac_tail(blob))
+        }
+    }
+    let updated = LTHash.add(wapatch_integrity(), state.hash, operands.clone())
+    state.hash = take_hash(updated)
+    FoldReport {
+        folded: operands.len(),
+        unkeyed: unkeyed,
+        valueless: valueless,
+    }
+}
+
+/// Checks a snapshot MAC against the state after folding its records.
+pub fn validate_snapshot_mac(
+    snapshot: SyncdSnapshot,
+    state: HashState,
+    keys: ExpandedAppStateKeys,
+    collection_name: str,
+) -> Result<(), AppStateError> {
+    if snapshot.mac is .None {
+        return .Err(.SnapshotMacMissing)
+    }
+    let expected = snapshot.mac ?? []
+    let computed = generate_snapshot_mac(state, collection_name, keys.snapshot_mac)
+    if !std.crypto.ct_eq(computed, expected) {
+        return .Err(.SnapshotMacMismatch)
+    }
+    .Ok(())
+}
+
+/// What patch MAC validation decided about aggregate state divergence.
+@derive(Eq)
+pub struct PatchMacVerdict {
+    pub snapshot_mac_diverged: bool = false,
+}
+
+/// Validates a patch's patchMac (fatal on mismatch) and snapshotMac
+/// (divergence reported, not fatal).
+pub fn validate_patch_macs(
+    patch: SyncdPatch,
+    state: HashState,
+    keys: ExpandedAppStateKeys,
+    collection_name: str,
+) -> Result<PatchMacVerdict, AppStateError> {
+    let version = patch.version ?? 0
+    if patch.patch_mac is .None {
+        return .Err(.PatchMacMismatch)
+    }
+    let computed_patch = generate_patch_mac(
+        patch.clone(),
+        collection_name,
+        keys.patch_mac,
+        version,
+    )
+    let expected_patch = patch.patch_mac ?? []
+    if !std.crypto.ct_eq(computed_patch, expected_patch) {
+        return .Err(.PatchMacMismatch)
+    }
+    if patch.snapshot_mac is .None {
+        return .Err(.PatchSnapshotMacMismatch)
+    }
+    if state.mac_mismatch_fatal {
+        return .Ok(PatchMacVerdict { snapshot_mac_diverged: false })
+    }
+    let computed_snapshot = generate_snapshot_mac(
+        state,
+        collection_name,
+        keys.snapshot_mac,
+    )
+    let expected_snapshot = patch.snapshot_mac ?? []
+    if !std.crypto.ct_eq(computed_snapshot, expected_snapshot) {
+        return .Ok(PatchMacVerdict { snapshot_mac_diverged: true })
+    }
+    .Ok(PatchMacVerdict { snapshot_mac_diverged: false })
+}
+
+/// Rejects a patch that repeats an index within the same operation.
+pub fn detect_duplicate_index(patch: SyncdPatch) -> Result<(), AppStateError> {
+    let seen_set: Vec<Vec<u8>> = []
+    let seen_remove: Vec<Vec<u8>> = []
+    for mutation in patch.mutations {
+        if mutation.record is .Some(record) {
+            if record.index is .Some(index) {
+                if mutation.operation == .Set {
+                    if list_contains(seen_set.clone(), index.clone()) {
+                        return .Err(.DuplicateIndexInPatch)
+                    }
+                    seen_set.push(index.clone())
+                } else {
+                    if list_contains(seen_remove.clone(), index.clone()) {
+                        return .Err(.DuplicateIndexInPatch)
+                    }
+                    seen_remove.push(index.clone())
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// The pure outcome of applying and authenticating one patch.
+pub struct PatchDecision {
+    pub state: HashState = HashState {}
+    pub verdict: PatchMacVerdict = PatchMacVerdict {}
+    pub update: HashUpdate = HashUpdate {}
+}
+
+/// Checks version and MAC presence, updates the LtHash, validates the MACs,
+/// latches aggregate divergence and rejects duplicate indices in one place.
+pub fn apply_patch(
+    state: HashState,
+    patch: SyncdPatch,
+    keys: ExpandedAppStateKeys,
+    prev_macs: Vec<IndexValue>,
+    collection_name: str,
+    validate_macs: bool,
+) -> Result<PatchDecision, AppStateError> {
+    let working = state.clone()
+    check_patch_version(working.clone(), patch.clone())?
+
+    if validate_macs {
+        let has_key = if patch.key_id is .Some(id) {
+            !id.is_empty()
+        } else {
+            false
+        }
+        if !has_key {
+            return .Err(.MissingKeyId)
+        }
+        if patch.patch_mac is .None {
+            return .Err(.PatchMacMismatch)
+        }
+        if patch.snapshot_mac is .None {
+            return .Err(.PatchSnapshotMacMismatch)
+        }
+    }
+
+    let patch_version = patch.version ?? 0
+    working.version = patch_version
+    let update = apply_patch_mutations(mut working, patch.clone(), prev_macs)
+
+    let verdict = PatchMacVerdict { snapshot_mac_diverged: false }
+    if validate_macs {
+        let checked = validate_patch_macs(patch.clone(), working.clone(), keys, collection_name)?
+        if checked.snapshot_mac_diverged {
+            verdict.snapshot_mac_diverged = true
+            if !working.mac_mismatch_fatal {
+                working.mac_mismatch_fatal = true
+            }
+        }
+        detect_duplicate_index(patch)?
+    }
+
+    .Ok(PatchDecision {
+        state: working.clone(),
+        verdict: verdict,
+        update: update,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Mutation decoding
+// ---------------------------------------------------------------------------
+
+/// One decoded mutation: its JSON index components and authenticated MACs.
+@derive(Eq)
+pub struct Mutation {
+    pub index: Vec<str> = [],
+    pub raw_index: Vec<u8> = [],
+    pub operation: SyncdOperation = .Set,
+    pub value: Option<Vec<u8>> = .None,
+    pub version: Option<i32> = .None,
+    pub index_mac: [u8; 32] = [0; 32],
+    pub value_mac: [u8; 32] = [0; 32],
+}
+
+/// Parses an index JSON array; unreadable or non-array JSON yields an empty
+/// list, as WhatsApp's decoder does when it silently skips the index.
+pub fn parse_index_json(raw: [u8]) -> Vec<str> {
+    let text: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if text is .Some(index_text) {
+        let parsed: Option<Vec<str>> = try {
+            Option.Some(std.json.decode<Vec<str>>(index_text)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if parsed is .Some(list) {
+            return list
+        }
+    }
+    []
+}
+
+/// The strict index parse a snapshot recovery needs: readable and non-empty.
+pub fn parse_required_index(raw: [u8]) -> Result<Vec<str>, AppStateError> {
+    let text: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if text is .None {
+        return .Err(.UnreadableRecordIndex)
+    }
+    let parsed: Option<Vec<str>> = try {
+        Option.Some(std.json.decode<Vec<str>>(text ?? "")?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if parsed is .None {
+        return .Err(.UnreadableRecordIndex)
+    }
+    let list = parsed ?? []
+    if list.is_empty() {
+        return .Err(.EmptyRecordIndex)
+    }
+    .Ok(list)
+}
+
+/// Decodes a record whose value has already been decrypted into `action`.
+/// Validates the content MAC over the encrypted blob and the index MAC before
+/// returning the mutation.
+pub fn decode_record_mutation(
+    operation: SyncdOperation,
+    record: SyncdRecord,
+    action: SyncActionData,
+    keys: ExpandedAppStateKeys,
+    key_id: [u8],
+    validate_macs: bool,
+) -> Result<Mutation, AppStateError> {
+    let value_blob = record.value ?? []
+    if value_blob.len() < IV_LEN + MAC_LEN {
+        return .Err(.ValueBlobTooShort)
+    }
+    let mac_start = value_blob.len() - MAC_LEN
+    let content = value_blob[0..mac_start]
+    let stored_value_mac = copy_slice(value_blob, mac_start, value_blob.len())
+    if validate_macs {
+        let expected = generate_content_mac(
+            operation,
+            content,
+            key_id,
+            keys.value_mac,
+        )
+        if !std.crypto.ct_eq(expected, stored_value_mac.clone()) {
+            return .Err(.MismatchingContentMac)
+        }
+    }
+
+    let index_mac = record.index ?? []
+    if index_mac.len() == 0 {
+        return .Err(.MissingIndexMac)
+    }
+    let raw_index: Vec<u8> = if action.index is .Some(value) {
+        value.clone()
+    } else {
+        []
+    }
+    if validate_macs {
+        if !validate_index_mac(raw_index.clone(), index_mac.clone(), keys.index) {
+            return .Err(.MismatchingIndexMac)
+        }
+    }
+
+    let stored_index = copy32(index_mac.clone(), 0)
+    let stored_value = copy32(stored_value_mac, 0)
+    .Ok(Mutation {
+        index: parse_index_json(raw_index.clone()),
+        raw_index: raw_index,
+        operation: operation,
+        value: action.value.clone(),
+        version: action.version,
+        index_mac: stored_index,
+        value_mac: stored_value,
+    })
+}
+
+priv fn copy32(data: [u8], start: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && start + i < data.len() {
+        out[i] = data[start + i]
+        i += 1
+    }
+    out
+}
+
+/// Every distinct key id a snapshot and its patches reference.
+pub fn collect_key_ids(
+    snapshot: Option<SyncdSnapshot>,
+    patches: Vec<SyncdPatch>,
+) -> Vec<Vec<u8>> {
+    let key_ids: Vec<Vec<u8>> = []
+    if snapshot is .Some(snap) {
+        push_unique_key(mut key_ids, snap.key_id)
+        for record in snap.records {
+            push_unique_key(mut key_ids, record.key_id)
+        }
+    }
+    for patch in patches {
+        push_unique_key(mut key_ids, patch.key_id)
+        for mutation in patch.mutations {
+            if mutation.record is .Some(record) {
+                push_unique_key(mut key_ids, record.key_id)
+            }
+        }
+    }
+    key_ids
+}
+
+fn push_unique_key(mut keys: Vec<Vec<u8>>, key: Option<Vec<u8>>) {
+    if key is .Some(value) {
+        if !list_contains(keys.clone(), value.clone()) {
+            keys.push(value.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot recovery
+// ---------------------------------------------------------------------------
+
+/// Why a collection's peer snapshot recovery was refused.
+@derive(Eq)
+pub enum RecoveryRefusal {
+    UnknownCollection,
+    BlockList,
+    TooManyRecords,
+}
+
+/// Admits the collections whose snapshot may be rebuilt from the primary.
+pub fn recovery_admit(name: WAPatchName) -> Result<WAPatchName, RecoveryRefusal> {
+    if name == .Unknown {
+        return .Err(.UnknownCollection)
+    }
+    if name == .CriticalBlock {
+        return .Err(.BlockList)
+    }
+    .Ok(name)
+}
+
+/// Admits a recovery carrying `count` records under a positive limit (`0`
+/// or negative means unlimited, matching the AB prop's behaviour).
+pub fn recovery_admit_records(count: u64, allowed: i64) -> Result<(), RecoveryRefusal> {
+    if allowed > 0 && count > allowed.to_u64() {
+        return .Err(.TooManyRecords)
+    }
+    .Ok(())
+}
+
+/// Whether a failure should escalate to the primary.
+@derive(Eq)
+pub enum RecoveryRequest {
+    NotNeeded,
+    BlockList,
+    Eligible,
+}
+
+/// Only a missing or mismatched snapshot MAC escalates, and never the block
+/// list.
+pub fn recovery_request(
+    name: WAPatchName,
+    error: Option<AppStateError>,
+) -> RecoveryRequest {
+    if error is .Some(value) {
+        let auth_failure = value == .SnapshotMacMismatch || value == .SnapshotMacMissing
+        if auth_failure {
+            if name == .CriticalBlock {
+                return .BlockList
+            }
+            return .Eligible
+        }
+    }
+    .NotNeeded
+}
+
+/// An absent rollout property is not a refusal for clients outside it.
+pub fn allowed_by_rollout(value: Option<str>) -> bool {
+    if value is .Some(text) {
+        if text == "0" || std.text.eq_ignore_ascii_case(text.clone(), "false") {
+            return false
+        }
+    }
+    true
+}
+
+/// One decoded record from a peer recovery.
+@derive(Eq)
+pub struct RecoveryEntry {
+    pub key_id: Vec<u8> = [],
+    pub index_mac: [u8; 32] = [0; 32],
+    pub value_mac: [u8; 32] = [0; 32],
+    pub index: Vec<str> = [],
+    pub raw_index: Vec<u8> = [],
+    pub value: Vec<u8> = [],
+}
+
+/// The collection state a recovery would install.
+@derive(Eq)
+pub struct RecoveryPlan {
+    pub version: u64 = 0,
+    pub hash: [u8; 128] = [0; 128],
+    pub entries: Vec<RecoveryEntry> = [],
+}
+
+/// What became of a collection the primary sent back.
+@derive(Eq)
+pub enum RecoveryOutcome {
+    Applied(RecoveryPlan),
+    Stale { held: u64, offered: u64 },
+    Retired,
+}
+
+/// Checks a recovery's collection name, version, staleness, LtHash length and
+/// records, deduplicating on (index, key id) with the last record winning.
+pub fn plan_snapshot_recovery(
+    recovery: SyncdSnapshotRecovery,
+    expected_collection: str,
+    held_version: u64,
+    keys: Vec<AppStateKey>,
+) -> Result<RecoveryOutcome, AppStateError> {
+    if recovery.collection_name is .None {
+        return .Err(.MissingCollectionName)
+    }
+    let name = recovery.collection_name ?? ""
+    if name != expected_collection {
+        return .Err(.CollectionMismatch)
+    }
+    if recovery.version is .None {
+        return .Err(.MissingVersion)
+    }
+    let version = recovery.version ?? 0
+    if snapshot_is_stale(held_version, version) {
+        return .Ok(.Stale { held: held_version, offered: version })
+    }
+    if recovery.collection_lthash is .None {
+        return .Err(.MissingLtHash)
+    }
+    let lthash = recovery.collection_lthash ?? []
+    if lthash.len() != 128 {
+        return .Err(.InvalidLtHashLength)
+    }
+
+    let actions: Vec<Option<SyncActionData>> = []
+    for record in recovery.mutation_records.clone() {
+        let action: Option<SyncActionData> = .None
+        if record.value is .Some(raw) {
+            match decode_sync_action_data(raw) {
+                .Ok(decoded) => action = .Some(decoded),
+                .Err(_) => action = .None,
+            }
+        }
+        actions.push(action)
+    }
+
+    let winners: Vec<bool> = []
+    for record in recovery.mutation_records.clone() {
+        winners.push(true)
+    }
+    let seen_index: Vec<Vec<u8>> = []
+    let seen_key: Vec<Vec<u8>> = []
+    let i = recovery.mutation_records.len()
+    while i > 0 {
+        i -= 1
+        if actions[i] is .Some(action) {
+            if action.index is .Some(index) {
+                if recovery.mutation_records[i].key_id is .Some(key_id) {
+                    let duplicate = false
+                    let j = seen_index.len()
+                    let k = j
+                    while k > 0 {
+                        k -= 1
+                        if seen_index[k] == index && seen_key[k] == key_id {
+                            duplicate = true
+                            break
+                        }
+                    }
+                    if duplicate {
+                        winners[i] = false
+                    } else {
+                        seen_index.push(index.clone())
+                        seen_key.push(key_id.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let entries: Vec<RecoveryEntry> = []
+    let count = recovery.mutation_records.len()
+    let at: u64 = 0
+    while at < count {
+        if winners[at] {
+            let record = recovery.mutation_records[at].clone()
+            if record.value is .None {
+                return .Err(.MissingRecordValue)
+            }
+            if actions[at] is .None {
+                return .Err(.DecodeFailed)
+            }
+            let action = if actions[at] is .Some(value) {
+                value
+            } else {
+                SyncActionData {}
+            }
+            if action.value is .None {
+                return .Err(.MissingRecordActionValue)
+            }
+            if record.key_id is .None {
+                return .Err(.MissingRecordKeyId)
+            }
+            let key_id = record.key_id ?? []
+            if record.mac is .None {
+                return .Err(.MissingRecordMac)
+            }
+            let mac = record.mac ?? []
+            if mac.len() != MAC_LEN {
+                return .Err(.InvalidRecordMacLength)
+            }
+            if action.index is .None {
+                return .Err(.MissingRecordIndex)
+            }
+            let raw_index = action.index ?? []
+            let index_list = parse_required_index(raw_index.clone())?
+            let expanded: Option<ExpandedAppStateKeys> = find_key(keys.clone(), key_id.clone())
+            if expanded is .None {
+                return .Err(.KeyNotFound)
+            }
+            let key_set = expanded ?? ExpandedAppStateKeys {}
+            entries.push(RecoveryEntry {
+                key_id: key_id,
+                index_mac: generate_index_mac(raw_index.clone(), key_set.index),
+                value_mac: copy32(mac, 0),
+                index: index_list,
+                raw_index: raw_index,
+                value: action.value ?? [],
+            })
+        }
+        at += 1
+    }
+
+    .Ok(.Applied(RecoveryPlan {
+        version: version,
+        hash: take_hash(lthash),
+        entries: entries,
+    }))
+}
+
+/// Drops an applied recovery when the caller can no longer stand behind the
+/// write (a reconnect or reservation loss happened before the first write).
+pub fn finish_recovery(outcome: RecoveryOutcome, still_current: bool) -> RecoveryOutcome {
+    if still_current {
+        return outcome.clone()
+    }
+    if outcome is .Applied(_) {
+        .Retired
+    } else {
+        outcome.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patch lists
+// ---------------------------------------------------------------------------
+
+/// A per-collection error returned by the sync server.
+@derive(Eq)
+pub enum CollectionSyncError {
+    Conflict { has_more: bool },
+    Fatal { code: u16, text: str },
+    Retry { code: u16, text: str },
+}
+
+/// What a sync should do with a collection after an error.
+@derive(Eq)
+pub enum CollectionDisposition {
+    Synced,
+    Refetch,
+    Retryable,
+    Fatal,
+}
+
+/// Maps a collection error to the sync engine's disposition.
+pub fn collection_disposition(
+    error: CollectionSyncError,
+    has_baseline: bool,
+) -> CollectionDisposition {
+    match error {
+        .Conflict { has_more: more } => {
+            if more {
+                .Refetch
+            } else if has_baseline {
+                .Synced
+            } else {
+                .Retryable
+            }
+        }
+        .Fatal { .. } => .Fatal,
+        _ => .Retryable,
+    }
+}
+
+/// Classifies a server error response: 409 is a conflict, 400/404 fatal, the
+/// rest transient.
+pub fn collection_error_from_code(
+    code: u16,
+    text: str,
+    has_more: bool,
+) -> CollectionSyncError {
+    if code == 409 {
+        return .Conflict { has_more: has_more }
+    }
+    if code == 400 || code == 404 {
+        return .Fatal { code: code, text: text.clone() }
+    }
+    .Retry { code: code, text: text.clone() }
+}
+
+/// One collection's decoded sync response: its patches and optional external
+/// snapshot reference.
+pub struct PatchList {
+    pub name: WAPatchName = .Unknown
+    pub has_more_patches: bool = false
+    pub patches: Vec<SyncdPatch> = [],
+    pub snapshot: Option<SyncdSnapshot> = .None,
+    pub snapshot_ref: Option<ExternalBlobReference> = .None,
+    pub error: Option<CollectionSyncError> = .None,
+}
+
+/// Decodes a `<collection>` response whose patch children are raw
+/// `SyncdPatch` blobs and whose optional `<snapshot>` child is an encoded
+/// `ExternalBlobReference`.
+pub fn decode_patch_collection(
+    name: str,
+    has_more: bool,
+    raw_patches: Vec<Vec<u8>>,
+    raw_snapshot: Option<Vec<u8>>,
+) -> Result<PatchList, AppStateError> {
+    let patches: Vec<SyncdPatch> = []
+    for raw in raw_patches {
+        patches.push(decode_syncd_patch(raw)?)
+    }
+
+    let snapshot_ref: Option<ExternalBlobReference> = .None
+    let error: Option<CollectionSyncError> = .None
+    if raw_snapshot is .Some(bytes) {
+        match decode_external_blob_reference(bytes) {
+            .Ok(reference) => snapshot_ref = .Some(reference),
+            .Err(_) => error = .Some(.Retry { code: 0, text: "unreadable snapshot reference" }),
+        }
+    }
+
+    .Ok(PatchList {
+        name: patch_name(name),
+        has_more_patches: has_more,
+        patches: patches,
+        snapshot: .None,
+        snapshot_ref: snapshot_ref,
+        error: error,
+    })
+}
+
+/// Encodes a patch list's patches back into their raw `SyncdPatch` blobs.
+pub fn encode_patch_blobs(patches: Vec<SyncdPatch>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for patch in patches {
+        out.push(encode_syncd_patch(patch))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn hex_same(actual: [u8], expected_hex: str) -> bool {
+    std.bytes.eq(actual, std.enc.hex_decode_vec(expected_hex) ?? [])
+}
+
+priv fn sample_keys() -> ExpandedAppStateKeys {
+    expand_app_state_keys([7u8; 32])
+}
+
+priv fn blob_with_tail(tail: [u8; 32]) -> Vec<u8> {
+    let blob: Vec<u8> = []
+    blob.push_bytes([0u8; 16])
+    blob.push_bytes(tail)
+    blob
+}
+
+priv fn full_value_blob(ciphertext: [u8], tail: [u8; 32]) -> Vec<u8> {
+    let blob: Vec<u8> = []
+    blob.push_bytes([0u8; 16])
+    blob.push_bytes(ciphertext)
+    blob.push_bytes(tail)
+    blob
+}
+
+priv fn set_record(index: [u8; 32], tail: [u8; 32]) -> SyncdMutation {
+    SyncdMutation {
+        operation: .Set,
+        record: .Some(SyncdRecord {
+            index: .Some(index.to_vec()),
+            value: .Some(blob_with_tail(tail)),
+            key_id: .Some(std.bytes.of_str("key")),
+        }),
+    }
+}
+
+priv fn remove_record(index: [u8; 32]) -> SyncdMutation {
+    SyncdMutation {
+        operation: .Remove,
+        record: .Some(SyncdRecord {
+            index: .Some(index.to_vec()),
+            key_id: .Some(std.bytes.of_str("key")),
+        }),
+    }
+}
+
+test "collection names parse and rank in reservation order" {
+    assert patch_name("critical_block") == .CriticalBlock
+    assert patch_name("critical_unblock_low") == .CriticalUnblockLow
+    assert patch_name("regular") == .Regular
+    assert patch_name("regular_high") == .RegularHigh
+    assert patch_name("regular_low") == .RegularLow
+    assert patch_name("not_a_collection") == .Unknown
+    assert patch_name("regular_high").wire() == "regular_high"
+    assert patch_name("critical_unblock_low").wire() == "critical_unblock_low"
+    assert patch_name("critical_block").rank() == 0
+    assert patch_name("regular_low").rank() == 4
+    assert patch_name("unknown").rank() == 5
+    assert patch_name("regular").known()
+    assert !patch_name("unknown").known()
+}
+
+test "key expansion matches HKDF-SHA256 reference vectors" {
+    let keys = expand_app_state_keys([7u8; 32])
+    assert hex_same(
+        keys.index,
+        "a3c20564c4744dc336223b76a374ac369fb1bc2062969b26bd0104cba5149e7a",
+    )
+    assert hex_same(
+        keys.value_encryption,
+        "28f9ac3865f5c0d77441c361c8eb0c40435487e1fca973df3828cbe320faa07f",
+    )
+    assert hex_same(
+        keys.value_mac,
+        "e2b9c9aaebb04ac52b5c04c449a8af48945e63af3e4b8e2b3f8266753675bc3e",
+    )
+    assert hex_same(
+        keys.snapshot_mac,
+        "c49519c1aa1718c8f1c1f14c546fb2dedfcc58cace2b5fba9de15f9c084bd04b",
+    )
+    assert hex_same(
+        keys.patch_mac,
+        "3b9efe15c717b5da8b85c45200bb6ce8af59c72d62f4c203909c53749b54cd04",
+    )
+    let second = expand_app_state_keys([7u8; 32])
+    assert second == keys
+}
+
+test "LtHash adds and subtracts lane-wise with wrapping" {
+    let h = wapatch_integrity()
+    let zero: [u8; 128] = [0; 128]
+    let abc = std.bytes.of_str("abc")
+    let def = std.bytes.of_str("def")
+    let added = h.add(zero, [abc.clone()])
+    assert hex_same(
+        added.clone(),
+        "f598033dd8384660e9aa25cfa1f748e9ec409f889608707ea661aee0cd5d3adb495a8592bda483b90ad70c8c9761d86aaa433e2e22cff0caaaabe7ab259f5246124a5961bd7fa5f2344c1d2006d7ba5c49ee85ea67c553502e7f3639cdf1347d74d328acc887922bffd229d6ada2ac487a60d34874d8ca4efa56549c10c269e5",
+    )
+    let both = h.add(added.clone(), [def.clone()])
+    assert hex_same(
+        both.clone(),
+        "8d839ca9de70cd6336b7674696c505ab3df8fbb8820b79628dde97a50ce0c5e5ff7d0016ed7935afc52c988dee3292627639ece21830b22bb8cf2ddff2542033e136f9aeb0f18232d53867099b8440c162f734d9ead60fcff45d85deb89f5094a207e846377f3f85133b7d622ba8055302106c65e170488e883ce8db36d807a8",
+    )
+    let back = h.subtract_then_add(both, [abc.clone(), def.clone()], [])
+    assert hex_same(back, "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+
+    let start = [255u8, 255u8].to_vec()
+    let wrapped = lthash_pointwise(mut start, [1u8, 0u8], false)
+    assert wrapped == [0, 0]
+    let back2 = lthash_pointwise(mut wrapped, [1u8, 0u8], true)
+    assert back2 == [255, 255]
+}
+
+test "value MAC tails follow WA Web's slice arithmetic" {
+    assert value_mac_start(0) == 0
+    assert value_mac_start(1) == 0
+    assert value_mac_start(16) == 0
+    assert value_mac_start(31) == 30
+    assert value_mac_start(32) == 0
+    assert value_mac_start(48) == 16
+    let blob = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e") ?? []
+    assert blob.len() == 31
+    assert hex_same(value_mac_tail(blob), "1e")
+}
+
+test "MACs match independent reference vectors" {
+    let key = [5u8; 32]
+    let data = std.bytes.of_str("blobdata")
+    let key_id = std.bytes.of_str("key")
+    assert hex_same(
+        generate_content_mac(.Set, data.clone(), key_id.clone(), key),
+        "79d16ec237b4e5cc9c8c484ebac559169ca9b5d8b500d3d91a4a50b1882417ca",
+    )
+    assert hex_same(
+        generate_content_mac(.Remove, data.clone(), key_id.clone(), key),
+        "0aee3c693aa4f822b0d6bc26d97158c9d350360d95547cfec4148ee5c31bc73d",
+    )
+
+    let index_json = std.bytes.of_str("[\"contact\",\"123@s.whatsapp.net\"]")
+    let index_mac = generate_index_mac(index_json.clone(), [9u8; 32])
+    assert hex_same(
+        index_mac,
+        "47ad7544af7a72ef93903afddf8bfb18c6c9f279efde5f01ac000fe81bae51d1",
+    )
+    assert validate_index_mac(index_json.clone(), index_mac.clone(), [9u8; 32])
+    assert !validate_index_mac(std.bytes.of_str("[]"), index_mac, [9u8; 32])
+
+    let hash: [u8; 128] = [0; 128]
+    let i: u64 = 0
+    while i < 128 {
+        hash[i] = i.to_u8()
+        i += 1
+    }
+    let state = HashState { version: 57, hash: hash.clone() }
+    assert hex_same(
+        generate_snapshot_mac(state, "regular_high", [3u8; 32]),
+        "bf76e3bb4360e2b75a09a8166a2d88a8da97590aa4619104f6244ca80153120d",
+    )
+
+    let patch = SyncdPatch {
+        snapshot_mac: .Some([1u8; 32].to_vec()),
+        mutations: [
+            SyncdMutation {
+                operation: .Set,
+                record: .Some(SyncdRecord { value: .Some(blob_with_tail([10u8; 32])) }),
+            },
+            SyncdMutation {
+                operation: .Set,
+                record: .Some(SyncdRecord { value: .Some(blob_with_tail([20u8; 32])) }),
+            },
+        ],
+    }
+    assert hex_same(
+        generate_patch_mac(patch, "regular_high", [4u8; 32], 57),
+        "e5761ddd78b2aef7bde55c241c616928c481d0168b3fdde7289e35d588d1289c",
+    )
+}
+
+test "version encoding truncates to WA Web's 32-bit network order" {
+    assert hex_same(version_to_64_bit_network_order(57), "0000000000000039")
+    assert hex_same(version_to_64_bit_network_order(0xffff_ffff), "00000000ffffffff")
+    assert hex_same(version_to_64_bit_network_order(0x1_0000_0000), "0000000000000000")
+}
+
+test "patch versions must be exactly one past the local version" {
+    let fresh = HashState {}
+    assert check_patch_version(fresh, SyncdPatch { version: .Some(5) }) is .Ok
+    let state = HashState { version: 5, bootstrapped: true }
+    assert check_patch_version(state.clone(), SyncdPatch { version: .Some(6) }) is .Ok
+    assert check_patch_version(state.clone(), SyncdPatch { version: .Some(5) }).is_err()
+    assert check_patch_version(state.clone(), SyncdPatch { version: .Some(7) }).is_err()
+    assert check_patch_version(state.clone(), SyncdPatch { version: .None }).is_err()
+    assert state.has_baseline()
+    assert HashState { version: 0, bootstrapped: true }.has_baseline()
+    assert !HashState {}.has_baseline()
+}
+
+test "applying a SET subtracts the stored value and adds the new tail" {
+    let state = HashState {}
+    let prev: Vec<IndexValue> = [IndexValue { index_mac: [1u8; 32].to_vec(), value_mac: [10u8; 32].to_vec() }]
+    let patch = SyncdPatch {
+        version: .Some(1),
+        mutations: [set_record([1u8; 32], [20u8; 32])],
+    }
+    let update = apply_patch_mutations(mut state, patch, prev)
+    assert update.removed.len() == 1
+    assert update.added.len() == 1
+    assert hex_same(update.removed[0], "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a")
+    assert hex_same(update.added[0], "1414141414141414141414141414141414141414141414141414141414141414")
+    let expected: Vec<u8> = wapatch_integrity().subtract_then_add([0u8; 128], [[10u8; 32].to_vec()], [[20u8; 32].to_vec()])
+    assert hex_same(state.hash, std.text.to_hex(expected))
+}
+
+test "a SET and REMOVE on one index in a patch subtract the prior value once" {
+    let state = HashState {}
+    let prev: Vec<IndexValue> = [IndexValue { index_mac: [1u8; 32].to_vec(), value_mac: [10u8; 32].to_vec() }]
+    let patch = SyncdPatch {
+        version: .Some(1),
+        mutations: [remove_record([1u8; 32]), set_record([1u8; 32], [20u8; 32])],
+    }
+    let update = apply_patch_mutations(mut state, patch, prev)
+    assert update.removed.len() == 1
+    assert update.added.len() == 1
+    assert !update.has_missing_remove
+    let expected: Vec<u8> = wapatch_integrity().subtract_then_add([0u8; 128], [[10u8; 32].to_vec()], [[20u8; 32].to_vec()])
+    assert hex_same(state.hash, std.text.to_hex(expected))
+}
+
+test "a REMOVE without a previous value reports has_missing_remove" {
+    let state = HashState {}
+    let patch = SyncdPatch {
+        version: .Some(1),
+        mutations: [remove_record([2u8; 32])],
+    }
+    let update = apply_patch_mutations(mut state, patch, [])
+    assert update.has_missing_remove
+    assert update.removed.len() == 0
+    assert hex_same(state.hash, std.text.to_hex([0u8; 128].to_vec()))
+}
+
+test "snapshot fold keeps the last record per index and counts odd records" {
+    let state = HashState {}
+    let records: Vec<SyncdRecord> = [
+        SyncdRecord {
+            index: .Some([1u8; 32].to_vec()),
+            value: .Some(blob_with_tail([10u8; 32])),
+        },
+        SyncdRecord {
+            index: .Some([1u8; 32].to_vec()),
+            value: .Some(blob_with_tail([20u8; 32])),
+        },
+        SyncdRecord { value: .Some(blob_with_tail([30u8; 32])) },
+        SyncdRecord { index: .Some([2u8; 32].to_vec()) },
+    ]
+    let report = fold_snapshot(mut state, records.clone())
+    assert report.folded == 2
+    assert report.unkeyed == 1
+    assert report.valueless == 1
+    let expected: Vec<u8> = wapatch_integrity().add([0u8; 128], [[20u8; 32].to_vec(), [30u8; 32].to_vec()])
+    assert hex_same(state.hash, std.text.to_hex(expected))
+
+    let winners = snapshot_winners(records)
+    assert winners.len() == 2
+    if winners[0].index is .Some(index) {
+        assert hex_same(index, "0101010101010101010101010101010101010101010101010101010101010101")
+    } else {
+        assert false
+    }
+    assert winners[1].index is .None
+}
+
+test "snapshot MAC validation refuses missing and wrong MACs" {
+    let keys = sample_keys()
+    let hash: [u8; 128] = [0; 128]
+    let state = HashState { version: 9, hash: hash.clone() }
+    let mac = generate_snapshot_mac(state.clone(), "regular_high", keys.snapshot_mac)
+    let snapshot = SyncdSnapshot {
+        version: .Some(9),
+        mac: .Some(mac.to_vec()),
+        key_id: .Some(std.bytes.of_str("key")),
+    }
+    assert validate_snapshot_mac(snapshot.clone(), state.clone(), keys.clone(), "regular_high") is .Ok
+    let wrong = SyncdSnapshot { mac: .Some([0u8; 32].to_vec()) }
+    assert validate_snapshot_mac(wrong, state.clone(), keys.clone(), "regular_high") is .Err(.SnapshotMacMismatch)
+    let missing = SyncdSnapshot {}
+    assert validate_snapshot_mac(missing, state.clone(), keys.clone(), "regular_high") is .Err(.SnapshotMacMissing)
+}
+
+test "patch MAC validation separates authorship from aggregate divergence" {
+    let keys = sample_keys()
+    let hash: [u8; 128] = [0; 128]
+    let state = HashState { version: 4, hash: hash.clone() }
+    let wrong_snapshot_mac = [0xaau8; 32].to_vec()
+    let patch = SyncdPatch {
+        version: .Some(4),
+        snapshot_mac: .Some(wrong_snapshot_mac),
+    }
+    let patch_mac = generate_patch_mac(patch.clone(), "regular_high", keys.patch_mac, 4)
+    patch.patch_mac = .Some(patch_mac.to_vec())
+    let verdict = validate_patch_macs(patch.clone(), state.clone(), keys.clone(), "regular_high")?
+    assert verdict.snapshot_mac_diverged
+
+    let tampered = patch.clone()
+    tampered.patch_mac = .Some([0u8; 32].to_vec())
+    assert validate_patch_macs(tampered, state.clone(), keys.clone(), "regular_high") is .Err(.PatchMacMismatch)
+
+    let latched = HashState { version: 4, hash: hash.clone(), mac_mismatch_fatal: true }
+    let quiet = validate_patch_macs(patch.clone(), latched, keys.clone(), "regular_high")?
+    assert !quiet.snapshot_mac_diverged
+
+    let no_snapshot = SyncdPatch { version: .Some(4) }
+    let no_snapshot_mac = generate_patch_mac(no_snapshot.clone(), "regular_high", keys.patch_mac, 4)
+    no_snapshot.patch_mac = .Some(no_snapshot_mac.to_vec())
+    assert validate_patch_macs(no_snapshot, state.clone(), keys.clone(), "regular_high") is .Err(.PatchSnapshotMacMismatch)
+    assert validate_patch_macs(SyncdPatch {}, state, keys, "regular_high") is .Err(.PatchMacMismatch)
+}
+
+test "apply_patch authenticates a sequence of patches and latches divergence" {
+    let keys = sample_keys()
+    let name = "regular_high"
+    let initial = HashState {}
+
+    let blob = blob_with_tail([10u8; 32])
+    let index1 = generate_index_mac(std.bytes.of_str("[\"chat\",\"one\"]"), keys.index)
+    let patch1 = SyncdPatch {
+        version: .Some(1),
+        mutations: [SyncdMutation {
+            operation: .Set,
+            record: .Some(SyncdRecord {
+                index: .Some(index1.to_vec()),
+                value: .Some(blob.clone()),
+                key_id: .Some(std.bytes.of_str("key")),
+            }),
+        }],
+        key_id: .Some(std.bytes.of_str("key")),
+    }
+    let expected_hash1: Vec<u8> = wapatch_integrity().add([0u8; 128], [[10u8; 32].to_vec()])
+    let post1 = HashState { version: 1, hash: take_hash(expected_hash1.clone()) }
+    let snap1 = generate_snapshot_mac(post1, name, keys.snapshot_mac)
+    patch1.snapshot_mac = .Some(snap1.to_vec())
+    let mac1 = generate_patch_mac(patch1.clone(), name, keys.patch_mac, 1)
+    patch1.patch_mac = .Some(mac1.to_vec())
+
+    let decision1 = apply_patch(
+        initial,
+        patch1.clone(),
+        keys.clone(),
+        [],
+        name,
+        true,
+    ).ok() ?? PatchDecision {}
+    assert decision1.state.version == 1
+    assert !decision1.verdict.snapshot_mac_diverged
+    assert !decision1.state.mac_mismatch_fatal
+    assert hex_same(decision1.state.hash, std.text.to_hex(expected_hash1.clone()))
+
+    let index2 = generate_index_mac(std.bytes.of_str("[\"chat\",\"two\"]"), keys.index)
+    let patch2 = SyncdPatch {
+        version: .Some(2),
+        mutations: [SyncdMutation {
+            operation: .Set,
+            record: .Some(SyncdRecord {
+                index: .Some(index2.to_vec()),
+                value: .Some(blob_with_tail([20u8; 32])),
+                key_id: .Some(std.bytes.of_str("key")),
+            }),
+        }],
+        key_id: .Some(std.bytes.of_str("key")),
+    }
+    let expected_hash2: Vec<u8> = wapatch_integrity().add(expected_hash1.clone(), [[20u8; 32].to_vec()])
+    let post2 = HashState { version: 2, hash: take_hash(expected_hash2.clone()) }
+    let snap2 = generate_snapshot_mac(post2, name, keys.snapshot_mac)
+    patch2.snapshot_mac = .Some(snap2.to_vec())
+    let mac2 = generate_patch_mac(patch2.clone(), name, keys.patch_mac, 2)
+    patch2.patch_mac = .Some(mac2.to_vec())
+
+    let prev: Vec<IndexValue> = [IndexValue { index_mac: index1.to_vec(), value_mac: [10u8; 32].to_vec() }]
+    let decision2 = apply_patch(
+        decision1.state.clone(),
+        patch2.clone(),
+        keys.clone(),
+        prev.clone(),
+        name,
+        true,
+    ).ok() ?? PatchDecision {}
+    assert decision2.state.version == 2
+    assert hex_same(decision2.state.hash, std.text.to_hex(expected_hash2))
+
+    // A valid patch whose snapshot MAC reflects a different aggregate state is
+    // authentic but divergent: it applies once, then the mismatch is latched.
+    let divergent = SyncdPatch {
+        version: .Some(3),
+        mutations: patch2.mutations.clone(),
+        key_id: .Some(std.bytes.of_str("key")),
+        snapshot_mac: .Some([0xbbu8; 32].to_vec()),
+    }
+    let divergent_mac = generate_patch_mac(divergent.clone(), name, keys.patch_mac, 3)
+    divergent.patch_mac = .Some(divergent_mac.to_vec())
+    let decision3 = apply_patch(
+        decision2.state.clone(),
+        divergent.clone(),
+        keys.clone(),
+        prev.clone(),
+        name,
+        true,
+    ).ok() ?? PatchDecision {}
+    assert decision3.verdict.snapshot_mac_diverged
+    assert decision3.state.mac_mismatch_fatal
+
+    // The next authentic patch no longer compares the aggregate MAC.
+    let after_latch = divergent.clone()
+    after_latch.version = .Some(4)
+    let latched_mac = generate_patch_mac(after_latch.clone(), name, keys.patch_mac, 4)
+    after_latch.patch_mac = .Some(latched_mac.to_vec())
+    let decision4 = apply_patch(
+        decision3.state.clone(),
+        after_latch,
+        keys,
+        prev,
+        name,
+        true,
+    ).ok() ?? PatchDecision {}
+    assert !decision4.verdict.snapshot_mac_diverged
+    assert decision4.state.mac_mismatch_fatal
+}
+
+test "apply_patch rejects a wrong version, missing MACs and duplicate indices" {
+    let keys = sample_keys()
+    let state = HashState { version: 10, bootstrapped: true }
+    let patch = SyncdPatch { version: .Some(11) }
+    assert apply_patch(state.clone(), patch.clone(), keys.clone(), [], "regular", true).is_err()
+
+    let wrong_version = patch.clone()
+    wrong_version.version = .Some(12)
+    let result = apply_patch(state.clone(), wrong_version, keys.clone(), [], "regular", true)
+    assert result.is_err()
+
+    let unauthenticated = SyncdPatch { version: .Some(11) }
+    assert apply_patch(state.clone(), unauthenticated.clone(), keys.clone(), [], "regular", true) is .Err(.MissingKeyId)
+    unauthenticated.key_id = .Some(std.bytes.of_str("key"))
+    assert apply_patch(state.clone(), unauthenticated, keys, [], "regular", true) is .Err(.PatchMacMismatch)
+}
+
+test "duplicate indices are rejected only within the same operation" {
+    let same_op = SyncdPatch {
+        mutations: [set_record([1u8; 32], [10u8; 32]), set_record([1u8; 32], [20u8; 32])],
+    }
+    assert detect_duplicate_index(same_op) is .Err(.DuplicateIndexInPatch)
+
+    let mixed_ops = SyncdPatch {
+        mutations: [set_record([1u8; 32], [10u8; 32]), remove_record([1u8; 32])],
+    }
+    assert detect_duplicate_index(mixed_ops) is .Ok
+}
+
+test "record mutation decodes and validates content and index MACs" {
+    let keys = sample_keys()
+    let index_json = "[\"contact\",\"123@s.whatsapp.net\"]"
+    let raw_index = std.bytes.of_str(index_json)
+    let index_mac = generate_index_mac(raw_index.clone(), keys.index)
+    let ciphertext = std.enc.hex_decode_vec("deadbeef") ?? []
+    let content: Vec<u8> = []
+    content.push_bytes([0u8; 16])
+    content.push_bytes(ciphertext.clone())
+    let value_mac = generate_content_mac(.Set, content.clone(), std.bytes.of_str("key"), keys.value_mac)
+    let blob = full_value_blob(ciphertext, value_mac)
+    let record = SyncdRecord {
+        index: .Some(index_mac.to_vec()),
+        value: .Some(blob.clone()),
+        key_id: .Some(std.bytes.of_str("key")),
+    }
+    let action = SyncActionData {
+        index: .Some(raw_index.clone()),
+        value: .Some(std.bytes.of_str("action")),
+        version: .Some(7),
+    }
+    let mutation = decode_record_mutation(.Set, record.clone(), action.clone(), keys.clone(), std.bytes.of_str("key"), true).ok() ?? Mutation {}
+    assert mutation.index == ["contact", "123@s.whatsapp.net"]
+    assert mutation.operation == .Set
+    assert mutation.value is .Some
+    assert mutation.version == .Some(7)
+    assert mutation.value_mac == value_mac
+
+    let tampered = blob.clone()
+    tampered[17] = tampered[17] ^ 1
+    let bad_content = SyncdRecord { value: .Some(tampered) }
+    assert decode_record_mutation(.Set, bad_content, action.clone(), keys.clone(), std.bytes.of_str("key"), true) is .Err(.MismatchingContentMac)
+
+    let bad_index = SyncdRecord { index: .Some([0u8; 32].to_vec()), value: .Some(blob.clone()) }
+    assert decode_record_mutation(.Set, bad_index, action.clone(), keys.clone(), std.bytes.of_str("key"), true) is .Err(.MismatchingIndexMac)
+
+    let short = SyncdRecord { index: .Some(index_mac.to_vec()), value: .Some([0u8; 47].to_vec()) }
+    assert decode_record_mutation(.Set, short, action, keys, std.bytes.of_str("key"), true) is .Err(.ValueBlobTooShort)
+}
+
+test "syncd patch and snapshot protobufs round-trip" {
+    let external = ExternalBlobReference {
+        media_key: .Some(std.bytes.of_str("mk")),
+        direct_path: .Some("/v/t62/path"),
+        handle: .Some("handle"),
+        file_size_bytes: .Some(1024),
+        file_sha256: .Some([1u8; 32].to_vec()),
+        file_enc_sha256: .Some([2u8; 32].to_vec()),
+    }
+    let patch = SyncdPatch {
+        version: .Some(42),
+        mutations: [
+            SyncdMutation {
+                operation: .Set,
+                record: .Some(SyncdRecord {
+                    index: .Some([1u8; 32].to_vec()),
+                    value: .Some(std.bytes.of_str("value")),
+                    key_id: .Some(std.bytes.of_str("key")),
+                }),
+            },
+            SyncdMutation { operation: .Remove, record: .None },
+        ],
+        external_mutations: .Some(external),
+        snapshot_mac: .Some([3u8; 32].to_vec()),
+        patch_mac: .Some([4u8; 32].to_vec()),
+        key_id: .Some(std.bytes.of_str("key")),
+        device_index: .Some(7),
+        client_debug_data: .Some(std.bytes.of_str("debug")),
+    }
+    let decoded = decode_syncd_patch(encode_syncd_patch(patch.clone())).ok() ?? SyncdPatch {}
+    assert decoded.version == .Some(42)
+    assert decoded.mutations.len() == 2
+    assert decoded.mutations[0].operation == .Set
+    assert decoded.mutations[1].operation == .Remove
+    assert decoded.mutations[1].record is .None
+    if decoded.mutations[0].record is .Some(record) {
+        assert record.index is .Some
+        assert record.key_id == .Some(std.bytes.of_str("key"))
+    } else {
+        assert false
+    }
+    assert decoded.patch_mac == .Some([4u8; 32].to_vec())
+    assert decoded.snapshot_mac == .Some([3u8; 32].to_vec())
+    assert decoded.device_index == .Some(7)
+    assert decoded.client_debug_data == .Some(std.bytes.of_str("debug"))
+    if decoded.external_mutations is .Some(blob) {
+        assert blob.direct_path == .Some("/v/t62/path")
+        assert blob.handle == .Some("handle")
+        assert blob.file_size_bytes == .Some(1024)
+        assert blob.file_sha256 == .Some([1u8; 32].to_vec())
+    } else {
+        assert false
+    }
+
+    let snapshot = SyncdSnapshot {
+        version: .Some(9),
+        records: [
+            SyncdRecord {
+                index: .Some([5u8; 32].to_vec()),
+                value: .Some(std.bytes.of_str("v")),
+                key_id: .Some(std.bytes.of_str("key")),
+            },
+        ],
+        mac: .Some([6u8; 32].to_vec()),
+        key_id: .Some(std.bytes.of_str("key")),
+    }
+    let decoded_snap = decode_syncd_snapshot(encode_syncd_snapshot(snapshot)).ok() ?? SyncdSnapshot {}
+    assert decoded_snap.version == .Some(9)
+    assert decoded_snap.records.len() == 1
+    assert decoded_snap.mac == .Some([6u8; 32].to_vec())
+    assert decoded_snap.key_id == .Some(std.bytes.of_str("key"))
+
+    let action = SyncActionData {
+        index: .Some(std.bytes.of_str("[]")),
+        value: .Some(std.bytes.of_str("payload")),
+        padding: .Some([0u8; 1].to_vec()),
+        version: .Some(-1),
+    }
+    let decoded_action = decode_sync_action_data(encode_sync_action_data(action)).ok() ?? SyncActionData {}
+    assert decoded_action.index == .Some(std.bytes.of_str("[]"))
+    assert decoded_action.value == .Some(std.bytes.of_str("payload"))
+    assert decoded_action.version == .Some(-1)
+}
+
+test "snapshot recovery payloads round-trip compressed and gzip" {
+    let recovery = SyncdSnapshotRecovery {
+        version: .Some(12),
+        collection_name: .Some("regular_high"),
+        mutation_records: [SyncdPlainTextRecord {
+            value: .Some(encode_sync_action_data(SyncActionData {
+                index: .Some(std.bytes.of_str("[\"mute\",\"1@c.us\"]")),
+                value: .Some(std.bytes.of_str("action")),
+                version: .Some(3),
+            })),
+            key_id: .Some(std.bytes.of_str("key")),
+            mac: .Some([8u8; 32].to_vec()),
+        }],
+        collection_lthash: .Some([9u8; 128].to_vec()),
+    }
+    let raw = encode_snapshot_recovery_payload(recovery.clone(), false)
+    let decoded = decode_snapshot_recovery_payload(raw.clone(), false, 65536).ok() ?? SyncdSnapshotRecovery {}
+    assert decoded.version == .Some(12)
+    assert decoded.collection_name == .Some("regular_high")
+    assert decoded.mutation_records.len() == 1
+    assert decoded.collection_lthash == .Some([9u8; 128].to_vec())
+
+    let compressed = encode_snapshot_recovery_payload(recovery.clone(), true)
+    assert compressed.len() != raw.len()
+    let unpacked = decode_snapshot_recovery_payload(compressed.clone(), true, 65536).ok() ?? SyncdSnapshotRecovery {}
+    assert unpacked.version == .Some(12)
+    assert unpacked.collection_name == .Some("regular_high")
+
+    // A gzip stream is accepted as well as zlib.
+    let body = std.compress.deflate.deflate(raw.clone())
+    let gzip: Vec<u8> = [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 3]
+    gzip.push_bytes(body)
+    gzip.push_u32_le(crc32(raw.clone()))
+    gzip.push_u32_le((raw.len() & 0xffff_ffff).to_u32())
+    let gunzipped = decode_snapshot_recovery_payload(gzip, true, 65536).ok() ?? SyncdSnapshotRecovery {}
+    assert gunzipped.version == .Some(12)
+
+    let corrupt = compressed.clone()
+    corrupt[0] = 0x00
+    assert decode_snapshot_recovery_payload(corrupt, true, 65536).is_err()
+    assert decode_snapshot_recovery_payload(compressed, true, 8).is_err()
+}
+
+test "patch collections decode blobs and snapshot references" {
+    let patch = SyncdPatch {
+        version: .Some(1),
+        mutations: [set_record([1u8; 32], [10u8; 32])],
+    };
+    let reference = ExternalBlobReference {
+        direct_path: .Some("/v/blob"),
+        handle: .Some("h"),
+    };
+    let list = decode_patch_collection(
+        "regular_high",
+        true,
+        [encode_syncd_patch(patch.clone())],
+        .Some(encode_external_blob_reference(reference)),
+    ).ok() ?? PatchList {}
+    assert list.name == .RegularHigh
+    assert list.has_more_patches
+    assert list.patches.len() == 1
+    assert list.patches[0].version == .Some(1)
+    if list.snapshot_ref is .Some(blob) {
+        assert blob.direct_path == .Some("/v/blob")
+    } else {
+        assert false
+    }
+    assert list.error is .None
+
+    let broken = decode_patch_collection("regular", false, [], .Some([0xffu8, 0xffu8].to_vec())).ok() ?? PatchList {}
+    assert broken.error is .Some
+    match broken.error {
+        .Some(.Retry { code: code, .. }) => assert code == 0,
+        _ => assert false,
+    }
+
+    let conflict = collection_error_from_code(409, "conflict", true)
+    assert collection_disposition(conflict.clone(), false) == .Refetch
+    let conflict2 = collection_error_from_code(409, "conflict", false)
+    assert collection_disposition(conflict2.clone(), true) == .Synced
+    assert collection_disposition(conflict2, false) == .Retryable
+    assert collection_disposition(collection_error_from_code(404, "gone", false), true) == .Fatal
+    assert collection_disposition(collection_error_from_code(500, "busy", false), true) == .Retryable
+    assert collection_error_from_code(404, "gone", false) == .Fatal { code: 404, text: "gone" }
+    assert collection_error_from_code(500, "busy", false) == .Retry { code: 500, text: "busy" }
+}
+
+test "key id collection deduplicates across snapshots and patches" {
+    let snapshot = SyncdSnapshot {
+        key_id: .Some(std.bytes.of_str("a")),
+        records: [
+            SyncdRecord { key_id: .Some(std.bytes.of_str("a")) },
+            SyncdRecord { key_id: .Some(std.bytes.of_str("b")) },
+        ],
+    }
+    let patch = SyncdPatch {
+        key_id: .Some(std.bytes.of_str("c")),
+        mutations: [SyncdMutation {
+            operation: .Set,
+            record: .Some(SyncdRecord { key_id: .Some(std.bytes.of_str("b")) }),
+        }],
+    }
+    let ids = collect_key_ids(.Some(snapshot), [patch])
+    assert ids.len() == 3
+    assert ids[0] == std.bytes.of_str("a")
+    assert ids[1] == std.bytes.of_str("b")
+    assert ids[2] == std.bytes.of_str("c")
+}
+
+test "snapshot staleness and recovery admission follow WhatsApp's rules" {
+    assert !snapshot_is_stale(0, 1)
+    assert !snapshot_is_stale(0, 0)
+    assert !snapshot_is_stale(5, 6)
+    assert snapshot_is_stale(5, 5)
+    assert snapshot_is_stale(5, 3)
+    assert snapshot_is_stale(5, 0)
+
+    assert recovery_admit(.RegularHigh) is .Ok
+    assert recovery_admit(.CriticalBlock) is .Err(.BlockList)
+    assert recovery_admit(.Unknown) is .Err(.UnknownCollection)
+    assert recovery_admit_records(2000, 2000) is .Ok
+    assert recovery_admit_records(2001, 2000) is .Err(.TooManyRecords)
+    assert recovery_admit_records(100000, 0) is .Ok
+
+    assert recovery_request(.Regular, .Some(.SnapshotMacMismatch)) == .Eligible
+    assert recovery_request(.RegularLow, .Some(.SnapshotMacMissing)) == .Eligible
+    assert recovery_request(.CriticalBlock, .Some(.SnapshotMacMismatch)) == .BlockList
+    assert recovery_request(.Regular, .Some(.PatchMacMismatch)) == .NotNeeded
+    assert recovery_request(.Regular, .None) == .NotNeeded
+
+    assert allowed_by_rollout(.None)
+    assert allowed_by_rollout(.Some("1"))
+    assert !allowed_by_rollout(.Some("0"))
+    assert !allowed_by_rollout(.Some("false"))
+    assert !allowed_by_rollout(.Some("FALSE"))
+}
+
+test "snapshot recovery deduplicates on index and key, last record wins" {
+    let keys: Vec<AppStateKey> = [AppStateKey {
+        id: std.bytes.of_str("key"),
+        keys: sample_keys(),
+    }]
+    let raw_index = std.bytes.of_str("[\"mute\",\"1@c.us\"]")
+    let action = encode_sync_action_data(SyncActionData {
+        index: .Some(raw_index.clone()),
+        value: .Some(std.bytes.of_str("action")),
+        version: .Some(3),
+    })
+    let older = SyncdPlainTextRecord {
+        value: .Some(action.clone()),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([7u8; 32].to_vec()),
+    }
+    let newer = SyncdPlainTextRecord {
+        value: .Some(action.clone()),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }
+    let recovery = SyncdSnapshotRecovery {
+        version: .Some(5),
+        collection_name: .Some("regular_high"),
+        mutation_records: [older, newer],
+        collection_lthash: .Some([2u8; 128].to_vec()),
+    }
+    let outcome = plan_snapshot_recovery(recovery.clone(), "regular_high", 0, keys.clone()).ok() ?? RecoveryOutcome.Retired
+    if outcome is .Applied(plan) {
+        assert plan.version == 5
+        assert hex_same(plan.hash, std.text.to_hex([2u8; 128].to_vec()))
+        assert plan.entries.len() == 1
+        assert plan.entries[0].index == ["mute", "1@c.us"]
+        assert plan.entries[0].value == std.bytes.of_str("action")
+        assert hex_same(plan.entries[0].value_mac, "0808080808080808080808080808080808080808080808080808080808080808")
+        let expected_index = generate_index_mac(raw_index, sample_keys().index)
+        assert plan.entries[0].index_mac == expected_index
+    } else {
+        assert false
+    }
+
+    let stale = plan_snapshot_recovery(recovery.clone(), "regular_high", 5, keys.clone()).ok() ?? RecoveryOutcome.Retired
+    assert stale == .Stale { held: 5, offered: 5 }
+    let older_held = plan_snapshot_recovery(recovery.clone(), "regular_high", 9, keys.clone()).ok() ?? RecoveryOutcome.Retired
+    assert older_held == .Stale { held: 9, offered: 5 }
+
+    let applied = RecoveryOutcome.Applied(RecoveryPlan { version: 5 })
+    assert finish_recovery(applied.clone(), true) == applied
+    assert finish_recovery(applied, false) == .Retired
+    assert finish_recovery(.Stale { held: 5, offered: 3 }, false) == .Stale { held: 5, offered: 3 }
+}
+
+test "snapshot recovery refuses incomplete records and collections" {
+    let keys: Vec<AppStateKey> = [AppStateKey {
+        id: std.bytes.of_str("key"),
+        keys: sample_keys(),
+    }]
+    let raw_index = std.bytes.of_str("[\"mute\",\"1@c.us\"]")
+    let action = encode_sync_action_data(SyncActionData {
+        index: .Some(raw_index.clone()),
+        value: .Some(std.bytes.of_str("action")),
+    })
+    let good = SyncdPlainTextRecord {
+        value: .Some(action.clone()),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }
+    let base = SyncdSnapshotRecovery {
+        version: .Some(2),
+        collection_name: .Some("regular_high"),
+        mutation_records: [good.clone()],
+        collection_lthash: .Some([0u8; 128].to_vec()),
+    };
+
+    let no_name = base.clone()
+    no_name.collection_name = .None
+    assert plan_snapshot_recovery(no_name, "regular_high", 0, keys.clone()) is .Err(.MissingCollectionName)
+
+    assert plan_snapshot_recovery(base.clone(), "regular_low", 0, keys.clone()) is .Err(.CollectionMismatch)
+
+    let no_version = base.clone()
+    no_version.version = .None
+    assert plan_snapshot_recovery(no_version, "regular_high", 0, keys.clone()) is .Err(.MissingVersion)
+
+    let no_lthash = base.clone()
+    no_lthash.collection_lthash = .None
+    assert plan_snapshot_recovery(no_lthash, "regular_high", 0, keys.clone()) is .Err(.MissingLtHash)
+
+    let short_lthash = base.clone()
+    short_lthash.collection_lthash = .Some([0u8; 64].to_vec())
+    assert plan_snapshot_recovery(short_lthash, "regular_high", 0, keys.clone()) is .Err(.InvalidLtHashLength)
+
+    let no_key = base.clone()
+    no_key.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(action.clone()),
+        key_id: .None,
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(no_key, "regular_high", 0, keys.clone()) is .Err(.MissingRecordKeyId)
+
+    let no_mac = base.clone()
+    no_mac.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(action.clone()),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .None,
+    }]
+    assert plan_snapshot_recovery(no_mac, "regular_high", 0, keys.clone()) is .Err(.MissingRecordMac)
+
+    let short_mac = base.clone()
+    short_mac.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(action.clone()),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 31].to_vec()),
+    }]
+    assert plan_snapshot_recovery(short_mac, "regular_high", 0, keys.clone()) is .Err(.InvalidRecordMacLength)
+
+    let no_value = base.clone()
+    no_value.mutation_records = [SyncdPlainTextRecord {
+        value: .None,
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(no_value, "regular_high", 0, keys.clone()) is .Err(.MissingRecordValue)
+
+    let no_action_value = encode_sync_action_data(SyncActionData { index: .Some(raw_index.clone()) })
+    let missing_action = base.clone()
+    missing_action.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(no_action_value),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(missing_action, "regular_high", 0, keys.clone()) is .Err(.MissingRecordActionValue)
+
+    let no_index = encode_sync_action_data(SyncActionData { value: .Some(std.bytes.of_str("a")) })
+    let missing_index = base.clone()
+    missing_index.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(no_index),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(missing_index, "regular_high", 0, keys.clone()) is .Err(.MissingRecordIndex)
+
+    let empty_index = encode_sync_action_data(SyncActionData {
+        index: .Some(std.bytes.of_str("[]")),
+        value: .Some(std.bytes.of_str("a")),
+    })
+    let empty = base.clone()
+    empty.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(empty_index),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(empty, "regular_high", 0, keys.clone()) is .Err(.EmptyRecordIndex)
+
+    let broken_index = encode_sync_action_data(SyncActionData {
+        index: .Some(std.bytes.of_str("not-json")),
+        value: .Some(std.bytes.of_str("a")),
+    })
+    let unreadable = base.clone()
+    unreadable.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(broken_index),
+        key_id: .Some(std.bytes.of_str("key")),
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(unreadable, "regular_high", 0, keys.clone()) is .Err(.UnreadableRecordIndex)
+
+    let unknown_key = base.clone()
+    unknown_key.mutation_records = [SyncdPlainTextRecord {
+        value: .Some(action),
+        key_id: .Some(std.bytes.of_str("other")),
+        mac: .Some([8u8; 32].to_vec()),
+    }]
+    assert plan_snapshot_recovery(unknown_key, "regular_high", 0, keys) is .Err(.KeyNotFound)
+}
+
+

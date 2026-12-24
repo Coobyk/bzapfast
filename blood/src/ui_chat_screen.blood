@@ -1,0 +1,783 @@
+//! The chat-list screen drawn with `pkg/ui`: the sidebar with its search
+//! field, the pinned and archived filters, each chat row with its time, preview
+//! and unread badge, and the actions a row can send.
+//!
+//! The screen keeps its own `State` and `Msg`, so the shell can route a message
+//! into [`apply`] and receive the `zapfast_ui.model.Action` the worker
+//! understands. Drawing is read-only and never mutates the state.
+//!
+//! Skipped, since they need the account cache, the platform or the worker:
+//!
+//! - profile pictures, contact pictures, avatars and the pinned-chat limit:
+//!   rows draw names and previews only;
+//! - the bridge wire (`zapfast_ui.state` owns decoding and the timer loop); the
+//!   caller feeds this screen's `chats` and applies its actions;
+//! - context menus, drag reordering, keyboard focus and arrow navigation, and
+//!   type-to-search focus handling;
+//! - the translation catalog: strings here are English source strings.
+
+namespace zapfast_ui.ui_chat_screen
+
+/// The sidebar's width beside the conversation pane.
+pub const SIDEBAR_WIDTH: f32 = 320.0
+/// The room between the sidebar's sections.
+pub const GAP: f32 = 8.0
+/// The gap inside one chat row.
+pub const ROW_GAP: f32 = 4.0
+/// The height of the search field.
+pub const FIELD_HEIGHT: f32 = 32.0
+
+/// Source strings, translated by the caller.
+pub const CHATS_TITLE: str = "Chats"
+pub const SEARCH_LABEL: str = "Search"
+pub const CLEAR: str = "Clear"
+pub const NO_CHATS: str = "No chats yet"
+pub const NO_UNREAD: str = "No unread chats"
+pub const NO_PINNED: str = "No pinned chats"
+pub const NO_ARCHIVED: str = "Nothing archived"
+pub const NO_MATCHES: str = "No chats match your search"
+pub const PINNED_LABEL: str = "Pinned"
+pub const PIN: str = "Pin"
+pub const UNPIN: str = "Unpin"
+pub const ARCHIVE: str = "Archive"
+pub const UNARCHIVE: str = "Unarchive"
+pub const MARK_READ: str = "Mark read"
+pub const MARK_UNREAD: str = "Mark unread"
+pub const SELECT_A_CHAT: str = "Select a chat to see it here"
+
+/// How many chats a row's unread badge counts before it says `99+`.
+pub const BADGE_CAP: u64 = 99
+
+/// The chip row's filters. `All` and `Unread` leave archived chats out;
+/// `Pinned` shows unarchived pins; `Archived` opens the archived list.
+@derive(Copy, Eq)
+pub enum Filter {
+    All,
+    Unread,
+    Pinned,
+    Archived,
+}
+
+/// The filters in the order the chips draw them.
+pub const Filter.EVERY: [Filter; 4] = [.All, .Unread, .Pinned, .Archived]
+
+/// A stable key for a filter's widgets.
+pub fn filter_key(f: Filter) -> str {
+    match f {
+        .All => "all",
+        .Unread => "unread",
+        .Pinned => "pinned",
+        .Archived => "archived",
+    }
+}
+
+/// A filter chip's caption.
+pub fn Filter.title(f: Filter) -> str {
+    match f {
+        .All => "All",
+        .Unread => "Unread",
+        .Pinned => "Pinned",
+        .Archived => "Archived",
+    }
+}
+
+/// What a clicked control asks the screen to do.
+@derive(Eq)
+pub enum Msg {
+    SearchChanged(str),
+    ClearSearch,
+    FilterChanged(Filter),
+    SelectChat(str),
+    PinChat {
+        id: str,
+        pinned: bool,
+    },
+    ArchiveChat {
+        id: str,
+        archived: bool,
+    },
+    MarkRead(str),
+    MarkUnread(str),
+}
+
+/// The chat-list screen's state.
+pub struct State {
+    pub chats: Vec<zapfast_ui.state.Chat> = []
+    pub active: str = ""
+    pub search: str = ""
+    pub filter: Filter = .All
+    pub twelve_hour: bool = false
+    pub loaded: bool = false
+    pub link_status: str = "",
+}
+
+/// Whether `needle` (already a search key) finds the chat by name or preview.
+pub fn matches_search(chat: zapfast_ui.state.Chat, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    zapfast_ui.util.search_matches(
+        zapfast_ui.util.search_key(chat.name.clone()),
+        needle.clone(),
+    )
+        || zapfast_ui.util.search_matches(
+            zapfast_ui.util.search_key(chat.preview.clone()),
+            needle.clone(),
+        )
+}
+
+/// Whether a chat belongs in the list the filter names.
+pub fn passes_filter(chat: zapfast_ui.state.Chat, filter: Filter) -> bool {
+    match filter {
+        .All => !chat.archived,
+        .Unread => !chat.archived && chat.unread > 0,
+        .Pinned => !chat.archived && chat.pinned,
+        .Archived => chat.archived,
+    }
+}
+
+/// The chats the sidebar shows: matching the search and filter, pinned chats
+/// first, then newest first, with the id as the tie-breaker.
+pub fn visible_chats(s: State) -> Vec<zapfast_ui.state.Chat> {
+    let needle = zapfast_ui.util.search_key(s.search.trim())
+    let out: Vec<zapfast_ui.state.Chat> = []
+    for chat in s.chats.clone() {
+        if passes_filter(chat.clone(), s.filter)
+            && matches_search(chat.clone(), needle.clone())
+        {
+            out.push(chat.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        if a.pinned != b.pinned {
+            if a.pinned { .Less } else { .Greater }
+        } else if a.time != b.time {
+            b.time.cmp(a.time)
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+    out
+}
+
+/// The unread badge's text: empty at zero, shortened past `BADGE_CAP`.
+pub fn badge_text(unread: u64) -> str {
+    if unread == 0 {
+        return ""
+    }
+    if unread > BADGE_CAP {
+        return "99+"
+    }
+    "${unread}"
+}
+
+/// Unread messages across every unarchived chat.
+pub fn total_unread(s: State) -> u64 {
+    let total: u64 = 0
+    for chat in s.chats.clone() {
+        if !chat.archived {
+            total = total + chat.unread
+        }
+    }
+    total
+}
+
+/// The title a row or the detail pane shows for a chat.
+pub fn chat_title(chat: zapfast_ui.state.Chat) -> str {
+    if chat.name.is_empty() {
+        chat.id.clone()
+    } else {
+        chat.name.clone()
+    }
+}
+
+/// A chat's preview with its markup resolved to plain text.
+pub fn row_preview(chat: zapfast_ui.state.Chat) -> str {
+    zapfast_ui.state.preview_text(chat.preview.clone())
+}
+
+/// A chat's last activity as "HH:MM".
+pub fn row_stamp(chat: zapfast_ui.state.Chat, twelve_hour: bool) -> str {
+    zapfast_ui.state.time_label(chat.time, twelve_hour)
+}
+
+/// What the sidebar says when no chat passes the search and filter.
+pub fn empty_message(s: State) -> str {
+    if !s.search.trim().is_empty() {
+        return NO_MATCHES
+    }
+    if !s.loaded {
+        return NO_CHATS
+    }
+    match s.filter {
+        .All => NO_CHATS,
+        .Unread => NO_UNREAD,
+        .Pinned => NO_PINNED,
+        .Archived => NO_ARCHIVED,
+    }
+}
+
+/// The open chat, when one is selected and still in the list.
+pub fn selected_chat(s: State) -> Option<zapfast_ui.state.Chat> {
+    for chat in s.chats.clone() {
+        if chat.id == s.active {
+            return .Some(chat.clone())
+        }
+    }
+    .None
+}
+
+priv fn chat_index(s: State, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for chat in s.chats.clone() {
+        if chat.id == id {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Applies a screen message, updating the screen's copy and returning the
+/// action the worker should receive when the message crosses out of the
+/// screen.
+pub fn apply(mut s: State, msg: Msg) -> Option<zapfast_ui.model.Action> {
+    match msg {
+        .SearchChanged(text) => {
+            s.search = text.clone()
+            .None
+        }
+        .ClearSearch => {
+            s.search = "".clone()
+            .None
+        }
+        .FilterChanged(filter) => {
+            s.filter = filter
+            .None
+        }
+        .SelectChat(id) => {
+            s.active = id.clone()
+            .Some(zapfast_ui.model.Action.OpenChat(id.clone()))
+        }
+        .PinChat { id, pinned } => {
+            if chat_index(s.clone(), id.clone()) is .Some(at) {
+                s.chats[at].pinned = pinned
+            }
+            .Some(zapfast_ui.model.Action.SetPinned(id.clone(), pinned))
+        }
+        .ArchiveChat { id, archived } => {
+            if chat_index(s.clone(), id.clone()) is .Some(at) {
+                s.chats[at].archived = archived
+            }
+            .Some(zapfast_ui.model.Action.SetArchived(id.clone(), archived))
+        }
+        .MarkRead(id) => {
+            if chat_index(s.clone(), id.clone()) is .Some(at) {
+                s.chats[at].unread = 0
+            }
+            .Some(zapfast_ui.model.Action.MarkRead(id.clone()))
+        }
+        .MarkUnread(id) => {
+            if chat_index(s.clone(), id.clone()) is .Some(at) {
+                s.chats[at].unread = 1
+            }
+            .Some(zapfast_ui.model.Action.MarkUnread(id.clone()))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(17.0),
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(13.0),
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 4.0 },
+    })
+}
+
+fn sidebar_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.panel)),
+        color: .Some(srgb(p.text)),
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0 },
+    })
+}
+
+fn row_style(p: zapfast_ui.theme.Palette, selected: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if selected { p.surface_active } else { p.panel }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.text)),
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 },
+    })
+}
+
+fn row_name_style(p: zapfast_ui.theme.Palette, unread: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    let font = if unread {
+        zapfast_ui.theme.semibold(14.0)
+    } else {
+        zapfast_ui.theme.regular(14.0)
+    }
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: font,
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn row_preview_style(p: zapfast_ui.theme.Palette, unread: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    let ink = if unread { p.text } else { p.secondary }
+    v.style(ui.Style {
+        color: .Some(srgb(ink)),
+        font: zapfast_ui.theme.regular(13.0),
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+    })
+}
+
+fn badge_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.accent)),
+        color: .Some(srgb(p.on_accent)),
+        font: zapfast_ui.theme.semibold(12.0),
+        radius: 10.0,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
+    })
+}
+
+fn pinned_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.accent)),
+        font: zapfast_ui.theme.semibold(11.0),
+        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0 },
+    })
+}
+
+fn chip_style(p: zapfast_ui.theme.Palette, selected: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if selected { p.surface_active } else { p.panel }
+    let ink = if selected { p.accent } else { p.text }
+    let border = if selected { p.accent } else { p.outline }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(ink)),
+        border: .Some(srgb(border)),
+        border_w: if selected { 1.0 } else { 0.0 },
+        font: zapfast_ui.theme.regular(13.0),
+        radius: 14.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+    })
+}
+
+fn action_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.panel)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(12.0),
+        radius: 6.0,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
+    })
+}
+
+fn sidebar_header(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let badge = badge_style(p.clone(), mut v)
+    v.row("chat-header", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+        v.label_styled(CHATS_TITLE, title)
+        let unread = total_unread(s.clone())
+        if unread > 0 {
+            v.label_styled(badge_text(unread), badge)
+        }
+        if !s.link_status.is_empty() {
+            v.label_styled(s.link_status, muted)
+        }
+    }
+}
+
+fn search_row(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let action = action_style(p.clone(), mut v)
+    v.row("chat-search-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.field(
+            "chat-search",
+            SEARCH_LABEL,
+            s.search,
+            ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed { pt: FIELD_HEIGHT },
+                font: .None,
+                style: ui.StyleId.none(),
+            },
+            { move value => Msg.SearchChanged(move value) },
+        )
+        if !s.search.is_empty() {
+            v.button_styled("chat-search-clear", CLEAR, action, Msg.ClearSearch)
+        }
+    }
+}
+
+fn filter_chips(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    v.row("chat-filters", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        for filter in Filter.EVERY {
+            let selected = s.filter == filter
+            let style = chip_style(p.clone(), selected, mut v)
+            v.button_styled(
+                "chat-filter-${filter_key(filter)}",
+                filter.title(),
+                style,
+                Msg.FilterChanged(filter),
+            )
+        }
+    }
+}
+
+fn chat_actions(chat: zapfast_ui.state.Chat, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let action = action_style(p.clone(), mut v)
+    v.row("chat-actions-${chat.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        if chat.pinned {
+            v.button_styled(
+                "chat-unpin-${chat.id}",
+                UNPIN,
+                action,
+                Msg.PinChat { id: chat.id.clone(), pinned: false },
+            )
+        } else {
+            v.button_styled(
+                "chat-pin-${chat.id}",
+                PIN,
+                action,
+                Msg.PinChat { id: chat.id.clone(), pinned: true },
+            )
+        }
+        if chat.archived {
+            v.button_styled(
+                "chat-unarchive-${chat.id}",
+                UNARCHIVE,
+                action,
+                Msg.ArchiveChat { id: chat.id.clone(), archived: false },
+            )
+        } else {
+            v.button_styled(
+                "chat-archive-${chat.id}",
+                ARCHIVE,
+                action,
+                Msg.ArchiveChat { id: chat.id.clone(), archived: true },
+            )
+        }
+        if chat.unread > 0 {
+            v.button_styled(
+                "chat-mark-read-${chat.id}",
+                MARK_READ,
+                action,
+                Msg.MarkRead(chat.id.clone()),
+            )
+        } else {
+            v.button_styled(
+                "chat-mark-unread-${chat.id}",
+                MARK_UNREAD,
+                action,
+                Msg.MarkUnread(chat.id.clone()),
+            )
+        }
+    }
+}
+
+fn chat_row(
+    chat: zapfast_ui.state.Chat,
+    selected: bool,
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let row = row_style(p.clone(), selected, mut v)
+    let name = row_name_style(p.clone(), chat.unread > 0, mut v)
+    let preview = row_preview_style(p.clone(), chat.unread > 0, mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let badge = badge_style(p.clone(), mut v)
+    let pinned = pinned_style(p.clone(), mut v)
+    let stamp = row_stamp(chat.clone(), s.twelve_hour)
+    v.col("chat-row-${chat.id}", ui.Box { w: .Fill, h: .Hug, gap: ROW_GAP, style: row }) { mut v =>
+        v.row("chat-row-head-${chat.id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.button_styled(
+                "chat-open-${chat.id}",
+                chat_title(chat.clone()),
+                name,
+                Msg.SelectChat(chat.id.clone()),
+            )
+            if chat.pinned {
+                v.label_styled(PINNED_LABEL, pinned)
+            }
+            if chat.unread > 0 {
+                v.label_styled(badge_text(chat.unread), badge)
+            }
+            v.label_styled(stamp, muted)
+        }
+        v.button_styled(
+            "chat-preview-${chat.id}",
+            row_preview(chat.clone()),
+            preview,
+            Msg.SelectChat(chat.id.clone()),
+        )
+        chat_actions(chat.clone(), p.clone(), mut v)
+    }
+}
+
+fn sidebar(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let style = sidebar_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let rows = visible_chats(s.clone())
+    v.col("chat-sidebar", ui.Box {
+        w: .Fixed { pt: SIDEBAR_WIDTH },
+        h: .Fill,
+        gap: GAP,
+        style: style,
+    }) { mut v =>
+        sidebar_header(s.clone(), p.clone(), mut v)
+        search_row(s.clone(), p.clone(), mut v)
+        filter_chips(s.clone(), p.clone(), mut v)
+        v.scroll("chat-list", ui.Box { w: .Fill, h: .Fill, gap: ROW_GAP }) { mut v =>
+            if rows.len() == 0 {
+                v.label_styled(empty_message(s.clone()), muted)
+            }
+            for chat in rows {
+                let selected = chat.id == s.active
+                chat_row(chat, selected, s.clone(), p.clone(), mut v)
+            }
+        }
+    }
+}
+
+fn detail(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("chat-detail", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: GAP,
+        style: ui.StyleId.none(),
+    }) { mut v =>
+        if selected_chat(s.clone()) is .Some(chat) {
+            v.row("chat-detail-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.label_styled(chat_title(chat.clone()), title)
+                if chat.unread > 0 {
+                    let badge = badge_style(p.clone(), mut v)
+                    v.label_styled(badge_text(chat.unread), badge)
+                }
+            }
+            v.label_styled(row_preview(chat.clone()), muted)
+            chat_actions(chat, p.clone(), mut v)
+        } else {
+            v.label_styled(SELECT_A_CHAT, muted)
+        }
+    }
+}
+
+/// Draws the chat-list screen: the sidebar on the left and the open chat's
+/// detail on the right.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = zapfast_ui.theme.Palette.dark()
+    v.row("chat-screen", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        sidebar(s.clone(), p.clone(), mut v)
+        detail(s.clone(), p.clone(), mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "visible chats filter, search and put pinned chats first" {
+    let s = State {
+        chats: [
+            zapfast_ui.state.Chat { id: "old", name: "Old", preview: "hi", time: 10 },
+            zapfast_ui.state.Chat { id: "new", name: "Alice", preview: "hola", time: 30, unread: 2 },
+            zapfast_ui.state.Chat { id: "pin", name: "Bob", preview: "yo", time: 20, pinned: true },
+            zapfast_ui.state.Chat { id: "arch", name: "Archived", preview: "bye", time: 40, archived: true },
+        ],
+        loaded: true,
+    }
+    let all = visible_chats(s.clone())
+    assert all.len() == 3
+    assert all[0].id == "pin"
+    assert all[1].id == "new"
+    assert all[2].id == "old"
+
+    let unread = State { filter: .Unread, chats: s.chats.clone() }
+    let unread_rows = visible_chats(unread)
+    assert unread_rows.len() == 1
+    assert unread_rows[0].id == "new"
+
+    let pinned = State { filter: .Pinned, chats: s.chats.clone() }
+    assert visible_chats(pinned).len() == 1
+
+    let archived = State { filter: .Archived, chats: s.chats.clone() }
+    let archived_rows = visible_chats(archived)
+    assert archived_rows.len() == 1
+    assert archived_rows[0].id == "arch"
+
+    let searched = State { search: "ali", chats: s.chats.clone() }
+    let hits = visible_chats(searched)
+    assert hits.len() == 1
+    assert hits[0].name == "Alice"
+
+    let no_hits = State { search: "nobody", chats: s.chats.clone() }
+    assert visible_chats(no_hits).len() == 0
+}
+
+test "unread badges cap at 99 and the empty states differ" {
+    assert badge_text(0) == ""
+    assert badge_text(1) == "1"
+    assert badge_text(99) == "99"
+    assert badge_text(100) == "99+"
+
+    assert empty_message(State { loaded: true }) == NO_CHATS
+    assert empty_message(State { loaded: true, filter: .Unread }) == NO_UNREAD
+    assert empty_message(State { loaded: true, filter: .Pinned }) == NO_PINNED
+    assert empty_message(State { loaded: true, filter: .Archived }) == NO_ARCHIVED
+    assert empty_message(State { loaded: true, search: "zzz" }) == NO_MATCHES
+}
+
+test "messages update the screen and carry worker actions" {
+    let s = State {
+        chats: [
+            zapfast_ui.state.Chat { id: "a", name: "Alice", unread: 2, time: 5 },
+            zapfast_ui.state.Chat { id: "b", name: "Bob", unread: 0, time: 4 },
+        ],
+        loaded: true,
+    }
+    assert apply(mut s, Msg.SearchChanged("al".clone())) is .None
+    assert s.search == "al"
+    assert apply(mut s, Msg.ClearSearch) is .None
+    assert s.search == ""
+    assert apply(mut s, Msg.FilterChanged(.Unread)) is .None
+    assert s.filter == .Unread
+    assert total_unread(s.clone()) == 2
+
+    let selected = apply(mut s, Msg.SelectChat("b".clone()))
+    if selected is .Some(action) {
+        match action {
+            .OpenChat(id) => assert id == "b",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s.active == "b"
+
+    let pinned = apply(mut s, Msg.PinChat { id: "a".clone(), pinned: true })
+    if pinned is .Some(action) {
+        match action {
+            .SetPinned(id, value) => {
+                assert id == "a"
+                assert value
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s.chats[0].pinned
+
+    let archived = apply(mut s, Msg.ArchiveChat { id: "b".clone(), archived: true })
+    if archived is .Some(action) {
+        match action {
+            .SetArchived(id, value) => {
+                assert id == "b"
+                assert value
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s.chats[1].archived
+
+    let read = apply(mut s, Msg.MarkRead("a".clone()))
+    if read is .Some(action) {
+        match action {
+            .MarkRead(id) => assert id == "a",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s.chats[0].unread == 0
+
+    let unread = apply(mut s, Msg.MarkUnread("b".clone()))
+    if unread is .Some(action) {
+        match action {
+            .MarkUnread(id) => assert id == "b",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert s.chats[1].unread == 1
+}
+
+test "draws the empty, filled and archived chat list without trapping" {
+    let empty = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(State { loaded: true }, mut empty)
+    assert empty.node_count() > 0
+
+    let filled = State {
+        chats: [
+            zapfast_ui.state.Chat {
+                id: "a",
+                name: "Alice",
+                preview: "hola",
+                unread: 2,
+                time: 3_600 + 25 * 60,
+                pinned: true,
+            },
+            zapfast_ui.state.Chat {
+                id: "b",
+                name: "Bob",
+                preview: "see you",
+                time: 3_600,
+                archived: true,
+            },
+        ],
+        active: "a".clone(),
+        loaded: true,
+        link_status: "connected".clone(),
+    }
+    let view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(filled.clone(), mut view)
+    assert view.node_count() > 0
+
+    let archived = State {
+        chats: filled.chats.clone(),
+        filter: .Archived,
+        loaded: true,
+    }
+    let archived_view = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(archived, mut archived_view)
+    assert archived_view.node_count() > 0
+
+    let no_results = State {
+        chats: filled.chats.clone(),
+        search: "nobody".clone(),
+        loaded: true,
+    }
+    let search_view = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(no_results, mut search_view)
+    assert search_view.node_count() > 0
+}

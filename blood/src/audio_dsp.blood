@@ -1,0 +1,829 @@
+//! Audio DSP runtime primitives: sample-rate conversion, channel mixing,
+//! windowed-sinc resampling filters, level metering, and bounded playback and
+//! recording ring buffers.
+//!
+//! This module is pure sample math so it can be shared by voice playback,
+//! microphone capture, calls and tone synthesis; opening audio devices,
+//! converting to native formats and scheduling the audio callback stay in the
+//! native layer.
+
+namespace zapfast_ui.audio_dsp
+
+/// Common sample rates the frontend converts between.
+pub const COMMON_RATES: [u32; 4] = [8_000, 16_000, 44_100, 48_000]
+/// Metering floor: anything quieter is reported as silence.
+pub const FLOOR_DB: f32 = -120.0
+/// Default number of taps for a resampling low-pass filter.
+pub const DEFAULT_TAPS: u64 = 63
+/// Default peak-hold time for level meters.
+pub const PEAK_HOLD_MS: i64 = 1_000
+/// How fast a held peak falls once its hold time expires, in dB per second.
+pub const PEAK_DECAY_DB_PER_SEC: f32 = 20.0
+
+// ---------------------------------------------------------------------------
+// Sample-rate conversion
+// ---------------------------------------------------------------------------
+
+/// Turns a block of mono samples from one rate into another with linear
+/// interpolation. Returns an empty list for an unknown rate or empty input.
+pub fn resample(input: [f32], from: u32, to: u32) -> Vec<f32> {
+    if input.len() == 0 || from == 0 || to == 0 {
+        return []
+    }
+    if from == to {
+        return input.to_vec()
+    }
+    let ratio = from.to_f64() / to.to_f64()
+    let out_len = std.f64.round(input.len().to_f64() / ratio).to_u64()
+    let out: Vec<f32> = []
+    for index in 0..out_len {
+        let position = index.to_f64() * ratio
+        let left = std.f64.floor(position).to_u64()
+        let fraction = (position - left.to_f64()).to_f32()
+        let a = input[left]
+        let b = if left + 1 < input.len() {
+            input[left + 1]
+        } else {
+            a
+        }
+        out.push(a + (b - a) * fraction)
+    }
+    out
+}
+
+/// Resamples interleaved samples channel by channel, keeping channel order.
+pub fn resample_interleaved(input: [f32], channels: u64, from: u32, to: u32) -> Vec<f32> {
+    if channels == 0 || input.len() == 0 || from == 0 || to == 0 {
+        return []
+    }
+    let frame_count = input.len() / channels
+    if from == to {
+        let out: Vec<f32> = []
+        for frame in 0..frame_count {
+            for channel in 0..channels {
+                out.push(input[frame * channels + channel])
+            }
+        }
+        return out
+    }
+    let planes: Vec<Vec<f32>> = []
+    for channel in 0..channels {
+        let plane: Vec<f32> = []
+        for frame in 0..frame_count {
+            plane.push(input[frame * channels + channel])
+        }
+        planes.push(plane)
+    }
+    let converted: Vec<Vec<f32>> = []
+    for channel in 0..channels {
+        converted.push(resample(planes[channel], from, to))
+    }
+    let frames = converted[0].len()
+    let out: Vec<f32> = []
+    for frame in 0..frames {
+        for channel in 0..channels {
+            out.push(converted[channel][frame])
+        }
+    }
+    out
+}
+
+/// A streaming linear resampler that carries its fractional position across
+/// calls, so block boundaries never drift. Feed samples with [`push`] and
+/// collect the converted samples it returns.
+pub struct Resampler {
+    pub from_rate: u32 = 0
+    pub to_rate: u32 = 0
+    /// Input samples per output sample.
+    pub step: f64 = 1.0
+    /// Where the next output sample lies relative to `last`, in input samples.
+    pub at: f64 = 1.0
+    pub last: f32 = 0.0
+    pub primed: bool = false
+}
+
+pub fn Resampler.new(from: u32, to: u32) -> Resampler {
+    let safe_from = std.num.max(from, 1)
+    let safe_to = std.num.max(to, 1)
+    Resampler {
+        from_rate: from,
+        to_rate: to,
+        step: safe_from.to_f64() / safe_to.to_f64(),
+        at: 1.0,
+        last: 0.0,
+        primed: false,
+    }
+}
+
+/// Feeds one input sample and returns the output samples it produced. The
+/// first input sample primes the interpolator; the stream is one input
+/// sample behind after that.
+pub fn Resampler.push(mut r: Resampler, sample: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if r.from_rate == 0 || r.to_rate == 0 {
+        return out
+    }
+    if r.from_rate == r.to_rate {
+        out.push(sample)
+        return out
+    }
+    if !r.primed {
+        r.last = sample
+        r.primed = true
+        r.at = 1.0
+        return out
+    }
+    while r.at < 1.0 {
+        let fraction = r.at.to_f32()
+        out.push(r.last + (sample - r.last) * fraction)
+        r.at += r.step
+    }
+    r.at -= 1.0
+    r.last = sample
+    out
+}
+
+/// Feeds a whole block through a streaming resampler.
+pub fn Resampler.process(mut r: Resampler, input: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for sample in input {
+        for converted in r.push(sample) {
+            out.push(converted)
+        }
+    }
+    out
+}
+
+/// Resets the streaming resampler's carried position.
+pub fn Resampler.reset(mut r: Resampler) {
+    r.at = 1.0
+    r.last = 0.0
+    r.primed = false
+}
+
+// ---------------------------------------------------------------------------
+// Resampling filters
+// ---------------------------------------------------------------------------
+
+/// Normalised sinc: 1 at zero, sin(pi x) / (pi x) elsewhere.
+pub fn sinc(x: f32) -> f32 {
+    if std.f32.abs(x) < 0.000001 {
+        return 1.0
+    }
+    let px = std.f32.PI * x
+    std.f32.sin(px) / px
+}
+
+/// A symmetric Hann-windowed sinc low-pass filter with `taps` coefficients
+/// (an odd count keeps the centre tap exact). `cutoff` is the cutoff as a
+/// fraction of Nyquist, from just above 0 up to 1; the coefficients are
+/// normalised to unity DC gain.
+pub fn lowpass(taps: u64, cutoff: f32) -> Vec<f32> {
+    if taps == 0 {
+        return []
+    }
+    let safe_cutoff = std.f32.clamp(cutoff, 0.0001, 1.0)
+    let centre = (taps - 1).to_f32() / 2.0
+    let coeffs: Vec<f32> = []
+    let total: f32 = 0.0
+    for index in 0..taps {
+        let offset = index.to_f32() - centre
+        let window = if taps == 1 {
+            1.0
+        } else {
+            0.5 - 0.5 * (std.f32.TAU * index.to_f32() / (taps - 1).to_f32()).cos()
+        }
+        let value = safe_cutoff * sinc(safe_cutoff * offset) * window
+        coeffs.push(value)
+        total += value
+    }
+    if std.f32.abs(total) < 0.000001 {
+        let centre_index = (taps - 1) / 2
+        for index in 0..taps {
+            coeffs[index] = if index == centre_index { 1.0 } else { 0.0 }
+        }
+        return coeffs
+    }
+    for index in 0..taps {
+        coeffs[index] = coeffs[index] / total
+    }
+    coeffs
+}
+
+/// Designs the anti-aliasing filter for converting between two rates: a
+/// wider low-pass when downsampling, and a nearly all-pass one when
+/// upsampling (where the input has no content above its own Nyquist).
+pub fn resample_filter(from: u32, to: u32, taps: u64) -> Vec<f32> {
+    if from == 0 || to == 0 || taps == 0 {
+        return []
+    }
+    if from <= to {
+        return lowpass(taps, 0.98)
+    }
+    lowpass(taps, to.to_f32() / from.to_f32())
+}
+
+/// A streaming FIR filter: each input sample is convolved with `taps`, where
+/// `taps[0]` multiplies the newest sample.
+pub struct Fir {
+    pub taps: Vec<f32> = []
+    pub history: Vec<f32> = []
+    pub next: u64 = 0
+}
+
+pub fn Fir.new(taps: [f32]) -> Fir {
+    let copied: Vec<f32> = []
+    for tap in taps {
+        copied.push(tap)
+    }
+    let history: Vec<f32> = []
+    for _ in 0..copied.len() {
+        history.push(0.0)
+    }
+    Fir { taps: copied, history: history, next: 0 }
+}
+
+pub fn Fir.process(mut f: Fir, input: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let count = f.taps.len()
+    if count == 0 {
+        for _ in input {
+            out.push(0.0)
+        }
+        return out
+    }
+    for sample in input {
+        f.history[f.next] = sample
+        let sum: f32 = 0.0
+        for index in 0..count {
+            let at = (f.next + count - index) % count
+            sum += f.taps[index] * f.history[at]
+        }
+        out.push(sum)
+        f.next = (f.next + 1) % count
+    }
+    out
+}
+
+pub fn Fir.reset(mut f: Fir) {
+    for index in 0..f.history.len() {
+        f.history[index] = 0.0
+    }
+    f.next = 0
+}
+
+/// Anti-aliased conversion: runs the matching low-pass filter and then
+/// linearly resamples. Useful offline, where the filter can see the whole
+/// block.
+pub fn resample_filtered(input: [f32], from: u32, to: u32, taps: u64) -> Vec<f32> {
+    if input.len() == 0 || from == 0 || to == 0 {
+        return []
+    }
+    if from == to {
+        return input.to_vec()
+    }
+    let coeffs = resample_filter(from, to, taps)
+    let filter = Fir.new(coeffs)
+    let filtered = filter.process(input)
+    resample(filtered, from, to)
+}
+
+// ---------------------------------------------------------------------------
+// Channel mixing
+// ---------------------------------------------------------------------------
+
+/// Mixes interleaved samples down to mono: averages each complete frame and
+/// ignores a trailing partial frame.
+pub fn mix_to_mono(interleaved: [f32], channels: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if channels == 0 {
+        return out
+    }
+    let frames = interleaved.len() / channels
+    for frame in 0..frames {
+        let base = frame * channels
+        let sum: f32 = 0.0
+        for channel in 0..channels {
+            sum += interleaved[base + channel]
+        }
+        out.push(sum / channels.to_f32())
+    }
+    out
+}
+
+/// Changes an interleaved buffer between any channel counts. Mono is spread
+/// to every output channel; extra output channels are filled with the mono
+/// mix; output channels with no matching input are silent only when there is
+/// no input channel to average. Trailing partial frames are dropped.
+pub fn mix_channels(interleaved: [f32], from: u64, to: u64) -> Vec<f32> {
+    if from == 0 || to == 0 || interleaved.len() == 0 {
+        return []
+    }
+    if from == to {
+        let out: Vec<f32> = []
+        let frames = interleaved.len() / from
+        for index in 0..(frames * from) {
+            out.push(interleaved[index])
+        }
+        return out
+    }
+    let frames = interleaved.len() / from
+    let mono = mix_to_mono(interleaved, from)
+    let out: Vec<f32> = []
+    for frame in 0..frames {
+        for channel in 0..to {
+            if from == 1 {
+                out.push(interleaved[frame])
+            } else if channel < from {
+                out.push(interleaved[frame * from + channel])
+            } else {
+                out.push(mono[frame])
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Level metering
+// ---------------------------------------------------------------------------
+
+/// Peak absolute sample value, ignoring non-finite samples.
+pub fn peak_level(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for sample in samples {
+        if std.f32.is_finite(sample) {
+            let level = std.f32.abs(sample)
+            if level > peak {
+                peak = level
+            }
+        }
+    }
+    peak
+}
+
+/// Root-mean-square level over all samples, ignoring non-finite values.
+pub fn rms_level(samples: [f32]) -> f32 {
+    let energy: f64 = 0.0
+    let counted: u64 = 0
+    for sample in samples {
+        if std.f32.is_finite(sample) {
+            let value = sample.to_f64()
+            energy += value * value
+            counted += 1
+        }
+    }
+    if counted == 0 {
+        return 0.0
+    }
+    std.f32.sqrt((energy / counted.to_f64()).to_f32())
+}
+
+/// Converts a linear level to dBFS, clamped to [`FLOOR_DB`] and below.
+pub fn to_db(level: f32) -> f32 {
+    if !std.f32.is_finite(level) || level <= 0.0 {
+        return FLOOR_DB
+    }
+    let db = (20.0 * std.f64.log10(level.to_f64())).to_f32()
+    if db < FLOOR_DB {
+        FLOOR_DB
+    } else {
+        db
+    }
+}
+
+/// Converts dBFS back to a linear level.
+pub fn from_db(db: f32) -> f32 {
+    if !std.f32.is_finite(db) {
+        return 0.0
+    }
+    let clamped = std.f32.max(db, FLOOR_DB)
+    std.f32.pow(10.0, clamped / 20.0)
+}
+
+/// A meter following one audio stream across blocks: current block peak and
+/// RMS, a decaying peak hold, and a clipping latch.
+pub struct Meter {
+    /// Peak of the most recent block.
+    pub peak: f32 = 0.0
+    /// RMS of the most recent block.
+    pub rms: f32 = 0.0
+    /// Highest recent peak, decaying after [`PEAK_HOLD_MS`].
+    pub hold: f32 = 0.0
+    /// Milliseconds since the hold was last refreshed.
+    pub since_peak_ms: i64 = 0
+    /// Whether any sample in the stream reached full scale.
+    pub clipped: bool = false
+}
+
+/// Measures one block in `elapsed_ms` since the previous block. A peak at or
+/// above full scale latches [`Meter.clipped`].
+pub fn Meter.push(mut m: Meter, samples: [f32], elapsed_ms: i64) -> Meter {
+    let elapsed = std.num.max(elapsed_ms, 0)
+    let peak = peak_level(samples)
+    m.peak = peak
+    m.rms = rms_level(samples)
+    if peak >= 1.0 {
+        m.clipped = true
+    }
+    if peak >= m.hold {
+        m.hold = peak
+        m.since_peak_ms = 0
+    } else {
+        m.since_peak_ms += elapsed
+        if m.since_peak_ms > PEAK_HOLD_MS {
+            let over_ms = (m.since_peak_ms - PEAK_HOLD_MS).to_f32()
+            let fall = PEAK_DECAY_DB_PER_SEC * over_ms / 1000.0
+            let held_db = to_db(m.hold)
+            let decayed = std.f32.max(held_db - fall, to_db(peak))
+            m.hold = from_db(decayed)
+        }
+    }
+    m
+}
+
+/// The held peak in dBFS.
+pub fn Meter.hold_db(m: Meter) -> f32 {
+    to_db(m.hold)
+}
+
+/// Clears the clip latch, leaving the measured levels alone.
+pub fn Meter.clear_clip(mut m: Meter) {
+    m.clipped = false
+}
+
+// ---------------------------------------------------------------------------
+// Playback and recording ring buffers
+// ---------------------------------------------------------------------------
+
+/// What a full ring does with a new sample.
+@derive(Copy, Eq)
+pub enum Overflow {
+    /// Keep what is already queued and drop the new sample (playback).
+    DropNewest,
+    /// Make room for the new sample by dropping the oldest (recording).
+    DropOldest,
+}
+
+/// A bounded FIFO of mono samples stored in a fixed circular buffer.
+pub struct Ring {
+    pub capacity: u64 = 0,
+    pub data: Vec<f32> = []
+    /// Index of the oldest sample in `data`.
+    pub head: u64 = 0
+    /// Number of samples currently held.
+    pub len: u64 = 0
+    pub overflow: Overflow = .DropNewest
+    /// Samples refused or overwritten because the ring was full.
+    pub dropped: u64 = 0
+}
+
+pub fn Ring.new(capacity: u64, overflow: Overflow) -> Ring {
+    let data: Vec<f32> = []
+    for _ in 0..capacity {
+        data.push(0.0)
+    }
+    Ring {
+        capacity: capacity,
+        data: data,
+        head: 0,
+        len: 0,
+        overflow: overflow,
+        dropped: 0,
+    }
+}
+
+/// A playback ring: queues audio to be played and refuses new samples when
+/// full rather than discarding sound already queued.
+pub fn playback_ring(capacity: u64) -> Ring {
+    Ring.new(capacity, .DropNewest)
+}
+
+/// A recording ring: keeps the newest samples and overwrites the oldest when
+/// the reader falls behind.
+pub fn recording_ring(capacity: u64) -> Ring {
+    Ring.new(capacity, .DropOldest)
+}
+
+/// Space left in the ring, in samples.
+pub fn Ring.free(r: Ring) -> u64 {
+    r.capacity - r.len
+}
+
+/// Writes samples into the ring and returns how many were accepted.
+pub fn Ring.push(mut r: Ring, samples: [f32]) -> u64 {
+    if r.capacity == 0 {
+        return 0
+    }
+    let accepted: u64 = 0
+    for sample in samples {
+        if r.len == r.capacity {
+            if r.overflow == .DropNewest {
+                r.dropped += 1
+                continue
+            }
+            r.head = (r.head + 1) % r.capacity
+            r.len -= 1
+            r.dropped += 1
+        }
+        let at = (r.head + r.len) % r.capacity
+        r.data[at] = sample
+        r.len += 1
+        accepted += 1
+    }
+    accepted
+}
+
+/// Removes and returns up to `count` of the oldest samples.
+pub fn Ring.read(mut r: Ring, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let amount = std.num.min(count, r.len)
+    for _ in 0..amount {
+        out.push(r.data[r.head])
+        r.head = (r.head + 1) % r.capacity
+        r.len -= 1
+    }
+    out
+}
+
+/// Returns up to `count` of the oldest samples without removing them.
+pub fn Ring.peek(r: Ring, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let amount = std.num.min(count, r.len)
+    for index in 0..amount {
+        out.push(r.data[(r.head + index) % r.capacity])
+    }
+    out
+}
+
+/// Empties the ring and clears its drop count.
+pub fn Ring.reset(mut r: Ring) {
+    r.head = 0
+    r.len = 0
+    r.dropped = 0
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "linear resampling keeps shape and endpoints" {
+    let up = resample([0.0, 1.0], 8_000, 48_000)
+    assert up.len() == 12
+    assert up[0] == 0.0
+    assert std.f32.abs(up[1] - 1.0 / 6.0) < 0.001
+    assert std.f32.abs(up[5] - 5.0 / 6.0) < 0.001
+    assert up[11] == 1.0
+
+    let down = resample([0.0, 0.5, 1.0, 0.5], 48_000, 24_000)
+    assert down.len() == 2
+    assert down[0] == 0.0
+    assert down[1] == 1.0
+
+    let same = resample([0.25, -0.25], 48_000, 48_000)
+    assert same.len() == 2
+    assert same[0] == 0.25
+    assert same[1] == -0.25
+    assert resample([1.0], 0, 48_000).len() == 0
+    assert resample([], 48_000, 16_000).len() == 0
+}
+
+test "interleaved resampling preserves channels" {
+    let stereo: Vec<f32> = [0.0, 1.0, 0.0, 1.0]
+    let wide = resample_interleaved(stereo, 2, 8_000, 48_000)
+    assert wide.len() == 24
+    assert wide[1] == 1.0
+    assert wide[23] == 1.0
+
+    let identity = resample_interleaved([1.0, 2.0, 3.0, 4.0], 2, 48_000, 48_000)
+    assert identity.len() == 4
+    assert identity[2] == 3.0
+    assert resample_interleaved([1.0], 0, 48_000, 16_000).len() == 0
+}
+
+test "streaming resampler carries phase across blocks" {
+    let input: Vec<f32> = []
+    for i in 0..32 {
+        input.push(i.to_f32() / 32.0)
+    }
+    let block = Resampler.new(16_000, 48_000)
+    let whole = block.process(input)
+    let pieces = Resampler.new(16_000, 48_000)
+    let a = pieces.process(input.slice(0, 13))
+    let b = pieces.process(input.slice(13, 32))
+    let combined: Vec<f32> = []
+    for value in a {
+        combined.push(value)
+    }
+    for value in b {
+        combined.push(value)
+    }
+    assert combined.len() == whole.len()
+    for i in 0..whole.len() {
+        assert std.f32.abs(combined[i] - whole[i]) < 0.00001
+    }
+
+    // Downsampling by three returns every third sample, one sample delayed.
+    let down = Resampler.new(48_000, 16_000)
+    let out = down.process([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    assert out.len() == 2
+    assert out[0] == 2.0
+    assert out[1] == 5.0
+
+    // An identity resampler passes every sample through.
+    let same = Resampler.new(48_000, 48_000)
+    let passed = same.process([0.5, -0.5])
+    assert passed.len() == 2
+    assert passed[1] == -0.5
+}
+
+test "windowed sinc low-pass has unity gain and is symmetric" {
+    let coeffs = lowpass(DEFAULT_TAPS, 0.5)
+    assert coeffs.len() == DEFAULT_TAPS
+    let total: f32 = 0.0
+    for index in 0..coeffs.len() {
+        total += coeffs[index]
+        assert std.f32.abs(coeffs[index] - coeffs[coeffs.len() - 1 - index]) < 0.00001
+    }
+    assert std.f32.abs(total - 1.0) < 0.0001
+    let centre = coeffs.len() / 2
+    for index in 0..coeffs.len() {
+        if index != centre {
+            assert coeffs[index] < coeffs[centre]
+        }
+    }
+    assert lowpass(0, 0.5).len() == 0
+    assert lowpass(1, 0.5).len() == 1
+    assert lowpass(1, 0.5)[0] == 1.0
+
+    // A DC signal passes at unity after the filter fills.
+    let ones: Vec<f32> = []
+    for _ in 0..DEFAULT_TAPS {
+        ones.push(1.0)
+    }
+    let fir = Fir.new(coeffs)
+    let output = fir.process(ones)
+    let last = output[output.len() - 1]
+    assert last > 0.99 && last < 1.01
+
+    // An impulse reproduces the taps.
+    let impulse = Fir.new([0.25, 0.5, 0.25])
+    let response = impulse.process([1.0, 0.0, 0.0])
+    assert std.f32.abs(response[0] - 0.25) < 0.0001
+    assert std.f32.abs(response[1] - 0.5) < 0.0001
+    assert std.f32.abs(response[2] - 0.25) < 0.0001
+}
+
+test "resample filter narrows on decimation" {
+    let up = resample_filter(48_000, 48_000, 31)
+    assert up[15] > 0.9
+    let down = resample_filter(48_000, 8_000, 31)
+    assert down.len() == 31
+    assert down[15] > down[0]
+    assert resample_filter(0, 48_000, 31).len() == 0
+    assert resample_filter(48_000, 16_000, 0).len() == 0
+
+    let ones: Vec<f32> = []
+    for _ in 0..32 {
+        ones.push(1.0)
+    }
+    let filtered = resample_filtered(ones, 48_000, 24_000, 15)
+    assert filtered.len() == 16
+    for index in 5..11 {
+        assert std.f32.abs(filtered[index] - 1.0) < 0.05
+    }
+    assert resample_filtered([1.0], 48_000, 48_000, 15).len() == 1
+}
+
+test "channel mixing averages mono and spreads to wider layouts" {
+    let mono = mix_to_mono([1.0, 3.0, 2.0, 4.0], 2)
+    assert mono.len() == 2
+    assert mono[0] == 2.0
+    assert mono[1] == 3.0
+    assert mix_to_mono([1.0, 2.0, 3.0], 2).len() == 1
+    assert mix_to_mono([1.0], 0).len() == 0
+
+    let stereo = mix_channels([1.0, -1.0], 1, 2)
+    assert stereo.len() == 4
+    assert stereo[0] == 1.0
+    assert stereo[1] == 1.0
+    assert stereo[2] == -1.0
+    assert stereo[3] == -1.0
+
+    let surround = mix_channels([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2)
+    assert surround.len() == 4
+    assert surround[0] == 1.0
+    assert surround[1] == 2.0
+    assert surround[2] == 4.0
+    assert surround[3] == 5.0
+
+    let expanded = mix_channels([2.0, 4.0], 2, 4)
+    assert expanded.len() == 4
+    assert expanded[0] == 2.0
+    assert expanded[1] == 4.0
+    assert expanded[2] == 3.0
+    assert expanded[3] == 3.0
+
+    let same = mix_channels([1.0, 2.0, 3.0, 4.0, 5.0], 2, 2)
+    assert same.len() == 4
+    assert mix_channels([], 2, 1).len() == 0
+}
+
+test "levels and dBFS metering handle silence and clipping" {
+    assert peak_level([0.25, -0.75, 0.5]) == 0.75
+    assert peak_level([0.0, -0.0]) == 0.0
+    assert peak_level([]) == 0.0
+    assert std.f32.abs(rms_level([0.5, -0.5]) - 0.5) < 0.0001
+    assert rms_level([]) == 0.0
+    assert peak_level([std.f32.NAN, 0.25]) == 0.25
+
+    assert std.f32.abs(to_db(1.0)) < 0.0001
+    assert std.f32.abs(to_db(0.5) + 6.0206) < 0.001
+    assert to_db(0.0) == FLOOR_DB
+    assert to_db(-1.0) == FLOOR_DB
+    assert std.f32.abs(from_db(0.0) - 1.0) < 0.0001
+    assert std.f32.abs(from_db(-6.0) - 0.501187) < 0.0001
+    assert from_db(FLOOR_DB - 20.0) == from_db(FLOOR_DB)
+
+    let meter = Meter {}
+    let m = meter.push([0.5, -0.25], 0)
+    assert m.peak == 0.5
+    assert std.f32.abs(m.rms - 0.3953) < 0.001
+    assert m.hold == 0.5
+    assert !m.clipped
+
+    // The hold survives inside the hold window, then decays.
+    let quiet = m.push([0.1], PEAK_HOLD_MS)
+    assert quiet.hold == 0.5
+    let decayed = quiet.push([0.1], 1_000)
+    assert decayed.hold < 0.5
+    assert decayed.hold >= 0.1
+
+    let loud = decayed.push([1.5], 16)
+    assert loud.clipped
+    assert loud.peak == 1.5
+    assert loud.hold == 1.5
+    assert std.f32.abs(loud.hold_db() - 3.5218) < 0.01
+    loud.clear_clip()
+    assert !loud.clipped
+}
+
+test "playback ring keeps queued samples and drops new ones" {
+    let ring = playback_ring(4)
+    assert ring.free() == 4
+    assert ring.push([1.0, 2.0, 3.0]) == 3
+    assert ring.free() == 1
+    assert ring.push([4.0, 5.0, 6.0]) == 1
+    assert ring.dropped == 2
+    assert ring.len == 4
+    let first = ring.peek(2)
+    assert first.len() == 2
+    assert first[0] == 1.0
+    assert first[1] == 2.0
+    let taken = ring.read(3)
+    assert taken.len() == 3
+    assert taken[0] == 1.0
+    assert taken[2] == 3.0
+    assert ring.len == 1
+    assert ring.push([7.0]) == 1
+    let rest = ring.read(4)
+    assert rest.len() == 2
+    assert rest[0] == 4.0
+    assert rest[1] == 7.0
+    assert ring.len == 0
+    assert ring.read(2).len() == 0
+
+    let zero = playback_ring(0)
+    assert zero.push([1.0]) == 0
+    assert zero.free() == 0
+}
+
+test "recording ring overwrites the oldest and wraps" {
+    let ring = recording_ring(4)
+    let accepted = ring.push([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    assert accepted == 6
+    assert ring.dropped == 2
+    assert ring.len == 4
+    let all = ring.peek(10)
+    assert all.len() == 4
+    assert all[0] == 3.0
+    assert all[3] == 6.0
+    let popped = ring.read(2)
+    assert popped[0] == 3.0
+    assert popped[1] == 4.0
+    assert ring.push([7.0, 8.0, 9.0]) == 3
+    assert ring.len == 4
+    let wrapped = ring.peek(4)
+    assert wrapped.len() == 4
+    assert wrapped[0] == 6.0
+    assert wrapped[1] == 7.0
+    assert wrapped[2] == 8.0
+    assert wrapped[3] == 9.0
+    let final_take = ring.read(4)
+    assert final_take[0] == 6.0
+    assert final_take[3] == 9.0
+    ring.reset()
+    assert ring.len == 0
+    assert ring.dropped == 0
+    assert ring.peek(1).len() == 0
+}

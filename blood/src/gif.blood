@@ -1,0 +1,1080 @@
+//! GIF87a and GIF89a decoding in pure Blood.
+//!
+//! Reads the header, Logical Screen Descriptor and its Global Color Table,
+//! then walks the block stream: Graphic Control, Comment, Plain Text and
+//! Application extensions (including the NETSCAPE2.0 loop count), image
+//! descriptors with optional Local Color Tables, and each image's LZW
+//! sub-blocks. Decoded frames keep their indices and interlace bit; `render`
+//! composites them onto the logical screen as RGBA, applying the
+//! previous/background restorations of disposal methods 2 and 3.
+//!
+//! Not handled: the user-input flag on a Graphic Control Extension (there is
+//! no interaction to pause for), application extensions other than loop
+//! counts, comments beyond parsing past them, and the rare `min code size`
+//! streams that change table clear timing after a decoder has filled it.
+
+namespace zapfast_ui.gif
+
+/// Largest logical screen or frame accepted, in pixels.
+pub const MAX_PIXELS: u64 = 16_777_216
+
+/// Most frames one GIF may carry.
+pub const MAX_FRAMES: u64 = 10_000
+
+/// The two GIF versions this parser accepts.
+@derive(Copy, Eq)
+pub enum Version {
+    Gif87a,
+    Gif89a,
+}
+
+/// One RGB entry in a color table.
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: u8 = 0,
+    pub g: u8 = 0,
+    pub b: u8 = 0,
+}
+
+/// One decoded image, before compositing.
+pub struct Frame {
+    pub left: u64 = 0,
+    pub top: u64 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub interlaced: bool = false,
+    /// Raw disposal field (bits 2-4 of the Graphic Control packed byte).
+    pub disposal: u8 = 0,
+    /// Delay from the Graphic Control Extension, in milliseconds.
+    pub delay_ms: u64 = 0,
+    /// Transparent color index, when the frame declares one.
+    pub transparent: Option<u64> = .None,
+    /// Local Color Table; empty means the Global Color Table applies.
+    pub local_palette: Vec<Color> = [],
+    /// Row-major color indices (deinterlaced), `width * height` bytes.
+    pub indices: Vec<u8> = [],
+}
+
+/// A parsed GIF and its decoded frames.
+pub struct Gif {
+    pub version: Version = .Gif89a,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub global_palette: Vec<Color> = [],
+    pub background: u64 = 0,
+    pub aspect: u8 = 0,
+    /// `None` when no loop extension was present; `Some(0)` loops forever.
+    pub loop_count: Option<u64> = .None,
+    pub frames: Vec<Frame> = [],
+}
+
+/// One composited frame of the logical screen, as RGBA bytes.
+pub struct RenderedFrame {
+    pub delay_ms: u64 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub rgba: Vec<u8> = [],
+}
+
+/// The color table that applies to a frame: its local one when present,
+/// otherwise the GIF's global table.
+pub fn palette_for(gif: Gif, frame: Frame) -> Vec<Color> {
+    if frame.local_palette.len() > 0 {
+        frame.local_palette.clone()
+    } else {
+        gif.global_palette.clone()
+    }
+}
+
+/// Parses a complete GIF file into its tables and decoded frames.
+pub fn parse(data: [u8]) -> Option<Gif> {
+    if data.len() < 13 {
+        return .None
+    }
+    let version: Version = if std.bytes.eq(data[0..6], b"GIF87a") {
+        .Gif87a
+    } else if std.bytes.eq(data[0..6], b"GIF89a") {
+        .Gif89a
+    } else {
+        return .None
+    }
+    let r = Reader.new(data)
+    r.pos = 6
+    let width = read_u16(mut r)?
+    let height = read_u16(mut r)?
+    let packed = read_u8(mut r)?
+    let background = read_u8(mut r)?.to_u64()
+    let aspect = read_u8(mut r)?
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return .None
+    }
+    let has_global = (packed & 0x80) != 0
+    let global_entries = 1u64 << ((packed & 7).to_u64() + 1)
+    let global_palette: Vec<Color> = if has_global {
+        read_palette(mut r, global_entries)?
+    } else {
+        []
+    }
+    let frames: Vec<Frame> = []
+    let loop_count: Option<u64> = .None
+    let delay_ms: u64 = 0
+    let disposal: u8 = 0
+    let transparent: Option<u64> = .None
+    loop {
+        let marker_opt = read_u8(mut r)
+        if marker_opt is .None {
+            break
+        }
+        let marker = marker_opt ?? 0
+        if marker == 0x3B {
+            break
+        }
+        if marker == 0x21 {
+            let label = read_u8(mut r)?
+            if label == 0xF9 {
+                let .Some(gce) = read_graphic_control(mut r) else {
+                    return .None
+                }
+                delay_ms = gce.delay_ms
+                disposal = gce.disposal
+                transparent = gce.transparent
+            } else if label == 0xFF {
+                let size = read_u8(mut r)?.to_u64()
+                let app = read_bytes(mut r, size)?
+                let sub = read_sub_blocks(mut r)?
+                let is_loop = size == 11
+                    && (std.bytes.eq(app, b"NETSCAPE2.0") || std.bytes.eq(app, b"ANIMEXTS1.0"))
+                if is_loop && sub.len() >= 3 && sub[0] == 1 {
+                    loop_count = .Some(sub[1].to_u64() | (sub[2].to_u64() << 8))
+                }
+            } else if label == 0x01 {
+                let size = read_u8(mut r)?.to_u64()
+                let _header = read_bytes(mut r, size)?
+                let _text = read_sub_blocks(mut r)?
+            } else {
+                let _payload = read_sub_blocks(mut r)?
+            }
+        } else if marker == 0x2C {
+            if frames.len() >= MAX_FRAMES {
+                return .None
+            }
+            let left = read_u16(mut r)?
+            let top = read_u16(mut r)?
+            let fwidth = read_u16(mut r)?
+            let fheight = read_u16(mut r)?
+            let fpacked = read_u8(mut r)?
+            if fwidth == 0 || fheight == 0 || fwidth * fheight > MAX_PIXELS {
+                return .None
+            }
+            let has_local = (fpacked & 0x80) != 0
+            let interlaced = (fpacked & 0x40) != 0
+            let local_entries = 1u64 << ((fpacked & 7).to_u64() + 1)
+            let local_palette: Vec<Color> = if has_local {
+                read_palette(mut r, local_entries)?
+            } else {
+                []
+            }
+            let min_code_size = read_u8(mut r)?
+            let compressed = read_sub_blocks(mut r)?
+            let pixels = fwidth * fheight
+            let decoded = lzw_decode(min_code_size, compressed, pixels)?
+            let indices = if interlaced {
+                deinterlace(decoded, fwidth, fheight)?
+            } else {
+                decoded
+            }
+            frames.push(Frame {
+                left: left,
+                top: top,
+                width: fwidth,
+                height: fheight,
+                interlaced: interlaced,
+                disposal: disposal,
+                delay_ms: delay_ms,
+                transparent: transparent,
+                local_palette: local_palette,
+                indices: indices,
+            })
+            delay_ms = 0
+            disposal = 0
+            transparent = .None
+        } else {
+            return .None
+        }
+    }
+    if frames.len() == 0 {
+        return .None
+    }
+    .Some(Gif {
+        version: version,
+        width: width,
+        height: height,
+        global_palette: global_palette,
+        background: background,
+        aspect: aspect,
+        loop_count: loop_count,
+        frames: frames,
+    })
+}
+
+/// Composites every frame onto the logical screen, applying disposal:
+/// 2 restores the frame's rectangle to the background color, 3 restores the
+/// canvas as it was before the frame, and 0/1 (and reserved values) leave it.
+pub fn render(gif: Gif) -> Vec<RenderedFrame> {
+    let out: Vec<RenderedFrame> = []
+    if gif.width == 0 || gif.height == 0 || gif.width * gif.height > MAX_PIXELS {
+        return out
+    }
+    let background = background_color(gif.clone())
+    let canvas = solid_canvas(gif.width, gif.height, background)
+    for frame in gif.frames.clone() {
+        let disposal = normalize_disposal(frame.disposal)
+        let saved: Option<Vec<u8>> = if disposal == 3 {
+            .Some(canvas.clone())
+        } else {
+            .None
+        }
+        let palette = if frame.local_palette.len() > 0 {
+            frame.local_palette.clone()
+        } else {
+            gif.global_palette.clone()
+        }
+        draw_frame(mut canvas, gif.width, gif.height, frame.clone(), palette)
+        out.push(RenderedFrame {
+            delay_ms: frame.delay_ms,
+            width: gif.width,
+            height: gif.height,
+            rgba: canvas.clone(),
+        })
+        if disposal == 2 {
+            clear_rect(
+                mut canvas,
+                gif.width,
+                gif.height,
+                frame.left,
+                frame.top,
+                frame.width,
+                frame.height,
+                background,
+            )
+        } else if disposal == 3 {
+            if saved is .Some(previous) {
+                canvas = previous
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a GIF LZW stream (already concatenated from its sub-blocks) into
+/// exactly `expected` color indices.
+pub fn lzw_decode(min_code_size: u8, data: [u8], expected: u64) -> Option<Vec<u8>> {
+    if min_code_size < 1 || min_code_size > 8 || expected == 0 {
+        return .None
+    }
+    let clear = 1u64 << min_code_size.to_u64()
+    let end = clear + 1
+    let prefix: [u16; 4096] = [0; 4096]
+    let suffix: [u8; 4096] = [0; 4096]
+    let first: [u8; 4096] = [0; 4096]
+    let length: [u16; 4096] = [0; 4096]
+    let i: u64 = 0
+    while i < clear {
+        suffix[i] = i.to_u8()
+        first[i] = i.to_u8()
+        length[i] = 1
+        i += 1
+    }
+    let reader = CodeReader.new(data)
+    let out: Vec<u8> = []
+    let code_size = min_code_size.to_u64() + 1
+    let next_code = end + 1
+    let prev: Option<u64> = .None
+    loop {
+        if out.len() >= expected {
+            break
+        }
+        let code_opt = reader.read(code_size)
+        if code_opt is .None {
+            break
+        }
+        let code = code_opt ?? 0
+        if code == clear {
+            code_size = min_code_size.to_u64() + 1
+            next_code = end + 1
+            prev = .None
+            continue
+        }
+        if code == end {
+            break
+        }
+        let entry: Vec<u8> = []
+        let entry_first: u8 = 0
+        if code < next_code {
+            if prev is .None && code >= clear {
+                return .None
+            }
+            entry = expand_entry(code, prefix, suffix, length)
+            entry_first = first[code]
+        } else if code == next_code && prev is .Some(prev_code) {
+            let previous = expand_entry(prev_code, prefix, suffix, length)
+            entry_first = first[prev_code]
+            entry = previous.clone()
+            entry.push(entry_first)
+        } else {
+            return .None
+        }
+        append_entry(mut out, entry, expected)
+        if prev is .Some(prev_code) && next_code < 4096 {
+            prefix[next_code] = prev_code.to_u16()
+            suffix[next_code] = entry_first
+            first[next_code] = first[prev_code]
+            length[next_code] = (length[prev_code].to_u64() + 1).to_u16()
+            next_code += 1
+            if next_code == (1u64 << code_size) && code_size < 12 {
+                code_size += 1
+            }
+        }
+        prev = .Some(code)
+    }
+    if out.len() < expected {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Reorders a decoded interlaced frame's rows into display order.
+pub fn deinterlace(source: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width * height != source.len() {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < source.len() {
+        out.push(0)
+        i += 1
+    }
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    let source_row: u64 = 0
+    let pass: u64 = 0
+    while pass < 4 {
+        let row = starts[pass]
+        let step = steps[pass]
+        let y = row
+        while y < height {
+            let x: u64 = 0
+            while x < width {
+                out[y * width + x] = source[source_row * width + x]
+                x += 1
+            }
+            source_row += 1
+            y += step
+        }
+        pass += 1
+    }
+    .Some(out)
+}
+
+priv struct GraphicControl {
+    pub disposal: u8 = 0,
+    pub delay_ms: u64 = 0,
+    pub transparent: Option<u64> = .None,
+}
+
+priv struct Reader {
+    pub data: Vec<u8> = [],
+    pub pos: u64 = 0,
+}
+
+priv fn Reader.new(bytes: [u8]) -> Reader {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    Reader { data: data, pos: 0 }
+}
+
+priv fn read_u8(mut r: Reader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let value = r.data[r.pos]
+    r.pos += 1
+    .Some(value)
+}
+
+priv fn read_u16(mut r: Reader) -> Option<u64> {
+    let lo = read_u8(mut r)?
+    let hi = read_u8(mut r)?
+    .Some(lo.to_u64() | (hi.to_u64() << 8))
+}
+
+priv fn read_bytes(mut r: Reader, count: u64) -> Option<Vec<u8>> {
+    if r.pos + count > r.data.len() {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(r.data[r.pos + i])
+        i += 1
+    }
+    r.pos += count
+    .Some(out)
+}
+
+priv fn read_palette(mut r: Reader, entries: u64) -> Option<Vec<Color>> {
+    let out: Vec<Color> = []
+    let i: u64 = 0
+    while i < entries {
+        let red = read_u8(mut r)?
+        let green = read_u8(mut r)?
+        let blue = read_u8(mut r)?
+        out.push(Color { r: red, g: green, b: blue })
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn read_sub_blocks(mut r: Reader) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    loop {
+        let size = read_u8(mut r)?.to_u64()
+        if size == 0 {
+            break
+        }
+        let i: u64 = 0
+        while i < size {
+            out.push(read_u8(mut r)?)
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_graphic_control(mut r: Reader) -> Option<GraphicControl> {
+    let size = read_u8(mut r)?
+    if size != 4 {
+        return .None
+    }
+    let packed = read_u8(mut r)?
+    let delay = read_u16(mut r)?
+    let transparent_index = read_u8(mut r)?
+    let terminator = read_u8(mut r)?
+    if terminator != 0 {
+        return .None
+    }
+    let transparent: Option<u64> = if (packed & 1) != 0 {
+        .Some(transparent_index.to_u64())
+    } else {
+        .None
+    }
+    .Some(GraphicControl {
+        disposal: (packed >> 2) & 7,
+        delay_ms: delay * 10,
+        transparent: transparent,
+    })
+}
+
+priv struct CodeReader {
+    pub data: Vec<u8> = [],
+    pub bit: u64 = 0,
+}
+
+priv fn CodeReader.new(bytes: [u8]) -> CodeReader {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    CodeReader { data: data, bit: 0 }
+}
+
+/// Reads a GIF LZW code least-significant bit first.
+priv fn CodeReader.read(mut r: CodeReader, count: u64) -> Option<u64> {
+    if r.bit + count > r.data.len() * 8 {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let at = r.bit + i
+        let byte = r.data[at / 8].to_u64()
+        let bit = (byte >> (at % 8)) & 1
+        value = value | (bit << i)
+        i += 1
+    }
+    r.bit += count
+    .Some(value)
+}
+
+priv fn expand_entry(code: u64, prefix: [u16], suffix: [u8], length: [u16]) -> Vec<u8> {
+    let reversed: Vec<u8> = []
+    let at = code
+    let guard: u64 = 0
+    while guard < 4096 {
+        reversed.push(suffix[at])
+        if length[at] <= 1 {
+            break
+        }
+        at = prefix[at].to_u64()
+        guard += 1
+    }
+    let out: Vec<u8> = []
+    let i = reversed.len()
+    while i > 0 {
+        i -= 1
+        out.push(reversed[i])
+    }
+    out
+}
+
+priv fn append_entry(mut out: Vec<u8>, entry: Vec<u8>, expected: u64) {
+    let i: u64 = 0
+    while i < entry.len() && out.len() < expected {
+        out.push(entry[i])
+        i += 1
+    }
+}
+
+priv fn normalize_disposal(disposal: u8) -> u8 {
+    if disposal == 2 || disposal == 3 {
+        disposal
+    } else {
+        1
+    }
+}
+
+priv fn background_color(gif: Gif) -> [u8; 4] {
+    if gif.background < gif.global_palette.len() {
+        let color = gif.global_palette[gif.background]
+        [color.r, color.g, color.b, 255]
+    } else {
+        [0, 0, 0, 0]
+    }
+}
+
+priv fn solid_canvas(width: u64, height: u64, fill: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pixels = width * height
+    let i: u64 = 0
+    while i < pixels {
+        out.push(fill[0])
+        out.push(fill[1])
+        out.push(fill[2])
+        out.push(fill[3])
+        i += 1
+    }
+    out
+}
+
+priv fn clear_rect(
+    mut canvas: Vec<u8>,
+    canvas_width: u64,
+    canvas_height: u64,
+    left: u64,
+    top: u64,
+    width: u64,
+    height: u64,
+    fill: [u8; 4],
+) {
+    let y: u64 = 0
+    while y < height {
+        let cy = top + y
+        if cy < canvas_height {
+            let x: u64 = 0
+            while x < width {
+                let cx = left + x
+                if cx < canvas_width {
+                    let at = (cy * canvas_width + cx) * 4
+                    canvas[at] = fill[0]
+                    canvas[at + 1] = fill[1]
+                    canvas[at + 2] = fill[2]
+                    canvas[at + 3] = fill[3]
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn draw_frame(
+    mut canvas: Vec<u8>,
+    canvas_width: u64,
+    canvas_height: u64,
+    frame: Frame,
+    palette: Vec<Color>,
+) {
+    if frame.indices.len() < frame.width * frame.height {
+        return
+    }
+    let y: u64 = 0
+    while y < frame.height {
+        let cy = frame.top + y
+        if cy < canvas_height {
+            let x: u64 = 0
+            while x < frame.width {
+                let cx = frame.left + x
+                if cx < canvas_width {
+                    let index = frame.indices[y * frame.width + x]
+                    let hidden = if frame.transparent is .Some(transparent) {
+                        index.to_u64() == transparent
+                    } else {
+                        false
+                    }
+                    if !hidden {
+                        let slot = index.to_u64()
+                        if slot < palette.len() {
+                            let color = palette[slot]
+                            let at = (cy * canvas_width + cx) * 4
+                            canvas[at] = color.r
+                            canvas[at + 1] = color.g
+                            canvas[at + 2] = color.b
+                            canvas[at + 3] = 255
+                        }
+                    }
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+// --- test helpers ---------------------------------------------------------
+
+priv fn bytes_of(values: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(values)
+    out
+}
+
+priv fn four_colors() -> Vec<u8> {
+    bytes_of([
+        255, 0, 0,
+        0, 255, 0,
+        0, 0, 255,
+        255, 255, 255,
+    ])
+}
+
+priv fn two_colors() -> Vec<u8> {
+    bytes_of([
+        0, 0, 0,
+        255, 255, 255,
+    ])
+}
+
+priv struct CodeWriter {
+    pub bytes: Vec<u8> = [],
+    pub bit: u64 = 0,
+}
+
+priv fn CodeWriter.new() -> CodeWriter {
+    CodeWriter { bytes: [], bit: 0 }
+}
+
+priv fn CodeWriter.write(mut w: CodeWriter, value: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let bit = (value >> i) & 1
+        let index = w.bit / 8
+        let shift = w.bit % 8
+        if index >= w.bytes.len() {
+            w.bytes.push(0)
+        }
+        if bit != 0 {
+            w.bytes[index] = w.bytes[index] | (1u64 << shift).to_u8()
+        }
+        w.bit += 1
+        i += 1
+    }
+}
+
+priv fn CodeWriter.finish(w: CodeWriter) -> Vec<u8> {
+    w.bytes.clone()
+}
+
+priv fn sub_blocks(raw: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let remaining = raw.len() - at
+        let chunk = if remaining > 255 { 255 } else { remaining }
+        out.push(chunk.to_u8())
+        let i: u64 = 0
+        while i < chunk {
+            out.push(raw[at + i])
+            i += 1
+        }
+        at += chunk
+    }
+    out.push(0)
+    out
+}
+
+/// Encodes pixels as literals without dictionary compression, tracking the
+/// decoder's code-width growth so the stream stays valid.
+priv fn compressed_block(pixels: Vec<u8>, min_code_size: u8) -> Vec<u8> {
+    let clear = 1u64 << min_code_size.to_u64()
+    let end = clear + 1
+    let w = CodeWriter.new()
+    let code_size = min_code_size.to_u64() + 1
+    let next_code = end + 1
+    w.write(clear, code_size)
+    let first = true
+    for pixel in pixels {
+        w.write(pixel.to_u64(), code_size)
+        if first {
+            first = false
+        } else {
+            next_code += 1
+            if next_code == (1u64 << code_size) && code_size < 12 {
+                code_size += 1
+            }
+        }
+    }
+    w.write(end, code_size)
+    sub_blocks(w.finish())
+}
+
+priv fn push_gce(
+    mut out: Vec<u8>,
+    disposal: u8,
+    delay_cs: u64,
+    transparent: Option<u64>,
+) {
+    out.push(0x21)
+    out.push(0xF9)
+    out.push(4)
+    let packed = (disposal & 7) << 2
+    if transparent is .Some(_) {
+        packed = packed | 1
+    }
+    out.push(packed)
+    out.push_u16_le(delay_cs.to_u16())
+    let index = if transparent is .Some(t) { t.to_u8() } else { 0 }
+    out.push(index)
+    out.push(0)
+}
+
+priv fn push_loop(mut out: Vec<u8>, count: u64) {
+    out.push(0x21)
+    out.push(0xFF)
+    out.push(11)
+    out.push_bytes(b"NETSCAPE2.0")
+    out.push(3)
+    out.push(1)
+    out.push_u16_le(count.to_u16())
+    out.push(0)
+}
+
+priv fn push_image(
+    mut out: Vec<u8>,
+    left: u64,
+    top: u64,
+    width: u64,
+    height: u64,
+    interlaced: bool,
+    local_palette: Vec<u8>,
+    pixels: Vec<u8>,
+    min_code_size: u8,
+) {
+    out.push(0x2C)
+    out.push_u16_le(left.to_u16())
+    out.push_u16_le(top.to_u16())
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    let packed: u8 = 0
+    if interlaced {
+        packed = packed | 0x40
+    }
+    if local_palette.len() > 0 {
+        packed = packed | 0x80
+        let entries = local_palette.len() / 3
+        let bits: u64 = 0
+        while (1u64 << (bits + 1)) < entries {
+            bits += 1
+        }
+        packed = packed | bits.to_u8()
+    }
+    out.push(packed)
+    out.push_bytes(local_palette)
+    out.push(min_code_size)
+    out.push_bytes(compressed_block(pixels, min_code_size))
+}
+
+test "a minimal GIF87a decodes its global table and LZW image" {
+    let stream = compressed_block(bytes_of([0, 1, 2, 0]), 2)
+    assert stream == bytes_of([3, 0x44, 0x04, 0x05, 0])
+
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b"GIF87a")
+    bytes.push_u16_le(2)
+    bytes.push_u16_le(2)
+    bytes.push(0x81)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push_bytes(four_colors())
+    push_image(mut bytes, 0, 0, 2, 2, false, [], bytes_of([0, 1, 2, 0]), 2)
+    bytes.push(0x3B)
+
+    let gif = parse(bytes) ?? Gif {}
+    assert gif.version == .Gif87a
+    assert gif.width == 2
+    assert gif.height == 2
+    assert gif.global_palette.len() == 4
+    assert gif.global_palette[0] == Color { r: 255, g: 0, b: 0 }
+    assert gif.global_palette[1] == Color { r: 0, g: 255, b: 0 }
+    assert gif.global_palette[2] == Color { r: 0, g: 0, b: 255 }
+    assert gif.global_palette[3] == Color { r: 255, g: 255, b: 255 }
+    assert gif.background == 0
+    assert gif.loop_count is .None
+    assert gif.frames.len() == 1
+    let frame = gif.frames[0].clone()
+    assert frame.width == 2
+    assert frame.height == 2
+    assert !frame.interlaced
+    assert frame.indices == bytes_of([0, 1, 2, 0])
+
+    let rendered = render(gif.clone())
+    assert rendered.len() == 1
+    assert rendered[0].width == 2
+    assert rendered[0].height == 2
+    assert std.bytes.eq(
+        rendered[0].rgba,
+        bytes_of([
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 0, 0, 255,
+        ]),
+    )
+}
+
+test "GIF89a extensions, local tables, transparency and disposal compose" {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b"GIF89a")
+    bytes.push_u16_le(2)
+    bytes.push_u16_le(2)
+    bytes.push(0x81)
+    bytes.push(3)
+    bytes.push(0)
+    bytes.push_bytes(four_colors())
+
+    push_loop(mut bytes, 3)
+    bytes.push(0x21)
+    bytes.push(0xFE)
+    bytes.push(5)
+    bytes.push_bytes(b"hello")
+    bytes.push(0)
+    bytes.push(0x21)
+    bytes.push(0x01)
+    bytes.push(12)
+    bytes.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    bytes.push(2)
+    bytes.push_bytes(b"hi")
+    bytes.push(0)
+
+    // Frame 1: opaque 2x2, disposed by leaving it in place.
+    push_gce(mut bytes, 1, 10, .None)
+    push_image(mut bytes, 0, 0, 2, 2, false, [], bytes_of([0, 0, 1, 1]), 2)
+
+    // Frame 2: 2x1 at the top, transparent index 0, local 2-color table,
+    // disposed back to the background color.
+    push_gce(mut bytes, 2, 20, .Some(0))
+    push_image(
+        mut bytes,
+        0,
+        0,
+        2,
+        1,
+        false,
+        bytes_of([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]),
+        bytes_of([0, 1]),
+        2,
+    )
+
+    // Frame 3: 1x1 at the origin, after frame 2 was restored to background.
+    push_gce(mut bytes, 1, 0, .None)
+    push_image(mut bytes, 0, 0, 1, 1, false, [], bytes_of([2]), 2)
+    bytes.push(0x3B)
+
+    let gif = parse(bytes) ?? Gif {}
+    assert gif.version == .Gif89a
+    assert gif.loop_count is .Some(3)
+    assert gif.frames.len() == 3
+    assert gif.frames[0].delay_ms == 100
+    assert gif.frames[1].delay_ms == 200
+    assert gif.frames[1].transparent is .Some(0)
+    assert gif.frames[1].local_palette.len() == 2
+    assert gif.frames[1].disposal == 2
+    assert gif.frames[2].indices == bytes_of([2])
+
+    let frames = render(gif.clone())
+    assert frames.len() == 3
+
+    // Frame 1: red red / green green.
+    assert std.bytes.eq(
+        frames[0].rgba,
+        bytes_of([
+            255, 0, 0, 255,
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 255, 0, 255,
+        ]),
+    )
+
+    // Frame 2: transparent left pixel keeps frame 1's red, right shows the
+    // local palette's second color.
+    assert std.bytes.eq(
+        frames[1].rgba,
+        bytes_of([
+            255, 0, 0, 255,
+            0x40, 0x50, 0x60, 255,
+            0, 255, 0, 255,
+            0, 255, 0, 255,
+        ]),
+    )
+
+    // Frame 3: disposal 2 restored the whole 2x1 area to the background
+    // (white), then frame 3 paints the top-left pixel blue.
+    assert std.bytes.eq(
+        frames[2].rgba,
+        bytes_of([
+            0, 0, 255, 255,
+            255, 255, 255, 255,
+            0, 255, 0, 255,
+            0, 255, 0, 255,
+        ]),
+    )
+}
+
+test "disposal 3 restores the canvas before the frame" {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b"GIF89a")
+    bytes.push_u16_le(2)
+    bytes.push_u16_le(1)
+    bytes.push(0x80)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push_bytes(two_colors())
+
+    push_gce(mut bytes, 1, 0, .None)
+    push_image(mut bytes, 0, 0, 1, 1, false, [], bytes_of([1]), 2)
+    push_gce(mut bytes, 3, 0, .None)
+    push_image(mut bytes, 1, 0, 1, 1, false, [], bytes_of([1]), 2)
+    push_gce(mut bytes, 1, 0, .None)
+    push_image(mut bytes, 0, 0, 1, 1, false, [], bytes_of([0]), 2)
+    bytes.push(0x3B)
+
+    let gif = parse(bytes) ?? Gif {}
+    assert gif.frames.len() == 3
+    assert gif.frames[1].disposal == 3
+    let frames = render(gif.clone())
+    assert frames.len() == 3
+
+    // Frame 2 paints the right pixel white...
+    assert std.bytes.eq(
+        frames[1].rgba,
+        bytes_of([255, 255, 255, 255, 255, 255, 255, 255]),
+    )
+    // ...and is undone before frame 3, leaving only frame 3's black pixel.
+    assert std.bytes.eq(
+        frames[2].rgba,
+        bytes_of([0, 0, 0, 255, 0, 0, 0, 255]),
+    )
+}
+
+test "interlaced rows are restored to display order" {
+    let palette: Vec<u8> = []
+    for i in 0..16 {
+        palette.push(i.to_u8())
+        palette.push((i * 3).to_u8())
+        palette.push((i * 7).to_u8())
+    }
+    let row_order = bytes_of([0, 1, 2, 3, 4, 5, 6, 7])
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b"GIF89a")
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(8)
+    bytes.push(0x83)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push_bytes(palette)
+    push_image(mut bytes, 0, 0, 1, 8, true, [], row_order, 4)
+    bytes.push(0x3B)
+
+    let gif = parse(bytes) ?? Gif {}
+    assert gif.frames.len() == 1
+    assert gif.frames[0].interlaced
+    assert gif.frames[0].indices == bytes_of([0, 4, 2, 5, 1, 6, 3, 7])
+
+    let direct = deinterlace(bytes_of([0, 1, 2, 3, 4, 5, 6, 7]), 1, 8) ?? []
+    assert direct == bytes_of([0, 4, 2, 5, 1, 6, 3, 7])
+    assert deinterlace(bytes_of([0, 1]), 2, 2) is .None
+}
+
+test "LZW handles code-width growth and the KwKwK code" {
+    // Clear, 0, 6 (the entry just added), end: the KwKwK special case.
+    let decoded = lzw_decode(2, bytes_of([0x84, 0x0B]), 3) ?? []
+    assert decoded == bytes_of([0, 0, 0])
+
+    // The 2x2 stream crosses from 3-bit to 4-bit codes.
+    let grown = lzw_decode(2, bytes_of([0x44, 0x04, 0x05]), 4) ?? []
+    assert grown == bytes_of([0, 1, 2, 0])
+
+    assert lzw_decode(0, bytes_of([0x44]), 1) is .None
+    assert lzw_decode(9, bytes_of([0x44]), 1) is .None
+    assert lzw_decode(2, [], 1) is .None
+    assert lzw_decode(2, bytes_of([0x44]), 100) is .None
+    // Code 6 is not in the table before any literal has been read.
+    assert lzw_decode(2, bytes_of([0x34]), 1) is .None
+}
+
+test "malformed GIF headers and bodies are rejected" {
+    assert parse([]) is .None
+    let wrong: Vec<u8> = []
+    wrong.push_bytes(b"GIF99a")
+    wrong.push_bytes([0u8; 7])
+    assert parse(wrong) is .None
+
+    let huge: Vec<u8> = []
+    huge.push_bytes(b"GIF89a")
+    huge.push_u16_le(65535)
+    huge.push_u16_le(65535)
+    huge.push(0x80)
+    huge.push(0)
+    huge.push(0)
+    huge.push_bytes(two_colors())
+    assert parse(huge) is .None
+
+    let truncated: Vec<u8> = []
+    truncated.push_bytes(b"GIF89a")
+    truncated.push_u16_le(1)
+    truncated.push_u16_le(1)
+    truncated.push(0x80)
+    truncated.push(0)
+    truncated.push(0)
+    truncated.push_bytes(two_colors())
+    assert parse(truncated) is .None
+
+    // A complete header and image descriptor with an invalid LZW minimum.
+    let bad_min: Vec<u8> = []
+    bad_min.push_bytes(b"GIF89a")
+    bad_min.push_u16_le(1)
+    bad_min.push_u16_le(1)
+    bad_min.push(0x80)
+    bad_min.push(0)
+    bad_min.push(0)
+    bad_min.push_bytes(two_colors())
+    bad_min.push(0x2C)
+    bad_min.push_u16_le(0)
+    bad_min.push_u16_le(0)
+    bad_min.push_u16_le(1)
+    bad_min.push_u16_le(1)
+    bad_min.push(0)
+    bad_min.push(9)
+    bad_min.push(1)
+    bad_min.push(0x84)
+    bad_min.push(0)
+    bad_min.push(0x3B)
+    assert parse(bad_min) is .None
+}

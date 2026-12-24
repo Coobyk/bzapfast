@@ -1,0 +1,905 @@
+//! Echo cancellation, noise suppression and automatic gain control in pure
+//! Blood.
+//!
+//! The pieces a call's microphone chain needs to stop the peer hearing
+//! themselves, with each stage small enough to inspect and test on its own:
+//!
+//! - [`Framer`] cuts the 16 kHz mono streams into 10 ms blocks.
+//! - [`DelayEstimator`] searches the recent reference and microphone
+//!   waveforms for the block lag that lines the echo up with what the speaker
+//!   played.
+//! - [`AdaptiveFilter`] is a normalized least-mean-square (NLMS) filter that
+//!   learns the speaker-to-microphone path from the aligned reference and
+//!   subtracts the echo it predicts.
+//! - [`DoubleTalkDetector`] notices near-end speech talking over the echo and
+//!   freezes the filter's adaptation so the user's words are not learned as
+//!   part of the room.
+//! - [`NoiseSuppressor`] tracks the steady noise floor and turns the gain down
+//!   toward it.
+//! - [`AutomaticGain`] evens out the residual's level toward a target RMS,
+//!   bounded by a maximum gain and a hard ceiling.
+//! - [`EchoCanceller`] runs all of the above on framed blocks and is the
+//!   entry point for a call's microphone stream.
+//!
+//! Skipped relative to the native chain (`src/call_audio/echo.rs` and
+//! `chain.rs`, where sonora's AEC3, noise suppressor and AGC2 run): AEC3's
+//! subband filters, reverberation model and ERLE state machine; a spectral
+//! (STFT) noise suppressor, which needs the FFT and filterbank; AGC2's exact
+//! adaptive digital gain curve and input volume control; and the device,
+//! thread, dump and metrics plumbing. This is a compact reference
+//! implementation of the same signal path, not a bit-identical port.
+
+namespace zapfast_ui.echo_cancel
+
+/// The call audio clock: 16 kHz mono.
+pub const RATE: u32 = 16_000
+/// One processing block: 10 ms at [`RATE`], 160 samples.
+pub const BLOCK: u64 = 160
+/// How far behind the reference the echo may arrive before the delay search
+/// gives up: 40 blocks, 400 ms.
+pub const MAX_DELAY_BLOCKS: u64 = 40
+/// Recent waveform blocks the delay correlator compares.
+pub const DELAY_HISTORY_BLOCKS: u64 = 6
+/// Minimum normalized cross-correlation that counts as a lock.
+pub const DELAY_MIN_CONFIDENCE: f32 = 0.35
+/// Energy under which a window is treated as silence.
+priv const ENERGY_FLOOR: f32 = 1e-9
+
+/// Taps in the NLMS echo filter: 8 ms at [`RATE`], enough for the direct
+/// path and the room's first reflections once the block delay is aligned.
+pub const FILTER_TAPS: u64 = 128
+/// NLMS step size (normalized). Smaller converges more slowly with less
+/// misadjustment; 0.25 is a stable middle ground for f32 samples.
+pub const NLMS_STEP: f32 = 0.25
+/// Regularization added to the reference power, so silence never divides by
+/// zero.
+priv const NLMS_REG: f32 = 1e-6
+
+/// Blocks the double-talk flag survives after the last detection.
+pub const DTD_HOLD_BLOCKS: u64 = 5
+/// Microphone energy relative to the reference's above which near-end speech
+/// is suspected (energy, not amplitude). Echo through a room is quieter than
+/// the far end, so a microphone that reaches this share of the far end is
+/// already carrying a talker on top of it.
+pub const DTD_MIC_RATIO: f32 = 0.8
+/// Smallest energy that can be a talker or an echo.
+pub const DTD_FLOOR: f32 = 1e-7
+
+/// How far noise suppression may turn a block down: 20 dB.
+pub const NOISE_MIN_GAIN: f32 = 0.1
+/// How much of the tracked noise floor is subtracted from a block's power.
+pub const NOISE_OVERSUBTRACT: f32 = 1.5
+/// Floor tracker's pull downward when a block is quieter than the estimate.
+pub const NOISE_FLOOR_DOWN: f32 = 0.25
+/// Floor tracker's slow drift upward so a rising noise floor is followed.
+pub const NOISE_FLOOR_UP: f32 = 0.001
+/// Weight of the new target when the gain must fall (fast).
+pub const NOISE_ATTACK: f32 = 0.5
+/// Weight of the old gain when it may rise (slow, to keep speech intact).
+pub const NOISE_RELEASE: f32 = 0.95
+
+/// RMS an automatic gain controller steers toward: about -20 dBFS.
+pub const AGC_TARGET_RMS: f32 = 0.1
+/// Largest gain boost: 20 dB, the cap `voice::normalize` puts on a recording.
+pub const AGC_MAX_GAIN: f32 = 10.0
+/// Largest cut: 12 dB, so a very loud microphone is brought back down.
+pub const AGC_MIN_GAIN: f32 = 0.25
+/// Hard ceiling applied after the gain.
+pub const AGC_CEILING: f32 = 1.0
+/// Weight of the new target when the gain must fall (fast).
+pub const AGC_ATTACK: f32 = 0.5
+/// Weight of the old gain when it may rise (slow).
+pub const AGC_RELEASE: f32 = 0.95
+/// RMS under which the gain is held rather than chasing silence.
+pub const AGC_SILENCE: f32 = 1e-4
+
+/// Mean square of a block, ignoring non-finite samples.
+pub fn mean_square(samples: [f32]) -> f32 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    let counted: u64 = 0
+    for sample in samples {
+        if std.f32.is_finite(sample) {
+            let value = sample.to_f64()
+            total += value * value
+            counted += 1
+        }
+    }
+    if counted == 0 {
+        return 0.0
+    }
+    (total / counted.to_f64()).to_f32()
+}
+
+/// Total energy of a block (the sum of squares), ignoring non-finite samples.
+pub fn block_energy(samples: [f32]) -> f64 {
+    let total: f64 = 0.0
+    for sample in samples {
+        if std.f32.is_finite(sample) {
+            let value = sample.to_f64()
+            total += value * value
+        }
+    }
+    total
+}
+
+/// Root-mean-square level of a block.
+pub fn rms(samples: [f32]) -> f32 {
+    std.f32.sqrt(mean_square(samples))
+}
+
+/// A power ratio in decibels.
+pub fn db(ratio: f64) -> f64 {
+    if ratio <= 0.0 || !std.f64.is_finite(ratio) {
+        return -120.0
+    }
+    10.0 * std.f64.log10(ratio)
+}
+
+// ---------------------------------------------------------------------------
+// Block framing
+// ---------------------------------------------------------------------------
+
+/// Cuts a stream of samples into fixed-size blocks, carrying the remainder
+/// across calls so chunk boundaries never shift the framing.
+pub struct Framer {
+    pub block: u64 = BLOCK,
+    pub pending: Vec<f32> = [],
+}
+
+pub fn Framer.new(block: u64) -> Framer {
+    Framer {
+        block: std.num.max(block, 1),
+        pending: [],
+    }
+}
+
+/// Adds samples and returns every whole block they completed.
+pub fn Framer.push(mut f: Framer, samples: [f32]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for sample in samples {
+        f.pending.push(sample)
+        if f.pending.len() == f.block {
+            out.push(f.pending.clone())
+            f.pending.clear()
+        }
+    }
+    out
+}
+
+/// Hands back the samples that do not yet form a whole block, if any.
+pub fn Framer.flush(mut f: Framer) -> Option<Vec<f32>> {
+    if f.pending.len() == 0 {
+        return .None
+    }
+    let rest = f.pending.clone()
+    f.pending.clear()
+    .Some(rest)
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive delay search
+// ---------------------------------------------------------------------------
+
+/// What one delay search found.
+pub struct DelayEstimate {
+    /// The echo's delay behind the reference, in blocks.
+    pub blocks: u64 = 0,
+    /// Normalized cross-correlation at the chosen lag, 0 to 1.
+    pub confidence: f32 = 0.0,
+    /// Whether the correlation was strong enough to trust the alignment.
+    pub locked: bool = false,
+}
+
+/// Finds how many blocks the echo lags the reference by correlating recent
+/// waveform windows at every candidate lag.
+pub struct DelayEstimator {
+    pub block: u64 = BLOCK,
+    pub max_blocks: u64 = MAX_DELAY_BLOCKS,
+    pub history_blocks: u64 = DELAY_HISTORY_BLOCKS,
+    pub min_confidence: f32 = DELAY_MIN_CONFIDENCE,
+    /// The most recent microphone waveform, at most `history_blocks` blocks.
+    pub mic_history: Vec<f32> = [],
+    /// The most recent reference waveform, long enough to cover the longest
+    /// lag plus the correlation window.
+    pub ref_history: Vec<f32> = [],
+    /// Last normalized correlation at each lag, `0..=max_blocks`.
+    pub scores: Vec<f32> = [],
+    pub blocks: u64 = 0,
+    pub confidence: f32 = 0.0,
+    pub locked: bool = false,
+}
+
+pub fn DelayEstimator.new() -> DelayEstimator {
+    let scores: Vec<f32> = []
+    for _ in 0..=MAX_DELAY_BLOCKS {
+        scores.push(0.0)
+    }
+    DelayEstimator {
+        block: BLOCK,
+        max_blocks: MAX_DELAY_BLOCKS,
+        history_blocks: DELAY_HISTORY_BLOCKS,
+        min_confidence: DELAY_MIN_CONFIDENCE,
+        mic_history: [],
+        ref_history: [],
+        scores: scores,
+        blocks: 0,
+        confidence: 0.0,
+        locked: false,
+    }
+}
+
+pub fn DelayEstimator.update(
+    mut d: DelayEstimator,
+    reference: [f32],
+    microphone: [f32],
+) -> DelayEstimate {
+    for sample in reference {
+        d.ref_history.push(sample)
+    }
+    for sample in microphone {
+        d.mic_history.push(sample)
+    }
+    let window = d.history_blocks * d.block
+    if d.mic_history.len() > window {
+        d.mic_history = d.mic_history.slice(d.mic_history.len() - window, d.mic_history.len())
+    }
+    let keep = (d.history_blocks + d.max_blocks + 1) * d.block
+    if d.ref_history.len() > keep {
+        d.ref_history = d.ref_history.slice(d.ref_history.len() - keep, d.ref_history.len())
+    }
+    if d.mic_history.len() < window || d.ref_history.len() < window {
+        return DelayEstimate { blocks: d.blocks, confidence: d.confidence, locked: d.locked }
+    }
+    let mic_energy = block_energy(d.mic_history)
+    if mic_energy <= ENERGY_FLOOR.to_f64() {
+        return DelayEstimate { blocks: d.blocks, confidence: d.confidence, locked: d.locked }
+    }
+    let ref_len = d.ref_history.len()
+    for lag in 0..=d.max_blocks {
+        let shift = lag * d.block
+        if ref_len < window + shift {
+            d.scores[lag] = 0.0
+            continue
+        }
+        let start = ref_len - shift - window
+        let dot: f64 = 0.0
+        let ref_energy: f64 = 0.0
+        for i in 0..window {
+            let far = d.ref_history[start + i].to_f64()
+            let near = d.mic_history[i].to_f64()
+            dot += far * near
+            ref_energy += far * far
+        }
+        let denominator = (mic_energy * ref_energy).to_f32()
+        let score = if denominator <= ENERGY_FLOOR {
+            0.0
+        } else {
+            (dot / (mic_energy * ref_energy + 1e-18).sqrt()).to_f32()
+        }
+        d.scores[lag] = score
+    }
+    let best_lag: u64 = 0
+    let best_score: f32 = -1.0
+    for lag in 0..=d.max_blocks {
+        if d.scores[lag] > best_score {
+            best_score = d.scores[lag]
+            best_lag = lag
+        }
+    }
+    if best_score >= d.min_confidence {
+        let current = d.scores[d.blocks]
+        if !d.locked || best_lag == d.blocks || best_score > current * 1.05 + 0.01 {
+            d.blocks = best_lag
+        }
+        d.confidence = d.scores[d.blocks]
+        d.locked = d.confidence >= d.min_confidence
+    } else {
+        d.confidence = d.scores[d.blocks]
+    }
+    DelayEstimate { blocks: d.blocks, confidence: d.confidence, locked: d.locked }
+}
+
+/// The reference block from `blocks` blocks ago, which lines up with the
+/// microphone's current block. A zero block is returned before enough
+/// history has arrived.
+pub fn DelayEstimator.aligned(d: DelayEstimator, blocks: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let need = (blocks + 1) * d.block
+    if d.ref_history.len() < need {
+        for _ in 0..d.block {
+            out.push(0.0)
+        }
+        return out
+    }
+    let end = d.ref_history.len() - blocks * d.block
+    let start = end - d.block
+    for i in start..end {
+        out.push(d.ref_history[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive filter
+// ---------------------------------------------------------------------------
+
+/// The filter's output for one block: what it thought the echo was and what
+/// is left after removing it.
+pub struct FilterOutput {
+    pub echo: Vec<f32> = [],
+    pub residual: Vec<f32> = [],
+}
+
+/// An NLMS adaptive filter over the reference, learning the echo path from
+/// the microphone.
+pub struct AdaptiveFilter {
+    pub taps: u64 = FILTER_TAPS,
+    pub step: f32 = NLMS_STEP,
+    pub regularization: f32 = NLMS_REG,
+    pub weights: Vec<f32> = [],
+    /// The most recent reference samples, as a ring.
+    pub history: Vec<f32> = [],
+    /// Where the next reference sample is written.
+    pub pos: u64 = 0,
+}
+
+pub fn AdaptiveFilter.new(taps: u64) -> AdaptiveFilter {
+    let safe = std.num.max(taps, 1)
+    let weights: Vec<f32> = []
+    let history: Vec<f32> = []
+    for _ in 0..safe {
+        weights.push(0.0)
+        history.push(0.0)
+    }
+    AdaptiveFilter {
+        taps: safe,
+        step: NLMS_STEP,
+        regularization: NLMS_REG,
+        weights: weights,
+        history: history,
+        pos: 0,
+    }
+}
+
+pub fn AdaptiveFilter.reset(mut f: AdaptiveFilter) {
+    for i in 0..f.taps {
+        f.weights[i] = 0.0
+        f.history[i] = 0.0
+    }
+    f.pos = 0
+}
+
+/// Filters a block of the aligned reference against the microphone. When
+/// `adapt` is true the weights move toward explaining the residual; the
+/// caller freezes them during double talk.
+pub fn AdaptiveFilter.process(
+    mut f: AdaptiveFilter,
+    reference: [f32],
+    microphone: [f32],
+    adapt: bool,
+) -> FilterOutput {
+    let echo: Vec<f32> = []
+    let residual: Vec<f32> = []
+    let count = std.num.min(reference.len(), microphone.len())
+    for i in 0..count {
+        let newest = f.pos
+        f.history[newest] = reference[i]
+        let taps = f.taps
+        let predicted: f32 = 0.0
+        let power: f32 = 0.0
+        for k in 0..taps {
+            let sample = f.history[(newest + taps - k) % taps]
+            predicted += f.weights[k] * sample
+            power += sample * sample
+        }
+        let error = microphone[i] - predicted
+        if adapt && power > f.regularization {
+            let factor = f.step * error / (power + f.regularization)
+            for k in 0..taps {
+                let sample = f.history[(newest + taps - k) % taps]
+                f.weights[k] += factor * sample
+            }
+        }
+        f.pos = (f.pos + 1) % taps
+        echo.push(predicted)
+        residual.push(error)
+    }
+    FilterOutput { echo: echo, residual: residual }
+}
+
+// ---------------------------------------------------------------------------
+// Double-talk detection
+// ---------------------------------------------------------------------------
+
+/// Tracks whether near-end speech is present over the far-end echo, with a
+/// hangover so the filter's adaptation does not flutter at syllable edges.
+pub struct DoubleTalkDetector {
+    pub hold: u64 = DTD_HOLD_BLOCKS,
+    pub ratio: f32 = DTD_MIC_RATIO,
+    pub floor: f32 = DTD_FLOOR,
+    pub active: bool = false,
+    pub remaining: u64 = 0,
+}
+
+pub fn DoubleTalkDetector.new() -> DoubleTalkDetector {
+    DoubleTalkDetector {}
+}
+
+/// Updates the detector from one block's energies and returns whether double
+/// talk is active now (including the hangover).
+///
+/// Geigel's rule in the energy domain: the echo of a passive room is quieter
+/// than the far end that made it, so a microphone carrying a substantial
+/// share of the reference's energy has a near-end talker over it. Comparing
+/// against the reference instead of the filter's own estimate keeps the
+/// decision stable while the filter is still converging, when its echo
+/// estimate is far too small to trust.
+pub fn DoubleTalkDetector.detect(
+    mut d: DoubleTalkDetector,
+    reference_energy: f32,
+    microphone_energy: f32,
+) -> bool {
+    let far_active = reference_energy > d.floor && microphone_energy > d.floor
+    let near = far_active && microphone_energy > reference_energy * d.ratio
+    if near {
+        d.active = true
+        d.remaining = d.hold + 1
+    } else if d.remaining > 0 {
+        d.remaining -= 1
+        d.active = d.remaining > 0
+    } else {
+        d.active = false
+    }
+    d.active
+}
+
+// ---------------------------------------------------------------------------
+// Noise suppression
+// ---------------------------------------------------------------------------
+
+/// A broadband noise suppressor: it tracks the steady noise floor and scales
+/// each block down toward it, with fast attenuation and slow recovery.
+pub struct NoiseSuppressor {
+    /// Tracked noise power (mean square).
+    pub floor: f32 = 0.0,
+    /// Current block gain, 0 to 1.
+    pub gain: f32 = 1.0,
+    pub attenuation: f32 = NOISE_MIN_GAIN,
+    pub oversubtraction: f32 = NOISE_OVERSUBTRACT,
+    pub down: f32 = NOISE_FLOOR_DOWN,
+    pub up: f32 = NOISE_FLOOR_UP,
+    pub attack: f32 = NOISE_ATTACK,
+    pub release: f32 = NOISE_RELEASE,
+    pub primed: bool = false,
+}
+
+pub fn NoiseSuppressor.new() -> NoiseSuppressor {
+    NoiseSuppressor {}
+}
+
+pub fn NoiseSuppressor.process(mut n: NoiseSuppressor, block: [f32]) -> Vec<f32> {
+    let power = mean_square(block)
+    if !n.primed && block.len() > 0 {
+        n.floor = power
+        n.primed = true
+    }
+    if power < n.floor {
+        n.floor = n.floor * (1.0 - n.down) + power * n.down
+    } else {
+        n.floor *= 1.0 + n.up
+    }
+    let clean = power - n.floor * n.oversubtraction
+    let target = if power <= n.floor * 1e-6 {
+        n.attenuation
+    } else {
+        std.f32.clamp(clean / power, n.attenuation, 1.0)
+    }
+    if target < n.gain {
+        n.gain = n.attack * target + (1.0 - n.attack) * n.gain
+    } else {
+        n.gain = n.release * n.gain + (1.0 - n.release) * target
+    }
+    let out: Vec<f32> = []
+    for sample in block {
+        out.push(sample * n.gain)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Automatic gain control
+// ---------------------------------------------------------------------------
+
+/// Steers a stream toward a target RMS: quiet microphones are raised (up to
+/// 20 dB), loud ones lowered, and the result is limited to the ceiling.
+pub struct AutomaticGain {
+    pub target: f32 = AGC_TARGET_RMS,
+    pub max_gain: f32 = AGC_MAX_GAIN,
+    pub min_gain: f32 = AGC_MIN_GAIN,
+    pub gain: f32 = 1.0,
+    pub attack: f32 = AGC_ATTACK,
+    pub release: f32 = AGC_RELEASE,
+    pub ceiling: f32 = AGC_CEILING,
+    pub silence: f32 = AGC_SILENCE,
+}
+
+pub fn AutomaticGain.new() -> AutomaticGain {
+    AutomaticGain {}
+}
+
+pub fn AutomaticGain.process(mut a: AutomaticGain, block: [f32]) -> Vec<f32> {
+    let level = rms(block)
+    if level > a.silence {
+        let desired = std.f32.clamp(a.target / level, a.min_gain, a.max_gain)
+        if desired < a.gain {
+            a.gain = a.attack * desired + (1.0 - a.attack) * a.gain
+        } else {
+            a.gain = a.release * a.gain + (1.0 - a.release) * desired
+        }
+    }
+    let out: Vec<f32> = []
+    for sample in block {
+        out.push(std.f32.clamp(sample * a.gain, -a.ceiling, a.ceiling))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Full canceller
+// ---------------------------------------------------------------------------
+
+/// The full microphone chain: framing, delay alignment, NLMS echo removal,
+/// double-talk gating, noise suppression and automatic gain.
+pub struct EchoCanceller {
+    pub block: u64 = BLOCK,
+    pub delay: DelayEstimator = DelayEstimator {},
+    pub filter: AdaptiveFilter = AdaptiveFilter {},
+    pub double_talk: DoubleTalkDetector = DoubleTalkDetector {},
+    pub noise: NoiseSuppressor = NoiseSuppressor {},
+    pub agc: AutomaticGain = AutomaticGain {},
+    pub ref_framer: Framer = Framer {},
+    pub mic_framer: Framer = Framer {},
+    pub ref_queue: Vec<Vec<f32>> = [],
+    pub mic_queue: Vec<Vec<f32>> = [],
+    pub suppress_noise: bool = true,
+    pub auto_gain: bool = true,
+    /// Whole blocks processed so far.
+    pub blocks: u64 = 0,
+}
+
+pub fn EchoCanceller.new() -> EchoCanceller {
+    EchoCanceller {
+        block: BLOCK,
+        delay: DelayEstimator.new(),
+        filter: AdaptiveFilter.new(FILTER_TAPS),
+        double_talk: DoubleTalkDetector.new(),
+        noise: NoiseSuppressor.new(),
+        agc: AutomaticGain.new(),
+        ref_framer: Framer.new(BLOCK),
+        mic_framer: Framer.new(BLOCK),
+        ref_queue: [],
+        mic_queue: [],
+        suppress_noise: true,
+        auto_gain: true,
+        blocks: 0,
+    }
+}
+
+/// Feeds arbitrary-length reference and microphone chunks (kept in step) and
+/// returns the processed microphone samples for every whole block completed.
+pub fn EchoCanceller.process(
+    mut e: EchoCanceller,
+    reference: [f32],
+    microphone: [f32],
+) -> Vec<f32> {
+    for block in e.ref_framer.push(reference) {
+        e.ref_queue.push(block.clone())
+    }
+    for block in e.mic_framer.push(microphone) {
+        e.mic_queue.push(block.clone())
+    }
+    let out: Vec<f32> = []
+    while e.ref_queue.len() > 0 && e.mic_queue.len() > 0 {
+        let ref_block = e.ref_queue[0].clone()
+        let mic_block = e.mic_queue[0].clone()
+        e.ref_queue = e.ref_queue.slice(1, e.ref_queue.len())
+        e.mic_queue = e.mic_queue.slice(1, e.mic_queue.len())
+        for sample in e.process_block(ref_block, mic_block) {
+            out.push(sample)
+        }
+    }
+    out
+}
+
+/// Processes one already-framed block pair. The reference is aligned by the
+/// delay search before it reaches the adaptive filter, and the filter is
+/// frozen whenever the delay is not yet trusted or double talk is detected.
+pub fn EchoCanceller.process_block(
+    mut e: EchoCanceller,
+    reference: [f32],
+    microphone: [f32],
+) -> Vec<f32> {
+    let estimate = e.delay.update(reference.clone(), microphone.clone())
+    let aligned = e.delay.aligned(estimate.blocks)
+    let adapt = estimate.locked && !e.double_talk.active
+    let filtered = e.filter.process(aligned.clone(), microphone.clone(), adapt)
+    let ref_energy = block_energy(reference).to_f32()
+    let mic_energy = block_energy(microphone).to_f32()
+    e.double_talk.detect(ref_energy, mic_energy)
+    let current = if e.suppress_noise {
+        e.noise.process(filtered.residual)
+    } else {
+        filtered.residual
+    }
+    let final = if e.auto_gain {
+        e.agc.process(current)
+    } else {
+        current
+    }
+    e.blocks += 1
+    final
+}
+
+test "framing carries a remainder across chunk boundaries" {
+    let f = Framer.new(4)
+    let first = f.push([1.0, 2.0, 3.0])
+    assert first.len() == 0
+    assert f.pending.len() == 3
+    let second = f.push([4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    assert second.len() == 2
+    assert second[0][0] == 1.0
+    assert second[0][3] == 4.0
+    assert second[1][2] == 7.0
+    assert f.pending.len() == 1
+    assert f.flush() is .Some
+}
+
+test "the delay search finds the block lag of a delayed echo" {
+    let d = DelayEstimator.new()
+    let far = noise_signal(30 * BLOCK, 11)
+    let mic = delayed(far.clone(), 5 * BLOCK, 0.5)
+    let last = d.update([], [])
+    assert last.blocks == 0
+    for b in 0..30 {
+        let lo = b * BLOCK
+        let ref_block = far.slice(lo, lo + BLOCK)
+        let mic_block = mic.slice(lo, lo + BLOCK)
+        let next = d.update(ref_block, mic_block)
+        if b >= 10 {
+            assert next.locked
+            assert next.blocks == 5
+            assert next.confidence > 0.6
+        }
+    }
+}
+
+test "an aligned reference comes from the found delay" {
+    let d = DelayEstimator.new()
+    let far = noise_signal(12 * BLOCK, 3)
+    for b in 0..12 {
+        let lo = b * BLOCK
+        d.update(far.slice(lo, lo + BLOCK), far.slice(lo, lo + BLOCK))
+    }
+    let current = far.slice(8 * BLOCK, 9 * BLOCK)
+    let aligned = d.aligned(3)
+    assert aligned.len() == BLOCK
+    assert aligned[0] == current[0]
+    assert aligned[BLOCK - 1] == current[BLOCK - 1]
+    let missing = d.aligned(20)
+    assert missing.len() == BLOCK
+    assert missing[0] == 0.0
+}
+
+test "the adaptive filter learns an echo path and removes it" {
+    let filter = AdaptiveFilter.new(64)
+    let far = noise_signal(40 * BLOCK, 5)
+    let mic = delayed(far.clone(), 7, 0.4)
+    let tail_in: f64 = 0.0
+    let tail_out: f64 = 0.0
+    let out: Vec<f32> = []
+    for b in 0..40 {
+        let lo = b * BLOCK
+        let block = filter.process(
+            far.slice(lo, lo + BLOCK),
+            mic.slice(lo, lo + BLOCK),
+            true,
+        )
+        for sample in block.residual {
+            out.push(sample)
+        }
+    }
+    for b in 30..40 {
+        let lo = b * BLOCK
+        for i in 0..BLOCK {
+            tail_in += mic[lo + i].to_f64() * mic[lo + i].to_f64()
+            tail_out += out[lo + i].to_f64() * out[lo + i].to_f64()
+        }
+    }
+    assert db(tail_in / tail_out) > 20.0
+}
+
+test "double talk is detected, held, and released" {
+    let d = DoubleTalkDetector.new()
+    // Echo through a room: the microphone is much quieter than the far end.
+    assert !d.detect(1.0, 0.25)
+    // A near-end talker over the echo raises the microphone past the bound.
+    assert d.detect(1.0, 0.9)
+    // The hangover keeps it active for `hold` blocks after the talker stops.
+    let held: u64 = 0
+    for _ in 0..DTD_HOLD_BLOCKS + 2 {
+        if d.detect(1.0, 0.25) {
+            held += 1
+        }
+    }
+    assert held == DTD_HOLD_BLOCKS
+    // Silence and far-end-only never trip it.
+    assert !d.detect(0.0, 0.0)
+    assert !d.detect(1.0, 0.25)
+}
+
+test "noise suppression attenuates the floor and keeps speech" {
+    let n = NoiseSuppressor.new()
+    let noise_block: Vec<f32> = []
+    for i in 0..BLOCK {
+        noise_block.push(if i % 2 == 0 { 0.02 } else { -0.02 })
+    }
+    for _ in 0..20 {
+        n.process(noise_block.clone())
+    }
+    let quiet = n.process(noise_block.clone())
+    let quiet_rms = rms(quiet)
+    assert quiet_rms < 0.004
+    assert quiet_rms > 0.0
+
+    let tone: Vec<f32> = []
+    for i in 0..BLOCK {
+        let phase = (i.to_f64() / BLOCK.to_f64()) * 2.0 * 3.141592653589793
+        tone.push(std.f32.sin(phase.to_f32()) * 0.3)
+    }
+    let out: Vec<f32> = []
+    for _ in 0..60 {
+        out = n.process(tone.clone())
+    }
+    let gain = rms(out) / rms(tone)
+    assert gain > 0.9
+}
+
+test "automatic gain lifts quiet speech and caps loud signals" {
+    let quiet = sine_block(0.02)
+    let a = AutomaticGain.new()
+    let out: Vec<f32> = []
+    for _ in 0..30 {
+        out = a.process(quiet.clone())
+    }
+    let level = rms(out)
+    assert level > AGC_TARGET_RMS * 0.8
+    assert level < AGC_TARGET_RMS * 1.2
+
+    let loud = sine_block(0.9)
+    let b = AutomaticGain.new()
+    for _ in 0..30 {
+        out = b.process(loud.clone())
+    }
+    assert rms(out) < 0.6
+    let peak = peak_abs(out)
+    assert peak <= AGC_CEILING + 0.0001
+}
+
+test "the canceller removes a delayed room echo from a full stream" {
+    let c = EchoCanceller.new()
+    c.suppress_noise = false
+    c.auto_gain = false
+    let total = 120 * BLOCK
+    let far = noise_signal(total, 7)
+    let mic = echo_of(far.clone(), 4 * BLOCK, 0.5)
+    let out: Vec<f32> = []
+    for b in 0..120 {
+        let lo = b * BLOCK
+        let processed = c.process_block(far.slice(lo, lo + BLOCK), mic.slice(lo, lo + BLOCK))
+        for sample in processed {
+            out.push(sample)
+        }
+    }
+    assert out.len() == total
+    let tail_start = 60 * BLOCK
+    let tail_in: f64 = 0.0
+    let tail_out: f64 = 0.0
+    for i in tail_start..total {
+        tail_in += mic[i].to_f64() * mic[i].to_f64()
+        tail_out += out[i].to_f64() * out[i].to_f64()
+    }
+    assert db(tail_in / tail_out) > 15.0
+}
+
+test "the canceller frames odd-sized chunks of the same stream" {
+    let c = EchoCanceller.new()
+    c.suppress_noise = false
+    c.auto_gain = false
+    let total = 40 * BLOCK
+    let far = noise_signal(total, 13)
+    let mic = echo_of(far.clone(), 2 * BLOCK, 0.5)
+    let out: Vec<f32> = []
+    let step = 37u64
+    let at: u64 = 0
+    while at < total {
+        let hi = std.num.min(at + step, total)
+        for sample in c.process(far.slice(at, hi), mic.slice(at, hi)) {
+            out.push(sample)
+        }
+        at = hi
+    }
+    assert out.len() == total
+    let tail_in: f64 = 0.0
+    let tail_out: f64 = 0.0
+    for i in 20 * BLOCK..total {
+        tail_in += mic[i].to_f64() * mic[i].to_f64()
+        tail_out += out[i].to_f64() * out[i].to_f64()
+    }
+    assert db(tail_in / tail_out) > 10.0
+}
+
+fn noise_signal(count: u64, seed: u64) -> Vec<f32> {
+    let state = seed
+    let out: Vec<f32> = []
+    for _ in 0..count {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let value = (state >> 40).to_f32() / 16_777_216.0 * 2.0 - 1.0
+        out.push(value * 0.25)
+    }
+    out
+}
+
+fn delayed(signal: [f32], delay: u64, gain: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..signal.len() {
+        if i >= delay {
+            out.push(signal[i - delay] * gain)
+        } else {
+            out.push(0.0)
+        }
+    }
+    out
+}
+
+fn echo_of(signal: [f32], delay: u64, gain: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..signal.len() {
+        let direct = if i >= delay {
+            signal[i - delay] * gain
+        } else {
+            0.0
+        }
+        let reflection = if i >= delay + 37 {
+            signal[i - delay - 37] * gain * 0.35
+        } else {
+            0.0
+        }
+        out.push(direct + reflection)
+    }
+    out
+}
+
+fn sine_block(amplitude: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..BLOCK {
+        let phase = 2.0 * 3.141592653589793 * i.to_f64() / BLOCK.to_f64()
+        out.push(std.f32.sin(phase.to_f32()) * amplitude)
+    }
+    out
+}
+
+fn peak_abs(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for sample in samples {
+        let value = std.f32.abs(sample)
+        if value > peak {
+            peak = value
+        }
+    }
+    peak
+}

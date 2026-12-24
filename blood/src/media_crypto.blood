@@ -1,0 +1,1223 @@
+//! WhatsApp media encryption and decryption: HKDF-SHA256 key expansion,
+//! AES-256-CBC with PKCS#7 padding, truncated HMAC-SHA256 authentication,
+//! media metadata encoding, and the download rules for encrypted media,
+//! stickers, plaintext blobs and streaming sidecars.
+//!
+//! Ported from `wacore/src/download.rs` and `wacore/src/upload.rs`
+//! (whatsapp-rust). The media key is 32 random bytes; HKDF-SHA256 expands it
+//! (empty salt, the type's app-info string) to 112 bytes: a 16-byte IV, a
+//! 32-byte AES-256 cipher key, a 32-byte HMAC-SHA256 MAC key and 32 bytes
+//! left over. An encrypted blob is `AES-256-CBC(PKCS#7(plaintext))` followed
+//! by the first 10 bytes of `HMAC-SHA256(mac_key, iv || ciphertext)`.
+//!
+//! `std.crypto` provides HKDF-SHA256, HMAC-SHA256, SHA-256 and constant-time
+//! comparison, but no raw AES block cipher or CBC mode (only AES-GCM), so the
+//! AES-256 block cipher, CBC mode and PKCS#7 padding are implemented here, as
+//! in `srtp.blood`.
+//!
+//! Skipped (kept to the caller or a later port):
+//! - random media-key generation (`std.sys.Random` and the caller's RNG);
+//! - HTTP/CDN fetching, URL construction and streaming I/O;
+//! - protobuf wire encoding (this module encodes its own versioned
+//!   `MediaMetadata` blob for the Blood side);
+//! - the sticker-pack ZIP builder and CDN response JSON parsing.
+
+namespace zapfast_ui.media_crypto
+
+/// Length of the random media key in bytes.
+pub const MEDIA_KEY_LEN: u64 = 32
+/// Length of the derived CBC IV.
+pub const IV_LEN: u64 = 16
+/// Length of the derived AES-256 key.
+pub const CIPHER_KEY_LEN: u64 = 32
+/// Length of the derived HMAC-SHA256 key.
+pub const MAC_KEY_LEN: u64 = 32
+/// Length of the truncated MAC appended to an encrypted blob.
+pub const MAC_LEN: u64 = 10
+/// Length of the HKDF-SHA256 expansion: IV, cipher key, MAC key and 32 spare.
+pub const HKDF_OUTPUT_LEN: u64 = 112
+/// AES block length in bytes.
+pub const AES_BLOCK_LEN: u64 = 16
+/// SHA-256 digest length in bytes.
+pub const SHA256_LEN: u64 = 32
+/// Ciphertext bytes per streaming-sidecar window.
+pub const SIDECAR_CHUNK: u64 = 65_536
+/// Length of each sidecar window's truncated HMAC-SHA256.
+pub const SIDECAR_MAC_LEN: u64 = 10
+/// Bytes before each sidecar window hashed with it (the previous block).
+pub const SIDECAR_OVERLAP: u64 = 16
+/// Version byte of the encoded `MediaMetadata` format.
+pub const METADATA_VERSION: u8 = 1
+
+/// WhatsApp media kinds, matching `wacore::download::MediaType`'s order.
+/// The numeric tags are stable and used by `MediaMetadata.encode`.
+@derive(Copy, Eq)
+pub enum MediaType {
+    Image,
+    Video,
+    Audio,
+    Document,
+    History,
+    AppState,
+    Sticker,
+    StickerPack,
+    StickerPackThumbnail,
+    LinkThumbnail,
+    ProductCatalogImage,
+    GroupHistory,
+    MusicArtwork,
+    NewsletterMusicArtwork,
+    Ptt,
+    Gif,
+    ChatWallpaperImage,
+}
+
+pub fn MediaType.app_info(t: MediaType) -> str {
+    if t == .Image || t == .Sticker || t == .ProductCatalogImage {
+        return "WhatsApp Image Keys"
+    }
+    if t == .Video || t == .Gif {
+        return "WhatsApp Video Keys"
+    }
+    if t == .Audio || t == .Ptt {
+        return "WhatsApp Audio Keys"
+    }
+    if t == .Document {
+        return "WhatsApp Document Keys"
+    }
+    if t == .History {
+        return "WhatsApp History Keys"
+    }
+    if t == .GroupHistory {
+        return "Group History"
+    }
+    if t == .AppState {
+        return "WhatsApp App State Keys"
+    }
+    if t == .StickerPack {
+        return "WhatsApp Sticker Pack Keys"
+    }
+    if t == .StickerPackThumbnail {
+        return "WhatsApp Sticker Pack Thumbnail Keys"
+    }
+    if t == .LinkThumbnail {
+        return "WhatsApp Link Thumbnail Keys"
+    }
+    if t == .MusicArtwork || t == .NewsletterMusicArtwork {
+        return "WhatsApp Music Artwork Keys"
+    }
+    "WhatsApp Chat Wallpaper Keys"
+}
+
+/// The MMS type string used to build CDN paths.
+pub fn MediaType.mms_type(t: MediaType) -> str {
+    if t == .Image || t == .Sticker {
+        return "image"
+    }
+    if t == .Video || t == .Gif {
+        return "video"
+    }
+    if t == .Audio || t == .Ptt {
+        return "audio"
+    }
+    if t == .Document {
+        return "document"
+    }
+    if t == .History {
+        return "md-msg-hist"
+    }
+    if t == .GroupHistory {
+        return "group-history"
+    }
+    if t == .AppState {
+        return "md-app-state"
+    }
+    if t == .StickerPack {
+        return "sticker-pack"
+    }
+    if t == .StickerPackThumbnail {
+        return "thumbnail-sticker-pack"
+    }
+    if t == .LinkThumbnail {
+        return "thumbnail-link"
+    }
+    if t == .ProductCatalogImage {
+        return "product-catalog-image"
+    }
+    if t == .MusicArtwork {
+        return "music-artwork"
+    }
+    if t == .NewsletterMusicArtwork {
+        return "newsletter-music-artwork"
+    }
+    "chat-wallpaper-image"
+}
+
+/// The upload/download path prefix for a media kind.
+pub fn MediaType.upload_path(t: MediaType) -> str {
+    if t == .Image || t == .Sticker {
+        return "/mms/image"
+    }
+    if t == .Video || t == .Gif {
+        return "/mms/video"
+    }
+    if t == .Audio || t == .Ptt {
+        return "/mms/audio"
+    }
+    if t == .Document {
+        return "/mms/document"
+    }
+    if t == .History {
+        return "/mms/md-msg-hist"
+    }
+    if t == .GroupHistory {
+        return "/mms/group-history"
+    }
+    if t == .AppState {
+        return "/mms/md-app-state"
+    }
+    if t == .StickerPack {
+        return "/mms/sticker-pack"
+    }
+    if t == .StickerPackThumbnail {
+        return "/mms/thumbnail-sticker-pack"
+    }
+    if t == .LinkThumbnail {
+        return "/mms/thumbnail-link"
+    }
+    if t == .ProductCatalogImage {
+        return "/product/image"
+    }
+    if t == .MusicArtwork {
+        return "/mms/music-artwork"
+    }
+    if t == .NewsletterMusicArtwork {
+        return "/mms/newsletter-music-artwork"
+    }
+    "/mms/chat-wallpaper-image"
+}
+
+/// Whether this kind is encrypted on the wire by definition. Product catalog
+/// images and newsletter artwork are unencrypted; other kinds follow the
+/// presence of a media key (see `decryption_rule`).
+pub fn MediaType.is_encrypted(t: MediaType) -> bool {
+    if t == .ProductCatalogImage || t == .NewsletterMusicArtwork {
+        return false
+    }
+    true
+}
+
+/// Stable numeric tag for the encoded metadata format.
+pub fn media_type_tag(t: MediaType) -> u8 {
+    match t {
+        .Image => 0,
+        .Video => 1,
+        .Audio => 2,
+        .Document => 3,
+        .History => 4,
+        .AppState => 5,
+        .Sticker => 6,
+        .StickerPack => 7,
+        .StickerPackThumbnail => 8,
+        .LinkThumbnail => 9,
+        .ProductCatalogImage => 10,
+        .GroupHistory => 11,
+        .MusicArtwork => 12,
+        .NewsletterMusicArtwork => 13,
+        .Ptt => 14,
+        .Gif => 15,
+        .ChatWallpaperImage => 16,
+    }
+}
+
+/// The media kind for a stable numeric tag, or `None` for an unknown tag.
+pub fn media_type_from_tag(tag: u8) -> Option<MediaType> {
+    match tag {
+        0 => .Some(.Image),
+        1 => .Some(.Video),
+        2 => .Some(.Audio),
+        3 => .Some(.Document),
+        4 => .Some(.History),
+        5 => .Some(.AppState),
+        6 => .Some(.Sticker),
+        7 => .Some(.StickerPack),
+        8 => .Some(.StickerPackThumbnail),
+        9 => .Some(.LinkThumbnail),
+        10 => .Some(.ProductCatalogImage),
+        11 => .Some(.GroupHistory),
+        12 => .Some(.MusicArtwork),
+        13 => .Some(.NewsletterMusicArtwork),
+        14 => .Some(.Ptt),
+        15 => .Some(.Gif),
+        16 => .Some(.ChatWallpaperImage),
+        _ => .None,
+    }
+}
+
+/// The key material expanded from one media key.
+@derive(Copy, Eq)
+pub struct MediaKeys {
+    pub iv: [u8; 16] = [0; 16]
+    pub cipher_key: [u8; 32] = [0; 32]
+    pub mac_key: [u8; 32] = [0; 32]
+}
+
+/// HKDF-SHA256 expands a 32-byte media key (empty salt) to 112 bytes using
+/// `app_info` as the info string. Returns `None` for a wrong-length key.
+pub fn expand_media_key(media_key: [u8], app_info: str) -> Option<Vec<u8>> {
+    if media_key.len() != MEDIA_KEY_LEN {
+        return .None
+    }
+    let prk = std.crypto.hkdf_sha256_extract([], media_key)
+    let expanded: Option<Vec<u8>> = try {
+        Option.Some(std.crypto.hkdf_sha256_expand(
+            prk,
+            std.bytes.of_str(app_info),
+            HKDF_OUTPUT_LEN,
+        )?)
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => Option.None
+    }
+    let out = expanded?
+    if out.len() != HKDF_OUTPUT_LEN {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Derives the IV, cipher key and MAC key for one media kind.
+pub fn derive_keys(media_key: [u8], media_type: MediaType) -> Option<MediaKeys> {
+    let expanded = expand_media_key(media_key, media_type.app_info())?
+    .Some(MediaKeys {
+        iv: mc_take16(expanded, 0),
+        cipher_key: mc_take32(expanded, 16),
+        mac_key: mc_take32(expanded, 48),
+    })
+}
+
+/// The full 32-byte HMAC-SHA256 over `iv || ciphertext`; media blobs keep
+/// only its first `MAC_LEN` bytes.
+pub fn media_mac(mac_key: [u8], iv: [u8; 16], ciphertext: [u8]) -> [u8; 32] {
+    let data: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < IV_LEN {
+        data.push(iv[pos])
+        pos += 1
+    }
+    data.push_bytes(ciphertext)
+    std.crypto.hmac_sha256(mac_key, data)
+}
+
+/// Whether `data` has the SHA-256 digest `expected`, compared in constant
+/// time. A missing or wrong-length digest is false.
+pub fn sha256_eq(data: [u8], expected: [u8]) -> bool {
+    if expected.len() != SHA256_LEN {
+        return false
+    }
+    let digest = std.crypto.sha256(data)
+    std.crypto.ct_eq(expected, digest)
+}
+
+/// Encrypts `plaintext` as a WhatsApp media blob for `media_type` under the
+/// given 32-byte media key.
+pub fn encrypted_blob(plaintext: [u8], media_key: [u8], media_type: MediaType) -> Option<Vec<u8>> {
+    let keys = derive_keys(media_key, media_type)?
+    let padded = mc_pkcs7_pad(plaintext)
+    let ciphertext = mc_cbc_encrypt(padded, keys.cipher_key, keys.iv)
+    let mac = media_mac(keys.mac_key, keys.iv, ciphertext)
+    let out = ciphertext
+    let pos: u64 = 0
+    while pos < MAC_LEN {
+        out.push(mac[pos])
+        pos += 1
+    }
+    .Some(out)
+}
+
+/// Verifies and decrypts a WhatsApp media blob: the trailing 10-byte MAC must
+/// match `iv || ciphertext`, the ciphertext must be whole AES blocks, and the
+/// PKCS#7 padding must be strict.
+pub fn decrypted_blob(payload: [u8], media_key: [u8], media_type: MediaType) -> Option<Vec<u8>> {
+    if payload.len() <= MAC_LEN {
+        return .None
+    }
+    let ciphertext_len = payload.len() - MAC_LEN
+    if ciphertext_len == 0 || ciphertext_len % AES_BLOCK_LEN != 0 {
+        return .None
+    }
+    let keys = derive_keys(media_key, media_type)?
+    let ciphertext = payload[0..ciphertext_len]
+    let received = payload[ciphertext_len..payload.len()]
+    let mac = media_mac(keys.mac_key, keys.iv, ciphertext)
+    if !std.crypto.ct_eq(received, mac[0..MAC_LEN]) {
+        return .None
+    }
+    let padded = mc_cbc_decrypt(ciphertext, keys.cipher_key, keys.iv)?
+    mc_pkcs7_unpad(padded)
+}
+
+/// Verifies and decrypts a media blob, also checking `expected_enc_sha256`
+/// against the whole encrypted blob and `expected_sha256` against the
+/// plaintext when present.
+pub fn decrypted_blob_with_hashes(
+    payload: [u8],
+    media_key: [u8],
+    media_type: MediaType,
+    expected_enc_sha256: Option<Vec<u8>>,
+    expected_sha256: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let plaintext = decrypted_blob(payload, media_key, media_type)?
+    if expected_enc_sha256 is .Some(want) {
+        if !sha256_eq(payload, want) {
+            return .None
+        }
+    }
+    if expected_sha256 is .Some(want) {
+        if !sha256_eq(plaintext, want) {
+            return .None
+        }
+    }
+    .Some(plaintext)
+}
+
+/// Audio and video media carry a streaming sidecar (one truncated HMAC per
+/// 64 KiB of the uploaded blob) so a player can seek and start before the
+/// whole file arrives. Images and documents are fetched whole.
+pub fn media_type_uses_sidecar(t: MediaType) -> bool {
+    t == .Audio || t == .Ptt || t == .Video || t == .Gif
+}
+
+/// The streaming-sidecar MACs for an upload blob (`ciphertext || mac10`).
+/// Each window hashes the 16 bytes preceding it (the IV for the first window)
+/// followed by up to `SIDECAR_CHUNK` bytes of the blob.
+pub fn streaming_sidecar(blob: [u8], media_key: [u8], media_type: MediaType) -> Option<Vec<u8>> {
+    let keys = derive_keys(media_key, media_type)?
+    let out: Vec<u8> = []
+    let overlap: [u8; 16] = keys.iv
+    let pos: u64 = 0
+    while pos < blob.len() {
+        let take = std.num.min(SIDECAR_CHUNK, blob.len() - pos)
+        let window = blob[pos..pos + take]
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < SIDECAR_OVERLAP {
+            data.push(overlap[i])
+            i += 1
+        }
+        data.push_bytes(window)
+        let digest = std.crypto.hmac_sha256(keys.mac_key, data)
+        let j: u64 = 0
+        while j < SIDECAR_MAC_LEN {
+            out.push(digest[j])
+            j += 1
+        }
+        mc_remember_overlap(mut overlap, window)
+        pos += take
+    }
+    .Some(out)
+}
+
+/// How a message's media bytes should be processed after fetching.
+@derive(Eq)
+pub enum MediaDecryption {
+    /// E2E encrypted media: HKDF-derived AES-256-CBC with the trailing MAC.
+    Encrypted { media_key: Vec<u8>, media_type: MediaType },
+    /// Unencrypted media (newsletter/channel art, or a sticker with no media
+    /// key): verify the plaintext SHA-256 only.
+    Plaintext { file_sha256: Vec<u8> },
+}
+
+/// The download rule for one media message, following the Rust
+/// `is_encrypted` rules: music artwork is always encrypted; unencrypted kinds
+/// validate plaintext; every other kind is encrypted when it carries a 32-byte
+/// media key and plaintext (by its file SHA-256) when it does not.
+pub fn decryption_rule(m: MediaMetadata) -> Option<MediaDecryption> {
+    if m.media_type == .MusicArtwork {
+        if m.media_key.len() != MEDIA_KEY_LEN {
+            return .None
+        }
+        return .Some(.Encrypted {
+            media_key: m.media_key.clone(),
+            media_type: m.media_type,
+        })
+    }
+    if m.media_type.is_encrypted() && !m.media_key.is_empty() {
+        if m.media_key.len() != MEDIA_KEY_LEN {
+            return .None
+        }
+        return .Some(.Encrypted {
+            media_key: m.media_key.clone(),
+            media_type: m.media_type,
+        })
+    }
+    if m.file_sha256.len() != SHA256_LEN {
+        return .None
+    }
+    .Some(.Plaintext { file_sha256: m.file_sha256.clone() })
+}
+
+/// Authenticates and decrypts a fetched media blob according to its metadata
+/// and the Rust download rules. Plaintext blobs are returned after their
+/// SHA-256 is verified.
+pub fn decrypt_media(m: MediaMetadata, payload: [u8]) -> Option<Vec<u8>> {
+    let rule = decryption_rule(m.clone())?
+    match rule {
+        .Encrypted { media_key, media_type } => {
+            let enc: Option<Vec<u8>> = if m.file_enc_sha256.len() == SHA256_LEN {
+                Option.Some(m.file_enc_sha256.clone())
+            } else {
+                Option.None
+            }
+            let plain: Option<Vec<u8>> = if m.file_sha256.len() == SHA256_LEN {
+                Option.Some(m.file_sha256.clone())
+            } else {
+                Option.None
+            }
+            decrypted_blob_with_hashes(payload, media_key, media_type, enc, plain)
+        }
+        .Plaintext { file_sha256 } => {
+            if sha256_eq(payload, file_sha256) {
+                .Some(payload.to_vec())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// The media metadata a message carries: kind, media key, and the hashes
+/// needed to authenticate a download. `file_sha256` is the plaintext digest
+/// and `file_enc_sha256` the digest of the uploaded blob (ciphertext + MAC).
+@derive(Eq)
+pub struct MediaMetadata {
+    pub media_type: MediaType = .Image,
+    pub media_key: Vec<u8> = []
+    pub file_sha256: Vec<u8> = []
+    pub file_enc_sha256: Vec<u8> = []
+    pub file_length: u64 = 0
+}
+
+/// Encodes the metadata for crossing a storage or bridge boundary:
+/// version byte, media type tag, 8-byte big-endian length, then the media
+/// key, file SHA-256 and encrypted file SHA-256 each as a length byte followed
+/// by its bytes. Returns `None` when a field is longer than 255 bytes.
+pub fn MediaMetadata.encode(m: MediaMetadata) -> Option<Vec<u8>> {
+    if m.media_key.len() > 255 || m.file_sha256.len() > 255 || m.file_enc_sha256.len() > 255 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push(METADATA_VERSION)
+    out.push(media_type_tag(m.media_type))
+    let pos: u64 = 0
+    while pos < 8 {
+        let shift = 8 * (7 - pos)
+        out.push(((m.file_length >> shift) & 0xff).to_u8())
+        pos += 1
+    }
+    mc_push_field(mut out, m.media_key)
+    mc_push_field(mut out, m.file_sha256)
+    mc_push_field(mut out, m.file_enc_sha256)
+    .Some(out)
+}
+
+/// Decodes the metadata produced by `MediaMetadata.encode`. Rejects a bad
+/// version, an unknown media type, truncated fields and trailing bytes.
+pub fn MediaMetadata.decode(data: [u8]) -> Option<MediaMetadata> {
+    if data.len() < 10 {
+        return .None
+    }
+    if data[0] != METADATA_VERSION {
+        return .None
+    }
+    let media_type = media_type_from_tag(data[1])?
+    let file_length: u64 = 0
+    let pos: u64 = 0
+    while pos < 8 {
+        file_length = (file_length << 8) | data[2 + pos].to_u64()
+        pos += 1
+    }
+    let (media_key, after_key) = mc_read_field(data, 10)?
+    let (file_sha256, after_sha) = mc_read_field(data, after_key)?
+    let (file_enc_sha256, after_enc) = mc_read_field(data, after_sha)?
+    if after_enc != data.len() {
+        return .None
+    }
+    .Some(MediaMetadata {
+        media_type: media_type,
+        media_key: media_key,
+        file_sha256: file_sha256,
+        file_enc_sha256: file_enc_sha256,
+        file_length: file_length,
+    })
+}
+
+/// The sticker content hash: hex of the plaintext SHA-256 when present, else
+/// hex of the encrypted SHA-256 (the Rust `sticker_hash` rule).
+pub fn MediaMetadata.sticker_hash(m: MediaMetadata) -> Option<str> {
+    if m.file_sha256.len() == SHA256_LEN {
+        return .Some(mc_hex_sha256(m.file_sha256))
+    }
+    if m.file_enc_sha256.len() == SHA256_LEN {
+        return .Some(mc_hex_sha256(m.file_enc_sha256))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+
+priv fn mc_take16(bytes: [u8], start: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    while pos < 16 {
+        out[pos] = bytes[start + pos]
+        pos += 1
+    }
+    out
+}
+
+priv fn mc_take32(bytes: [u8], start: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    while pos < 32 {
+        out[pos] = bytes[start + pos]
+        pos += 1
+    }
+    out
+}
+
+priv fn mc_remember_overlap(mut overlap: [u8; 16], slice: [u8]) {
+    if slice.len() == 0 {
+        return
+    }
+    let take = std.num.min(slice.len(), SIDECAR_OVERLAP)
+    let keep = SIDECAR_OVERLAP - take
+    let pos: u64 = 0
+    while pos < keep {
+        overlap[pos] = overlap[pos + take]
+        pos += 1
+    }
+    let start = slice.len() - take
+    let tail: u64 = 0
+    while tail < take {
+        overlap[keep + tail] = slice[start + tail]
+        tail += 1
+    }
+}
+
+priv fn mc_push_field(mut out: Vec<u8>, field: Vec<u8>) {
+    out.push(field.len().to_u8())
+    let pos: u64 = 0
+    while pos < field.len() {
+        out.push(field[pos])
+        pos += 1
+    }
+}
+
+priv fn mc_read_field(data: [u8], start: u64) -> Option<(Vec<u8>, u64)> {
+    if start >= data.len() {
+        return .None
+    }
+    let len = data[start].to_u64()
+    let from = start + 1
+    if from + len > data.len() {
+        return .None
+    }
+    .Some((data[from..from + len].to_vec(), from + len))
+}
+
+priv fn mc_hex_sha256(bytes: Vec<u8>) -> str {
+    let digest: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    while pos < 32 {
+        digest[pos] = bytes[pos]
+        pos += 1
+    }
+    std.enc.hex_32(digest)
+}
+
+priv fn mc_pkcs7_pad(plain: [u8]) -> Vec<u8> {
+    let pad_len = AES_BLOCK_LEN - (plain.len() % AES_BLOCK_LEN)
+    let out = plain.to_vec()
+    let pos: u64 = 0
+    while pos < pad_len {
+        out.push(pad_len.to_u8())
+        pos += 1
+    }
+    out
+}
+
+priv fn mc_pkcs7_unpad(padded: Vec<u8>) -> Option<Vec<u8>> {
+    if padded.len() == 0 || padded.len() % AES_BLOCK_LEN != 0 {
+        return .None
+    }
+    let pad_len = padded[padded.len() - 1].to_u64()
+    if pad_len == 0 || pad_len > AES_BLOCK_LEN || pad_len > padded.len() {
+        return .None
+    }
+    let start = padded.len() - pad_len
+    let pos = start
+    while pos < padded.len() {
+        if padded[pos].to_u64() != pad_len {
+            return .None
+        }
+        pos += 1
+    }
+    .Some(padded.slice(0, start))
+}
+
+// ---------------------------------------------------------------------------
+// AES-256 (FIPS-197) and CBC
+
+const AES_S_BOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+const AES_INV_S_BOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+]
+
+priv fn mc_xtime(value: u8) -> u8 {
+    let high = (value >> 7) != 0
+    let doubled = ((value.to_u16() << 1) & 0xff).to_u8()
+    if high {
+        doubled ^ 0x1b
+    } else {
+        doubled
+    }
+}
+
+priv fn mc_gf_mul(a: u8, b: u8) -> u8 {
+    let acc: u8 = 0
+    let x = a
+    let y = b
+    let i: u64 = 0
+    while i < 8 {
+        if (y & 1) != 0 {
+            acc = acc ^ x
+        }
+        x = mc_xtime(x)
+        y = y >> 1
+        i += 1
+    }
+    acc
+}
+
+/// The 15 AES-256 round keys (240 bytes) for a 32-byte key.
+priv fn mc_aes256_expand(key: [u8; 32]) -> Vec<u8> {
+    let words: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < 32 {
+        words.push(key[pos])
+        pos += 1
+    }
+    let rcon: u8 = 1
+    let word: u64 = 8
+    while word < 60 {
+        let prev = (word - 1) * 4
+        let t0 = words[prev]
+        let t1 = words[prev + 1]
+        let t2 = words[prev + 2]
+        let t3 = words[prev + 3]
+        let x0: u8 = 0
+        let x1: u8 = 0
+        let x2: u8 = 0
+        let x3: u8 = 0
+        if word % 8 == 0 {
+            x0 = AES_S_BOX[t1.to_u64()] ^ rcon
+            x1 = AES_S_BOX[t2.to_u64()]
+            x2 = AES_S_BOX[t3.to_u64()]
+            x3 = AES_S_BOX[t0.to_u64()]
+            rcon = mc_xtime(rcon)
+        } else if word % 8 == 4 {
+            x0 = AES_S_BOX[t0.to_u64()]
+            x1 = AES_S_BOX[t1.to_u64()]
+            x2 = AES_S_BOX[t2.to_u64()]
+            x3 = AES_S_BOX[t3.to_u64()]
+        } else {
+            x0 = t0
+            x1 = t1
+            x2 = t2
+            x3 = t3
+        }
+        let base = (word - 8) * 4
+        words.push(words[base] ^ x0)
+        words.push(words[base + 1] ^ x1)
+        words.push(words[base + 2] ^ x2)
+        words.push(words[base + 3] ^ x3)
+        word += 1
+    }
+    words
+}
+
+priv fn mc_add_round_key(mut state: [u8; 16], round_keys: Vec<u8>, round: u64) {
+    let base = round * 16
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = state[pos] ^ round_keys[base + pos]
+        pos += 1
+    }
+}
+
+priv fn mc_sub_bytes(mut state: [u8; 16]) {
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = AES_S_BOX[state[pos].to_u64()]
+        pos += 1
+    }
+}
+
+priv fn mc_inv_sub_bytes(mut state: [u8; 16]) {
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = AES_INV_S_BOX[state[pos].to_u64()]
+        pos += 1
+    }
+}
+
+priv fn mc_shift_rows(mut state: [u8; 16]) {
+    let a = state[1]
+    state[1] = state[5]
+    state[5] = state[9]
+    state[9] = state[13]
+    state[13] = a
+    let b = state[2]
+    let c = state[6]
+    state[2] = state[10]
+    state[6] = state[14]
+    state[10] = b
+    state[14] = c
+    let d = state[15]
+    state[15] = state[11]
+    state[11] = state[7]
+    state[7] = state[3]
+    state[3] = d
+}
+
+priv fn mc_inv_shift_rows(mut state: [u8; 16]) {
+    let a = state[13]
+    state[13] = state[9]
+    state[9] = state[5]
+    state[5] = state[1]
+    state[1] = a
+    let b = state[2]
+    let c = state[6]
+    state[2] = state[10]
+    state[6] = state[14]
+    state[10] = b
+    state[14] = c
+    let d = state[3]
+    state[3] = state[7]
+    state[7] = state[11]
+    state[11] = state[15]
+    state[15] = d
+}
+
+priv fn mc_mix_columns(mut state: [u8; 16]) {
+    let col: u64 = 0
+    while col < 4 {
+        let at = col * 4
+        let a0 = state[at]
+        let a1 = state[at + 1]
+        let a2 = state[at + 2]
+        let a3 = state[at + 3]
+        let total = a0 ^ a1 ^ a2 ^ a3
+        state[at] = a0 ^ total ^ mc_xtime(a0 ^ a1)
+        state[at + 1] = a1 ^ total ^ mc_xtime(a1 ^ a2)
+        state[at + 2] = a2 ^ total ^ mc_xtime(a2 ^ a3)
+        state[at + 3] = a3 ^ total ^ mc_xtime(a3 ^ a0)
+        col += 1
+    }
+}
+
+priv fn mc_inv_mix_columns(mut state: [u8; 16]) {
+    let col: u64 = 0
+    while col < 4 {
+        let at = col * 4
+        let a0 = state[at]
+        let a1 = state[at + 1]
+        let a2 = state[at + 2]
+        let a3 = state[at + 3]
+        state[at] = mc_gf_mul(a0, 14) ^ mc_gf_mul(a1, 11) ^ mc_gf_mul(a2, 13) ^ mc_gf_mul(a3, 9)
+        state[at + 1] = mc_gf_mul(a0, 9) ^ mc_gf_mul(a1, 14) ^ mc_gf_mul(a2, 11) ^ mc_gf_mul(a3, 13)
+        state[at + 2] = mc_gf_mul(a0, 13) ^ mc_gf_mul(a1, 9) ^ mc_gf_mul(a2, 14) ^ mc_gf_mul(a3, 11)
+        state[at + 3] = mc_gf_mul(a0, 11) ^ mc_gf_mul(a1, 13) ^ mc_gf_mul(a2, 9) ^ mc_gf_mul(a3, 14)
+        col += 1
+    }
+}
+
+priv fn mc_aes256_encrypt_block(key: [u8; 32], input: [u8; 16]) -> [u8; 16] {
+    let round_keys = mc_aes256_expand(key)
+    let state: [u8; 16] = input
+    mc_add_round_key(mut state, round_keys.clone(), 0)
+    let round: u64 = 1
+    while round < 14 {
+        mc_sub_bytes(mut state)
+        mc_shift_rows(mut state)
+        mc_mix_columns(mut state)
+        mc_add_round_key(mut state, round_keys.clone(), round)
+        round += 1
+    }
+    mc_sub_bytes(mut state)
+    mc_shift_rows(mut state)
+    mc_add_round_key(mut state, round_keys, 14)
+    state
+}
+
+priv fn mc_aes256_decrypt_block(key: [u8; 32], input: [u8; 16]) -> [u8; 16] {
+    let round_keys = mc_aes256_expand(key)
+    let state: [u8; 16] = input
+    mc_add_round_key(mut state, round_keys.clone(), 14)
+    let round: i64 = 13
+    while round >= 1 {
+        mc_inv_shift_rows(mut state)
+        mc_inv_sub_bytes(mut state)
+        mc_add_round_key(mut state, round_keys.clone(), round.to_u64())
+        mc_inv_mix_columns(mut state)
+        round -= 1
+    }
+    mc_inv_shift_rows(mut state)
+    mc_inv_sub_bytes(mut state)
+    mc_add_round_key(mut state, round_keys, 0)
+    state
+}
+
+/// Raw CBC encryption over whole blocks (no padding).
+priv fn mc_cbc_encrypt(plain: [u8], key: [u8; 32], iv: [u8; 16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let previous: [u8; 16] = iv
+    let offset: u64 = 0
+    while offset + AES_BLOCK_LEN <= plain.len() {
+        let block: [u8; 16] = [0; 16]
+        let pos: u64 = 0
+        while pos < AES_BLOCK_LEN {
+            block[pos] = plain[offset + pos] ^ previous[pos]
+            pos += 1
+        }
+        let encrypted = mc_aes256_encrypt_block(key, block)
+        let j: u64 = 0
+        while j < AES_BLOCK_LEN {
+            out.push(encrypted[j])
+            j += 1
+        }
+        previous = encrypted
+        offset += AES_BLOCK_LEN
+    }
+    out
+}
+
+/// Raw CBC decryption over whole blocks (no padding).
+priv fn mc_cbc_decrypt(cipher: [u8], key: [u8; 32], iv: [u8; 16]) -> Option<Vec<u8>> {
+    if cipher.len() % AES_BLOCK_LEN != 0 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let previous: [u8; 16] = iv
+    let offset: u64 = 0
+    while offset + AES_BLOCK_LEN <= cipher.len() {
+        let block: [u8; 16] = [0; 16]
+        let pos: u64 = 0
+        while pos < AES_BLOCK_LEN {
+            block[pos] = cipher[offset + pos]
+            pos += 1
+        }
+        let decrypted = mc_aes256_decrypt_block(key, block)
+        let j: u64 = 0
+        while j < AES_BLOCK_LEN {
+            out.push(decrypted[j] ^ previous[j])
+            j += 1
+        }
+        previous = block
+        offset += AES_BLOCK_LEN
+    }
+    .Some(out)
+}
+
+priv fn mc_hex_eq(actual: [u8], expected_hex: str) -> bool {
+    std.bytes.eq(actual, std.enc.hex_decode_vec(expected_hex) ?? [])
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+test "media keys match WhatsApp HKDF-SHA256 vectors" {
+    let key: Vec<u8> = []
+    let i: u64 = 0
+    while i < 32 {
+        key.push(i.to_u8())
+        i += 1
+    }
+    let expanded = expand_media_key(key, "WhatsApp Music Artwork Keys") ?? []
+    assert mc_hex_eq(
+        expanded,
+        "7e8118adc593efbab3564bd1c11c16bf215fa9ee4b83c91b9878fbe04895379cbb30e875056436bf91a36f80c22be3ef8c3dd4822ed2140b4ded31e13bfded333e0ca74c166f6b46dd82cd39656a09c463d427103e1d14ef0f4ee035fcefa74d7d85b465c4d878f70a8cd03bbfdecb80",
+    )
+    let material: [u8; 32] = [0x5a; 32]
+    let group = derive_keys(material, .GroupHistory) ?? MediaKeys {}
+    assert mc_hex_eq(group.iv, "71bae6974461bf53abc89acdf9cabe19")
+    let wallpaper = derive_keys(material, .ChatWallpaperImage) ?? MediaKeys {}
+    assert mc_hex_eq(wallpaper.iv, "f3661159eb9d7f603756784d6e0d29dc")
+    let image = derive_keys(material, .Image) ?? MediaKeys {}
+    let sticker = derive_keys(material, .Sticker) ?? MediaKeys {}
+    assert image == sticker
+    let short: [u8; 31] = [0x5a; 31]
+    assert expand_media_key(short, "WhatsApp Image Keys") is .None
+}
+
+test "AES-256 matches FIPS-197 and CBC matches SP 800-38A" {
+    let key256: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ]
+    let plain: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ]
+    let block = mc_aes256_encrypt_block(key256, plain)
+    assert mc_hex_eq(block, "8ea2b7ca516745bfeafc49904b496089")
+    assert mc_aes256_decrypt_block(key256, block) == plain
+
+    let nist_key = std.enc.hex_decode_vec("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4") ?? []
+    let nist_iv = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f") ?? []
+    let nist_plain = std.enc.hex_decode_vec(
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+    ) ?? []
+    let key: [u8; 32] = mc_take32(nist_key, 0)
+    let iv: [u8; 16] = mc_take16(nist_iv, 0)
+    let cipher = mc_cbc_encrypt(nist_plain, key, iv)
+    assert mc_hex_eq(
+        cipher,
+        "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b",
+    )
+    let opened = mc_cbc_decrypt(cipher, key, iv) ?? []
+    assert std.bytes.eq(opened, nist_plain)
+}
+
+test "media blobs encrypt, authenticate and decrypt" {
+    let media_key: [u8; 32] = [0x42; 32]
+    let plaintext = "hello world"
+    let blob = encrypted_blob(plaintext, media_key, .Image) ?? []
+    assert mc_hex_eq(
+        blob,
+        "b34af29ac70238c7bd16ad009cd9ab524c4b68edbb17adcd16f1",
+    )
+    let opened = decrypted_blob(blob, media_key, .Image) ?? []
+    assert std.bytes.eq(opened, std.bytes.of_str(plaintext))
+
+    let plain_sha = std.crypto.sha256(plaintext)
+    let enc_sha = std.crypto.sha256(blob)
+    let checked = decrypted_blob_with_hashes(
+        blob,
+        media_key,
+        .Image,
+        Option.Some(enc_sha.clone().to_vec()),
+        Option.Some(plain_sha.clone().to_vec()),
+    ) ?? []
+    assert std.bytes.eq(checked, std.bytes.of_str(plaintext))
+    assert decrypted_blob_with_hashes(
+        blob,
+        media_key,
+        .Image,
+        Option.Some(std.crypto.sha256("other").to_vec()),
+        Option.None,
+    ) is .None
+    assert decrypted_blob_with_hashes(
+        blob,
+        media_key,
+        .Image,
+        Option.None,
+        Option.Some(std.crypto.sha256("other").to_vec()),
+    ) is .None
+
+    let bad_mac = blob.clone()
+    bad_mac[bad_mac.len() - 1] = bad_mac[bad_mac.len() - 1] ^ 1
+    assert decrypted_blob(bad_mac, media_key, .Image) is .None
+
+    // Valid MAC over a ciphertext whose final block has invalid PKCS#7 padding.
+    let keys = derive_keys(media_key, .Image) ?? MediaKeys {}
+    let forged = blob[0..blob.len() - MAC_LEN].to_vec()
+    forged[forged.len() - 1] = forged[forged.len() - 1] ^ 0xff
+    let mac = media_mac(keys.mac_key, keys.iv, forged)
+    let pos: u64 = 0
+    while pos < MAC_LEN {
+        forged.push(mac[pos])
+        pos += 1
+    }
+    assert decrypted_blob(forged, media_key, .Image) is .None
+
+    // Empty and exact-block plaintexts round-trip (the latter gains a full pad block).
+    let empty = encrypted_blob([], media_key, .Image) ?? []
+    assert decrypted_blob(empty, media_key, .Image) is .Some
+    let sixteen: [u8; 16] = [7; 16]
+    let block = encrypted_blob(sixteen, media_key, .Image) ?? []
+    assert decrypted_blob(block, media_key, .Image) is .Some
+    assert block.len() == 42
+}
+
+test "media type rules cover stickers and plaintext blobs" {
+    assert MediaType.Image.app_info() == "WhatsApp Image Keys"
+    assert MediaType.Sticker.app_info() == "WhatsApp Image Keys"
+    assert MediaType.Video.app_info() == "WhatsApp Video Keys"
+    assert MediaType.Ptt.app_info() == "WhatsApp Audio Keys"
+    assert MediaType.StickerPack.app_info() == "WhatsApp Sticker Pack Keys"
+    assert MediaType.StickerPackThumbnail.app_info() == "WhatsApp Sticker Pack Thumbnail Keys"
+    assert MediaType.GroupHistory.mms_type() == "group-history"
+    assert MediaType.Image.upload_path() == "/mms/image"
+    assert MediaType.ProductCatalogImage.upload_path() == "/product/image"
+    assert !MediaType.ProductCatalogImage.is_encrypted()
+    assert !MediaType.NewsletterMusicArtwork.is_encrypted()
+    assert MediaType.Sticker.is_encrypted()
+    assert media_type_uses_sidecar(.Audio)
+    assert media_type_uses_sidecar(.Ptt)
+    assert media_type_uses_sidecar(.Video)
+    assert media_type_uses_sidecar(.Gif)
+    assert !media_type_uses_sidecar(.Image)
+    assert !media_type_uses_sidecar(.Document)
+
+    let plain = "plain sticker bytes"
+    let plain_sha = std.crypto.sha256(plain)
+    let sticker = MediaMetadata {
+        media_type: .Sticker,
+        file_sha256: plain_sha.to_vec(),
+    }
+    let rule = decryption_rule(sticker.clone()) ?? .Plaintext { file_sha256: [] }
+    rule is .Plaintext
+    let opened = decrypt_media(sticker.clone(), plain) ?? []
+    assert std.bytes.eq(opened, std.bytes.of_str(plain))
+    assert decrypt_media(sticker, "tampered") is .None
+
+    let catalog = MediaMetadata {
+        media_type: .ProductCatalogImage,
+        file_sha256: plain_sha.to_vec(),
+    }
+    assert decryption_rule(catalog.clone()) is .Some
+    assert decrypt_media(catalog, plain) is .Some
+
+    let artwork = MediaMetadata { media_type: .MusicArtwork }
+    assert decryption_rule(artwork) is .None
+    let newsletter = MediaMetadata {
+        media_type: .NewsletterMusicArtwork,
+        file_sha256: plain_sha.to_vec(),
+    }
+    assert decryption_rule(newsletter) is .Some
+
+    let media_key: [u8; 32] = [0x11; 32]
+    let blob = encrypted_blob(plain, media_key, .Sticker) ?? []
+    let encrypted = MediaMetadata {
+        media_type: .Sticker,
+        media_key: media_key.to_vec(),
+        file_sha256: plain_sha.to_vec(),
+        file_enc_sha256: std.crypto.sha256(blob).to_vec(),
+        file_length: plain.len(),
+    }
+    assert decryption_rule(encrypted.clone()) is .Some
+    let sticker_bytes = decrypt_media(encrypted, blob) ?? []
+    assert std.bytes.eq(sticker_bytes, std.bytes.of_str(plain))
+}
+
+test "media metadata round-trips and rejects malformed bytes" {
+    let key32: [u8; 32] = [0x01; 32]
+    let sha32: [u8; 32] = [0x02; 32]
+    let enc32: [u8; 32] = [0x03; 32]
+    let meta = MediaMetadata {
+        media_type: .Sticker,
+        media_key: key32.to_vec(),
+        file_sha256: sha32.to_vec(),
+        file_enc_sha256: enc32.to_vec(),
+        file_length: 0x0102030405060708,
+    }
+    let encoded = meta.clone().encode() ?? []
+    assert encoded.len() == 10 + 33 + 33 + 33
+    assert encoded[0] == METADATA_VERSION
+    assert encoded[1] == 6
+    let decoded = MediaMetadata.decode(encoded.clone()) ?? MediaMetadata {}
+    assert decoded.media_type == .Sticker
+    assert std.bytes.eq(decoded.media_key, meta.media_key)
+    assert std.bytes.eq(decoded.file_sha256, meta.file_sha256)
+    assert std.bytes.eq(decoded.file_enc_sha256, meta.file_enc_sha256)
+    assert decoded.file_length == 0x0102030405060708
+    assert decoded.sticker_hash() is .Some
+
+    let bad_version = encoded.clone()
+    bad_version[0] = 2
+    assert MediaMetadata.decode(bad_version) is .None
+    let bad_type = encoded.clone()
+    bad_type[1] = 200
+    assert MediaMetadata.decode(bad_type) is .None
+    assert MediaMetadata.decode(encoded[0..encoded.len() - 1].to_vec()) is .None
+    let extra = encoded.clone()
+    extra.push(0)
+    assert MediaMetadata.decode(extra) is .None
+    assert MediaMetadata.decode("short") is .None
+
+    let by_enc_sha: [u8; 32] = [0x0a; 32]
+    let by_enc = MediaMetadata {
+        media_type: .Sticker,
+        file_enc_sha256: by_enc_sha.to_vec(),
+    }
+    assert by_enc.sticker_hash() is .Some
+    assert MediaMetadata { media_type: .Sticker }.sticker_hash() is .None
+    for tag in 0..17 {
+        let t = media_type_from_tag(tag.to_u8()) ?? .Image
+        assert media_type_tag(t) == tag.to_u8()
+    }
+    assert media_type_from_tag(17) is .None
+    for t in 0..17 {
+        assert media_type_from_tag(t.to_u8()) is .Some
+    }
+}
+
+test "sticker blob sidecar MACs cover each 64 KiB window" {
+    let media_key: [u8; 32] = [0x33; 32]
+    let keys = derive_keys(media_key, .Video) ?? MediaKeys {}
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < SIDECAR_CHUNK + 100 {
+        plain.push((i % 251).to_u8())
+        i += 1
+    }
+    let blob = encrypted_blob(plain, media_key, .Video) ?? []
+    let sidecar = streaming_sidecar(blob, media_key, .Video) ?? []
+    assert sidecar.len() == 20
+
+    let first_data: Vec<u8> = []
+    first_data.push_bytes(keys.iv)
+    first_data.push_bytes(blob[0..SIDECAR_CHUNK])
+    let first = std.crypto.hmac_sha256(keys.mac_key, first_data)
+    assert std.bytes.eq(sidecar[0..10], first[0..10])
+
+    let second_data: Vec<u8> = []
+    second_data.push_bytes(blob[SIDECAR_CHUNK - SIDECAR_OVERLAP..SIDECAR_CHUNK])
+    second_data.push_bytes(blob[SIDECAR_CHUNK..blob.len()])
+    let second = std.crypto.hmac_sha256(keys.mac_key, second_data)
+    assert std.bytes.eq(sidecar[10..20], second[0..10])
+}

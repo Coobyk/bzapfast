@@ -1,0 +1,1669 @@
+//! The camera capture pipeline, ported from the pure logic of `src/camera.rs`,
+//! `src/calls.rs` and `src/video_rate.rs`: which cameras exist and which one a
+//! call opens, choosing a capture mode to fit a call's budget and rate, pacing
+//! and thinning camera frames, converting each layout to YUV 4:2:0, and the
+//! bounded encode queue that lets a camera switch mid-call without stranding
+//! the engine on an old stream's frames or timestamps.
+//!
+//! Skipped, because they open devices, own threads, decode or use a clock:
+//! - listing and opening cameras (`cameras` here keeps the naming and
+//!   duplicate-dropping rules; the platform backends are not ported);
+//! - reading, skipping and stopping frames, the capture thread and its
+//!   `Read` outcome (a caller hands this module the frame it read);
+//! - MJPEG decoding through the `image` crate (`to_i420` returns `.None` for
+//!   `Pixel.Mjpeg`, so a decoded RGB frame is passed in as `Pixel.Rgb`);
+//! - the openh264 encoder and the H.264 access units it emits, and the
+//!   engine's `async_channel` hand-off (the queue is modelled in memory);
+//! - `Instant` and atomics, so a caller stamps each frame itself in
+//!   milliseconds and microseconds;
+//! - the viewfinder thread, the UI preview, logging and diagnostics.
+
+namespace zapfast_ui.camera_capture
+
+// ---------------------------------------------------------------------------
+// Device enumeration
+// ---------------------------------------------------------------------------
+
+/// One camera the machine reports: the id [`open_device`] takes back and the
+/// name a picker shows.
+@derive(Eq)
+pub struct CameraDevice {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// The cameras the machine reports.
+@derive(Eq)
+pub struct DeviceList {
+    pub cameras: Vec<CameraDevice> = []
+}
+
+/// The cameras ready to show: an unnamed camera is called "Camera", and one
+/// listed twice under the same name (a second device node for the same
+/// camera) is kept once, as the first.
+pub fn cameras(devices: [CameraDevice]) -> Vec<CameraDevice> {
+    let out: Vec<CameraDevice> = []
+    for device in devices {
+        let trimmed = device.name.trim()
+        let name = if trimmed.is_empty() { "Camera" } else { trimmed }
+        let seen = false
+        for kept in out.clone() {
+            if kept.name == name {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(CameraDevice { id: device.id.clone(), name: name })
+        }
+    }
+    out
+}
+
+/// Opens the camera `id`, or the first one when none is named. `.None` when
+/// nothing is connected.
+pub fn open_device(list: DeviceList, id: Option<str>) -> Option<CameraDevice> {
+    if list.cameras.is_empty() {
+        return .None
+    }
+    if id is .Some(named) {
+        if !named.is_empty() {
+            for device in list.cameras.clone() {
+                if device.id == named {
+                    return .Some(device.clone())
+                }
+            }
+        }
+    }
+    .Some(list.cameras[0].clone())
+}
+
+/// Reads the picker's "First camera" as a camera that exists.
+///
+/// A camera has no system default, so `None` means the first camera the
+/// machine reports. A camera the machine no longer has falls back the same
+/// way. A named camera is kept when the list is empty, since an empty list
+/// means discovery could not run, not that nothing is plugged in. `.None`
+/// comes back only when nothing is named and nothing is listed.
+pub fn default_camera(list: DeviceList, camera: Option<str>) -> Option<str> {
+    if camera is .Some(named) {
+        if !named.is_empty() {
+            if list.cameras.is_empty() {
+                return .Some(named.clone())
+            }
+            for device in list.cameras.clone() {
+                if device.id == named {
+                    return .Some(device.id.clone())
+                }
+            }
+        }
+    }
+    if list.cameras.is_empty() {
+        return .None
+    }
+    .Some(list.cameras[0].id.clone())
+}
+
+/// The camera picked that the machine no longer reports, which
+/// [`default_camera`] replaces with the first one it has. An empty list says
+/// nothing about what is plugged in, so it loses nothing.
+pub fn lost_camera(list: DeviceList, camera: Option<str>) -> Option<str> {
+    if camera is .Some(named) {
+        if !named.is_empty() {
+            if list.cameras.is_empty() {
+                return .None
+            }
+            for device in list.cameras.clone() {
+                if device.id == named {
+                    return .None
+                }
+            }
+            return .Some(named.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Mode negotiation
+// ---------------------------------------------------------------------------
+
+/// A pixel layout this module converts from.
+@derive(Copy, Eq)
+pub enum Pixel {
+    I420,
+    Nv12,
+    Yuyv,
+    Mjpeg,
+    Rgb,
+    Bgr,
+    Gray,
+}
+
+/// One way a camera can deliver: a size, a rate and a layout.
+@derive(Copy, Eq)
+pub struct Mode {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: u32 = 0
+    pub pixel: Pixel = .I420
+}
+
+/// The largest picture a call asks its camera for, either way round.
+pub const CAPTURE_BUDGET: (u64, u64) = (1280, 720)
+
+/// The rate a call plans for from what the driver reports. Windows cameras
+/// through Media Foundation can report 1 fps while delivering 15 or 30;
+/// planning for 1 fps sizes every frame for a whole second and makes every
+/// fifth one a keyframe, which floods the link until the measured cadence
+/// corrects it. Too high a guess only makes frames smaller until then, so a
+/// rate below 5 is taken as unknown.
+pub fn granted_fps(reported: u32) -> u32 {
+    if reported < 5 { 30 } else { reported }
+}
+
+/// How a call opens its camera: the mode picked for the budget and rate, the
+/// even size frames are delivered at, and the rate planned for.
+@derive(Copy, Eq)
+pub struct Plan {
+    pub mode: Mode = Mode {}
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub fps: u32 = 0
+}
+
+/// Opens the best mode for `budget` at `fps` and works out what the call gets
+/// from it: the camera's own shape within the budget, both sides even, and
+/// the rate a call plans for (see [`granted_fps`]).
+pub fn plan(modes: [Mode], budget: (u64, u64), fps: u32) -> Option<Plan> {
+    let selected = choose_mode(modes, budget, fps)?
+    let size = fit_even((selected.width.to_u64(), selected.height.to_u64()), budget)
+    .Some(Plan {
+        mode: selected,
+        width: size.0,
+        height: size.1,
+        fps: granted_fps(selected.fps),
+    })
+}
+
+/// The mode a call asks for: the largest size that fits the budget either
+/// way round at a usable rate, raw YUV before MJPEG at the same size since it
+/// costs no decoding. A camera with only bigger pictures gives its smallest.
+pub fn choose_mode(modes: [Mode], budget: (u64, u64), fps: u32) -> Option<Mode> {
+    let long = std.num.max(budget.0, budget.1)
+    let short = std.num.min(budget.0, budget.1)
+    let minimum = std.num.min(fps, 15)
+    let usable: Vec<Mode> = []
+    for mode in modes {
+        if mode.fps >= minimum && mode.width >= 2 && mode.height >= 2 {
+            usable.push(mode.clone())
+        }
+    }
+    let fitting: Vec<Mode> = []
+    for mode in usable.clone() {
+        if fits_mode(mode, long, short) {
+            fitting.push(mode.clone())
+        }
+    }
+    let pool = if fitting.is_empty() { usable } else { fitting }
+    let chosen: Option<Mode> = .None
+    let best_pixels: u64 = 0
+    let best_rate: u32 = 0
+    let best_preference: u32 = 0
+    for mode in pool {
+        let pixels = mode.width.to_u64() * mode.height.to_u64()
+        let size = if fits_mode(mode, long, short) {
+            pixels
+        } else {
+            std.u64.MAX - pixels
+        }
+        let rate = std.num.min(mode.fps, fps)
+        let preference = pixel_preference(mode.pixel)
+        let better = if chosen is .None {
+            true
+        } else if size != best_pixels {
+            size > best_pixels
+        } else if rate != best_rate {
+            rate > best_rate
+        } else {
+            // Ties go to the last mode, as `max_by_key` does.
+            preference >= best_preference
+        }
+        if better {
+            chosen = .Some(mode.clone())
+            best_pixels = size
+            best_rate = rate
+            best_preference = preference
+        }
+    }
+    chosen
+}
+
+/// Raw YUV first, then YUYV, then MJPEG; the rest cost a conversion.
+priv fn pixel_preference(pixel: Pixel) -> u32 {
+    match pixel {
+        .I420 => 3,
+        .Nv12 => 3,
+        .Yuyv => 2,
+        .Mjpeg => 1,
+        _ => 0,
+    }
+}
+
+/// Whether `mode` fits the budget either way round.
+priv fn fits_mode(mode: Mode, long: u64, short: u64) -> bool {
+    let width = mode.width.to_u64()
+    let height = mode.height.to_u64()
+    std.num.max(width, height) <= long && std.num.min(width, height) <= short
+}
+
+/// Rounds a non-negative value to an even count, at least 2.
+priv fn even(value: f64) -> u64 {
+    let rounded = std.f64.round(value).to_u64()
+    std.num.max((rounded / 2) * 2, 2)
+}
+
+/// Scales `size` to the largest even size with the same shape that fits
+/// `bounds` either way round, never upscaling.
+pub fn fit_even(size: (u64, u64), bounds: (u64, u64)) -> (u64, u64) {
+    if size.0 == 0 || size.1 == 0 {
+        return (even(bounds.0.to_f64()), even(bounds.1.to_f64()))
+    }
+    let long = std.num.max(bounds.0, bounds.1)
+    let short = std.num.min(bounds.0, bounds.1)
+    let fit_w = if size.0 >= size.1 { long } else { short }
+    let fit_h = if size.0 >= size.1 { short } else { long }
+    let scale = std.f64.min(
+        std.f64.min(
+            fit_w.to_f64() / size.0.to_f64(),
+            fit_h.to_f64() / size.1.to_f64(),
+        ),
+        1.0,
+    )
+    (even(size.0.to_f64() * scale), even(size.1.to_f64() * scale))
+}
+
+// ---------------------------------------------------------------------------
+// Frame pacing and thinning
+// ---------------------------------------------------------------------------
+
+/// One step of picture size and rate the call sends at: the picture's bounds
+/// either way round, the rate it plans for, and the bitrate ceiling it may
+/// reach before climbing to the next step.
+@derive(Copy, Eq)
+pub struct Quality {
+    pub long_side: u64 = 0
+    pub short_side: u64 = 0
+    pub fps: u32 = 0
+    pub max_bitrate: u32 = 0
+}
+
+/// How many camera frames to let go for each one sent, so the frames that are
+/// sent are evenly spaced: every `n`th frame of a steady camera is a steady
+/// stream. The factor that lands nearest the target wins, with ties going to
+/// the lower rate.
+pub fn decimation(camera_fps: u32, target_fps: u32) -> u32 {
+    let camera = std.num.max(camera_fps, 1)
+    let target = std.num.max(target_fps, 1).to_f64()
+    let best: u32 = 1
+    let best_distance = std.f64.abs(camera.to_f64() - target)
+    let n: u32 = 2
+    while n <= camera {
+        let distance = std.f64.abs(camera.to_f64() / n.to_f64() - target)
+        if distance < best_distance || (distance == best_distance && n > best) {
+            best = n
+            best_distance = distance
+        }
+        n += 1
+    }
+    best
+}
+
+/// The camera's real frame rate, measured over windows of thirty frames.
+/// Timestamps are monotonic microseconds.
+///
+/// A driver reports the rate it was set to, and a camera does not always
+/// keep to it: many slow down in a dim room, and a capture card runs at
+/// whatever its source does. Only a move two windows in a row agree on is
+/// taken, so a backlog handed over at once does not replan the stream.
+pub struct Cadence {
+    recent: Vec<i64> = []
+    basis: f64 = 1.0
+    /// The last window's rate, while it stood apart from the basis.
+    pending: Option<f64> = .None
+}
+
+/// Frames over which the rate is measured: thirty intervals.
+priv const CADENCE_WINDOW: u64 = 31
+/// How far the measured rate may drift from the planned one before the plan
+/// changes.
+priv const CADENCE_DRIFT: f64 = 1.0 / 6.0
+
+pub fn Cadence.new(planned_fps: f64) -> Cadence {
+    Cadence {
+        recent: [],
+        basis: std.f64.max(planned_fps, 1.0),
+        pending: .None,
+    }
+}
+
+/// One frame from the camera, taken at `at_us`. Returns the measured rate
+/// when it has moved far enough from the one planned for to plan again,
+/// which then becomes the new basis.
+pub fn Cadence.observe(mut c: Cadence, at_us: i64) -> Option<f64> {
+    c.recent.push(at_us)
+    if c.recent.len() < CADENCE_WINDOW {
+        return .None
+    }
+    let last = c.recent[c.recent.len() - 1]
+    let first = c.recent[0]
+    let span = if last > first { last - first } else { 0 }
+    let span = span.to_f64() / 1_000_000.0
+    // The window's last frame opens the next one, so no interval goes
+    // unmeasured.
+    let rest: Vec<i64> = []
+    rest.push(last)
+    c.recent = rest
+    if span <= 0.0 {
+        return .None
+    }
+    let measured = (CADENCE_WINDOW - 1).to_f64() / span
+    if drifted(measured, c.basis) {
+        let confirmed: Option<f64> = if c.pending is .Some(previous) {
+            if drifted(measured, previous) {
+                .None
+            } else {
+                .Some(measured)
+            }
+        } else {
+            .None
+        }
+        c.pending = .Some(measured)
+        if confirmed is .Some(value) {
+            c.pending = .None
+            c.basis = (value + measured) / 2.0
+            .Some(c.basis)
+        } else {
+            .None
+        }
+    } else {
+        c.pending = .None
+        .None
+    }
+}
+
+/// Whether `rate` is further than [`CADENCE_DRIFT`] from `from`.
+priv fn drifted(rate: f64, from: f64) -> bool {
+    std.f64.abs(rate - from) / from > CADENCE_DRIFT
+}
+
+/// Turns capture instants into evenly spaced RTP timestamps. `captured_us` is
+/// microseconds since this clock's start.
+pub struct FrameClock {
+    /// Microseconds between two sent frames.
+    period_us: f64 = 40_000.0
+    last: Option<u64> = .None
+}
+
+pub fn FrameClock.new(sent_fps: f64) -> FrameClock {
+    FrameClock {
+        period_us: 1_000_000.0 / std.f64.max(sent_fps, 1.0),
+        last: .None,
+    }
+}
+
+/// The same timeline, carried on after a frame `us` microseconds from its
+/// start: the next timestamp comes after it. `None` means nothing was sent
+/// yet, so the timeline starts afresh.
+pub fn FrameClock.after(mut c: FrameClock, us: Option<u64>) -> FrameClock {
+    if us is .Some(value) {
+        c.last = .Some(std.f64.ceil(value.to_f64() / c.period_us).to_u64())
+    }
+    c
+}
+
+/// The newest frame's time, in microseconds from the timeline's start.
+pub fn FrameClock.last_us(c: FrameClock) -> Option<u64> {
+    if c.last is .Some(slot) {
+        .Some(std.f64.round(slot.to_f64() * c.period_us).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// A new spacing from here on, keeping the timeline continuous.
+pub fn FrameClock.respace(mut c: FrameClock, sent_fps: f64) {
+    let last_us: Option<f64> = if c.last is .Some(slot) {
+        .Some(slot.to_f64() * c.period_us)
+    } else {
+        .None
+    }
+    c.period_us = 1_000_000.0 / std.f64.max(sent_fps, 1.0)
+    if last_us is .Some(us) {
+        c.last = .Some(std.f64.floor(us / c.period_us).to_u64())
+    }
+}
+
+/// The 90 kHz timestamp for a frame captured `captured_us` microseconds after
+/// the clock started. Strictly increasing.
+pub fn FrameClock.stamp(mut c: FrameClock, captured_us: u64) -> u32 {
+    let elapsed = captured_us.to_f64()
+    let slot = std.f64.round(elapsed / c.period_us).to_u64()
+    if c.last is .Some(last) {
+        if slot <= last {
+            slot = last + 1
+        }
+    }
+    c.last = .Some(slot)
+    let micros = slot.to_f64() * c.period_us
+    let ticks = std.f64.round(micros * 90.0 / 1_000.0).to_u64()
+    (ticks & std.u32.MAX.to_u64()).to_u32()
+}
+
+/// A size before the camera has delivered one.
+priv const NO_SIZE: (u64, u64) = (0, 0)
+
+/// How a camera's frames are being sent right now: at what size, how many of
+/// them, and how fast.
+@derive(Copy)
+pub struct SendPlan {
+    /// The camera's own picture, within the capture budget.
+    pub full: (u64, u64) = NO_SIZE
+    /// The camera's frame rate as last measured (or as the driver granted
+    /// it, to begin with).
+    pub camera_fps: f64 = 0.0
+    pub quality: Quality = Quality {}
+    /// The bitrate the encoder is told to run at.
+    pub bitrate: u32 = 0
+    /// The picture sent: the camera's own shape, within the quality's bounds.
+    pub size: (u64, u64) = NO_SIZE
+    /// One frame sent for every this many the camera gives.
+    pub every: u32 = 1
+}
+
+pub fn SendPlan.new(
+    full: (u64, u64),
+    camera_fps: f64,
+    quality: Quality,
+    bitrate: u32,
+) -> SendPlan {
+    let rounded = std.f64.clamp(
+        std.f64.round(camera_fps),
+        1.0,
+        std.u32.MAX.to_f64(),
+    ).to_u32()
+    SendPlan {
+        full: full,
+        camera_fps: camera_fps,
+        quality: quality,
+        bitrate: bitrate,
+        size: fit_even(full, (quality.long_side, quality.short_side)),
+        every: decimation(rounded, quality.fps),
+    }
+}
+
+/// Frames a second actually sent.
+pub fn SendPlan.sent_fps(p: SendPlan) -> f64 {
+    p.camera_fps / std.num.max(p.every, 1).to_f64()
+}
+
+/// Bytes in one YUV 4:2:0 picture of the size sent.
+pub fn SendPlan.frame_len(p: SendPlan) -> u64 {
+    p.size.0 * p.size.1 + 2 * (p.size.0 / 2) * (p.size.1 / 2)
+}
+
+/// Camera frames since the last one sent; the next is sent when this reaches
+/// zero. Thinning counts frames rather than elapsed time, since a steady
+/// camera's every `n`th frame is evenly spaced while elapsed-time thinning
+/// sends a jittery mix of intervals.
+pub struct Pacer {
+    pub countdown: u32 = 0
+}
+
+/// The first frame is sent at once.
+pub fn Pacer.new() -> Pacer {
+    Pacer { countdown: 0 }
+}
+
+/// Sends the next frame at once, as after a new plan or a new camera.
+pub fn Pacer.reset(mut p: Pacer) {
+    p.countdown = 0
+}
+
+/// Counts one camera frame: returns whether it is the one to send, and
+/// counts down to the next.
+pub fn Pacer.step(mut p: Pacer, every: u32) -> bool {
+    let send = p.countdown == 0
+    if send {
+        p.countdown = std.num.max(every, 1) - 1
+    } else {
+        p.countdown -= 1
+    }
+    send
+}
+
+/// Whether the next frame is due, without consuming it.
+pub fn Pacer.due(p: Pacer) -> bool {
+    p.countdown == 0
+}
+
+// ---------------------------------------------------------------------------
+// YUV 4:2:0 conversion
+// ---------------------------------------------------------------------------
+
+/// A YUV 4:2:0 picture with both sides even.
+pub struct I420 {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub y: Vec<u8> = []
+    pub u: Vec<u8> = []
+    pub v: Vec<u8> = []
+}
+
+/// The picture at `size`, packed as Y, then U, then V, nearest sample.
+pub fn I420.scale(picture: I420, size: (u64, u64)) -> Vec<u8> {
+    let width = size.0
+    let height = size.1
+    let chroma_w = width / 2
+    let chroma_h = height / 2
+    let out: Vec<u8> = []
+    out.push_bytes(sample(
+        picture.y.clone(),
+        (picture.width, picture.height),
+        (width, height),
+    ))
+    out.push_bytes(sample(
+        picture.u.clone(),
+        (picture.width / 2, picture.height / 2),
+        (chroma_w, chroma_h),
+    ))
+    out.push_bytes(sample(
+        picture.v.clone(),
+        (picture.width / 2, picture.height / 2),
+        (chroma_w, chroma_h),
+    ))
+    out
+}
+
+/// One plane at another size, taking the nearest sample.
+///
+/// The source column of every output column is worked out once per plane
+/// rather than once per pixel: a 1080p camera scaled for a call is a division
+/// per pixel otherwise, on the thread that has to keep up with the camera.
+priv fn sample(from: Vec<u8>, from_size: (u64, u64), to_size: (u64, u64)) -> Vec<u8> {
+    if from_size.0 == to_size.0 && from_size.1 == to_size.1 {
+        return from.slice(0, std.num.min(from.len(), to_size.0 * to_size.1))
+    }
+    let out: Vec<u8> = []
+    if to_size.0 == 0 || to_size.1 == 0 {
+        return out
+    }
+    let columns: Vec<u64> = []
+    let column: u64 = 0
+    while column < to_size.0 {
+        columns.push(column * from_size.0 / to_size.0)
+        column += 1
+    }
+    let row: u64 = 0
+    while row < to_size.1 {
+        let start = row * from_size.1 / to_size.1 * from_size.0
+        let row_holds = start + from_size.0 <= from.len()
+        let x: u64 = 0
+        while x < to_size.0 {
+            let source = columns[x]
+            if row_holds && source < from_size.0 {
+                out.push(from[start + source])
+            } else {
+                out.push(128u8)
+            }
+            x += 1
+        }
+        row += 1
+    }
+    out
+}
+
+/// Converts one camera frame to YUV 4:2:0, dropping an odd last row or
+/// column. YU12 requires even dimensions. `.None` when the data does not hold
+/// a whole frame, or for `Pixel.Mjpeg`, whose decoder is skipped.
+pub fn to_i420(pixel: Pixel, data: [u8], width: u64, height: u64) -> Option<I420> {
+    match pixel {
+        .I420 => planar_to_i420(data, width, height, width),
+        .Yuyv => yuyv_to_i420(data, width, height),
+        .Nv12 => nv12_to_i420(data, width, height, width),
+        .Mjpeg => .None,
+        .Rgb => rgb_to_i420(data, width, height, false),
+        .Bgr => rgb_to_i420(data, width, height, true),
+        .Gray => gray_to_i420(data, width, height),
+    }
+}
+
+/// V4L2 YU12 stores Y, U, V in one buffer; chroma rows have half the luma
+/// stride.
+pub fn planar_to_i420(
+    data: [u8],
+    width: u64,
+    height: u64,
+    stride: u64,
+) -> Option<I420> {
+    if width < 2
+        || height < 2
+        || width % 2 != 0
+        || height % 2 != 0
+        || stride < width
+        || stride % 2 != 0
+    {
+        return .None
+    }
+    let y_len = mul_opt(stride, height)?
+    let chroma_stride = stride / 2
+    let chroma_len = mul_opt(chroma_stride, height / 2)?
+    let total = add_opt(y_len, mul_opt(chroma_len, 2)?)?
+    if data.len() < total {
+        return .None
+    }
+    .Some(I420 {
+        width: width,
+        height: height,
+        y: plane(data.clone(), 0, stride, width, height),
+        u: plane(data.clone(), y_len, chroma_stride, width / 2, height / 2),
+        v: plane(
+            data,
+            y_len + chroma_len,
+            chroma_stride,
+            width / 2,
+            height / 2,
+        ),
+    })
+}
+
+/// Copies `rows` rows of `columns` bytes out of `data`, each `row_stride`
+/// apart, into one tight plane.
+priv fn plane(
+    data: [u8],
+    offset: u64,
+    row_stride: u64,
+    columns: u64,
+    rows: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let row: u64 = 0
+    while row < rows {
+        let start = offset + row * row_stride
+        out.push_bytes(data[start..start + columns])
+        row += 1
+    }
+    out
+}
+
+/// YUYV packs two pixels' luma and one shared pair of chroma samples into
+/// four bytes; chroma is averaged over the two rows each sample covers.
+pub fn yuyv_to_i420(data: [u8], width: u64, height: u64) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let pixels = mul_opt(width, height)?
+    let needed = mul_opt(pixels, 2)?
+    if even_w == 0 || even_h == 0 || data.len() < needed {
+        return .None
+    }
+    let stride = mul_opt(width, 2)?
+    let pairs = even_w / 2
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let line_start = row * stride
+        let line_end = line_start + even_w * 2
+        let line = data[line_start..line_end]
+        let column: u64 = 0
+        while column < even_w {
+            y.push(line[column * 2])
+            column += 1
+        }
+        if row % 2 == 0 {
+            let next_start = (row + 1) * stride
+            let next_end = next_start + even_w * 2
+            let next = data[next_start..next_end]
+            let pair: u64 = 0
+            while pair < pairs {
+                let at = pair * 4
+                let u_sum = line[at + 1].to_u64() + next[at + 1].to_u64()
+                let v_sum = line[at + 3].to_u64() + next[at + 3].to_u64()
+                u.push((u_sum / 2).to_u8())
+                v.push((v_sum / 2).to_u8())
+                pair += 1
+            }
+        }
+        row += 1
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// V4L2 NV12 stores the Y plane and then interleaved UV rows in one buffer,
+/// both with the driver's row stride. Apple's ISP pads its portrait modes'
+/// rows (720 wide in 768 bytes), so reading rows `width` apart shears them.
+pub fn nv12_to_i420(
+    data: [u8],
+    width: u64,
+    height: u64,
+    stride: u64,
+) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let chroma_rows = height / 2 + height % 2
+    let half_w_even = width / 2 + width % 2
+    let chroma_stride = std.num.max(stride, mul_opt(half_w_even, 2)?)
+    let y_len = mul_opt(stride, height)?
+    let total = add_opt(y_len, mul_opt(chroma_stride, chroma_rows)?)?
+    if even_w == 0 || even_h == 0 || stride < width || data.len() < total {
+        return .None
+    }
+    let y: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let start = row * stride
+        y.push_bytes(data[start..start + even_w])
+        row += 1
+    }
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let chroma_row: u64 = 0
+    while chroma_row < even_h / 2 {
+        let start = y_len + chroma_row * chroma_stride
+        let line = data[start..start + even_w]
+        let column: u64 = 0
+        while column < even_w / 2 {
+            u.push(line[column * 2])
+            v.push(line[column * 2 + 1])
+            column += 1
+        }
+        chroma_row += 1
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// BT.601 studio range, which is what H.264 decoders assume by default.
+pub fn rgb_to_i420(
+    data: [u8],
+    width: u64,
+    height: u64,
+    bgr: bool,
+) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let pixels = mul_opt(width, height)?
+    let needed = mul_opt(pixels, 3)?
+    if even_w == 0 || even_h == 0 || data.len() < needed {
+        return .None
+    }
+    let y: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let column: u64 = 0
+        while column < even_w {
+            let at = (row * width + column) * 3
+            let first = data[at].to_i64()
+            let second = data[at + 1].to_i64()
+            let third = data[at + 2].to_i64()
+            let r = if bgr { third } else { first }
+            let b = if bgr { first } else { third }
+            y.push(clamp_u8(shadow8(66 * r + 129 * second + 25 * b + 128) + 16))
+            column += 1
+        }
+        row += 1
+    }
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let column: u64 = 0
+        while column < even_w {
+            let sum_r: i64 = 0
+            let sum_g: i64 = 0
+            let sum_b: i64 = 0
+            let dy: u64 = 0
+            while dy < 2 {
+                let dx: u64 = 0
+                while dx < 2 {
+                    let at = ((row + dy) * width + (column + dx)) * 3
+                    let first = data[at].to_i64()
+                    let second = data[at + 1].to_i64()
+                    let third = data[at + 2].to_i64()
+                    sum_r += if bgr { third } else { first }
+                    sum_g += second
+                    sum_b += if bgr { first } else { third }
+                    dx += 1
+                }
+                dy += 1
+            }
+            let r = sum_r / 4
+            let g = sum_g / 4
+            let b = sum_b / 4
+            let uu = shadow8(-38 * r - 74 * g + 112 * b + 128) + 128
+            let vv = shadow8(112 * r - 94 * g - 18 * b + 128) + 128
+            u.push(clamp_u8(uu))
+            v.push(clamp_u8(vv))
+            column += 2
+        }
+        row += 2
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// A grey frame: the luma plane is the picture, the chroma planes are neutral.
+pub fn gray_to_i420(data: [u8], width: u64, height: u64) -> Option<I420> {
+    let even_w = width - (width % 2)
+    let even_h = height - (height % 2)
+    let needed = mul_opt(width, height)?
+    if even_w == 0 || even_h == 0 || data.len() < needed {
+        return .None
+    }
+    let y: Vec<u8> = []
+    let row: u64 = 0
+    while row < even_h {
+        let start = row * width
+        y.push_bytes(data[start..start + even_w])
+        row += 1
+    }
+    let chroma_len = even_w * even_h / 4
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let at: u64 = 0
+    while at < chroma_len {
+        u.push(128u8)
+        v.push(128u8)
+        at += 1
+    }
+    .Some(I420 {
+        width: even_w,
+        height: even_h,
+        y: y,
+        u: u,
+        v: v,
+    })
+}
+
+/// Arithmetic shift right by 8 bits, as Rust's signed `>>` on the BT.601
+/// terms, rounded toward negative infinity.
+priv fn shadow8(value: i64) -> i64 {
+    if value >= 0 {
+        value / 256
+    } else {
+        -((-value + 255) / 256)
+    }
+}
+
+priv fn clamp_u8(value: i64) -> u8 {
+    std.num.clamp(value, 0, 255).to_u8()
+}
+
+priv fn mul_opt(a: u64, b: u64) -> Option<u64> {
+    let value: Option<u64> = try {
+        .Some(std.u64.checked_mul(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+    value
+}
+
+priv fn add_opt(a: u64, b: u64) -> Option<u64> {
+    let value: Option<u64> = try {
+        .Some(std.u64.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Encode queue
+// ---------------------------------------------------------------------------
+
+/// The queue holds this many encoded frames before the newest is dropped.
+pub const QUEUE_CAPACITY: u64 = 4
+/// How long after a dropped frame waits before another resync keyframe is
+/// worth sending, so a queue that is full because the path is short is not
+/// filled with keyframes.
+pub const RESYNC_GAP_MS: i64 = 500
+
+/// One encoded access unit on its way to the engine.
+@derive(Eq)
+pub struct EncodedFrame {
+    /// The camera that produced it, across a switch.
+    pub camera: u64 = 0
+    /// The 90 kHz capture timestamp.
+    pub timestamp: u32 = 0
+    /// The access unit's length in bytes.
+    pub bytes: u64 = 0
+    /// Whether the peer's decoder can start from this frame.
+    pub keyframe: bool = false
+}
+
+/// What became of a frame handed to the queue.
+@derive(Copy, Eq)
+pub enum Sent {
+    /// Stored for the engine.
+    Queued,
+    /// The queue is full: the wire is behind.
+    Full,
+    /// Another camera has started.
+    Stopped,
+}
+
+/// Where a call's encoded camera frames go, for the whole call: one bounded
+/// queue the engine reads, and the camera that is allowed to write to it.
+///
+/// Both outlive any one camera. A camera switched mid-call starts a fresh
+/// encoder of its own, and the frames the old one left queued must be let go
+/// so the new camera's first frame, a keyframe, is the next the engine sends.
+/// The newest frame's time is carried across too, so the new camera's first
+/// timestamp follows the last one sent instead of starting again from zero.
+pub struct FrameLine {
+    pub capacity: u64 = QUEUE_CAPACITY
+    pub queue: Vec<EncodedFrame> = []
+    /// The camera that may send: each start takes the next number.
+    pub current: u64 = 0
+    /// The newest frame's time, in microseconds from the line's origin.
+    pub latest_us: Option<u64> = .None
+}
+
+pub fn FrameLine.new(capacity: u64) -> FrameLine {
+    FrameLine {
+        capacity: std.num.max(capacity, 1),
+        queue: [],
+        current: 0,
+        latest_us: .None,
+    }
+}
+
+/// Makes the next camera the only one that may send, lets go of frames the
+/// one before left queued, and returns the new camera's number and the time
+/// of the last frame stamped.
+pub fn FrameLine.next_camera(mut l: FrameLine) -> (u64, Option<u64>) {
+    l.current += 1
+    l.queue.clear()
+    (l.current, l.latest_us)
+}
+
+/// Queues `frame`, stamped `us` from the origin, if camera `id` is still the
+/// one that may send.
+pub fn FrameLine.send(
+    mut l: FrameLine,
+    id: u64,
+    frame: EncodedFrame,
+    us: Option<u64>,
+) -> Sent {
+    if l.current != id {
+        return .Stopped
+    }
+    if us is .Some(value) {
+        if l.latest_us is .Some(latest) {
+            if value > latest {
+                l.latest_us = .Some(value)
+            }
+        } else {
+            l.latest_us = .Some(value)
+        }
+    }
+    if l.queue.len() >= l.capacity {
+        return .Full
+    }
+    let queued = frame.clone()
+    queued.camera = id
+    l.queue.push(queued)
+    .Queued
+}
+
+/// The oldest frame ready for the engine.
+pub fn FrameLine.take(mut l: FrameLine) -> Option<EncodedFrame> {
+    if l.queue.is_empty() {
+        return .None
+    }
+    let first = l.queue[0].clone()
+    l.queue = l.queue.slice(1, l.queue.len())
+    .Some(first)
+}
+
+/// Frames waiting for the engine.
+pub fn FrameLine.len(l: FrameLine) -> u64 {
+    l.queue.len()
+}
+
+/// Whether the queue is empty.
+pub fn FrameLine.is_empty(l: FrameLine) -> bool {
+    l.queue.is_empty()
+}
+
+/// Whether the lost frame waits for a keyframe before normal sending resumes.
+/// A delta frame the peer cannot decode only adds to a queue that is already
+/// full, so after a drop only a keyframe is worth sending, and not too often.
+@derive(Copy)
+pub struct Resync {
+    pub pending: bool = false
+    pub resynced_at_ms: Option<i64> = .None
+}
+
+pub fn Resync.new() -> Resync {
+    Resync {}
+}
+
+/// The engine could not take a frame: the peer's decoder has lost its
+/// reference and only a keyframe can start it again.
+pub fn Resync.dropped(mut r: Resync) {
+    r.pending = true
+}
+
+/// A frame reached the engine; a keyframe ends the resync.
+pub fn Resync.queued(mut r: Resync, keyframe: bool) {
+    if keyframe {
+        r.pending = false
+    }
+}
+
+/// What to do with the frame due now.
+@derive(Copy, Eq)
+pub struct FrameDecision {
+    pub encode: bool = false
+    pub keyframe: bool = false
+}
+
+/// Decides what to do with the frame due now. `requested_keyframe` is the
+/// engine's request since the last encoded frame. When resyncing, an encoded
+/// frame is a keyframe, and none is sent until [`RESYNC_GAP_MS`] has passed
+/// since the last resync keyframe.
+pub fn Resync.decide(mut r: Resync, now_ms: i64, requested_keyframe: bool) -> FrameDecision {
+    let due = r.pending && resync_due(r, now_ms)
+    let encode = !r.pending || due
+    let keyframe = encode && (requested_keyframe || due)
+    if due {
+        r.resynced_at_ms = .Some(now_ms)
+    }
+    FrameDecision {
+        encode: encode,
+        keyframe: keyframe,
+    }
+}
+
+priv fn resync_due(r: Resync, now_ms: i64) -> bool {
+    if r.resynced_at_ms is .Some(at) {
+        if now_ms > at {
+            now_ms - at >= RESYNC_GAP_MS
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+/// The capture loop's encode queue: the bounded line to the engine, the
+/// camera that may send, the engine's keyframe request, and the resync after
+/// a dropped frame.
+pub struct EncodeQueue {
+    pub line: FrameLine = FrameLine {}
+    /// Set when the engine needs a keyframe; the next encoded frame is one.
+    pub keyframe: bool = false
+    pub resync: Resync = Resync {}
+    /// The camera that may send.
+    pub camera: u64 = 0
+    /// How many frames were dropped because the queue was full.
+    pub queue_drops: u64 = 0
+}
+
+pub fn EncodeQueue.new() -> EncodeQueue {
+    EncodeQueue {
+        line: FrameLine.new(QUEUE_CAPACITY),
+        keyframe: false,
+        resync: Resync.new(),
+        camera: 0,
+        queue_drops: 0,
+    }
+}
+
+/// Starts a new camera on the line; its number and the newest timestamp to
+/// carry its frame clock on from.
+pub fn EncodeQueue.next_camera(mut q: EncodeQueue) -> (u64, Option<u64>) {
+    let started = q.line.next_camera()
+    q.camera = started.0
+    started
+}
+
+/// The engine asked for a keyframe.
+pub fn EncodeQueue.request_keyframe(mut q: EncodeQueue) {
+    q.keyframe = true
+}
+
+/// Decides whether the frame due now is encoded and whether it starts a new
+/// reference. The keyframe request is consumed only when a frame is encoded.
+pub fn EncodeQueue.decide(mut q: EncodeQueue, now_ms: i64) -> FrameDecision {
+    let decision = q.resync.decide(now_ms, q.keyframe)
+    if decision.encode {
+        q.keyframe = false
+    }
+    decision
+}
+
+/// Hands an encoded frame to the engine's queue. A full queue drops the frame
+/// and starts a resync; a camera that has been replaced is refused.
+pub fn EncodeQueue.send(
+    mut q: EncodeQueue,
+    decision: FrameDecision,
+    timestamp: u32,
+    bytes: u64,
+    us: Option<u64>,
+) -> Sent {
+    let frame = EncodedFrame {
+        camera: q.camera,
+        timestamp: timestamp,
+        bytes: bytes,
+        keyframe: decision.keyframe,
+    }
+    let sent = q.line.send(q.camera, frame, us)
+    match sent {
+        .Queued => {
+            q.resync.queued(decision.keyframe)
+        }
+        .Full => {
+            q.resync.dropped()
+            q.queue_drops += 1
+        }
+        .Stopped => {}
+    }
+    sent
+}
+
+/// The oldest frame the engine can take.
+pub fn EncodeQueue.take(mut q: EncodeQueue) -> Option<EncodedFrame> {
+    q.line.take()
+}
+
+/// Frames waiting for the engine.
+pub fn EncodeQueue.len(q: EncodeQueue) -> u64 {
+    q.line.len()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "camera names are trimmed, blank ones named and duplicates dropped" {
+    let listed = cameras([
+        CameraDevice { id: "0", name: "  FaceTime HD  " },
+        CameraDevice { id: "1", name: "" },
+        CameraDevice { id: "2", name: "FaceTime HD" },
+        CameraDevice { id: "3", name: "   " },
+    ])
+    assert listed.len() == 2
+    assert listed[0].id == "0"
+    assert listed[0].name == "FaceTime HD"
+    assert listed[1].id == "1"
+    assert listed[1].name == "Camera"
+}
+
+test "an unused camera falls back to the first that exists" {
+    let list = DeviceList {
+        cameras: [
+            CameraDevice { id: "0", name: "Built-in" },
+            CameraDevice { id: "1", name: "USB" },
+        ],
+    }
+    assert default_camera(list.clone(), .None) == .Some("0")
+    assert default_camera(list.clone(), .Some("1")) == .Some("1")
+    assert default_camera(list.clone(), .Some("gone")) == .Some("0")
+    assert default_camera(list.clone(), .Some("")) == .Some("0")
+    let empty = DeviceList {}
+    assert default_camera(empty.clone(), .Some("1")) == .Some("1")
+    assert (default_camera(empty, .None) is .None)
+}
+
+test "a lost camera is named only when the list is known" {
+    let list = DeviceList {
+        cameras: [CameraDevice { id: "0", name: "Built-in" }],
+    }
+    assert lost_camera(list.clone(), .Some("gone")) == .Some("gone")
+    assert (lost_camera(list.clone(), .Some("0")) is .None)
+    assert (lost_camera(list, .Some("")) is .None)
+    let empty = DeviceList {}
+    assert (lost_camera(empty, .Some("gone")) is .None)
+}
+
+test "opening a camera picks the named one or the first" {
+    let list = DeviceList {
+        cameras: [
+            CameraDevice { id: "0", name: "Built-in" },
+            CameraDevice { id: "1", name: "USB" },
+        ],
+    }
+    assert (open_device(list.clone(), .Some("1")) ?? CameraDevice {}).name == "USB"
+    assert (open_device(list.clone(), .None) ?? CameraDevice {}).id == "0"
+    assert (open_device(list.clone(), .Some("gone")) ?? CameraDevice {}).id == "0"
+    assert (open_device(DeviceList {}, .None) is .None)
+}
+
+test "an i420 only mode is usable without a format fallback" {
+    let mode = Mode { width: 1280, height: 720, fps: 30, pixel: .I420 }
+    let chosen = choose_mode([mode], (1280, 720), 25)
+    assert chosen is .Some(_)
+    let picked = chosen ?? Mode {}
+    assert picked == mode
+}
+
+test "a call asks for the largest mode that fits at a usable rate" {
+    let modes = [
+        Mode { width: 1920, height: 1080, fps: 30, pixel: .Mjpeg },
+        Mode { width: 1280, height: 720, fps: 30, pixel: .Mjpeg },
+        Mode { width: 1280, height: 720, fps: 10, pixel: .Yuyv },
+        Mode { width: 640, height: 480, fps: 30, pixel: .Yuyv },
+    ]
+    let chosen = choose_mode(modes, (1280, 720), 20) ?? Mode {}
+    assert chosen.width == 1280
+    assert chosen.height == 720
+    assert chosen.pixel == .Mjpeg
+    let tie = [
+        Mode { width: 640, height: 480, fps: 30, pixel: .Mjpeg },
+        Mode { width: 640, height: 480, fps: 30, pixel: .Yuyv },
+    ]
+    assert (choose_mode(tie, (1280, 720), 20) ?? Mode {}).pixel == .Yuyv
+    let big = [
+        Mode { width: 3840, height: 2160, fps: 30, pixel: .Mjpeg },
+        Mode { width: 1920, height: 1080, fps: 30, pixel: .Mjpeg },
+    ]
+    assert (choose_mode(big, (1280, 720), 20) ?? Mode {}).width == 1920
+    let upright = [Mode { width: 720, height: 1280, fps: 30, pixel: .Nv12 }]
+    assert (choose_mode(upright, (1280, 720), 20) ?? Mode {}).height == 1280
+}
+
+test "a plan pairs the chosen mode with its even size and planned rate" {
+    let modes = [Mode { width: 1920, height: 1080, fps: 30, pixel: .Yuyv }]
+    let opened = plan(modes, CAPTURE_BUDGET, 30) ?? Plan {}
+    assert opened.width == 1280
+    assert opened.height == 720
+    assert opened.fps == 30
+    assert opened.mode.width == 1920
+    let smaller = [Mode { width: 1280, height: 720, fps: 30, pixel: .Yuyv }]
+    let preview = plan(smaller, CAPTURE_BUDGET, 25) ?? Plan {}
+    assert preview.width == 1280
+    assert preview.height == 720
+    let none: [Mode; 0] = []
+    assert (plan(none, CAPTURE_BUDGET, 25) is .None)
+}
+
+test "the size fits the budget either way round without upscaling" {
+    assert fit_even((1920, 1080), (1280, 720)) == (1280, 720)
+    assert fit_even((1080, 1920), (1280, 720)) == (720, 1280)
+    assert fit_even((640, 480), (1280, 720)) == (640, 480)
+    assert fit_even((641, 481), (1280, 720)) == (640, 480)
+}
+
+test "an implausibly low reported rate is planned as thirty" {
+    assert granted_fps(0) == 30
+    assert granted_fps(1) == 30
+    assert granted_fps(4) == 30
+    assert granted_fps(5) == 5
+    assert granted_fps(15) == 15
+}
+
+test "the frames sent are every nth the camera gives" {
+    assert decimation(50, 20) == 3
+    assert decimation(60, 20) == 3
+    assert decimation(30, 20) == 2
+    assert decimation(40, 16) == 3
+    assert decimation(30, 15) == 2
+    assert decimation(25, 20) == 1
+    assert decimation(20, 20) == 1
+    assert decimation(15, 20) == 1
+    assert decimation(0, 20) == 1
+}
+
+test "the pacer sends every nth frame and at once after a replan" {
+    let pacer = Pacer.new()
+    let sent: Vec<bool> = []
+    let frame: u32 = 0
+    while frame < 7 {
+        sent.push(pacer.step(3))
+        frame += 1
+    }
+    assert sent == [true, false, false, true, false, false, true]
+    pacer.reset()
+    assert pacer.due()
+    assert pacer.step(3)
+    assert !pacer.due()
+}
+
+test "a send plan sizes the picture and counts one frame" {
+    let quality = Quality {
+        long_side: 1280,
+        short_side: 720,
+        fps: 25,
+        max_bitrate: 1_800_000,
+    }
+    let plan = SendPlan.new((1920, 1080), 30.0, quality, 700_000)
+    assert plan.size == (1280, 720)
+    assert plan.every == 1
+    assert (plan.sent_fps() - 30.0).abs() < 0.001
+    assert plan.frame_len() == 1280 * 720 + 2 * 640 * 360
+    let thinned = SendPlan.new((1920, 1080), 50.0, quality, 700_000)
+    assert thinned.every == 2
+    assert (thinned.sent_fps() - 25.0).abs() < 0.001
+    let portrait = SendPlan.new((1080, 1920), 30.0, quality, 700_000)
+    assert portrait.size == (720, 1280)
+}
+
+test "capture jitter does not reach the timestamps" {
+    let clock = FrameClock.new(50.0 / 3.0)
+    let stamps: Vec<u32> = []
+    for ms in [0u64, 62, 118, 181, 239] {
+        stamps.push(clock.stamp(ms * 1_000))
+    }
+    assert stamps == [0, 5400, 10800, 16200, 21600]
+    assert clock.stamp(361_000) == 32_400
+    let again = clock.stamp(362_000)
+    assert again > 32_400
+}
+
+test "a camera started mid call carries on the timeline" {
+    let first = FrameClock.new(30.0)
+    let last = first.stamp(2_000_000)
+    let carried = first.last_us() ?? 0
+    let second_clock = FrameClock.new(25.0)
+    let second = second_clock.after(.Some(carried))
+    let next = second.stamp(2_000_000)
+    assert next > last
+    let restarted = FrameClock.new(25.0)
+    assert restarted.stamp(0) < last
+}
+
+test "a new frame rate keeps the timeline continuous" {
+    let clock = FrameClock.new(20.0)
+    assert clock.stamp(1_000_000) == 90_000
+    clock.respace(15.0)
+    assert clock.stamp(1_066_000) == 96_000
+}
+
+test "a camera keeping its rate is left alone and one that slows down is replanned" {
+    let steady = Cadence.new(50.0)
+    let frame: i64 = 0
+    while frame < 100 {
+        assert (steady.observe(frame * 20_000) is .None)
+        frame += 1
+    }
+    let dim = Cadence.new(30.0)
+    let noticed = false
+    let noticed_at: i64 = -1
+    let measured_at_notice: f64 = 0.0
+    let frame: i64 = 0
+    while frame < 62 {
+        let result = dim.observe(frame * 66_667)
+        if result is .Some(measured) {
+            noticed = true
+            noticed_at = frame
+            measured_at_notice = measured
+        }
+        frame += 1
+    }
+    assert noticed
+    assert noticed_at == 60
+    assert (measured_at_notice - 15.0).abs() < 0.1
+    let quiet: i64 = 62
+    while quiet < 150 {
+        let result = dim.observe(quiet * 66_667)
+        assert result is .None
+        quiet += 1
+    }
+}
+
+test "a backlog handed over at once does not replan the camera" {
+    let cadence = Cadence.new(50.0)
+    let at: i64 = 0
+    let n: i64 = 0
+    while n < 30 {
+        at += 20_000
+        assert (cadence.observe(at) is .None)
+        n += 1
+    }
+    let m: i64 = 0
+    while m < 30 {
+        if m < 14 {
+            at += 1_000
+        } else {
+            at += 20_000
+        }
+        assert (cadence.observe(at) is .None)
+        m += 1
+    }
+}
+
+test "yu12 keeps luma and separate chroma planes" {
+    let data: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 40, 50, 180, 200]
+    let picture = to_i420(.I420, data, 4, 2) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert picture.u == [40, 50]
+    assert picture.v == [180, 200]
+    assert picture.scale((4, 2)) == [1, 2, 3, 4, 5, 6, 7, 8, 40, 50, 180, 200]
+}
+
+test "yu12 skips padding in each plane" {
+    let data: [u8; 12] = [1, 2, 99, 99, 3, 4, 99, 99, 50, 99, 200, 99]
+    let picture = planar_to_i420(data, 2, 2, 4) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4]
+    assert picture.u == [50]
+    assert picture.v == [200]
+}
+
+test "yu12 refuses short frames and invalid layouts" {
+    let full: [u8; 12] = [0; 12]
+    let length: u64 = 0
+    while length < 12 {
+        assert (planar_to_i420(full[0..length], 2, 2, 4) is .None)
+        length += 1
+    }
+    let zeros: [u8; 32] = [0; 32]
+    assert (planar_to_i420(zeros, 0, 2, 2) is .None)
+    assert (planar_to_i420(zeros, 2, 0, 2) is .None)
+    assert (planar_to_i420(zeros, 3, 2, 4) is .None)
+    assert (planar_to_i420(zeros, 2, 3, 2) is .None)
+    assert (planar_to_i420(zeros, 4, 2, 2) is .None)
+    assert (planar_to_i420(zeros, 2, 2, 3) is .None)
+    assert (planar_to_i420(zeros, 2, 2, std.u64.MAX - 1) is .None)
+}
+
+test "yuyv keeps every luma sample and averages chroma down" {
+    let data: [u8; 8] = [10, 100, 20, 200, 30, 110, 40, 210]
+    let picture = to_i420(.Yuyv, data, 2, 2) ?? I420 {}
+    assert picture.y == [10, 20, 30, 40]
+    assert picture.u == [105]
+    assert picture.v == [205]
+}
+
+test "nv12 splits its interleaved chroma" {
+    let data: [u8; 6] = [1, 2, 3, 4, 50, 60]
+    let picture = to_i420(.Nv12, data, 2, 2) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4]
+    assert picture.u == [50]
+    assert picture.v == [60]
+}
+
+test "nv12 skips padding in luma and chroma rows" {
+    let data: [u8; 12] = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60, 0, 0]
+    let picture = nv12_to_i420(data, 2, 2, 4) ?? I420 {}
+    assert picture.y == [1, 2, 3, 4]
+    assert picture.u == [50]
+    assert picture.v == [60]
+}
+
+test "nv12 refuses short frames and strides narrower than the picture" {
+    let short: [u8; 10] = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60]
+    assert (nv12_to_i420(short, 2, 2, 4) is .None)
+    let narrow: [u8; 6] = [1, 2, 3, 4, 50, 60]
+    assert (nv12_to_i420(narrow, 2, 2, 1) is .None)
+    let empty: [u8; 0] = []
+    assert (nv12_to_i420(empty, std.u64.MAX, 2, std.u64.MAX) is .None)
+}
+
+test "white and black land at the ends of studio range" {
+    let white = to_i420(.Rgb, [255u8; 12], 2, 2) ?? I420 {}
+    assert white.y == [235, 235, 235, 235]
+    assert white.u == [128]
+    let black = to_i420(.Bgr, [0u8; 12], 2, 2) ?? I420 {}
+    assert black.y == [16, 16, 16, 16]
+}
+
+test "an odd or short frame is cropped or refused" {
+    let gray: [u8; 15] = [7; 15]
+    let picture = to_i420(.Gray, gray, 5, 3) ?? I420 {}
+    assert picture.width == 4
+    assert picture.height == 2
+    let short: [u8; 4] = [0; 4]
+    assert (to_i420(.Yuyv, short, 2, 2) is .None)
+}
+
+test "mjpeg is left to the image decoder" {
+    let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
+    assert (to_i420(.Mjpeg, jpeg, 4, 2) is .None)
+}
+
+test "a frame is scaled into the delivered size" {
+    let picture = I420 {
+        width: 4,
+        height: 4,
+        y: [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ],
+        u: [1, 2, 3, 4],
+        v: [5, 6, 7, 8],
+    }
+    assert picture.scale((2, 2)) == [0, 2, 8, 10, 1, 5]
+}
+
+test "the queue holds frames up to its bound and drops when full" {
+    let line = FrameLine.new(2)
+    let (camera, carried) = line.next_camera()
+    assert camera == 1
+    assert (carried is .None)
+    let frame = EncodedFrame { timestamp: 10, bytes: 100, keyframe: true }
+    assert line.send(camera, frame.clone(), .Some(10)) is .Queued
+    assert line.send(camera, frame.clone(), .Some(20)) is .Queued
+    assert line.len() == 2
+    assert line.send(camera, frame, .Some(30)) is .Full
+    assert line.len() == 2
+    let first = line.take() ?? EncodedFrame {}
+    assert first.timestamp == 10
+    assert first.camera == camera
+    assert !line.is_empty()
+}
+
+test "a new camera takes the line and lets the old frames go" {
+    let line = FrameLine.new(4)
+    let (first, _) = line.next_camera()
+    let frame = EncodedFrame { timestamp: 10, bytes: 100 }
+    assert line.send(first, frame.clone(), .Some(10_000)) is .Queued
+    let (second, carried) = line.next_camera()
+    assert second == first + 1
+    assert carried == .Some(10_000)
+    assert line.is_empty()
+    // The camera that was replaced can no longer queue frames.
+    assert line.send(first, frame.clone(), .None) is .Stopped
+    assert line.send(second, frame, .Some(5_000)) is .Queued
+    assert line.take() is .Some(_)
+}
+
+test "the queue carries the newest timestamp across cameras" {
+    let queue = EncodeQueue.new()
+    let (first, carried) = queue.next_camera()
+    assert (carried is .None)
+    let decision = FrameDecision { encode: true, keyframe: true }
+    assert queue.send(decision, 100, 500, .Some(20_000)) is .Queued
+    assert queue.send(decision, 200, 500, .Some(40_000)) is .Queued
+    assert queue.send(decision, 300, 500, .Some(30_000)) is .Queued
+    let (second, carried) = queue.next_camera()
+    assert second == 2
+    assert carried == .Some(40_000)
+    assert queue.len() == 0
+}
+
+test "a dropped frame waits for a keyframe before more are sent" {
+    let queue = EncodeQueue.new()
+    let (camera, _) = queue.next_camera()
+    let encode = FrameDecision { encode: true, keyframe: true }
+    assert camera == 1
+    let sends: u64 = 0
+    while sends < QUEUE_CAPACITY {
+        assert queue.send(encode, 100, 500, .Some(10_000)) is .Queued
+        sends += 1
+    }
+    assert queue.send(encode, 200, 500, .Some(20_000)) is .Full
+    assert queue.queue_drops == 1
+    // The engine takes one frame, freeing space: the frame due now is a
+    // keyframe and starts the decoder afresh.
+    assert queue.take() is .Some(_)
+    let first = queue.decide(1_000)
+    assert first.encode
+    assert first.keyframe
+    assert queue.send(first, 300, 500, .Some(30_000)) is .Queued
+    // A second drop starts resync again; no frame goes out until the gap has
+    // passed since the resync keyframe.
+    assert queue.send(encode, 400, 500, .Some(40_000)) is .Full
+    assert queue.queue_drops == 2
+    let blocked = queue.decide(1_100)
+    assert !blocked.encode
+    assert !blocked.keyframe
+    let resumed = queue.decide(1_500)
+    assert resumed.encode
+    assert resumed.keyframe
+}
+
+test "a keyframe request is consumed only by an encoded frame" {
+    let queue = EncodeQueue.new()
+    queue.next_camera()
+    queue.request_keyframe()
+    let keyframe = queue.decide(0)
+    assert keyframe.encode
+    assert keyframe.keyframe
+    assert !queue.keyframe
+    let delta = queue.decide(10)
+    assert delta.encode
+    assert !delta.keyframe
+    // While resyncing and the gap has not passed, nothing is encoded and a
+    // keyframe request is kept for the frame that is.
+    let busy = EncodeQueue.new()
+    busy.next_camera()
+    let encode = FrameDecision { encode: true, keyframe: true }
+    let sends: u64 = 0
+    while sends < QUEUE_CAPACITY {
+        assert busy.send(encode, 100, 500, .None) is .Queued
+        sends += 1
+    }
+    assert busy.send(encode, 100, 500, .None) is .Full
+    busy.request_keyframe()
+    let first = busy.decide(1_000)
+    assert first.encode
+    assert first.keyframe
+    assert !busy.keyframe
+    assert busy.send(first, 200, 500, .None) is .Full
+    busy.request_keyframe()
+    let blocked = busy.decide(1_100)
+    assert !blocked.encode
+    assert busy.keyframe
+    let resumed = busy.decide(1_500)
+    assert resumed.encode
+    assert resumed.keyframe
+    assert !busy.keyframe
+}

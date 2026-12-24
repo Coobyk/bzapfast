@@ -1,0 +1,845 @@
+//! SQLCipher page cryptography, matching SQLCipher 4's defaults.
+//!
+//! SQLCipher 4 encrypts each page with AES-256-CBC and authenticates it with
+//! HMAC-SHA512. The defaults this module follows are:
+//!
+//! - page size 4096;
+//! - the first 16 bytes of page 1 hold the KDF salt in clear;
+//! - an 80-byte reserve at the end of every page: a 16-byte IV followed by a
+//!   64-byte HMAC-SHA512 tag;
+//! - PBKDF2-HMAC-SHA512 (256000 iterations) turns the passphrase and salt
+//!   into the 32-byte encryption key;
+//! - the HMAC key is PBKDF2-HMAC-SHA512 (2 iterations) over the encryption
+//!   key and the salt XORed with `HMAC_SALT_MASK`;
+//! - the HMAC covers the encrypted page, the IV, and the page number in
+//!   little-endian order.
+//!
+//! `std.crypto` provides HMAC-SHA512 and constant-time comparison, but it
+//! exposes no raw AES block cipher or CBC mode (only AES-GCM), so the
+//! AES-256 block cipher is implemented here from FIPS-197, as `srtp.blood`
+//! does for its AES-CM mode. Randomness and filesystem work stay with the
+//! caller: pass a fresh IV to `encrypt_page` and place the returned page in
+//! the database file.
+//!
+//! Skipped from SQLCipher's full codec: the SQLite pager integration, other
+//! key and HMAC sizes, plaintext headers, migration, and the key literal
+//! parser.
+
+namespace zapfast_ui.sqlcipher
+
+/// The default SQLCipher page size in bytes.
+pub const PAGE_SIZE: u64 = 4096
+
+/// The length of the KDF salt stored at the start of page 1.
+pub const SALT_LEN: u64 = 16
+
+/// AES-256 key length in bytes.
+pub const KEY_LEN: u64 = 32
+
+/// The IV length for AES-256-CBC.
+pub const IV_LEN: u64 = 16
+
+/// HMAC-SHA512 output length in bytes.
+pub const HMAC_LEN: u64 = 64
+
+/// Bytes reserved at the end of every encrypted page (IV + HMAC).
+pub const RESERVE_LEN: u64 = IV_LEN + HMAC_LEN
+
+/// AES block size in bytes.
+pub const BLOCK_LEN: u64 = 16
+
+/// The default PBKDF2 iteration count SQLCipher 4 uses for the encryption key.
+pub const KDF_ITERATIONS: u64 = 256000
+
+/// The iteration count SQLCipher uses to derive the separate HMAC key.
+pub const FAST_KDF_ITERATIONS: u64 = 2
+
+/// The mask applied to the salt before deriving the HMAC key.
+pub const HMAC_SALT_MASK: u8 = 0x3a
+
+/// The two derived keys for one database.
+@derive(Copy, Eq)
+pub struct PageKeys {
+    pub enc: [u8; 32] = [0; 32]
+    pub hmac: [u8; 32] = [0; 32]
+}
+
+/// How many bytes precede the encrypted region. Page 1 starts with its salt;
+/// every other page is encrypted from byte 0.
+pub fn page_offset(pgno: u32) -> u64 {
+    if pgno == 1 {
+        SALT_LEN
+    } else {
+        0
+    }
+}
+
+/// The number of plaintext bytes a page carries, excluding the salt on page
+/// 1 and the IV/HMAC reserve at the end.
+pub fn payload_len(pgno: u32) -> u64 {
+    PAGE_SIZE - page_offset(pgno) - RESERVE_LEN
+}
+
+/// The byte offset of the 16-byte IV within a page.
+pub fn iv_offset() -> u64 {
+    PAGE_SIZE - RESERVE_LEN
+}
+
+/// The byte offset of the 64-byte HMAC within a page.
+pub fn hmac_offset() -> u64 {
+    PAGE_SIZE - HMAC_LEN
+}
+
+/// Extracts the KDF salt from page 1, or `None` when the page is too short.
+pub fn salt_from_page(page: [u8]) -> Option<[u8; 16]> {
+    if page.len() < SALT_LEN {
+        return .None
+    }
+    let salt: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    while pos < SALT_LEN {
+        salt[pos] = page[pos]
+        pos += 1
+    }
+    .Some(salt)
+}
+
+/// Extracts the IV from an encrypted page.
+pub fn page_iv(page: [u8]) -> Option<[u8; 16]> {
+    if page.len() < PAGE_SIZE {
+        return .None
+    }
+    let iv: [u8; 16] = [0; 16]
+    let start = iv_offset()
+    let pos: u64 = 0
+    while pos < IV_LEN {
+        iv[pos] = page[start + pos]
+        pos += 1
+    }
+    .Some(iv)
+}
+
+/// PBKDF2-HMAC-SHA512 as SQLCipher's KDF uses it. `iterations` is explicit so
+/// tests and callers can avoid the production iteration count when needed.
+pub fn pbkdf2_hmac_sha512(
+    password: [u8],
+    salt: [u8],
+    iterations: u64,
+    out_len: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if iterations == 0 || out_len == 0 {
+        return out
+    }
+    let blocks = (out_len + 63) / 64
+    let block: u64 = 1
+    while block <= blocks {
+        let input: Vec<u8> = []
+        let i: u64 = 0
+        while i < salt.len() {
+            input.push(salt[i])
+            i += 1
+        }
+        input.push(((block >> 24) & 0xff).to_u8())
+        input.push(((block >> 16) & 0xff).to_u8())
+        input.push(((block >> 8) & 0xff).to_u8())
+        input.push((block & 0xff).to_u8())
+
+        let u: [u8; 64] = std.crypto.hmac_sha512(password, input)
+        let t: [u8; 64] = u
+        let iter: u64 = 1
+        while iter < iterations {
+            let next: [u8; 64] = std.crypto.hmac_sha512(password, u)
+            let j: u64 = 0
+            while j < 64 {
+                t[j] = t[j] ^ next[j]
+                j += 1
+            }
+            u = next
+            iter += 1
+        }
+        let j: u64 = 0
+        while j < 64 && out.len() < out_len {
+            out.push(t[j])
+            j += 1
+        }
+        block += 1
+    }
+    out
+}
+
+/// Derives the 32-byte AES-256 page key from a passphrase and 16-byte salt.
+pub fn derive_key(passphrase: [u8], salt: [u8; 16], iterations: u64) -> [u8; 32] {
+    let raw = pbkdf2_hmac_sha512(passphrase, salt, iterations, KEY_LEN)
+    let key: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    while pos < KEY_LEN {
+        if pos < raw.len() {
+            key[pos] = raw[pos]
+        }
+        pos += 1
+    }
+    key
+}
+
+/// Derives SQLCipher's separate HMAC key from the encryption key and the
+/// database salt: PBKDF2-HMAC-SHA512 over the XOR-masked salt.
+pub fn derive_hmac_key(enc_key: [u8; 32], salt: [u8; 16]) -> [u8; 32] {
+    let masked: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    while pos < SALT_LEN {
+        masked[pos] = salt[pos] ^ HMAC_SALT_MASK
+        pos += 1
+    }
+    let raw = pbkdf2_hmac_sha512(enc_key, masked, FAST_KDF_ITERATIONS, KEY_LEN)
+    let key: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    while pos < KEY_LEN {
+        if pos < raw.len() {
+            key[pos] = raw[pos]
+        }
+        pos += 1
+    }
+    key
+}
+
+/// Derives both page keys using SQLCipher 4's default KDF iterations.
+pub fn derive_keys(passphrase: [u8], salt: [u8; 16]) -> PageKeys {
+    derive_keys_with_iterations(passphrase, salt, KDF_ITERATIONS)
+}
+
+/// Derives both page keys with an explicit iteration count.
+pub fn derive_keys_with_iterations(
+    passphrase: [u8],
+    salt: [u8; 16],
+    iterations: u64,
+) -> PageKeys {
+    let enc = derive_key(passphrase, salt, iterations)
+    PageKeys { enc: enc, hmac: derive_hmac_key(enc, salt) }
+}
+
+/// Builds page keys for SQLCipher's raw-key form (`PRAGMA key = x'...'`):
+/// the 32-byte encryption key is used as given, and only the HMAC key is
+/// derived from the database salt.
+pub fn raw_keys(enc_key: [u8; 32], salt: [u8; 16]) -> PageKeys {
+    PageKeys { enc: enc_key, hmac: derive_hmac_key(enc_key, salt) }
+}
+
+/// The HMAC-SHA512 tag for a page: the encrypted page bytes and IV, followed
+/// by the page number in little-endian order.
+pub fn page_mac(hmac_key: [u8; 32], data: [u8], pgno: u32) -> [u8; 64] {
+    let input: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        input.push(data[pos])
+        pos += 1
+    }
+    input.push((pgno & 0xff).to_u8())
+    input.push(((pgno >> 8) & 0xff).to_u8())
+    input.push(((pgno >> 16) & 0xff).to_u8())
+    input.push(((pgno >> 24) & 0xff).to_u8())
+    std.crypto.hmac_sha512(hmac_key, input)
+}
+
+/// Encrypts one full SQLCipher page. `plain_page` must be `PAGE_SIZE` bytes;
+/// page 1's first 16 bytes must already hold the salt. The returned page has
+/// the ciphertext, `iv`, and the authentication tag in place.
+pub fn encrypt_page(
+    plain_page: [u8],
+    pgno: u32,
+    keys: PageKeys,
+    iv: [u8; 16],
+) -> Option<Vec<u8>> {
+    if plain_page.len() != PAGE_SIZE || pgno == 0 {
+        return .None
+    }
+    let offset = page_offset(pgno)
+    let data_len = payload_len(pgno)
+    let plain: Vec<u8> = []
+    let pos: u64 = offset
+    while pos < offset + data_len {
+        plain.push(plain_page[pos])
+        pos += 1
+    }
+    let encrypted = aes256_cbc_encrypt(keys.enc, iv, plain)?
+
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < offset {
+        out.push(plain_page[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < encrypted.len() {
+        out.push(encrypted[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < IV_LEN {
+        out.push(iv[pos])
+        pos += 1
+    }
+    let mac_input: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < encrypted.len() {
+        mac_input.push(encrypted[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < IV_LEN {
+        mac_input.push(iv[pos])
+        pos += 1
+    }
+    let mac = page_mac(keys.hmac, mac_input, pgno)
+    let pos: u64 = 0
+    while pos < HMAC_LEN {
+        out.push(mac[pos])
+        pos += 1
+    }
+    .Some(out)
+}
+
+/// Verifies and decrypts one full SQLCipher page. Returns `None` for a wrong
+/// size, a bad MAC, or a malformed page; the caller never sees unauthenticated
+/// plaintext.
+pub fn decrypt_page(cipher_page: [u8], pgno: u32, keys: PageKeys) -> Option<Vec<u8>> {
+    if cipher_page.len() != PAGE_SIZE || pgno == 0 {
+        return .None
+    }
+    let offset = page_offset(pgno)
+    let iv_start = iv_offset()
+    let mac_start = hmac_offset()
+
+    let mac_input: Vec<u8> = []
+    let pos: u64 = offset
+    while pos < mac_start {
+        mac_input.push(cipher_page[pos])
+        pos += 1
+    }
+    let expected = page_mac(keys.hmac, mac_input, pgno)
+    if !std.crypto.ct_eq(cipher_page[mac_start..PAGE_SIZE], expected) {
+        return .None
+    }
+
+    let iv: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    while pos < IV_LEN {
+        iv[pos] = cipher_page[iv_start + pos]
+        pos += 1
+    }
+    let cipher: Vec<u8> = []
+    let pos: u64 = offset
+    while pos < iv_start {
+        cipher.push(cipher_page[pos])
+        pos += 1
+    }
+    let plain = aes256_cbc_decrypt(keys.enc, iv, cipher)?
+
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < offset {
+        out.push(cipher_page[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < plain.len() {
+        out.push(plain[pos])
+        pos += 1
+    }
+    while out.len() < PAGE_SIZE {
+        out.push(0)
+    }
+    .Some(out)
+}
+
+/// AES-256-CBC encryption without padding. `plaintext` must be a multiple of
+/// 16 bytes, as SQLCipher pages are.
+pub fn aes256_cbc_encrypt(key: [u8; 32], iv: [u8; 16], plaintext: [u8]) -> Option<Vec<u8>> {
+    if (plaintext.len() % BLOCK_LEN) != 0 {
+        return .None
+    }
+    let expanded = aes256_expand(key)
+    let out: Vec<u8> = []
+    let previous: [u8; 16] = iv
+    let offset: u64 = 0
+    while offset < plaintext.len() {
+        let block: [u8; 16] = [0; 16]
+        let i: u64 = 0
+        while i < BLOCK_LEN {
+            block[i] = plaintext[offset + i] ^ previous[i]
+            i += 1
+        }
+        let encrypted = aes_encrypt_block(expanded, block)
+        let i: u64 = 0
+        while i < BLOCK_LEN {
+            out.push(encrypted[i])
+            i += 1
+        }
+        previous = encrypted
+        offset += BLOCK_LEN
+    }
+    .Some(out)
+}
+
+/// AES-256-CBC decryption without padding.
+pub fn aes256_cbc_decrypt(key: [u8; 32], iv: [u8; 16], ciphertext: [u8]) -> Option<Vec<u8>> {
+    if (ciphertext.len() % BLOCK_LEN) != 0 {
+        return .None
+    }
+    let expanded = aes256_expand(key)
+    let out: Vec<u8> = []
+    let previous: [u8; 16] = iv
+    let offset: u64 = 0
+    while offset < ciphertext.len() {
+        let block: [u8; 16] = [0; 16]
+        let i: u64 = 0
+        while i < BLOCK_LEN {
+            block[i] = ciphertext[offset + i]
+            i += 1
+        }
+        let decrypted = aes_decrypt_block(expanded, block)
+        let i: u64 = 0
+        while i < BLOCK_LEN {
+            out.push(decrypted[i] ^ previous[i])
+            i += 1
+        }
+        previous = block
+        offset += BLOCK_LEN
+    }
+    .Some(out)
+}
+
+priv struct AesKey {
+    round_keys: Vec<u8>,
+    rounds: u64,
+}
+
+/// AES-256 key expansion (FIPS-197 section 5.2, Nk = 8, Nr = 14).
+priv fn aes256_expand(key: [u8; 32]) -> AesKey {
+    let words: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < KEY_LEN {
+        words.push(key[pos])
+        pos += 1
+    }
+    let total_words: u64 = 60
+    let nk: u64 = 8
+    let rcon: u8 = 1
+    let word: u64 = nk
+    while word < total_words {
+        let prev = (word - 1) * 4
+        let t0 = words[prev]
+        let t1 = words[prev + 1]
+        let t2 = words[prev + 2]
+        let t3 = words[prev + 3]
+        let x0: u8 = 0
+        let x1: u8 = 0
+        let x2: u8 = 0
+        let x3: u8 = 0
+        if (word % nk) == 0 {
+            x0 = S_BOX[t1.to_u64()] ^ rcon
+            x1 = S_BOX[t2.to_u64()]
+            x2 = S_BOX[t3.to_u64()]
+            x3 = S_BOX[t0.to_u64()]
+            rcon = xtime(rcon)
+        } else if (word % nk) == 4 {
+            x0 = S_BOX[t0.to_u64()]
+            x1 = S_BOX[t1.to_u64()]
+            x2 = S_BOX[t2.to_u64()]
+            x3 = S_BOX[t3.to_u64()]
+        } else {
+            x0 = t0
+            x1 = t1
+            x2 = t2
+            x3 = t3
+        }
+        let base = (word - nk) * 4
+        words.push(words[base] ^ x0)
+        words.push(words[base + 1] ^ x1)
+        words.push(words[base + 2] ^ x2)
+        words.push(words[base + 3] ^ x3)
+        word += 1
+    }
+    AesKey { round_keys: words, rounds: 14 }
+}
+
+priv fn aes_encrypt_block(expanded: AesKey, input: [u8; 16]) -> [u8; 16] {
+    let state: [u8; 16] = input
+    add_round_key(mut state, expanded.round_keys, 0)
+    let round: u64 = 1
+    while round < expanded.rounds {
+        sub_bytes(mut state)
+        shift_rows(mut state)
+        mix_columns(mut state)
+        add_round_key(mut state, expanded.round_keys, round)
+        round += 1
+    }
+    sub_bytes(mut state)
+    shift_rows(mut state)
+    add_round_key(mut state, expanded.round_keys, expanded.rounds)
+    state
+}
+
+priv fn aes_decrypt_block(expanded: AesKey, input: [u8; 16]) -> [u8; 16] {
+    let state: [u8; 16] = input
+    add_round_key(mut state, expanded.round_keys, expanded.rounds)
+    let round: u64 = expanded.rounds - 1
+    while round >= 1 {
+        inv_shift_rows(mut state)
+        inv_sub_bytes(mut state)
+        add_round_key(mut state, expanded.round_keys, round)
+        inv_mix_columns(mut state)
+        round -= 1
+    }
+    inv_shift_rows(mut state)
+    inv_sub_bytes(mut state)
+    add_round_key(mut state, expanded.round_keys, 0)
+    state
+}
+
+priv fn add_round_key(mut state: [u8; 16], round_keys: Vec<u8>, round: u64) {
+    let base = round * 16
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = state[pos] ^ round_keys[base + pos]
+        pos += 1
+    }
+}
+
+priv fn sub_bytes(mut state: [u8; 16]) {
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = S_BOX[state[pos].to_u64()]
+        pos += 1
+    }
+}
+
+priv fn inv_sub_bytes(mut state: [u8; 16]) {
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = INV_S_BOX[state[pos].to_u64()]
+        pos += 1
+    }
+}
+
+priv fn shift_rows(mut state: [u8; 16]) {
+    let a = state[1]
+    state[1] = state[5]
+    state[5] = state[9]
+    state[9] = state[13]
+    state[13] = a
+    let b = state[2]
+    let c = state[6]
+    state[2] = state[10]
+    state[6] = state[14]
+    state[10] = b
+    state[14] = c
+    let d = state[15]
+    state[15] = state[11]
+    state[11] = state[7]
+    state[7] = state[3]
+    state[3] = d
+}
+
+priv fn inv_shift_rows(mut state: [u8; 16]) {
+    let a = state[13]
+    state[13] = state[9]
+    state[9] = state[5]
+    state[5] = state[1]
+    state[1] = a
+    let b = state[2]
+    let c = state[6]
+    state[2] = state[10]
+    state[6] = state[14]
+    state[10] = b
+    state[14] = c
+    let d = state[3]
+    state[3] = state[7]
+    state[7] = state[11]
+    state[11] = state[15]
+    state[15] = d
+}
+
+priv fn mix_columns(mut state: [u8; 16]) {
+    let col: u64 = 0
+    while col < 4 {
+        let at = col * 4
+        let a0 = state[at]
+        let a1 = state[at + 1]
+        let a2 = state[at + 2]
+        let a3 = state[at + 3]
+        let total = a0 ^ a1 ^ a2 ^ a3
+        state[at] = a0 ^ total ^ xtime(a0 ^ a1)
+        state[at + 1] = a1 ^ total ^ xtime(a1 ^ a2)
+        state[at + 2] = a2 ^ total ^ xtime(a2 ^ a3)
+        state[at + 3] = a3 ^ total ^ xtime(a3 ^ a0)
+        col += 1
+    }
+}
+
+priv fn inv_mix_columns(mut state: [u8; 16]) {
+    let col: u64 = 0
+    while col < 4 {
+        let at = col * 4
+        let a0 = state[at]
+        let a1 = state[at + 1]
+        let a2 = state[at + 2]
+        let a3 = state[at + 3]
+        state[at] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9)
+        state[at + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13)
+        state[at + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11)
+        state[at + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14)
+        col += 1
+    }
+}
+
+priv fn xtime(value: u8) -> u8 {
+    let high = (value >> 7) != 0
+    let doubled = ((value.to_u16() << 1) & 0xff).to_u8()
+    if high {
+        doubled ^ 0x1b
+    } else {
+        doubled
+    }
+}
+
+priv fn gf_mul(value: u8, factor: u8) -> u8 {
+    let a: u8 = value
+    let b: u8 = factor
+    let product: u8 = 0
+    let i: u64 = 0
+    while i < 8 {
+        if (b & 1) != 0 {
+            product = product ^ a
+        }
+        a = xtime(a)
+        b = b >> 1
+        i += 1
+    }
+    product
+}
+
+const S_BOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+const INV_S_BOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+]
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.enc.hex_decode_vec(hex) ?? []
+    raw
+}
+
+priv fn fixed16(hex: str) -> [u8; 16] {
+    let raw = hex_bytes(hex)
+    let out: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 && i < raw.len() {
+        out[i] = raw[i]
+        i += 1
+    }
+    out
+}
+
+priv fn fixed32(hex: str) -> [u8; 32] {
+    let raw = hex_bytes(hex)
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 && i < raw.len() {
+        out[i] = raw[i]
+        i += 1
+    }
+    out
+}
+
+priv fn pattern_page(salt: [u8; 16]) -> Vec<u8> {
+    let page: Vec<u8> = []
+    let i: u64 = 0
+    while i < PAGE_SIZE {
+        page.push((i % 251).to_u8())
+        i += 1
+    }
+    let i: u64 = 0
+    while i < SALT_LEN {
+        page[i] = salt[i]
+        i += 1
+    }
+    page
+}
+
+test "PBKDF2-HMAC-SHA512 matches known vectors" {
+    let password = std.bytes.of_str("password")
+    let salt = std.bytes.of_str("salt")
+    let one = pbkdf2_hmac_sha512(password, salt, 1, 64)
+    assert std.bytes.eq(
+        one,
+        hex_bytes(
+            "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+        ),
+    )
+    let two = pbkdf2_hmac_sha512(password, salt, 2, 64)
+    assert std.bytes.eq(
+        two,
+        hex_bytes(
+            "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e",
+        ),
+    )
+    let short = pbkdf2_hmac_sha512(password, salt, 1, 32)
+    assert short.len() == 32
+    assert std.bytes.eq(
+        short,
+        hex_bytes("867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252"),
+    )
+    assert pbkdf2_hmac_sha512(password, salt, 0, 32).len() == 0
+    assert pbkdf2_hmac_sha512(password, salt, 1, 0).len() == 0
+}
+
+test "SQLCipher derives encryption and HMAC keys with its salt mask" {
+    let salt = fixed16("000102030405060708090a0b0c0d0e0f")
+    let keys = derive_keys_with_iterations(std.bytes.of_str("test-passphrase"), salt, 2)
+    assert std.bytes.eq(keys.enc, hex_bytes("ac6631747f53e946bfc5f74a37ceac136bfb543d9e075301915ea86d34295fb5"))
+    assert std.bytes.eq(keys.hmac, hex_bytes("3083dc1a5d3b0449a2f0ca0ee6abce9a2d006e6e0059c5138c64a5915e0711ec"))
+    let raw = raw_keys(keys.enc, salt)
+    assert std.bytes.eq(raw.enc, keys.enc)
+    assert std.bytes.eq(raw.hmac, keys.hmac)
+    assert KDF_ITERATIONS == 256000
+    assert FAST_KDF_ITERATIONS == 2
+    assert HMAC_SALT_MASK == 0x3a
+}
+
+test "SQLCipher page layout leaves salt, IV and HMAC in place" {
+    assert PAGE_SIZE == 4096
+    assert SALT_LEN == 16
+    assert IV_LEN == 16
+    assert HMAC_LEN == 64
+    assert RESERVE_LEN == 80
+    assert page_offset(1) == 16
+    assert page_offset(2) == 0
+    assert payload_len(1) == 4000
+    assert payload_len(2) == 4016
+    assert iv_offset() == 4016
+    assert hmac_offset() == 4032
+}
+
+test "AES-256-CBC matches NIST SP 800-38A" {
+    let key = fixed32("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+    let iv = fixed16("000102030405060708090a0b0c0d0e0f")
+    let plain = hex_bytes(
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+    )
+    let expected = hex_bytes(
+        "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b",
+    )
+    let encrypted = aes256_cbc_encrypt(key, iv, plain) ?? []
+    assert std.bytes.eq(encrypted, expected)
+    let decrypted = aes256_cbc_decrypt(key, iv, encrypted) ?? []
+    assert std.bytes.eq(decrypted, plain)
+    assert aes256_cbc_encrypt(key, iv, b"short") is .None
+    assert aes256_cbc_decrypt(key, iv, b"short") is .None
+}
+
+test "SQLCipher page 1 encrypts, authenticates and decrypts" {
+    let salt = fixed16("000102030405060708090a0b0c0d0e0f")
+    let iv = fixed16("101112131415161718191a1b1c1d1e1f")
+    let keys = derive_keys_with_iterations(std.bytes.of_str("test-passphrase"), salt, 2)
+    let page = pattern_page(salt)
+    let encrypted = encrypt_page(page, 1, keys, iv) ?? []
+    assert encrypted.len() == PAGE_SIZE
+    assert std.bytes.eq(encrypted.slice(0, 16), salt)
+    assert std.bytes.eq(
+        encrypted.slice(16, 48),
+        hex_bytes("68b50d267a4fe927ef3f63343b04bff2355dfe0cdf8302a78af3e602fcb99df5"),
+    )
+    assert std.bytes.eq(encrypted.slice(4016, 4032), iv)
+    assert std.bytes.eq(
+        encrypted.slice(4032, 4096),
+        hex_bytes(
+            "7ca48bbf243c5fd9e5c148f36c2130c06541960da6be01e6c4bc50f143bb2398486830be5eda33c2c367af7d3549c8aa4a910ffb24af280d4e55f38dfd30ed12",
+        ),
+    )
+
+    if salt_from_page(encrypted) is .Some(parsed) {
+        assert std.bytes.eq(parsed, salt)
+    } else {
+        assert false
+    }
+    if page_iv(encrypted) is .Some(parsed_iv) {
+        assert std.bytes.eq(parsed_iv, iv)
+    } else {
+        assert false
+    }
+
+    let decrypted = decrypt_page(encrypted, 1, keys) ?? []
+    assert decrypted.len() == PAGE_SIZE
+    assert std.bytes.eq(decrypted.slice(0, 16), salt)
+    assert std.bytes.eq(decrypted.slice(16, 4016), page.slice(16, 4016))
+
+    let tampered = encrypted.clone()
+    tampered[100] = tampered[100] ^ 1
+    assert decrypt_page(tampered, 1, keys) is .None
+    assert decrypt_page(encrypted, 2, keys) is .None
+    let wrong_keys = derive_keys_with_iterations(std.bytes.of_str("wrong"), salt, 2)
+    assert decrypt_page(encrypted, 1, wrong_keys) is .None
+    assert encrypt_page(page.slice(0, 16), 1, keys, iv) is .None
+    assert encrypt_page(page, 0, keys, iv) is .None
+    assert decrypt_page(encrypted.slice(0, 16), 1, keys) is .None
+    assert decrypt_page(encrypted, 0, keys) is .None
+    assert salt_from_page(encrypted.slice(0, 8)) is .None
+    assert page_iv(encrypted.slice(0, 8)) is .None
+}
+
+test "SQLCipher page 2 starts at byte zero and binds the page number" {
+    let salt = fixed16("000102030405060708090a0b0c0d0e0f")
+    let iv = fixed16("101112131415161718191a1b1c1d1e1f")
+    let keys = derive_keys_with_iterations(std.bytes.of_str("test-passphrase"), salt, 2)
+    let page = pattern_page(salt)
+    let encrypted = encrypt_page(page, 2, keys, iv) ?? []
+    assert std.bytes.eq(
+        encrypted.slice(0, 32),
+        hex_bytes("b0f46da58dd9c91c9767a16eb94ea5c95b6050fbfa95e0e7406f8664b2405961"),
+    )
+    assert std.bytes.eq(encrypted.slice(4016, 4032), iv)
+    assert std.bytes.eq(
+        encrypted.slice(4032, 4096),
+        hex_bytes(
+            "a506489059be791d2d64b7623d756fbdf44e7ca188e6c0e601f04df4f0bad524a9d3523eaacdb76c4563be3c755ff904c55e7b85aa38eab513df3a4a8b7b6fcf",
+        ),
+    )
+    let decrypted = decrypt_page(encrypted, 2, keys) ?? []
+    assert std.bytes.eq(decrypted.slice(0, 4016), page.slice(0, 4016))
+    assert std.bytes.eq(decrypted.slice(4016, 4096), b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    assert decrypt_page(encrypted, 3, keys) is .None
+}
+

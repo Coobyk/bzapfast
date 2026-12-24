@@ -1,0 +1,776 @@
+//! The Calls page and the call screen, drawn with `pkg/ui` from the ported
+//! calls rules in `zapfast_ui.ui_calls` and `zapfast_ui.ui_call`.
+//!
+//! The call log folds alike calls into history rows and filters them with the
+//! All/Missed chips and the search field. A call on screen shows its status
+//! and controls (mute, camera, speaker, hang up) and the device menu for each
+//! control. The screen keeps its own small `State` and `Msg` so the app can
+//! route messages into [`apply`] and receive the worker's `Action`.
+//!
+//! Skipped, since they need the archive, the protocol, media decoding, audio
+//! devices or the platform:
+//!
+//! - the new-call list and its frequent contacts (`ui_calls.new_call_list`):
+//!   the Calls page's plus button opens that list in Rust;
+//! - starting, answering and hanging up on the worker and the audio/video
+//!   capture and playback;
+//! - contact-name lookups, translated catalogs and local-time stamps: strings
+//!   here are English source strings and the caller supplies the stamp;
+//! - full-screen viewport commands and the call tones and notifications.
+
+namespace zapfast_ui.ui_calls_screen
+
+/// Source strings, translated by the caller.
+pub const CALLS_TITLE: str = "Calls"
+pub const SEARCH_CALLS: str = "Search calls"
+pub const CLOSE: str = "Close"
+pub const ANSWER: str = "Answer"
+pub const DECLINE: str = "Decline"
+pub const HANG_UP: str = "Hang up"
+pub const MUTE: str = "Mute"
+pub const UNMUTE: str = "Unmute"
+pub const CAMERA_ON: str = "Camera on"
+pub const CAMERA_OFF: str = "Camera off"
+pub const SPEAKER_ON: str = "Speaker on"
+pub const SPEAKER_OFF: str = "Speaker off"
+pub const CALL_BACK: str = "Call"
+pub const CALL_BACK_VIDEO: str = "Video"
+pub const LEAVE_SURFACE: str = "Leave"
+pub const RETURN_TO_CALL: str = "Return to call"
+pub const FULL_SCREEN: str = "Full screen"
+pub const MICROPHONE_MENU: str = "Microphone…"
+pub const CAMERA_MENU: str = "Camera…"
+pub const SPEAKER_MENU: str = "Speaker…"
+
+/// The width of a call screen's control.
+pub const CONTROL_WIDTH: f32 = 140.0
+/// The height of a call screen's control row.
+pub const CONTROL_HEIGHT: f32 = 40.0
+/// The room around the Calls page's contents.
+pub const PAD: f32 = 16.0
+/// The gap between a control and its device menu.
+pub const GAP: f32 = 8.0
+/// The height of the search field.
+pub const FIELD_HEIGHT: f32 = 32.0
+/// The width of the call log column when the detail pane sits beside it.
+pub const LIST_WIDTH: f32 = 360.0
+
+/// One device a menu offers: the system's id, or `.None` for the default.
+@derive(Eq)
+pub struct DeviceOption {
+    pub id: Option<str> = .None
+    pub label: str = ""
+}
+
+/// What a clicked control asks the screen to do.
+@derive(Eq)
+pub enum Msg {
+    SearchChanged(str),
+    FilterClicked(zapfast_ui.model.CallFilter),
+    PickCall {
+        chat: str,
+        message: str,
+    },
+    StartCall(str),
+    StartVideoCall(str),
+    AnswerCall,
+    DeclineCall,
+    HangupCall,
+    ToggleMute,
+    ToggleCamera,
+    ToggleSpeaker,
+    OpenDeviceMenu(zapfast_ui.settings.DeviceKind),
+    CloseDeviceMenu,
+    ChooseDevice {
+        kind: zapfast_ui.settings.DeviceKind,
+        id: Option<str>,
+    },
+    LeaveSurface,
+    ReturnToCall,
+    ToggleFullScreen,
+}
+
+/// The Calls screen's state: the call log, the open call, and the controls'
+/// own values (mute, camera, speaker and the chosen devices).
+pub struct State {
+    pub calls: Vec<zapfast_ui.model.Message> = []
+    pub chats: Vec<zapfast_ui.ui_calls.ChatInfo> = []
+    pub loaded: bool = false
+    pub filter: zapfast_ui.model.CallFilter = .All
+    pub search: str = ""
+    pub locked_folder_open: bool = false
+    pub picked: Option<(str, str)> = .None
+    pub call: Option<zapfast_ui.call_state.CallUpdate> = .None
+    pub now_ms: i64 = 0
+    pub muted: bool = false
+    pub camera: bool = false
+    pub speaker_muted: bool = false
+    pub microphone: Option<str> = .None
+    pub speaker: Option<str> = .None
+    pub camera_device: Option<str> = .None
+    pub settings_camera: Option<str> = .None
+    pub microphones: Vec<DeviceOption> = []
+    pub speakers: Vec<DeviceOption> = []
+    pub cameras: Vec<DeviceOption> = []
+    pub menu: Option<zapfast_ui.settings.DeviceKind> = .None
+    pub group_calls_on: bool = true,
+    pub twelve_hour: bool = false,
+}
+
+fn catalog() -> zapfast_ui.i18n.Catalog {
+    zapfast_ui.i18n.Catalog {}
+}
+
+fn locale() -> zapfast_ui.i18n.Locale {
+    zapfast_ui.i18n.Locale.English
+}
+
+/// The call on screen's history: folded rows filtered by the chip and search,
+/// or the reason the list is empty.
+pub fn State.history(s: State) -> zapfast_ui.ui_calls.History {
+    zapfast_ui.ui_calls.history(
+        s.calls.clone(),
+        s.chats.clone(),
+        s.locked_folder_open,
+        s.loaded,
+        s.filter,
+        s.search.clone(),
+        catalog(),
+        locale(),
+    )
+}
+
+/// The device a control currently uses for `kind`.
+pub fn State.device(s: State, kind: zapfast_ui.settings.DeviceKind) -> Option<str> {
+    match kind {
+        .microphone => s.microphone.clone(),
+        .speaker => s.speaker.clone(),
+        .camera => s.camera_device.clone(),
+    }
+}
+
+/// The device a picker marks as chosen for `kind`.
+pub fn State.current_device(s: State, kind: zapfast_ui.settings.DeviceKind) -> Option<str> {
+    zapfast_ui.ui_call.device_current(
+        kind,
+        s.device(kind),
+        s.settings_camera.clone(),
+    )
+}
+
+/// The options a device menu lists for `kind`.
+pub fn State.device_options(s: State, kind: zapfast_ui.settings.DeviceKind) -> Vec<DeviceOption> {
+    match kind {
+        .microphone => s.microphones.clone(),
+        .speaker => s.speakers.clone(),
+        .camera => s.cameras.clone(),
+    }
+}
+
+/// Whether the device menu for `kind` is open.
+pub fn State.menu_open(s: State, kind: zapfast_ui.settings.DeviceKind) -> bool {
+    s.menu is .Some(open) && open == kind
+}
+
+/// Applies a screen message, returning the worker `Action` when one crosses
+/// out of the screen.
+pub fn apply(mut s: State, msg: Msg) -> Option<zapfast_ui.model.Action> {
+    match msg {
+        .SearchChanged(value) => {
+            s.search = value.clone()
+            .None
+        }
+        .FilterClicked(clicked) => {
+            s.filter = zapfast_ui.ui_calls.next_filter(s.filter, clicked)
+            .None
+        }
+        .PickCall { chat, message } => {
+            s.picked = .Some((chat.clone(), message.clone()))
+            .Some(zapfast_ui.model.Action.PickCall {
+                chat: chat.clone(),
+                message: message.clone(),
+            })
+        }
+        .StartCall(chat) => .Some(zapfast_ui.model.Action.StartCall(chat.clone())),
+        .StartVideoCall(chat) => .Some(zapfast_ui.model.Action.StartVideoCall(chat.clone())),
+        .AnswerCall => .Some(zapfast_ui.model.Action.AnswerCall),
+        .DeclineCall => .Some(zapfast_ui.model.Action.DeclineCall),
+        .HangupCall => .Some(zapfast_ui.model.Action.HangupCall),
+        .ToggleMute => {
+            s.muted = !s.muted
+            .Some(zapfast_ui.model.Action.SetCallMuted(s.muted))
+        }
+        .ToggleCamera => {
+            s.camera = !s.camera
+            .Some(zapfast_ui.model.Action.SetCallCamera(s.camera))
+        }
+        .ToggleSpeaker => {
+            s.speaker_muted = !s.speaker_muted
+            .Some(zapfast_ui.model.Action.SetCallSpeakerMuted(s.speaker_muted))
+        }
+        .OpenDeviceMenu(kind) => {
+            s.menu = .Some(kind)
+            .None
+        }
+        .CloseDeviceMenu => {
+            s.menu = .None
+            .None
+        }
+        .ChooseDevice { kind, id } => {
+            match kind {
+                .microphone => s.microphone = id.clone(),
+                .speaker => s.speaker = id.clone(),
+                .camera => s.camera_device = id.clone(),
+            }
+            s.menu = .None
+            match kind {
+                .microphone => .Some(zapfast_ui.model.Action.SetCallMicrophone(id.clone())),
+                .speaker => .Some(zapfast_ui.model.Action.SetCallSpeaker(id.clone())),
+                .camera => .Some(zapfast_ui.model.Action.SetCallCameraDevice(id.clone())),
+            }
+        }
+        .LeaveSurface => .Some(zapfast_ui.model.Action.LeaveCallSurface),
+        .ReturnToCall => .Some(zapfast_ui.model.Action.ReturnToCall),
+        .ToggleFullScreen => .Some(zapfast_ui.model.Action.ToggleCallFullscreen),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(17.0),
+        pad: ui.Insets { left: PAD, top: 8.0, right: PAD, bottom: 8.0 },
+    })
+}
+
+fn body_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.regular(14.0),
+        pad: ui.Insets { left: PAD, top: 6.0, right: PAD, bottom: 6.0 },
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(13.0),
+        pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 4.0 },
+    })
+}
+
+fn row_style(selected: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if selected { p.surface_active } else { p.panel }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.text)),
+        radius: 8.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
+    })
+}
+
+fn chip_style(selected: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if selected { p.accent } else { p.surface }
+    let ink = if selected { p.on_accent } else { p.text }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(ink)),
+        radius: 14.0,
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 },
+    })
+}
+
+fn control_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.surface)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.text)),
+        radius: 18.0,
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 },
+    })
+}
+
+fn answer_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.accent)),
+        hover_bg: .Some(srgb(p.accent_hover)),
+        color: .Some(srgb(p.on_accent)),
+        radius: 18.0,
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 },
+    })
+}
+
+fn danger_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(srgb(p.danger)),
+        hover_bg: .Some(srgb(p.danger)),
+        color: .Some(srgb(p.on_accent)),
+        radius: 18.0,
+        pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0 },
+    })
+}
+
+fn status_color(tone: zapfast_ui.ui_call.StatusTone, p: zapfast_ui.theme.Palette) -> zapfast_ui.theme.Color32 {
+    match tone {
+        .Danger => p.danger,
+        .Secondary => p.secondary,
+        _ => p.accent,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Call log
+// ---------------------------------------------------------------------------
+
+fn empty_list(
+    empty: zapfast_ui.ui_calls.Empty,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("calls-empty", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        match empty {
+            .Loading => {
+                v.label_styled(zapfast_ui.ui_calls.LOADING, title)
+                v.label_styled(zapfast_ui.ui_calls.LOADING_BODY, muted)
+            }
+            .NoCalls => {
+                v.label_styled(zapfast_ui.ui_calls.NO_CALLS_YET, title)
+                v.label_styled(zapfast_ui.ui_calls.NO_CALLS_BODY, muted)
+            }
+            .NoMissed => {
+                v.label_styled(zapfast_ui.ui_calls.NO_MISSED_CALLS, title)
+                v.label_styled(zapfast_ui.ui_calls.NO_MISSED_BODY, muted)
+            }
+            .NoMatching => v.label_styled(zapfast_ui.ui_calls.NO_MATCHING_CALLS, title),
+            _ => v.label_styled(zapfast_ui.ui_calls.NO_CALLS_YET, muted),
+        }
+    }
+}
+
+fn call_row(
+    row: Vec<zapfast_ui.model.Message>,
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let first = row[0].clone()
+    let stamp = zapfast_ui.state.time_label(first.timestamp, s.twelve_hour)
+    let found = zapfast_ui.ui_calls.history_row(
+        row,
+        s.chats.clone(),
+        catalog(),
+        locale(),
+        stamp,
+        s.picked.clone(),
+        s.group_calls_on,
+    )
+    if found is .Some(info) {
+        let row_style = row_style(info.selected, p.clone(), mut v)
+        let control = control_style(p.clone(), mut v)
+        let label = "${info.label}  ${info.stamp}\n${info.summary}"
+        v.row("call-row-${info.message}", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+            v.button_styled(
+                "call-open-${info.message}",
+                label,
+                row_style,
+                Msg.PickCall {
+                    chat: info.chat.clone(),
+                    message: info.message.clone(),
+                },
+            )
+            if info.can_call_back {
+                let call_label = if info.callback_video { CALL_BACK_VIDEO } else { CALL_BACK }
+                let call_msg = if info.callback_video {
+                    Msg.StartVideoCall(info.chat.clone())
+                } else {
+                    Msg.StartCall(info.chat.clone())
+                }
+                v.button_styled("call-back-${info.message}", call_label, control, call_msg)
+            }
+        }
+    }
+}
+
+fn call_history(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let history = s.history()
+    if history.empty != .None {
+        empty_list(history.empty, p.clone(), mut v)
+        return
+    }
+    v.scroll("call-history", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        for row in history.rows {
+            call_row(row, s.clone(), p.clone(), mut v)
+        }
+    }
+}
+
+fn call_filters(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    v.row("call-filters", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+        for chip in zapfast_ui.model.CallFilter.EVERY {
+            let selected = s.filter == chip
+            let key = zapfast_ui.model.CallFilter.key(chip) ?? "all"
+            let style = chip_style(selected, p.clone(), mut v)
+            let label = zapfast_ui.ui_calls.CallFilter.label(chip, catalog(), locale())
+            v.button_styled("call-filter-${key}", label, style, Msg.FilterClicked(chip))
+        }
+    }
+}
+
+fn calls_page(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    v.col("calls-page", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v =>
+        v.row("calls-head", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+            v.label_styled(CALLS_TITLE, title)
+            call_filters(s.clone(), p.clone(), mut v)
+        }
+        v.field(
+            "call-search",
+            SEARCH_CALLS,
+            s.search,
+            ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed { pt: FIELD_HEIGHT },
+                font: .None,
+                style: ui.StyleId.none(),
+            },
+            { move value => Msg.SearchChanged(move value) },
+        )
+        call_history(s.clone(), p.clone(), mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Call screen
+// ---------------------------------------------------------------------------
+
+fn device_row_label(label: str, selected: bool) -> str {
+    if selected {
+        "${label}  ✓"
+    } else {
+        label.clone()
+    }
+}
+
+fn device_menu(
+    kind: zapfast_ui.settings.DeviceKind,
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let title = zapfast_ui.ui_call.device_title(kind)
+    let current = s.current_device(kind)
+    let row_style = row_style(true, p.clone(), mut v)
+    let header_style = body_style(p.clone(), mut v)
+    let options = s.device_options(kind)
+    v.col("device-menu-${title}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.label_styled(title, header_style)
+        let default_label = zapfast_ui.ui_call.device_default(kind)
+        let default_selected = current is .None
+        v.button_styled(
+            "device-default",
+            device_row_label(default_label, default_selected),
+            row_style,
+            Msg.ChooseDevice { kind: kind, id: .None },
+        )
+        let index: u64 = 0
+        for option in options {
+            let selected = option.id is .Some(id) && current is .Some(current_id) && id == current_id
+            let key = option.id ?? "default"
+            v.button_styled(
+                "device-${key}-${index}",
+                device_row_label(option.label.clone(), selected),
+                row_style,
+                Msg.ChooseDevice { kind: kind, id: option.id.clone() },
+            )
+            index += 1
+        }
+        v.button_styled("device-close", CLOSE, row_style, Msg.CloseDeviceMenu)
+    }
+}
+
+fn call_controls(
+    call: zapfast_ui.call_state.CallUpdate,
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let control = control_style(p.clone(), mut v)
+    let danger = danger_style(p.clone(), mut v)
+    let answer = answer_style(p.clone(), mut v)
+    let (_, hangup_on) = zapfast_ui.ui_call.controls_enabled(call.phase)
+    if call.phase == .Incoming {
+        v.row("call-answer-row", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_HEIGHT }, gap: 24.0 }) { mut v =>
+            v.button_styled("call-decline", DECLINE, danger, Msg.DeclineCall)
+            v.button_styled("call-answer", ANSWER, answer, Msg.AnswerCall)
+        }
+        return
+    }
+    v.row("call-controls", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+        let mute_label = if s.muted { UNMUTE } else { MUTE }
+        v.button_styled("call-mute", mute_label, control, Msg.ToggleMute)
+        v.button_styled("call-mic-menu", MICROPHONE_MENU, control, Msg.OpenDeviceMenu(.microphone))
+        if zapfast_ui.ui_call.camera_available(call.clone()) {
+            let camera_label = if s.camera { CAMERA_OFF } else { CAMERA_ON }
+            v.button_styled("call-camera", camera_label, control, Msg.ToggleCamera)
+            v.button_styled("call-camera-menu", CAMERA_MENU, control, Msg.OpenDeviceMenu(.camera))
+        }
+        let speaker_label = if s.speaker_muted { SPEAKER_ON } else { SPEAKER_OFF }
+        v.button_styled("call-speaker", speaker_label, control, Msg.ToggleSpeaker)
+        v.button_styled("call-speaker-menu", SPEAKER_MENU, control, Msg.OpenDeviceMenu(.speaker))
+        if hangup_on {
+            v.button_styled("call-hangup", HANG_UP, danger, Msg.HangupCall)
+        }
+    }
+}
+
+fn call_screen(
+    call: zapfast_ui.call_state.CallUpdate,
+    s: State,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let title = title_style(p.clone(), mut v)
+    let body = body_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let catalog = catalog()
+    let locale = locale()
+    let name = zapfast_ui.ui_calls.row_name(catalog.clone(), locale, call.chat.clone(), s.chats.clone())
+    let status_text = zapfast_ui.ui_call.status(call.clone(), s.now_ms, catalog.clone(), locale)
+    let color = status_color(zapfast_ui.ui_call.status_tone(call.phase), p.clone())
+    let status_style = v.style(ui.Style {
+        color: .Some(srgb(color)),
+        font: zapfast_ui.theme.regular(14.0),
+        pad: ui.Insets { left: PAD, top: 4.0, right: PAD, bottom: 4.0 },
+    })
+    v.col("call-screen", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v =>
+        v.label_styled(name, title)
+        v.label_styled(status_text, status_style)
+        if call.group is .Some(group) {
+            let caller = group.caller.clone()
+            let text = zapfast_ui.ui_call.incoming_text(call.clone(), caller, catalog.clone(), locale)
+            v.label_styled(text, muted)
+        }
+        v.spacer("call-grow", .Fill, .Fill)
+        call_controls(call.clone(), s.clone(), p.clone(), mut v)
+        if s.menu is .Some(kind) {
+            device_menu(kind, s.clone(), p.clone(), mut v)
+        }
+        v.row("call-surface-actions", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+            v.button_styled("call-leave", LEAVE_SURFACE, body, Msg.LeaveSurface)
+            v.button_styled("call-fullscreen", FULL_SCREEN, body, Msg.ToggleFullScreen)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Draws the Calls page, or the call screen while a call is up.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = zapfast_ui.theme.Palette.dark()
+    if s.call is .Some(call) {
+        call_screen(call.clone(), s.clone(), p, mut v)
+    } else {
+        calls_page(s, p, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn call_message(
+    chat: str,
+    id: str,
+    from_me: bool,
+    timestamp: i64,
+    video: bool,
+    status: zapfast_ui.model.CallStatus,
+) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: chat.clone(),
+        from_me: from_me,
+        timestamp: timestamp,
+        content: zapfast_ui.model.Content.Call {
+            video: video,
+            status: status,
+            duration: 0,
+            group: false,
+            participants: .None,
+        },
+    }
+}
+
+fn live_call(phase: zapfast_ui.call_state.CallPhase) -> zapfast_ui.call_state.CallUpdate {
+    zapfast_ui.call_state.CallUpdate {
+        generation: 1,
+        chat: "ada@s.whatsapp.net".clone(),
+        direction: .Outgoing,
+        video: true,
+        phase: phase,
+        started: .Some(1_000),
+    }
+}
+
+test "search and filter messages update the list rules" {
+    let s = State {
+        calls: [
+            call_message("ada@s.whatsapp.net", "1", false, 60, false, .Missed),
+            call_message("grace@s.whatsapp.net", "2", true, 30, false, .Answered),
+        ],
+        chats: [
+            zapfast_ui.ui_calls.ChatInfo { id: "ada@s.whatsapp.net", name: "Ada" },
+            zapfast_ui.ui_calls.ChatInfo { id: "grace@s.whatsapp.net", name: "Grace" },
+        ],
+        loaded: true,
+    }
+    assert s.history().rows.len() == 2
+    apply(mut s, Msg.FilterClicked(.Missed))
+    assert s.filter == .Missed
+    assert s.history().rows.len() == 1
+    apply(mut s, Msg.SearchChanged("grace".clone()))
+    assert s.history().empty == .NoMatching
+    apply(mut s, Msg.FilterClicked(.Missed))
+    assert s.filter == .All
+}
+
+test "a call row picks its call and offers a callback" {
+    let s = State {
+        calls: [call_message("ada@s.whatsapp.net", "1", false, 60, false, .Missed)],
+        chats: [zapfast_ui.ui_calls.ChatInfo { id: "ada@s.whatsapp.net", name: "Ada" }],
+        loaded: true,
+    }
+    let picked = apply(mut s, Msg.PickCall {
+        chat: "ada@s.whatsapp.net".clone(),
+        message: "1".clone(),
+    })
+    assert picked is .Some
+    assert s.picked is .Some(("ada@s.whatsapp.net", "1"))
+    let back = apply(mut s, Msg.StartCall("ada@s.whatsapp.net".clone()))
+    if back is .Some(action) {
+        match action {
+            .StartCall(chat) => assert chat == "ada@s.whatsapp.net",
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "call controls emit the worker actions they stand for" {
+    let s = State { call: .Some(live_call(.Active)) }
+    let mute = apply(mut s, Msg.ToggleMute)
+    assert s.muted
+    if mute is .Some(action) {
+        match action {
+            .SetCallMuted(on) => assert on,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let camera = apply(mut s, Msg.ToggleCamera)
+    assert s.camera
+    if camera is .Some(action) {
+        match action {
+            .SetCallCamera(on) => assert on,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    assert apply(mut s, Msg.AnswerCall) is .Some(.AnswerCall)
+    assert apply(mut s, Msg.DeclineCall) is .Some(.DeclineCall)
+    assert apply(mut s, Msg.HangupCall) is .Some(.HangupCall)
+}
+
+test "device menus mark the current device and send their pick" {
+    let s = State {
+        microphones: [
+            DeviceOption { id: .Some("mic1"), label: "Built-in".clone() },
+            DeviceOption { id: .Some("mic2"), label: "Desk".clone() },
+        ],
+        settings_camera: .Some("cam1".clone()),
+        call: .Some(live_call(.Active)),
+    }
+    assert s.current_device(.microphone) is .None
+    assert s.current_device(.camera) is .Some("cam1")
+    apply(mut s, Msg.OpenDeviceMenu(.microphone))
+    assert s.menu_open(.microphone)
+    let picked = apply(mut s, Msg.ChooseDevice {
+        kind: .microphone,
+        id: .Some("mic2".clone()),
+    })
+    assert s.microphone is .Some("mic2")
+    assert s.menu is .None
+    if picked is .Some(action) {
+        match action {
+            .SetCallMicrophone(id) => assert id is .Some("mic2"),
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    let default = apply(mut s, Msg.ChooseDevice { kind: .speaker, id: .None })
+    assert s.speaker is .None
+    if default is .Some(action) {
+        match action {
+            .SetCallSpeaker(id) => assert id is .None,
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+}
+
+test "draws the empty, filled, call and device-menu states without trapping" {
+    let empty = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(State { loaded: true }, mut empty)
+    assert empty.node_count() > 0
+
+    let filled = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(State {
+        loaded: true,
+        calls: [
+            call_message("ada@s.whatsapp.net", "1", false, 60, false, .Missed),
+            call_message("ada@s.whatsapp.net", "2", false, 50, false, .Missed),
+            call_message("grace@s.whatsapp.net", "3", true, 30, true, .Answered),
+        ],
+        chats: [
+            zapfast_ui.ui_calls.ChatInfo { id: "ada@s.whatsapp.net", name: "Ada" },
+            zapfast_ui.ui_calls.ChatInfo { id: "grace@s.whatsapp.net", name: "Grace" },
+        ],
+    }, mut filled)
+    assert filled.node_count() > 0
+
+    let ringing = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(State {
+        call: .Some(live_call(.Incoming)),
+        chats: [zapfast_ui.ui_calls.ChatInfo { id: "ada@s.whatsapp.net", name: "Ada" }],
+    }, mut ringing)
+    assert ringing.node_count() > 0
+
+    let active = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(State {
+        call: .Some(live_call(.Active)),
+        chats: [zapfast_ui.ui_calls.ChatInfo { id: "ada@s.whatsapp.net", name: "Ada" }],
+        microphones: [DeviceOption { id: .Some("mic1"), label: "Built-in".clone() }],
+        menu: .Some(.microphone),
+        now_ms: 66_000,
+    }, mut active)
+    assert active.node_count() > 0
+}

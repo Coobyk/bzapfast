@@ -1,0 +1,1095 @@
+//! Process-level shell rules: the tray item and its menu, notification
+//! coalescing and click routing, hidden-start and autostart decisions, and
+//! the messages a single-instance launch prints.
+//!
+//! Ported from the pure decisions of `src/app.rs`, `src/main.rs`,
+//! `src/util.rs` and the shell glue around `zapfast_ui.notify`,
+//! `zapfast_ui.autostart`, `zapfast_ui.single_instance` and
+//! `zapfast_ui.target`.
+//!
+//! Skipped, since they need the windowing system, real time, the filesystem,
+//! a session bus or platform login records:
+//!
+//! - creating, attaching and updating the platform tray item, reading the
+//!   panel's dark or light style, and the event loop that calls the window;
+//! - showing or replacing a desktop notification (its delivery thread,
+//!   platform adapter and activation-token handoff);
+//! - taking the single-instance slot, its socket and legacy fixed port, and
+//!   the process exit codes or logging around a launch;
+//! - the autostart platform writers (`XDG` files, the Flatpak portal,
+//!   `SMAppService`, the registry and Task Manager's switch).
+
+namespace zapfast_ui.tray_shell
+
+/// How long a hidden start waits for a panel to show the tray item.
+pub const TRAY_WAIT_SECS: i64 = 30
+/// Counts above this draw alike on the tray icon.
+pub const TRAY_BADGE_MAX: u64 = 9
+/// Grace after focus loss for a Windows tray click, in milliseconds.
+pub const TRAY_FOCUS_GRACE_MS: i64 = 600
+/// Windows double-click suppression window, in milliseconds.
+pub const TRAY_DOUBLE_CLICK_MS: i64 = 500
+/// How often the panel's colour is read, in seconds.
+pub const TRAY_COLOUR_EVERY_SECS: i64 = 3
+/// The tray item's title.
+pub const TRAY_TITLE: str = "ZapFast"
+
+/// Tray menu action ids, shared with the platform menu.
+pub const MENU_SHOW: str = "show"
+pub const MENU_LOCK: str = "lock"
+pub const MENU_QUIT: str = "quit"
+
+/// A message older than this is a reconnect backlog, not news.
+pub const NOTIFICATION_MAX_AGE_SECS: i64 = 60
+
+/// What a single-instance launch reports on the standard error stream.
+pub const ALREADY_RUNNING: str = "ZapFast is already running"
+pub const ASKED_OPEN_CHAT: str =
+    "ZapFast or FastsApp is already running; asked it to open the chat"
+pub const ASKED_SHOW_INVITE: str =
+    "ZapFast or FastsApp is already running; asked it to show the group invite"
+pub const ASKED_SHOW_WINDOW: str =
+    "ZapFast or FastsApp is already running; asked it to show its window"
+pub const OUTDATED_COPY: str =
+    "ZapFast is already running, but that copy is too old to open the link; asked it to show its window instead. Quit it and try again to open the link."
+pub const UNANSWERED_COPY: str = "ZapFast is already running but did not answer"
+
+/// How a panel draws the tray icon.
+@derive(Copy, Eq)
+pub enum TrayColour {
+    White,
+    Black,
+    Original,
+}
+
+/// The events a tray reports, in the subset the shell handles.
+@derive(Copy, Eq)
+pub enum TrayEvent {
+    Show,
+    Toggle,
+    MenuShow,
+    MenuLock,
+    MenuQuit,
+    Other,
+}
+
+/// The icon a tray shows for an unread count and panel colour.
+@derive(Copy, Eq)
+pub struct TrayIcon {
+    pub badge: u64 = 0,
+    pub colour: TrayColour = .Original,
+}
+
+/// One entry in the tray menu; a separator has no action.
+@derive(Eq)
+pub struct MenuItem {
+    pub id: str = ""
+    pub label: str = ""
+    pub visible: bool = true,
+    pub separator: bool = false,
+}
+
+/// What a tray's menu lookup returns for an action id.
+pub fn menu_item_visible(lockable: bool, id: str) -> bool {
+    if id == MENU_LOCK {
+        return lockable
+    }
+    true
+}
+
+/// The tray menu in its fixed order. "Lock ZapFast" is always present, shown
+/// only while an app lock password is set.
+pub fn tray_menu(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    lockable: bool,
+) -> Vec<MenuItem> {
+    let items: Vec<MenuItem> = []
+    items.push(MenuItem {
+        id: MENU_SHOW.clone(),
+        label: zapfast_ui.i18n.gettext(catalog.clone(), locale, "Show or hide ZapFast"),
+        visible: true,
+        separator: false,
+    })
+    items.push(MenuItem {
+        id: MENU_LOCK.clone(),
+        label: zapfast_ui.i18n.gettext(catalog.clone(), locale, "Lock ZapFast"),
+        visible: lockable,
+        separator: false,
+    })
+    items.push(MenuItem {
+        id: "".clone(),
+        label: "".clone(),
+        visible: true,
+        separator: true,
+    })
+    items.push(MenuItem {
+        id: MENU_QUIT.clone(),
+        label: zapfast_ui.i18n.gettext(catalog, locale, "Quit"),
+        visible: true,
+        separator: false,
+    })
+    items
+}
+
+/// The action a tray event asks for. A left click toggles the window, and a
+/// Dock click only shows it; a click while hidden always shows it.
+pub fn tray_action(event: TrayEvent, window_hidden: bool) -> Option<zapfast_ui.model.Action> {
+    .Some(match event {
+        .Show => .ShowWindow,
+        .Toggle | .MenuShow if window_hidden => .ShowWindow,
+        .Toggle | .MenuShow => .HideWindow,
+        .MenuLock => .LockApp,
+        .MenuQuit => .Quit,
+        _ => return .None,
+    })
+}
+
+/// Whether the tray item should be made now. Turning the setting off leaves
+/// one already made until the next start.
+pub fn wants_tray_item(allowed: bool, keep_running: bool, exists: bool) -> bool {
+    allowed && keep_running && !exists
+}
+
+/// Whether closing the window keeps ZapFast running. A Dock brings the
+/// window back on macOS; elsewhere only a tray a panel shows does.
+pub fn closing_keeps_running(dock: bool, tray_shown: bool, keep_running: bool) -> bool {
+    dock || (tray_shown && keep_running)
+}
+
+/// What the tray's badge shows for `count`: counts above the largest digit
+/// draw alike.
+pub fn tray_badge_level(count: u64) -> u64 {
+    if count > TRAY_BADGE_MAX + 1 {
+        TRAY_BADGE_MAX + 1
+    } else {
+        count
+    }
+}
+
+/// The tray icon's colour against a known dark or light panel. An unknown
+/// panel keeps the full-colour icon.
+pub fn tray_colour(panel_dark: Option<bool>) -> TrayColour {
+    if panel_dark is .Some(true) {
+        return .White
+    }
+    if panel_dark is .Some(false) {
+        return .Black
+    }
+    .Original
+}
+
+/// The icon and its badge for an unread count and panel.
+pub fn tray_icon(count: u64, panel_dark: Option<bool>) -> TrayIcon {
+    TrayIcon {
+        badge: tray_badge_level(count),
+        colour: tray_colour(panel_dark),
+    }
+}
+
+/// The tray state the shell remembers between frames.
+pub struct TrayState {
+    pub exists: bool = false,
+    pub shown: bool = false,
+    pub badge: u64 = 0,
+    pub colour: TrayColour = .Original,
+    pub colour_checked_ms: Option<i64> = .None,
+    /// Deadline for a hidden start's wait for a panel, while it waits.
+    pub wait_until_ms: Option<i64> = .None,
+    /// The last Windows tray click that did something.
+    pub last_click_ms: Option<i64> = .None,
+}
+
+/// Whether the tray icon's colour is due to be read again.
+pub fn TrayState.colour_due(t: TrayState, now_ms: i64) -> bool {
+    if t.colour_checked_ms is .Some(checked) {
+        return now_ms - checked >= TRAY_COLOUR_EVERY_SECS * 1000
+    }
+    true
+}
+
+/// Reads the panel colour at most every [`TRAY_COLOUR_EVERY_SECS`], returning
+/// whether the icon's colour changed.
+pub fn TrayState.sync_colour(mut t: TrayState, panel_dark: Option<bool>, now_ms: i64) -> bool {
+    if !t.colour_due(now_ms) {
+        return false
+    }
+    t.colour_checked_ms = .Some(now_ms)
+    let colour = tray_colour(panel_dark)
+    if colour != t.colour {
+        t.colour = colour
+        return true
+    }
+    false
+}
+
+/// Updates the unread badge level, returning whether the icon needs redrawing.
+pub fn TrayState.sync_badge(mut t: TrayState, count: u64) -> bool {
+    let level = tray_badge_level(count)
+    if level != t.badge {
+        t.badge = level
+        return true
+    }
+    false
+}
+
+/// The current icon state.
+pub fn TrayState.icon(t: TrayState) -> TrayIcon {
+    TrayIcon {
+        badge: t.badge,
+        colour: t.colour,
+    }
+}
+
+/// What a click on the Windows tray icon asks for: hide the window when it is
+/// in front, or else bring it up (also when open behind others). The second
+/// release of a double-click asks for nothing.
+pub fn tray_click_action(
+    now_ms: i64,
+    clicked_ms: Option<i64>,
+    focus_left_ms: Option<i64>,
+    window_hidden: bool,
+    has_focus: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if clicked_ms is .Some(clicked) {
+        if now_ms - clicked < TRAY_DOUBLE_CLICK_MS {
+            return .None
+        }
+    }
+    let lost_focus = focus_left_ms is .Some(left) && now_ms - left < TRAY_FOCUS_GRACE_MS
+    .Some(
+        if !window_hidden && (has_focus || lost_focus) {
+            .HideWindow
+        } else {
+            .ShowWindow
+        },
+    )
+}
+
+/// Applies a Windows tray click, remembering the one that acted so the second
+/// release of a double-click is ignored.
+pub fn TrayState.click(
+    mut t: TrayState,
+    now_ms: i64,
+    focus_left_ms: Option<i64>,
+    window_hidden: bool,
+    has_focus: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if t.last_click_ms is .Some(clicked) {
+        if now_ms - clicked < TRAY_DOUBLE_CLICK_MS {
+            return .None
+        }
+    }
+    t.last_click_ms = .Some(now_ms)
+    let lost_focus = focus_left_ms is .Some(left) && now_ms - left < TRAY_FOCUS_GRACE_MS
+    .Some(
+        if !window_hidden && (has_focus || lost_focus) {
+            .HideWindow
+        } else {
+            .ShowWindow
+        },
+    )
+}
+
+/// Whether a hidden start can stay hidden, and until when it waits for a
+/// panel to show the tray item.
+@derive(Copy, Eq)
+pub struct HiddenStart {
+    pub hidden: bool = false,
+    pub wait_until_ms: Option<i64> = .None,
+}
+
+/// A hidden start without a tray, or with the setting off, opens the window
+/// instead; without a panel yet it waits [`TRAY_WAIT_SECS`] before showing.
+pub fn hidden_start_plan(
+    has_tray: bool,
+    tray_shown: bool,
+    keep_running: bool,
+    now_ms: i64,
+) -> HiddenStart {
+    if !has_tray || !keep_running {
+        return HiddenStart { hidden: false, wait_until_ms: .None }
+    }
+    if tray_shown {
+        return HiddenStart { hidden: true, wait_until_ms: .None }
+    }
+    HiddenStart {
+        hidden: true,
+        wait_until_ms: .Some(now_ms + TRAY_WAIT_SECS * 1000),
+    }
+}
+
+/// What the hidden start's wait for a panel did.
+@derive(Copy, Eq)
+pub enum TrayWait {
+    /// No wait was running.
+    None,
+    /// Still waiting for a panel before the deadline.
+    Waiting,
+    /// A panel showed the item: keep the window hidden.
+    Shown,
+    /// The deadline passed with no panel: show the window.
+    ShowWindow,
+}
+
+/// Advances a hidden start's wait for a panel.
+pub fn check_tray_wait(
+    wait_until_ms: Option<i64>,
+    now_ms: i64,
+    tray_shown: bool,
+) -> TrayWait {
+    if wait_until_ms is .None {
+        return .None
+    }
+    if tray_shown {
+        return .Shown
+    }
+    if wait_until_ms is .Some(deadline) && now_ms >= deadline {
+        return .ShowWindow
+    }
+    .Waiting
+}
+
+/// Applies a hidden start to the tray state, remembering a panel wait.
+pub fn TrayState.hidden_start(
+    mut t: TrayState,
+    keep_running: bool,
+    now_ms: i64,
+) -> HiddenStart {
+    let plan = hidden_start_plan(t.exists, t.shown, keep_running, now_ms)
+    t.wait_until_ms = plan.wait_until_ms
+    plan
+}
+
+/// Checks the hidden start's wait and clears it once it ends.
+pub fn TrayState.poll_wait(
+    mut t: TrayState,
+    now_ms: i64,
+    tray_shown: bool,
+) -> TrayWait {
+    let result = check_tray_wait(t.wait_until_ms, now_ms, tray_shown)
+    if result == .Shown || result == .ShowWindow {
+        t.wait_until_ms = .None
+    }
+    result
+}
+
+/// Whether an incoming message in this chat warrants a notification. Archived,
+/// muted and locked chats stay quiet, and a delayed backlog is not news.
+pub fn message_eligible(
+    archived: bool,
+    unread: u64,
+    muted: bool,
+    locked: bool,
+    now: i64,
+    message_at: i64,
+) -> bool {
+    if archived || unread == 0 || muted || locked {
+        return false
+    }
+    now - message_at <= NOTIFICATION_MAX_AGE_SECS
+}
+
+/// Whether a call in this chat warrants a notification: the chat's quiet
+/// rules without the unread one, since a call often finds nothing unread.
+pub fn call_eligible(archived: bool, muted: bool, locked: bool) -> bool {
+    !archived && !muted && !locked
+}
+
+/// Whether the person is looking at `chat_id`, whose notifications then stay
+/// silent. A hidden account is not being read.
+pub fn reading_chat(
+    events_hidden: bool,
+    window_hidden: bool,
+    window_focused: bool,
+    chat_view: bool,
+    open_chat: str,
+    chat_id: str,
+) -> bool {
+    !events_hidden
+        && !window_hidden
+        && window_focused
+        && chat_view
+        && open_chat == chat_id
+}
+
+/// The sound a notification makes. A chat's own sound wins; a mention or reply
+/// plays the mention sound; ordinary group messages stay silent when group
+/// sounds are off.
+pub fn notification_sound(
+    settings: zapfast_ui.settings.Settings,
+    chat_sound: Option<zapfast_ui.settings.NotificationSound>,
+    is_group: bool,
+    for_us: bool,
+) -> zapfast_ui.settings.NotificationSound {
+    if chat_sound is .Some(sound) {
+        return sound.clone()
+    }
+    if for_us {
+        return settings.mention_sound.clone()
+    }
+    if is_group && !settings.group_sounds {
+        return .none
+    }
+    settings.message_sound.clone()
+}
+
+/// A notification for one chat that later messages join before it is shown.
+@derive(Eq)
+pub struct PendingNotice {
+    pub account: str = ""
+    pub chat: str = ""
+    pub message: Option<str> = .None
+    pub title: str = ""
+    pub body: str = ""
+    pub count: u64 = 1,
+}
+
+/// What offering a notification did.
+@derive(Copy, Eq)
+pub enum NoticeDecision {
+    /// No notification for this chat was pending; show this one.
+    Show,
+    /// Joined one already pending for the chat.
+    Coalesced,
+    /// The chat was notified recently and is in its quiet window.
+    Throttled,
+    /// The message was not eligible to notify at all.
+    Suppressed,
+}
+
+/// The per-chat notification queue and the throttle state.
+pub struct Coalescer {
+    pub pending: Vec<PendingNotice> = [],
+    pub notes: zapfast_ui.notify.Notifications = zapfast_ui.notify.Notifications {}
+}
+
+/// Offers a message notification. An ineligible message is suppressed, a
+/// limited chat inside its quiet window is throttled, and a second message
+/// for a chat already waiting joins that pending notification instead of
+/// adding another.
+pub fn Coalescer.offer(
+    mut c: Coalescer,
+    account: str,
+    chat: str,
+    message: Option<str>,
+    title: str,
+    body: str,
+    now: i64,
+    limited: bool,
+    eligible: bool,
+) -> NoticeDecision {
+    if !eligible {
+        return .Suppressed
+    }
+    let account_id = zapfast_ui.model.AccountId { value: account.clone() }
+    if !c.notes.allow(account_id, chat.clone(), now, limited) {
+        return .Throttled
+    }
+    let index: u64 = 0
+    while index < c.pending.len() {
+        if c.pending[index].account == account && c.pending[index].chat == chat {
+            c.pending[index].message = message.clone()
+            c.pending[index].title = title.clone()
+            c.pending[index].body = body.clone()
+            c.pending[index].count += 1
+            return .Coalesced
+        }
+        index += 1
+    }
+    c.pending.push(PendingNotice {
+        account: account.clone(),
+        chat: chat.clone(),
+        message: message.clone(),
+        title: title.clone(),
+        body: body.clone(),
+        count: 1,
+    })
+    .Show
+}
+
+/// The pending notification for a chat, if one is waiting.
+pub fn Coalescer.pending_for(c: Coalescer, account: str, chat: str) -> Option<PendingNotice> {
+    for notice in c.pending {
+        if notice.account == account && notice.chat == chat {
+            return .Some(notice.clone())
+        }
+    }
+    .None
+}
+
+/// Takes every pending notification, newest state and count included.
+pub fn Coalescer.take_all(mut c: Coalescer) -> Vec<PendingNotice> {
+    let out = c.pending.clone()
+    c.pending.clear()
+    out
+}
+
+/// Drops a chat's pending notification and closes its desktop notifications.
+pub fn Coalescer.clear(mut c: Coalescer, account: str, chat: str) {
+    let kept: Vec<PendingNotice> = []
+    for notice in c.pending.clone() {
+        if notice.account != account || notice.chat != chat {
+            kept.push(notice.clone())
+        }
+    }
+    c.pending = kept
+    let account_id = zapfast_ui.model.AccountId { value: account.clone() }
+    c.notes.clear(account_id, chat)
+}
+
+/// The chat was looked at, so its next message may notify at once.
+pub fn Coalescer.reset_throttle(mut c: Coalescer, account: str, chat: str) {
+    let account_id = zapfast_ui.model.AccountId { value: account.clone() }
+    c.notes.reset_throttle(account_id, chat)
+}
+
+/// Registers a desktop notification before it is delivered, so reading the
+/// chat meanwhile cannot leave a stale one.
+pub fn Coalescer.register(mut c: Coalescer, account: str, chat: str) -> zapfast_ui.notify.Wait {
+    let account_id = zapfast_ui.model.AccountId { value: account.clone() }
+    c.notes.register(account_id, chat)
+}
+
+/// Marks a delivered notification finished, so it stops counting against the
+/// waiting limit.
+pub fn Coalescer.finish(mut c: Coalescer, wait: zapfast_ui.notify.Wait) {
+    c.notes.finish(wait)
+}
+
+/// How many notifications still wait for a click.
+pub fn Coalescer.waiting(c: Coalescer) -> u64 {
+    c.notes.waiting()
+}
+
+/// What a clicked notification asks the shell to do.
+@derive(Copy, Eq)
+pub enum ClickAction {
+    ShowWindow,
+    OpenMessage,
+    ReturnToCall,
+    Deferred,
+}
+
+/// A clicked notification after the shell has read it.
+@derive(Eq)
+pub struct RoutedClick {
+    pub account: str = ""
+    pub chat: str = ""
+    pub message: Option<str> = .None,
+    pub activation: Option<zapfast_ui.notify.ActivationToken> = .None,
+    pub action: ClickAction = .ShowWindow,
+}
+
+/// Routes a clicked notification. Behind the app lock nothing changes yet:
+/// the target stays deferred and only the window comes up.
+pub fn route_click(move click: zapfast_ui.notify.Click, locked: bool) -> RoutedClick {
+    let target = click.target.clone()
+    let action = if locked {
+        ClickAction.Deferred
+    } else if target.message is .Some(_) {
+        ClickAction.OpenMessage
+    } else {
+        ClickAction.ReturnToCall
+    }
+    RoutedClick {
+        account: target.account.as_str(),
+        chat: target.chat.clone(),
+        message: target.message.clone(),
+        activation: click.activation,
+        action: action,
+    }
+}
+
+/// The actions a routed notification click pushes in order.
+pub fn RoutedClick.actions(r: RoutedClick) -> Vec<zapfast_ui.model.Action> {
+    let out: Vec<zapfast_ui.model.Action> = []
+    if !r.account.is_empty() {
+        out.push(.SwitchAccount(zapfast_ui.model.AccountId { value: r.account.clone() }))
+    }
+    if r.action == .OpenMessage {
+        if r.message is .Some(message) {
+            out.push(.OpenMessage { chat: r.chat.clone(), message: message.clone() })
+        }
+    } else if r.action == .ReturnToCall {
+        out.push(.ReturnToCall)
+    }
+    out.push(.ShowWindow)
+    out
+}
+
+/// Whether the first window starts in the tray. A link overrides a hidden
+/// start; demos and update receipts stay visible.
+pub fn start_hidden(requested: bool, has_target: bool, demo: bool, receipt: bool) -> bool {
+    requested && !has_target && !demo && !receipt
+}
+
+/// The autostart switch's state, or none where this installation cannot start
+/// at login.
+pub fn autostart_switch(state: zapfast_ui.autostart.State) -> Option<bool> {
+    zapfast_ui.autostart.switch(state)
+}
+
+/// What Settings asks the platform for when the autostart switch moves.
+pub fn autostart_request(enabled: bool) -> Option<zapfast_ui.autostart.Start> {
+    zapfast_ui.autostart.set_request(enabled)
+}
+
+/// The command line that starts ZapFast at login.
+pub fn autostart_command(executable: str) -> Vec<str> {
+    zapfast_ui.autostart.start_command(executable, .Hidden)
+}
+
+/// How a single-instance launch reports its result.
+@derive(Eq)
+pub enum Startup {
+    /// This process took the slot and runs the app.
+    Run,
+    /// Another copy already runs; a hidden start exits quietly.
+    Quiet,
+    /// Another copy answered; print this and exit.
+    Message(str),
+}
+
+/// The verb a launch sends to a running copy. A hidden start only pings it
+/// rather than surfacing its window.
+pub fn launch_verb(
+    target: Option<zapfast_ui.target.Request>,
+    invite: Option<str>,
+    start_hidden: bool,
+) -> str {
+    if target is .Some(request) {
+        return request.verb()
+    }
+    if invite is .Some(code) {
+        return "invite ${code}"
+    }
+    if start_hidden {
+        return "ping"
+    }
+    "show"
+}
+
+/// What a launch does once the single-instance slot answered.
+pub fn startup_decision(
+    outcome: zapfast_ui.single_instance.Outcome,
+    start_hidden: bool,
+    has_target: bool,
+    has_invite: bool,
+) -> Startup {
+    match outcome {
+        .Only => .Run,
+        .Surfaced => {
+            if start_hidden && !has_target && !has_invite {
+                return .Quiet
+            }
+            if has_target {
+                return .Message(ASKED_OPEN_CHAT.clone())
+            }
+            if has_invite {
+                return .Message(ASKED_SHOW_INVITE.clone())
+            }
+            .Message(ASKED_SHOW_WINDOW.clone())
+        }
+        .Outdated => .Message(OUTDATED_COPY.clone()),
+        .Unanswered => .Message(UNANSWERED_COPY.clone()),
+    }
+}
+
+/// The actions a request from a later launch asks the running app to apply.
+pub fn control_actions(
+    command: zapfast_ui.single_instance.ControlCommand,
+) -> Vec<zapfast_ui.model.Action> {
+    let out: Vec<zapfast_ui.model.Action> = []
+    match command {
+        .Show => out.push(.ShowWindow),
+        .ReloadThemes => out.push(.ReloadThemes),
+        .Quit => out.push(.Quit),
+        .Ping => {},
+        .OpenChat(request) => {
+            out.push(.OpenChat(request.chat.clone()))
+            if request.text is .Some(text) {
+                out.push(.PrefillComposer {
+                    chat: request.chat.clone(),
+                    text: text.clone(),
+                })
+            }
+            out.push(.ShowWindow)
+        }
+        .OpenInvite(code) => {
+            out.push(.OpenUrl("https://chat.whatsapp.com/${code}"))
+            out.push(.ShowWindow)
+        }
+    }
+    out
+}
+
+test "the tray badge stops at the largest digit plus one" {
+    assert tray_badge_level(0) == 0
+    assert tray_badge_level(3) == 3
+    assert tray_badge_level(TRAY_BADGE_MAX) == TRAY_BADGE_MAX
+    assert tray_badge_level(TRAY_BADGE_MAX + 1) == TRAY_BADGE_MAX + 1
+    assert tray_badge_level(100) == TRAY_BADGE_MAX + 1
+}
+
+test "the tray icon follows the panel colour and unread count" {
+    assert tray_colour(.Some(true)) == .White
+    assert tray_colour(.Some(false)) == .Black
+    assert tray_colour(.None) == .Original
+    let icon = tray_icon(12, .Some(true))
+    assert icon.badge == TRAY_BADGE_MAX + 1
+    assert icon.colour == .White
+}
+
+test "the tray item appears only when the setting asks and one is missing" {
+    assert wants_tray_item(true, true, false)
+    assert !wants_tray_item(true, false, false)
+    assert !wants_tray_item(false, true, false)
+    assert !wants_tray_item(true, true, true)
+    assert closing_keeps_running(true, false, false)
+    assert closing_keeps_running(false, true, true)
+    assert !closing_keeps_running(false, true, false)
+    assert !closing_keeps_running(false, false, true)
+}
+
+test "tray state updates its badge once and its colour at most every few seconds" {
+    let t = TrayState {}
+    assert t.sync_badge(2)
+    assert !t.sync_badge(2)
+    assert t.sync_badge(11)
+    assert t.badge == TRAY_BADGE_MAX + 1
+    let t = TrayState {}
+    assert t.sync_colour(.Some(true), 1000)
+    assert t.colour == .White
+    assert !t.sync_colour(.Some(false), 2000)
+    assert t.colour == .White
+    assert t.sync_colour(.Some(false), 1000 + TRAY_COLOUR_EVERY_SECS * 1000)
+    assert t.colour == .Black
+    assert t.icon().colour == .Black
+}
+
+test "the tray menu hides lock when there is no password" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let closed = tray_menu(catalog.clone(), locale, false)
+    assert closed.len() == 4
+    assert closed[0].id == MENU_SHOW
+    assert closed[0].label == "Show or hide ZapFast"
+    assert !closed[1].visible
+    assert closed[1].id == MENU_LOCK
+    assert closed[1].label == "Lock ZapFast"
+    assert closed[2].separator
+    assert closed[3].id == MENU_QUIT
+    assert closed[3].label == "Quit"
+    assert menu_item_visible(false, MENU_LOCK) == false
+    assert menu_item_visible(true, MENU_LOCK) == true
+    assert menu_item_visible(false, MENU_SHOW) == true
+    let open = tray_menu(catalog, locale, true)
+    assert open[1].visible
+}
+
+test "tray events map to window, lock and quit actions" {
+    assert tray_action(.Show, false) is .Some(.ShowWindow)
+    assert tray_action(.Toggle, true) is .Some(.ShowWindow)
+    assert tray_action(.Toggle, false) is .Some(.HideWindow)
+    assert tray_action(.MenuShow, true) is .Some(.ShowWindow)
+    assert tray_action(.MenuShow, false) is .Some(.HideWindow)
+    assert tray_action(.MenuLock, false) is .Some(.LockApp)
+    assert tray_action(.MenuQuit, false) is .Some(.Quit)
+    assert tray_action(.Other, false) is .None
+}
+
+test "a windows tray click toggles the window and ignores a double-click" {
+    let t = TrayState {}
+    assert t.click(1000, .None, false, false) is .Some(.ShowWindow)
+    assert t.click(1300, .None, true, false) is .None
+    assert t.click(1600, .Some(1590), false, false) is .Some(.HideWindow)
+    assert t.click(2200, .None, true, true) is .Some(.ShowWindow)
+    assert t.click(3000, .None, false, false) is .Some(.ShowWindow)
+    assert tray_click_action(4000, .Some(3800), .None, false, true) is .None
+    assert tray_click_action(5000, .None, .None, false, true) is .Some(.HideWindow)
+    assert tray_click_action(5000, .None, .None, false, false) is .Some(.ShowWindow)
+}
+
+test "a hidden start waits for a panel before showing the window" {
+    let visible = hidden_start_plan(false, false, true, 1000)
+    assert !visible.hidden
+    let off = hidden_start_plan(true, true, false, 1000)
+    assert !off.hidden
+    let shown = hidden_start_plan(true, true, true, 1000)
+    assert shown.hidden
+    assert shown.wait_until_ms is .None
+    let waiting = hidden_start_plan(true, false, true, 1000)
+    assert waiting.hidden
+    assert waiting.wait_until_ms == .Some(1000 + TRAY_WAIT_SECS * 1000)
+    let deadline = 1000 + TRAY_WAIT_SECS * 1000
+    assert check_tray_wait(.Some(deadline), 500, false) == .Waiting
+    assert check_tray_wait(.Some(deadline), deadline, false) == .ShowWindow
+    assert check_tray_wait(.Some(deadline), deadline, true) == .Shown
+    assert check_tray_wait(.None, deadline, false) == .None
+}
+
+test "a tray wait ends when a panel appears or the deadline passes" {
+    let t = TrayState { exists: true }
+    let plan = t.hidden_start(true, 100)
+    assert plan.hidden
+    assert t.poll_wait(200, false) == .Waiting
+    assert t.poll_wait(100 + TRAY_WAIT_SECS * 1000, true) == .Shown
+    assert t.wait_until_ms is .None
+    let plan = t.hidden_start(true, 2000)
+    assert plan.hidden
+    assert t.poll_wait(2000 + TRAY_WAIT_SECS * 1000, false) == .ShowWindow
+    assert t.wait_until_ms is .None
+}
+
+test "notifications respect archived, unread, muted, locked and stale chats" {
+    assert message_eligible(false, 1, false, false, 1000, 990)
+    assert !message_eligible(true, 1, false, false, 1000, 990)
+    assert !message_eligible(false, 0, false, false, 1000, 990)
+    assert !message_eligible(false, 1, true, false, 1000, 990)
+    assert !message_eligible(false, 1, false, true, 1000, 990)
+    assert !message_eligible(false, 1, false, false, 1061, 1000)
+    assert call_eligible(false, false, false)
+    assert !call_eligible(true, false, false)
+    assert !call_eligible(false, true, false)
+    assert !call_eligible(false, false, true)
+}
+
+test "reading a chat silences it only while the window looks at it" {
+    assert reading_chat(false, false, true, true, "a", "a")
+    assert !reading_chat(true, false, true, true, "a", "a")
+    assert !reading_chat(false, true, true, true, "a", "a")
+    assert !reading_chat(false, false, false, true, "a", "a")
+    assert !reading_chat(false, false, true, false, "a", "a")
+    assert !reading_chat(false, false, true, true, "b", "a")
+}
+
+test "a notification sound prefers the chat, mention and group settings" {
+    let settings = zapfast_ui.settings.Settings {
+        message_sound: .receive,
+        mention_sound: .alert,
+        group_sounds: true,
+    }
+    assert notification_sound(settings.clone(), .Some(.none), true, true) == .none
+    assert notification_sound(settings.clone(), .None, true, true) == .alert
+    assert notification_sound(settings.clone(), .None, false, false) == .receive
+    let silent_groups = zapfast_ui.settings.Settings {
+        group_sounds: false,
+        ..settings.clone()
+    }
+    assert notification_sound(silent_groups.clone(), .None, true, false) == .none
+    assert notification_sound(silent_groups, .None, true, true) == .alert
+}
+
+test "a burst for one chat coalesces into one pending notification" {
+    let c = Coalescer {}
+    assert c.offer("1", "a", .Some("m1"), "Ada", "one", 1000, false, true) == .Show
+    assert c.offer("1", "a", .Some("m2"), "Ada", "two", 1001, false, true) == .Coalesced
+    assert c.offer("1", "b", .Some("m3"), "Bob", "hi", 1001, false, true) == .Show
+    assert c.pending.len() == 2
+    let first = c.pending_for("1", "a")
+    assert first is .Some
+    let notice = first ?? PendingNotice {}
+    assert notice.count == 2
+    assert notice.message == .Some("m2")
+    assert notice.body == "two"
+    let all = c.take_all()
+    assert all.len() == 2
+    assert c.pending.len() == 0
+}
+
+test "limited chats throttle and a read chat notifies again" {
+    let c = Coalescer {}
+    assert c.offer("1", "a", .Some("m1"), "Ada", "one", 1000, true, true) == .Show
+    assert c.take_all().len() == 1
+    assert c.offer("1", "a", .Some("m2"), "Ada", "two", 1010, true, true) == .Throttled
+    assert c.offer("1", "a", .Some("m3"), "Ada", "three", 1000, false, false) == .Suppressed
+    c.reset_throttle("1", "a")
+    assert c.offer("1", "a", .Some("m4"), "Ada", "four", 1011, true, true) == .Show
+}
+
+test "reading a chat drops its pending notification" {
+    let c = Coalescer {}
+    assert c.offer("1", "a", .Some("m1"), "Ada", "one", 1000, false, true) == .Show
+    assert c.offer("1", "b", .Some("m2"), "Bob", "two", 1000, false, true) == .Show
+    c.clear("1", "a")
+    assert c.pending.len() == 1
+    assert c.pending_for("1", "a") is .None
+    assert c.pending_for("1", "b") is .Some
+}
+
+test "clicking a notification opens its message, call or the lock's window" {
+    let target = zapfast_ui.notify.NotificationTarget {
+        account: zapfast_ui.model.AccountId { value: "1" },
+        chat: "a".clone(),
+        message: .Some("m1".clone()),
+    }
+    let click = zapfast_ui.notify.Click.new(target, .Some("token-1"))
+    let routed = route_click(move click, false)
+    assert routed.account == "1"
+    assert routed.chat == "a"
+    assert routed.action == .OpenMessage
+    assert routed.message == .Some("m1")
+    assert routed.activation is .Some
+    let actions = routed.actions()
+    assert actions.len() == 3
+    let switched = false
+    let opened = false
+    for action in actions {
+        match action {
+            .SwitchAccount(account) => {
+                if account.value == "1" {
+                    switched = true
+                }
+            }
+            .OpenMessage { chat, message } => {
+                if chat == "a" && message == "m1" {
+                    opened = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert switched
+    assert opened
+
+    let call_target = zapfast_ui.notify.NotificationTarget {
+        account: zapfast_ui.model.AccountId { value: "2" },
+        chat: "call".clone(),
+        message: .None,
+    }
+    let call = zapfast_ui.notify.Click.from_target(call_target)
+    let call_routed = route_click(move call, false)
+    assert call_routed.action == .ReturnToCall
+    let call_actions = call_routed.actions()
+    assert call_actions.len() == 3
+    let returned = false
+    for action in call_actions {
+        match action {
+            .ReturnToCall => {
+                returned = true
+            }
+            _ => {}
+        }
+    }
+    assert returned
+
+    let locked_target = zapfast_ui.notify.NotificationTarget {
+        account: zapfast_ui.model.AccountId { value: "1" },
+        chat: "a".clone(),
+        message: .Some("m1".clone()),
+    }
+    let locked = zapfast_ui.notify.Click.from_target(locked_target)
+    let deferred = route_click(move locked, true)
+    assert deferred.action == .Deferred
+    let deferred_actions = deferred.actions()
+    assert deferred_actions.len() == 2
+    let shown = false
+    for action in deferred_actions {
+        match action {
+            .ShowWindow => {
+                shown = true
+            }
+            _ => {}
+        }
+    }
+    assert shown
+}
+
+test "a launch only hides when nothing asks to be seen" {
+    assert start_hidden(true, false, false, false)
+    assert !start_hidden(true, true, false, false)
+    assert !start_hidden(false, false, false, false)
+    assert !start_hidden(true, false, true, false)
+    assert !start_hidden(true, false, false, true)
+    assert autostart_switch(zapfast_ui.autostart.State.Unsupported) is .None
+    assert autostart_switch(zapfast_ui.autostart.State.On(.Hidden)) == .Some(true)
+    assert autostart_request(true) == .Some(.Hidden)
+    assert autostart_request(false) is .None
+    assert autostart_command("/usr/bin/zapfast") == ["/usr/bin/zapfast", "--start-hidden"]
+}
+
+test "a launch chooses the verb for a target, invite or hidden start" {
+    let request = zapfast_ui.target.Request { chat: "20123456789@s.whatsapp.net", text: .Some("Hello there") }
+    assert launch_verb(.Some(request), .None, false) == "open 20123456789@s.whatsapp.net\tHello%20there"
+    let plain = zapfast_ui.target.Request { chat: "20123456789@s.whatsapp.net", text: .None }
+    assert launch_verb(.Some(plain), .None, true) == "open 20123456789@s.whatsapp.net"
+    assert launch_verb(.None, .Some("AbCdEf1234567890XyZ"), false) == "invite AbCdEf1234567890XyZ"
+    assert launch_verb(.None, .None, true) == "ping"
+    assert launch_verb(.None, .None, false) == "show"
+}
+
+test "single-instance outcomes decide whether to run, exit quietly or print" {
+    let only = startup_decision(.Only, false, false, false)
+    assert only == .Run
+    assert startup_decision(.Surfaced, true, false, false) == .Quiet
+    assert startup_decision(.Surfaced, true, true, false) == .Message(ASKED_OPEN_CHAT.clone())
+    assert startup_decision(.Surfaced, false, false, true) == .Message(ASKED_SHOW_INVITE.clone())
+    assert startup_decision(.Surfaced, false, false, false) == .Message(ASKED_SHOW_WINDOW.clone())
+    assert startup_decision(.Outdated, false, true, false) == .Message(OUTDATED_COPY.clone())
+    assert startup_decision(.Unanswered, false, false, false) == .Message(UNANSWERED_COPY.clone())
+}
+
+test "requests from a later launch become app actions" {
+    let show = control_actions(.Show)
+    assert show.len() == 1
+    for action in show {
+        match action {
+            .ShowWindow => {},
+            _ => assert false,
+        }
+    }
+    let quit = control_actions(.Quit)
+    assert quit.len() == 1
+    for action in quit {
+        match action {
+            .Quit => {},
+            _ => assert false,
+        }
+    }
+    let ping = control_actions(.Ping)
+    assert ping.len() == 0
+    let open = control_actions(.OpenChat(zapfast_ui.single_instance.ChatRequest {
+        chat: "20123456789@s.whatsapp.net".clone(),
+        text: .Some("Hi".clone()),
+    }))
+    assert open.len() == 3
+    let opened = false
+    let prefilled = false
+    for action in open {
+        match action {
+            .OpenChat(chat) => {
+                if chat == "20123456789@s.whatsapp.net" {
+                    opened = true
+                }
+            }
+            .PrefillComposer { chat, text } => {
+                if chat == "20123456789@s.whatsapp.net" && text == "Hi" {
+                    prefilled = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert opened
+    assert prefilled
+    let invite = control_actions(.OpenInvite("AbCdEf1234567890XyZ".clone()))
+    assert invite.len() == 2
+    let url = false
+    let shown = false
+    for action in invite {
+        match action {
+            .OpenUrl(value) => {
+                if value == "https://chat.whatsapp.com/AbCdEf1234567890XyZ" {
+                    url = true
+                }
+            }
+            .ShowWindow => {
+                shown = true
+            }
+            _ => {}
+        }
+    }
+    assert url
+    assert shown
+}
