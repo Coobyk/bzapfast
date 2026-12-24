@@ -56,6 +56,12 @@ struct MessagesEvent<'a> {
 }
 
 #[derive(Serialize)]
+struct CallsEvent<'a> {
+    event: &'static str,
+    calls: &'a [MessageRow],
+}
+
+#[derive(Serialize)]
 struct LinkEvent<'a> {
     event: &'static str,
     status: &'a str,
@@ -152,6 +158,13 @@ impl Events {
             event: "messages",
             chat,
             messages,
+        });
+    }
+
+    fn calls(&self, calls: &[MessageRow]) {
+        self.emit(&CallsEvent {
+            event: "calls",
+            calls,
         });
     }
 
@@ -369,6 +382,7 @@ fn run_real(events: &Events, reader: &mut CommandReader) -> i32 {
     if let Some(start) = account.backend.take_startup() {
         let _ = start.send(());
     }
+    account.backend.send(Command::LoadCallLog);
     events.link("starting");
     let mut chats: Vec<ChatRow> = Vec::new();
 
@@ -434,6 +448,10 @@ fn run_real(events: &Events, reader: &mut CommandReader) -> i32 {
                 } => {
                     let rows: Vec<MessageRow> = messages.iter().map(message_row).collect();
                     events.messages(&chat, &rows);
+                }
+                Event::CallLog(messages) => {
+                    let rows: Vec<MessageRow> = messages.iter().map(message_row).collect();
+                    events.calls(&rows);
                 }
                 Event::Link(status) => events.link(link_label(&status)),
                 Event::Error(error) => events.error(&error),
