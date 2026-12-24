@@ -1,0 +1,781 @@
+//! Top-level window layout and action routing.
+//!
+//! Ported from the pure logic of the Rust `src/ui/mod.rs`: the narrow-window
+//! list/detail decision and slide easing, which pane content a page shows,
+//! the focus-navigation and history-button guards, the central background
+//! choice, the connection banner's state, toast fade and placement, the
+//! macOS title strip, and the caption-button room and title-bar height math.
+//!
+//! Skipped, since it draws egui widgets or reads the live context:
+//!
+//! - `show`, `announce`, `main_view`, `slide_in`, `slide_shield` and
+//!   `drop_target`: panels, scopes, transforms, overlays, `App` reads and
+//!   painting;
+//! - `central_background` and `central_frame`'s `Color32` and `Frame`
+//!   construction: only the background role and the opaque-cover rule are
+//!   here;
+//! - `history_buttons`' egui event retention: only the overlay guard and the
+//!   side-button-to-action mapping are here;
+//! - `focus_ring_id`, `track_keyboard_focus`, `focus_ring`, `composer_rect_id`
+//!   and `toast_close_id`: egui ids, input handling and focus painting;
+//! - `banner`, `toasts`, `titlebar_strip`, `title_strip`, `titlebar_drag`,
+//!   `caption_drag` and `window_chrome`: widget drawing and the
+//!   `fastframe-titlebar` calls. `caption_room`'s use of
+//!   `fastframe_titlebar::Footprint::reserve` is folded in as the same
+//!   width-and-min-content rule;
+//! - the `gettext` lookups: the caller supplies the resolved strings;
+//! - the egui interaction tests; the pure slide sequence is reproduced below.
+
+namespace zapfast_ui.ui_mod
+
+/// Below this window width the chat list and the open chat take turns at the
+/// whole window: the narrowest list beside a readable conversation.
+pub const NARROW_WIDTH: f32 = 620.0
+
+/// How long a narrow window takes to slide one view in over the other.
+pub const SLIDE_SECONDS: f64 = 0.22
+
+/// Height of the strip that holds the macOS traffic lights over the rail
+/// alone: AppKit's own title bar on macOS 26 and 27.
+pub const TITLE_STRIP_HEIGHT: f32 = 32.0
+
+/// What the banner needs beside the caption buttons ZapFast draws: its line
+/// and a button.
+pub const BANNER_MIN_CONTENT: f32 = 320.0
+
+/// How long a toast fades in, and the tail over which it fades out.
+const TOAST_FADE_IN: f64 = 0.15
+const TOAST_FADE_OUT: f64 = 0.4
+
+/// Room left for one caption button either side of the macOS traffic lights.
+const TRAFFIC_LIGHT_BUTTON: f32 = 14.0
+
+/// What a narrow window shows: the chat list, or what was opened from it.
+@derive(Copy, Eq)
+pub enum NarrowView {
+    List,
+    Detail,
+}
+
+/// Eases a slide's progress: quick to start, settling into place.
+pub fn slide_ease(progress: f32) -> f32 {
+    let clamped = if progress < 0.0 {
+        0.0
+    } else if progress > 1.0 {
+        1.0
+    } else {
+        progress
+    }
+    let inverse = 1.0 - clamped
+    1.0 - inverse * inverse * inverse
+}
+
+/// Follows a narrow window's view from frame to frame and returns how far the
+/// slide to it has come (0 to 1, eased) while one is under way. A view shown
+/// on widening or narrowing the window appears without one.
+pub struct Slide {
+    shown: Option<NarrowView> = .None
+    start: Option<f64> = .None
+}
+
+/// One frame of the narrow-window slide.
+pub fn Slide.step(mut slide: Slide, now: f64, view: Option<NarrowView>) -> Option<f32> {
+    let before = slide.shown.clone()
+    slide.shown = view
+    if view is .None {
+        slide.start = .None
+        return .None
+    }
+    if before is .Some(previous) {
+        if view is .Some(current) {
+            if previous != current {
+                slide.start = .Some(now)
+            }
+        }
+    }
+    if slide.start is .Some(start) {
+        let elapsed = ((now - start) / SLIDE_SECONDS).to_f32()
+        if elapsed >= 1.0 {
+            slide.start = .None
+            return .None
+        }
+        return .Some(slide_ease(elapsed))
+    }
+    .None
+}
+
+/// Whether the window is too narrow to show the chat list beside a chat.
+pub fn narrow(width: f32) -> bool {
+    width < NARROW_WIDTH
+}
+
+/// The window and account flags the narrow-window list decision reads.
+pub struct ListPaneState {
+    pub page: zapfast_ui.model.Page = .Chats
+    pub has_chat: bool = false
+    pub call_picked: bool = false
+    pub status_viewer: bool = false
+    pub status_composing: bool = false
+    pub selected_community: bool = false
+}
+
+/// Whether a narrow window shows the list pane: the chat list with no chat
+/// open, or the Calls tab's history with no call picked from it.
+pub fn list_pane_only(s: ListPaneState) -> bool {
+    match s.page {
+        .Chats => !s.has_chat,
+        .Calls => !s.has_chat || !s.call_picked,
+        .Updates => !s.status_viewer && !s.status_composing,
+        .Communities => !s.has_chat && !s.selected_community,
+        .Settings | .Wallpaper => false,
+    }
+}
+
+/// Whether the chat list takes a full column: beside the open chat it is
+/// expanded, and the Calls, Updates and Communities tabs always need it.
+pub fn full_list(page: zapfast_ui.model.Page, sidebar: zapfast_ui.model.SidebarDisplayMode) -> bool {
+    if sidebar == .Expanded {
+        return true
+    }
+    match page {
+        .Calls | .Updates | .Communities => true,
+        _ => false,
+    }
+}
+
+/// What the main view draws for the page and whether a chat is open.
+@derive(Copy, Eq)
+pub enum Content {
+    Settings,
+    Conversation,
+    /// The Calls history with its connection banner.
+    Calls,
+    /// The Updates page with its connection banner.
+    Updates,
+    /// The Communities list with its connection banner.
+    Communities,
+    Wallpaper,
+}
+
+/// Which view the main column shows; the Calls tab keeps an open chat beside
+/// its history.
+pub fn main_content(page: zapfast_ui.model.Page, has_chat: bool) -> Content {
+    match page {
+        .Settings => .Settings,
+        .Chats => .Conversation,
+        .Calls => if has_chat { .Conversation } else { .Calls },
+        .Updates => .Updates,
+        .Communities => if has_chat { .Conversation } else { .Communities },
+        .Wallpaper => .Wallpaper,
+    }
+}
+
+/// Whether the connection banner sits above this content.
+pub fn content_banner(content: Content) -> bool {
+    match content {
+        .Calls | .Updates | .Communities => true,
+        _ => false,
+    }
+}
+
+/// Which colour fills the central panel behind the page.
+@derive(Copy, Eq)
+pub enum Background {
+    /// The conversation paints its own translucent background.
+    Transparent,
+    /// The settings wallpaper colour.
+    Wallpaper,
+    /// The theme's chat colour, for an empty chat list.
+    Chat,
+    /// The theme's panel colour.
+    Panel,
+}
+
+/// The background role for the page, open chat and vibrant palette.
+pub fn central_background(page: zapfast_ui.model.Page, has_chat: bool, vibrant: bool) -> Background {
+    let chats = page == .Chats
+    let conversation = has_chat && (page == .Chats || page == .Calls || page == .Communities)
+    if (conversation || chats) && vibrant {
+        .Transparent
+    } else if conversation {
+        .Wallpaper
+    } else if chats {
+        .Chat
+    } else {
+        .Panel
+    }
+}
+
+/// Whether an open conversation covers the panel's fill with its own opaque
+/// background, so the fill is not drawn twice.
+pub fn conversation_covers_panel(
+    page: zapfast_ui.model.Page,
+    has_chat: bool,
+    pending_empty: bool,
+    vibrant: bool,
+    background_opaque: bool,
+) -> bool {
+    page == .Chats && has_chat && pending_empty && !vibrant && background_opaque
+}
+
+/// The app flags that decide whether the main view keeps egui's own Tab
+/// order: a linked chat view with no overlay, editor, selection or popup.
+pub struct NavigationState {
+    pub linked: bool = false
+    pub chat_view: bool = false
+    pub dialog: bool = false
+    pub show_update: bool = false
+    pub picker: bool = false
+    pub reaction_target: bool = false
+    pub recording: bool = false
+    pub image_preview: bool = false
+    pub picture_edit: bool = false
+    pub camera: bool = false
+    pub sticker_view: bool = false
+    pub emoji_start: bool = false
+    pub mention_start: bool = false
+    pub selection: bool = false
+    pub chat_search_calendar: bool = false
+    pub call_open: bool = false
+    pub call_surface_hidden: bool = false
+    pub info_visible: bool = false
+    pub contact_edit: bool = false
+    pub group_name_edit: bool = false
+    pub group_description_edit: bool = false
+    pub popup_open: bool = false
+}
+
+/// Whether the main navigation's Tab order applies this frame.
+pub fn main_navigation(s: NavigationState) -> bool {
+    if !s.linked || !s.chat_view {
+        return false
+    }
+    if s.dialog
+        || s.show_update
+        || s.picker
+        || s.reaction_target
+        || s.recording
+        || s.image_preview
+        || s.picture_edit
+        || s.camera
+        || s.sticker_view
+        || s.emoji_start
+        || s.mention_start
+        || s.selection
+        || s.chat_search_calendar
+        || s.popup_open
+    {
+        return false
+    }
+    if s.call_open && !s.call_surface_hidden {
+        return false
+    }
+    if s.info_visible
+        && (s.contact_edit || s.group_name_edit || s.group_description_edit)
+    {
+        return false
+    }
+    true
+}
+
+/// The mouse's side buttons, and which way they walk the history.
+@derive(Copy, Eq)
+pub enum SideButton {
+    Back,
+    Forward,
+}
+
+/// An overlay open over the main view; history buttons stay inert while any
+/// of these is showing.
+pub struct HistoryState {
+    pub image_preview: bool = false
+    pub dialog: bool = false
+    pub show_update: bool = false
+    pub picker: bool = false
+    pub reaction_target: bool = false
+    pub recording: bool = false
+    pub selection: bool = false
+    pub popup_open: bool = false
+}
+
+/// Whether the mouse's history buttons step through places this frame.
+pub fn history_allowed(s: HistoryState) -> bool {
+    !(s.image_preview
+        || s.dialog
+        || s.show_update
+        || s.picker
+        || s.reaction_target
+        || s.recording
+        || s.selection
+        || s.popup_open)
+}
+
+/// The action a press of a mouse side button queues, when history is allowed.
+pub fn history_action(
+    button: SideButton,
+    pressed: bool,
+    allowed: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if !allowed || !pressed {
+        return .None
+    }
+    match button {
+        .Back => .Some(zapfast_ui.model.Action.NavigateBack),
+        .Forward => .Some(zapfast_ui.model.Action.NavigateForward),
+    }
+}
+
+/// The link status the banner answers, as the worker reports it.
+@derive(Eq)
+pub enum Link {
+    Starting,
+    Unlinked,
+    Connecting,
+    Connected,
+    Disconnected {
+        reason: str = "",
+    },
+    LoggedOut,
+    Failed(str),
+}
+
+/// An update release the banner can offer.
+@derive(Eq)
+pub struct UpdateInfo {
+    pub version: str = ""
+    pub url: str = "",
+}
+
+/// What the connection banner shows, before its icon, colour and strings.
+@derive(Eq)
+pub enum Banner {
+    /// Connected: no banner.
+    None,
+    /// Loading history, with a percentage once one is known.
+    Syncing {
+        percent: Option<u64> = .None,
+    },
+    /// A newer ZapFast release is available.
+    Update {
+        version: str = "",
+        url: str = "",
+    },
+    /// Starting or reconnecting to WhatsApp.
+    Connecting,
+    /// Offline, reconnecting, with the reason the phone gave.
+    Disconnected {
+        reason: str = "",
+    },
+    /// The link failed with a message to show.
+    Failed(str),
+    /// Not linked to a phone.
+    Unlinked,
+}
+
+/// What the banner shows for the link status, sync and update state.
+pub fn banner(
+    link: Link,
+    syncing: bool,
+    sync_percent: Option<u64>,
+    update: Option<UpdateInfo>,
+) -> Banner {
+    match link {
+        .Connected => {
+            if syncing {
+                return .Syncing { percent: sync_percent }
+            }
+            if update is .Some(release) {
+                return .Update { version: release.version.clone(), url: release.url.clone() }
+            }
+            .None
+        }
+        .Starting | .Connecting => .Connecting,
+        .Disconnected { reason } => .Disconnected { reason: reason.clone() },
+        .Failed(message) => .Failed(message.clone()),
+        .Unlinked | .LoggedOut => .Unlinked,
+    }
+}
+
+/// Whether the banner offers a Retry button (Disconnected or Failed).
+pub fn Banner.retry(b: Banner) -> bool {
+    match b {
+        .Disconnected { .. } | .Failed(_) => true,
+        _ => false,
+    }
+}
+
+/// The release URL the banner's Update button opens, if it has one.
+pub fn Banner.download(b: Banner) -> Option<str> {
+    match b {
+        .Update { url, .. } => .Some(url.clone()),
+        _ => .None,
+    }
+}
+
+/// The action a clicked banner button queues: Update opens the update screen,
+/// while Disconnected and Failed retry the connection.
+pub fn banner_action(b: Banner) -> Option<zapfast_ui.model.Action> {
+    match b {
+        .Update { .. } => .Some(zapfast_ui.model.Action.ShowUpdate),
+        .Disconnected { .. } | .Failed(_) => .Some(zapfast_ui.model.Action.Reconnect),
+        _ => .None,
+    }
+}
+
+/// A toast's opacity: errors appear at once, others fade in and out.
+pub fn toast_alpha(age: f64, lifetime: f64, error: bool) -> f32 {
+    if error {
+        return 1.0
+    }
+    if age < TOAST_FADE_IN {
+        return (age / TOAST_FADE_IN).to_f32()
+    }
+    if age > lifetime - TOAST_FADE_OUT {
+        let raw = (lifetime - age) / TOAST_FADE_OUT
+        let clamped = if raw < 0.0 {
+            0.0
+        } else if raw > 1.0 {
+            1.0
+        } else {
+            raw
+        }
+        return clamped.to_f32()
+    }
+    1.0
+}
+
+/// How far above the bottom the toast stack sits: clear of the composer when
+/// one is drawn.
+pub fn toast_bottom_offset(container_bottom: f32, composer_top: Option<f32>) -> f32 {
+    if composer_top is .Some(top) {
+        container_bottom - top + 12.0
+    } else {
+        20.0
+    }
+}
+
+/// The action of a toast's close button.
+pub fn toast_dismiss(index: u64) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.DismissToast(index)
+}
+
+/// The action of a toast's copy button.
+pub fn toast_copy(message: str) -> zapfast_ui.model.Action {
+    zapfast_ui.model.Action.CopyText(message.clone())
+}
+
+/// `bar` adjusted so the room above and below the 14-point traffic lights is
+/// a whole number of window points at `zoom`.
+pub fn appkit_bar_height(bar: f32, zoom: f32) -> f32 {
+    let raw = (bar * zoom - TRAFFIC_LIGHT_BUTTON) / 2.0
+    let room = raw.round()
+    let clamped = if room < 0.0 { 0.0 } else { room }
+    (2.0 * clamped + TRAFFIC_LIGHT_BUTTON) / zoom
+}
+
+/// The macOS title strip's height in points at the current zoom.
+pub fn title_strip_height(zoom: f32) -> f32 {
+    appkit_bar_height(TITLE_STRIP_HEIGHT, zoom)
+}
+
+/// The window and account flags the macOS title strip decision reads.
+pub struct TitleStripState {
+    pub macos_chrome: bool = false
+    pub traffic_light_inset: f32 = 0.0
+    pub linked: bool = false
+    pub locked: bool = false
+    pub window_width: f32 = 0.0
+    pub page: zapfast_ui.model.Page = .Chats
+    pub sidebar: zapfast_ui.model.SidebarDisplayMode = .CollapsedIconsOnly
+    pub info_visible: bool = false
+    pub compact_list_width: f32 = 0.0
+}
+
+/// Whether the traffic lights get a strip of their own across the window's
+/// top: on macOS, out of full screen, while the hidden chat list leaves the
+/// rail alone at the left, too narrow for them.
+pub fn macos_title_strip(s: TitleStripState) -> bool {
+    if !s.macos_chrome
+        || s.traffic_light_inset == 0.0
+        || !s.linked
+        || s.locked
+        || narrow(s.window_width)
+    {
+        return false
+    }
+    let full = full_list(s.page, s.sidebar)
+    let crowded = s.info_visible
+        && (s.window_width - s.compact_list_width)
+            < (zapfast_ui.ui_pane.INFO_MIN + zapfast_ui.ui_pane.INFO_CONVERSATION_MIN)
+    !full && !crowded
+}
+
+/// A rectangular area, in points, with its edges.
+pub struct Rect {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
+}
+
+fn rect_width(rect: Rect) -> f32 {
+    rect.right - rect.left
+}
+
+/// Room the caption buttons take over the window's top corners.
+pub struct Footprint {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+/// Where a header's own widgets go beside the caption buttons ZapFast draws.
+pub struct CaptionRoom {
+    /// Width to leave free at the header's left end.
+    pub left: f32 = 0.0
+    /// Width to leave free at the header's right end.
+    pub right: f32 = 0.0
+    /// How far to move the header's widgets down, under the buttons, when
+    /// the header is too narrow to share the row with them.
+    pub top: f32 = 0.0
+}
+
+/// The room a header laid out in `rect` leaves for the caption buttons
+/// ZapFast draws over the window's top corners. Only a header that reaches a
+/// corner shares it: the buttons' room at that end, less what already
+/// separates the header from the window's edge. A header whose own widgets
+/// need `min_content` beside the buttons and do not get it goes under them
+/// instead.
+pub fn caption_room(
+    footprint: Footprint,
+    rect: Rect,
+    window: Rect,
+    min_content: f32,
+) -> CaptionRoom {
+    let below = rect.top - window.top
+    if footprint.height <= below {
+        return CaptionRoom {}
+    }
+    let left_gap = footprint.left - (rect.left - window.left)
+    let right_gap = footprint.right - (window.right - rect.right)
+    let left = if left_gap < 0.0 { 0.0 } else { left_gap }
+    let right = if right_gap < 0.0 { 0.0 } else { right_gap }
+    let remaining = rect_width(rect) - (left + right)
+    let push_down = if remaining < min_content {
+        footprint.height - below
+    } else {
+        0.0
+    }
+    if push_down > 0.0 {
+        CaptionRoom { top: push_down }
+    } else {
+        CaptionRoom { left: left, right: right, top: 0.0 }
+    }
+}
+
+test "narrow window slides between the list and what it opens" {
+    let slide = Slide {}
+    assert slide.step(0.0, .None) == .None
+    assert slide.step(0.1, .Some(.List)) == .None
+    assert slide.step(1.0, .Some(.Detail)) == .Some(0.0)
+    let halfway = slide.step(1.0 + SLIDE_SECONDS / 2.0, .Some(.Detail)) ?? 0.0
+    assert halfway > 0.5 && halfway < 1.0
+    assert slide.step(1.0 + SLIDE_SECONDS, .Some(.Detail)) == .None
+    assert slide.step(2.0, .Some(.List)) == .Some(0.0)
+    assert slide.step(2.05, .None) == .None
+    assert slide.step(2.1, .Some(.Detail)) == .None
+}
+
+test "narrow windows and list panes follow the page and open chat" {
+    assert narrow(480.0)
+    assert !narrow(NARROW_WIDTH)
+    assert list_pane_only(ListPaneState { page: .Chats })
+    assert !list_pane_only(ListPaneState { page: .Chats, has_chat: true })
+    assert list_pane_only(ListPaneState { page: .Calls })
+    assert list_pane_only(ListPaneState { page: .Calls, has_chat: true })
+    assert !list_pane_only(ListPaneState { page: .Calls, has_chat: true, call_picked: true })
+    assert list_pane_only(ListPaneState { page: .Updates })
+    assert !list_pane_only(ListPaneState { page: .Updates, status_viewer: true })
+    assert !list_pane_only(ListPaneState { page: .Updates, status_composing: true })
+    assert list_pane_only(ListPaneState { page: .Communities })
+    assert !list_pane_only(ListPaneState { page: .Communities, has_chat: true })
+    assert !list_pane_only(ListPaneState { page: .Communities, selected_community: true })
+    assert !list_pane_only(ListPaneState { page: .Settings })
+    assert !list_pane_only(ListPaneState { page: .Wallpaper })
+}
+
+test "main view routes pages and keeps an open chat beside the call history" {
+    assert main_content(.Chats, false) == .Conversation
+    assert main_content(.Calls, true) == .Conversation
+    assert main_content(.Calls, false) == .Calls
+    assert main_content(.Updates, false) == .Updates
+    assert main_content(.Communities, true) == .Conversation
+    assert main_content(.Communities, false) == .Communities
+    assert main_content(.Settings, false) == .Settings
+    assert main_content(.Wallpaper, false) == .Wallpaper
+    assert content_banner(.Calls)
+    assert content_banner(.Updates)
+    assert content_banner(.Communities)
+    assert !content_banner(.Conversation)
+    assert !content_banner(.Settings)
+}
+
+test "full list follows the sidebar mode and the tab" {
+    assert full_list(.Chats, .Expanded)
+    assert !full_list(.Chats, .CollapsedIconsOnly)
+    assert full_list(.Calls, .CollapsedIconsOnly)
+    assert full_list(.Updates, .CollapsedIconsOnly)
+    assert full_list(.Communities, .CollapsedIconsOnly)
+    assert !full_list(.Settings, .CollapsedIconsOnly)
+}
+
+test "central background picks the theme role and avoids double fill" {
+    assert central_background(.Chats, false, false) == .Chat
+    assert central_background(.Chats, true, false) == .Wallpaper
+    assert central_background(.Chats, true, true) == .Transparent
+    assert central_background(.Calls, true, true) == .Transparent
+    assert central_background(.Calls, false, false) == .Panel
+    assert central_background(.Updates, false, false) == .Panel
+    assert conversation_covers_panel(.Chats, true, true, false, true)
+    assert !conversation_covers_panel(.Chats, true, false, false, true)
+    assert !conversation_covers_panel(.Chats, true, true, true, true)
+    assert !conversation_covers_panel(.Chats, true, true, false, false)
+    assert !conversation_covers_panel(.Calls, true, true, false, true)
+}
+
+test "main navigation stays off under overlays and editors" {
+    assert !main_navigation(NavigationState {})
+    assert !main_navigation(NavigationState { linked: true, chat_view: true, dialog: true })
+    assert !main_navigation(NavigationState { linked: true, chat_view: true, show_update: true })
+    assert !main_navigation(NavigationState { linked: true, chat_view: true, selection: true })
+    assert !main_navigation(NavigationState { linked: true, chat_view: true, chat_search_calendar: true })
+    assert !main_navigation(NavigationState { linked: true, chat_view: true, call_open: true })
+    assert main_navigation(NavigationState {
+        linked: true,
+        chat_view: true,
+        call_open: true,
+        call_surface_hidden: true,
+    })
+    assert !main_navigation(NavigationState {
+        linked: true,
+        chat_view: true,
+        info_visible: true,
+        group_name_edit: true,
+    })
+    assert main_navigation(NavigationState { linked: true, chat_view: true, info_visible: true })
+    assert !main_navigation(NavigationState { linked: true, chat_view: true, popup_open: true })
+}
+
+test "history buttons map the side buttons and stay out of overlays" {
+    assert history_allowed(HistoryState {})
+    assert !history_allowed(HistoryState { dialog: true })
+    assert !history_allowed(HistoryState { selection: true })
+    assert !history_allowed(HistoryState { popup_open: true })
+    assert history_action(.Back, true, true) is .Some
+    assert history_action(.Back, false, true) is .None
+    assert history_action(.Forward, true, true) is .Some(.NavigateForward)
+    assert history_action(.Back, true, false) is .None
+}
+
+test "banner follows the link, sync and update" {
+    assert banner(.Connected, false, .None, .None) == .None
+    match banner(.Connected, true, .Some(42), .None) {
+        .Syncing { percent } => assert percent == .Some(42)
+        _ => assert false
+    }
+    match banner(.Connected, false, .None, .Some(UpdateInfo { version: "2.0", url: "https://example.invalid/zapfast" })) {
+        .Update { version, url } => {
+            assert version == "2.0"
+            assert url == "https://example.invalid/zapfast"
+        }
+        _ => assert false
+    }
+    let offline = banner(.Disconnected { reason: "offline" }, false, .None, .None)
+    assert Banner.retry(offline.clone())
+    assert banner_action(offline) is .Some(.Reconnect)
+    assert Banner.retry(.Failed("bad"))
+    assert banner_action(.Failed("bad")) is .Some(.Reconnect)
+    match banner(.Unlinked, false, .None, .None) {
+        .Unlinked => assert true
+        _ => assert false
+    }
+    assert banner(.Starting, false, .None, .None) == .Connecting
+    match banner(.Connected, false, .None, .Some(UpdateInfo { url: "https://x" })) {
+        .Update { url, .. } => assert url == "https://x"
+        _ => assert false
+    }
+}
+
+test "toast fades in and out and clears the composer" {
+    assert toast_alpha(0.0, 5.0, false) == 0.0
+    assert toast_alpha(0.075, 5.0, false) == 0.5
+    assert toast_alpha(1.0, 5.0, false) == 1.0
+    assert toast_alpha(4.8, 5.0, false) == 0.5
+    assert toast_alpha(5.5, 5.0, false) == 0.0
+    assert toast_alpha(0.0, 5.0, true) == 1.0
+    assert toast_bottom_offset(780.0, .None) == 20.0
+    assert toast_bottom_offset(780.0, .Some(700.0)) == 92.0
+}
+
+test "appkit bar height keeps the traffic lights on whole points" {
+    assert appkit_bar_height(32.0, 1.0) == 32.0
+    assert appkit_bar_height(32.0, 2.0) == 32.0
+    assert appkit_bar_height(31.0, 1.0) == 32.0
+    assert appkit_bar_height(30.0, 1.0) == 30.0
+    assert title_strip_height(1.0) == TITLE_STRIP_HEIGHT
+}
+
+test "macos title strip needs a hidden list on macos" {
+    assert !macos_title_strip(TitleStripState {})
+    assert !macos_title_strip(TitleStripState {
+        macos_chrome: true,
+        traffic_light_inset: 80.0,
+        linked: true,
+        window_width: 1180.0,
+        sidebar: .Expanded,
+    })
+    assert macos_title_strip(TitleStripState {
+        macos_chrome: true,
+        traffic_light_inset: 80.0,
+        linked: true,
+        window_width: 1180.0,
+        sidebar: .CollapsedIconsOnly,
+    })
+    assert !macos_title_strip(TitleStripState {
+        macos_chrome: true,
+        traffic_light_inset: 80.0,
+        linked: true,
+        window_width: 480.0,
+        sidebar: .CollapsedIconsOnly,
+    })
+    assert !macos_title_strip(TitleStripState {
+        macos_chrome: true,
+        traffic_light_inset: 80.0,
+        linked: true,
+        window_width: 1180.0,
+        sidebar: .CollapsedIconsOnly,
+        info_visible: true,
+        compact_list_width: 700.0,
+    })
+}
+
+test "caption room shares a corner or moves the header under the buttons" {
+    let footprint = Footprint { left: 140.0, right: 140.0, height: 40.0 }
+    let window = Rect { left: 0.0, right: 1000.0, bottom: 800.0 }
+    let at_top = Rect { left: 0.0, right: 1000.0, top: 0.0 }
+    let room = caption_room(footprint.clone(), at_top, window.clone(), 320.0)
+    assert room.left == 140.0
+    assert room.right == 140.0
+    assert room.top == 0.0
+    let inside = Rect { left: 100.0, top: 20.0, right: 900.0 }
+    let room = caption_room(footprint.clone(), inside, window.clone(), 320.0)
+    assert room.left == 40.0
+    assert room.right == 40.0
+    let narrow_header = Rect { left: 0.0, right: 400.0, top: 0.0 }
+    let room = caption_room(footprint.clone(), narrow_header, window, 320.0)
+    assert room.top == 40.0
+    assert room.left == 0.0
+    let below = Rect { left: 0.0, top: 50.0, right: 1000.0 }
+    let room = caption_room(footprint, below, window, 320.0)
+    assert room.left == 0.0 && room.top == 0.0
+}

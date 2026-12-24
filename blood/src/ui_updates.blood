@@ -1,0 +1,358 @@
+//! Updates page state: posters' runs of statuses, their order, and the
+//! viewer's place in a run.
+//!
+//! Ported from the pure logic of the Rust `src/ui/updates.rs`: the poster
+//! groups, their ordering and summaries, and the viewer's open run, index,
+//! stepping and composer state.
+//!
+//! Skipped, since they draw egui widgets or touch the running app:
+//!
+//! - `schedule_expiry`: asks egui for a repaint at the next post's expiry;
+//! - `list`, `row`, `header`, `body`, `progress`, `post`, `caption_text`,
+//!   `caption_height`, `caption_below`, `missing` and `clip`: layout,
+//!   painting, hit rectangles and the `Action` pushes (`OpenStatusSender`,
+//!   `MarkStatusViewed`, `CloseStatusViewer`, `PreviousStatus`,
+//!   `NextStatus`, `FetchStatusVideo`, `RetryStatusMedia`, `PlayVideo`);
+//! - `controls_area` and the clip's aspect-fit: egui geometry;
+//! - `composer`, `swatch` and `background_name`: the composer's text field,
+//!   swatches, `PostStatusText`/`PostStatusImage` actions and translated
+//!   background names, and the `BACKGROUNDS` colours they paint;
+//! - `groups_for_app`: folded in as [`Group`] names; looking names up in the
+//!   account's contact list happens in the caller;
+//! - `row_id`, `header_rect_id`, `card_rect_id`: egui ids kept for tests;
+//! - `gettext` catalog lookups: the constants here are source strings, and
+//!   the view translates them;
+//! - `crate::util::now` and `chat_stamp`: the caller supplies `now`.
+
+namespace zapfast_ui.ui_updates
+
+/// A poster's own run is titled "My status", as on the phone.
+pub const MY_STATUS: str = "My status"
+/// One post's summary, and several's.
+pub const UPDATE_ONE: str = "1 update"
+pub const UPDATE_MANY: str = "{count} updates"
+/// The tail a run's summary gains while it has posts not shown yet.
+pub const NEW_COUNT: str = "{count} new"
+
+/// One poster's run of statuses, oldest first, with their newest time.
+pub struct Group {
+    pub sender: str = ""
+    pub name: str = ""
+    pub statuses: Vec<zapfast_ui.model.StatusUpdate> = []
+}
+
+pub fn Group.latest(g: Group) -> i64 {
+    if g.statuses.len() == 0 {
+        return 0
+    }
+    g.statuses[g.statuses.len() - 1].timestamp
+}
+
+/// Whether these are our own posts.
+pub fn Group.ours(g: Group) -> bool {
+    for status in g.statuses {
+        if status.from_me {
+            return true
+        }
+    }
+    false
+}
+
+/// The name the list and the viewer give the poster.
+pub fn Group.title(g: Group) -> str {
+    if g.ours() {
+        return MY_STATUS
+    }
+    g.name.clone()
+}
+
+/// How many posts this device has not shown yet.
+pub fn Group.unseen(g: Group) -> u64 {
+    let count: u64 = 0
+    for status in g.statuses {
+        if !status.viewed {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Groups the statuses still inside their 24 hours by poster: ours first,
+/// then the rest by their newest post, each run oldest first so the viewer
+/// plays them in order.
+pub fn grouped(statuses: Vec<zapfast_ui.model.StatusUpdate>, now: i64) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    for status in statuses {
+        if !status.is_live(now) {
+            continue
+        }
+        let found: Option<u64> = .None
+        for i in 0..groups.len() {
+            if groups[i].sender == status.sender {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(at) {
+            groups[at].statuses.push(status.clone())
+        } else {
+            groups.push(Group {
+                sender: status.sender.clone(),
+                name: status.display_name(),
+                statuses: [status.clone()],
+            })
+        }
+    }
+    for i in 0..groups.len() {
+        let run = groups[i].statuses.clone()
+        run.sort_by { a, b => a.timestamp.cmp(b.timestamp) }
+        groups[i].statuses = run
+    }
+    groups.sort_by { a, b =>
+        match b.ours().cmp(a.ours()) {
+            .Equal => b.latest().cmp(a.latest()),
+            other => other,
+        }
+    }
+    groups
+}
+
+/// What a poster's row says under their name: how many posts, and how many
+/// of them are new.
+pub fn row_summary(g: Group) -> str {
+    let count = g.statuses.len()
+    let summary = if count == 1 {
+        UPDATE_ONE
+    } else {
+        UPDATE_MANY.replace("{count}", "${count}")
+    }
+    let unseen = g.unseen()
+    if unseen == 0 {
+        return summary
+    }
+    "${summary} · ${unseen} new"
+}
+
+/// The Updates page's viewer: whose run is open, the post shown in it, and
+/// whether the composer sits in front of it.
+@derive(Eq)
+pub struct Viewer {
+    pub sender: Option<str> = .None,
+    pub index: u64 = 0,
+    pub composing: bool = false,
+}
+
+/// Opens a poster's run at its first post, closing the composer.
+pub fn Viewer.open(mut v: Viewer, sender: str) {
+    v.composing = false
+    v.sender = .Some(sender.clone())
+    v.index = 0
+}
+
+pub fn Viewer.close(mut v: Viewer) {
+    v.sender = .None
+}
+
+/// Toggles the composer in front of (and clearing) the viewer, as the Rust
+/// app's `Action::ComposeStatus` does.
+pub fn Viewer.compose(mut v: Viewer) {
+    v.composing = !v.composing
+    if v.composing {
+        v.sender = .None
+    }
+}
+
+/// The index the viewer draws: the stored index clamped into a run of
+/// `count` posts. A run with no posts gives 0.
+pub fn viewer_index(index: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    if index >= count {
+        count - 1
+    } else {
+        index
+    }
+}
+
+pub fn has_previous(index: u64) -> bool {
+    index > 0
+}
+
+pub fn has_next(index: u64, count: u64) -> bool {
+    index + 1 < count
+}
+
+/// Steps to the next post, stopping at the run's last.
+pub fn Viewer.next(mut v: Viewer, count: u64) {
+    let last = viewer_index(count, count)
+    if v.index + 1 <= last {
+        v.index += 1
+    }
+}
+
+/// Steps back to the previous post, stopping at the first.
+pub fn Viewer.previous(mut v: Viewer) {
+    v.index = v.index.saturating_sub(1)
+}
+
+/// The poster's run the viewer draws, if the viewer is open on a live run
+/// and not behind the composer.
+pub fn Viewer.run(v: Viewer, groups: Vec<Group>) -> Option<Group> {
+    if v.composing {
+        return .None
+    }
+    if v.sender is .Some(sender) {
+        for g in groups {
+            if g.sender == sender && g.statuses.len() > 0 {
+                return .Some(g.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The post on screen, with its group and the clamped index, if any.
+pub fn Viewer.current(
+    v: Viewer,
+    groups: Vec<Group>,
+) -> Option<(Group, u64, zapfast_ui.model.StatusUpdate)> {
+    if v.run(groups) is .Some(group) {
+        let index = viewer_index(v.index, group.statuses.len())
+        let status = group.statuses[index].clone()
+        return .Some((group, index, status))
+    }
+    .None
+}
+
+fn status(id: str, sender: str, timestamp: i64, viewed: bool) -> zapfast_ui.model.StatusUpdate {
+    zapfast_ui.model.StatusUpdate {
+        id: id.clone(),
+        sender: sender.clone(),
+        sender_name: .None,
+        timestamp,
+        from_me: sender == "me@s.whatsapp.net",
+        content: zapfast_ui.model.Content.text("post ${id}"),
+        viewed,
+    }
+}
+
+test "groups put ours first, others newest first, and play oldest first" {
+    let now: i64 = 10000
+    let statuses: Vec<zapfast_ui.model.StatusUpdate> = [
+        status("a-new", "ada@s.whatsapp.net", now - 100, false),
+        status("mine", "me@s.whatsapp.net", now - 300, true),
+        status("a-old", "ada@s.whatsapp.net", now - 200, true),
+        status("b", "bob@s.whatsapp.net", now - 50, false),
+    ]
+    let groups = grouped(statuses, now)
+    assert groups.len() == 3
+    assert groups[0].sender == "me@s.whatsapp.net"
+    assert groups[1].sender == "bob@s.whatsapp.net"
+    assert groups[2].sender == "ada@s.whatsapp.net"
+    let ada = groups[2].clone()
+    assert ada.statuses.len() == 2
+    assert ada.statuses[0].id == "a-old"
+    assert ada.statuses[1].id == "a-new"
+    assert ada.unseen() == 1
+    assert ada.latest() == now - 100
+}
+
+test "groups drop posts past their 24 hours" {
+    let now: i64 = 100000
+    let statuses: Vec<zapfast_ui.model.StatusUpdate> = [
+        status("fresh", "ada@s.whatsapp.net", now - 60, false),
+        status(
+            "expired",
+            "bob@s.whatsapp.net",
+            now - zapfast_ui.model.STATUS_LIFE_SECS - 1,
+            false,
+        ),
+    ]
+    let groups = grouped(statuses, now)
+    assert groups.len() == 1
+    assert groups[0].statuses[0].id == "fresh"
+}
+
+test "titles and summaries follow the Rust rules" {
+    let now: i64 = 1000
+    let own = Group {
+        sender: "me@s.whatsapp.net",
+        name: "Me",
+        statuses: [status("mine", "me@s.whatsapp.net", now - 10, true)],
+    }
+    assert own.ours()
+    assert own.title() == MY_STATUS
+    assert row_summary(own.clone()) == "1 update"
+    assert own.clone().unseen() == 0
+
+    let other = Group {
+        sender: "ada@s.whatsapp.net",
+        name: "Ada",
+        statuses: [
+            status("a1", "ada@s.whatsapp.net", now - 20, true),
+            status("a2", "ada@s.whatsapp.net", now - 10, false),
+        ],
+    }
+    assert !other.ours()
+    assert other.title() == "Ada"
+    assert row_summary(other.clone()) == "2 updates · 1 new"
+}
+
+test "the viewer follows the app's open, step and compose rules" {
+    let now: i64 = 1000
+    let both: Vec<zapfast_ui.model.StatusUpdate> = [
+        status("a1", "ada@s.whatsapp.net", now - 20, true),
+        status("a2", "ada@s.whatsapp.net", now - 10, false),
+        status("m1", "me@s.whatsapp.net", now - 5, true),
+        status("m2", "me@s.whatsapp.net", now - 1, true),
+    ]
+    let groups = grouped(both, now)
+    let v = Viewer {}
+    assert v.current(groups.clone()) is .None
+
+    v.open("ada@s.whatsapp.net")
+    assert v.sender is .Some
+    assert v.index == 0
+    assert v.current(groups.clone()) is .Some
+    if v.current(groups.clone()) is .Some(shown) {
+        assert shown.1 == 0
+        assert shown.2.id == "a1"
+    }
+    assert has_previous(0) == false
+    assert has_next(0, 2)
+
+    v.next(2)
+    assert v.index == 1
+    assert has_next(1, 2) == false
+    v.next(2)
+    assert v.index == 1
+
+    v.previous()
+    assert v.index == 0
+    v.previous()
+    assert v.index == 0
+
+    // A stale index is clamped when drawn.
+    let stale = Viewer { sender: .Some("me@s.whatsapp.net"), index: 9 }
+    if stale.current(groups.clone()) is .Some(shown) {
+        assert shown.1 == 1
+        assert shown.2.id == "m2"
+    } else {
+        assert false
+    }
+
+    // Composing sits in front of the viewer and clears it.
+    v.compose()
+    assert v.composing
+    assert v.sender is .None
+    assert v.current(groups.clone()) is .None
+    v.compose()
+    assert !v.composing
+
+    // A sender whose run has gone (expired or revoked) shows nothing.
+    v.open("gone@s.whatsapp.net")
+    assert v.current(groups) is .None
+    v.close()
+    assert v.sender is .None
+}

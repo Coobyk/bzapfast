@@ -1,0 +1,783 @@
+//! WhatsApp Communities page, grouping, ordering and filtering rules, ported
+//! from the pure logic of the Rust `src/ui/communities.rs`: which subgroups
+//! are visible, joined or locked; which community a group belongs to and which
+//! badge it wears; the counts and labels on a community's row and overview;
+//! the list's search filter, rows and unread count; and the groups offered by
+//! the overview, the header switcher and the info card.
+//!
+//! Skipped, since they draw egui widgets or read the live app:
+//!
+//! - `paint_card_badge`, `paint_card_badge`'s pills and their layout, and the
+//!   card rows that call it; the caller draws a [`Badge`];
+//! - `list`, `show`, `switcher_popup` and `info_section`'s drawing: frames,
+//!   scroll areas, row highlights, avatars, buttons, separators, menus,
+//!   focus stops and clicks, which the view draws from these rows;
+//! - `entry_row`, `subgroup_row`, `unjoined_subgroup_row`, `header`,
+//!   `section`, `next_stop`, `community_row_id`, `header_rect_id` and
+//!   `body_rect_id`, which paint or mint egui ids and tab stops;
+//! - `last_message_preview` and the `chat_stamp`/`Util::` lookups, which
+//!   format message text and times; the caller fills each row's line;
+//! - resolving `gettext`/`ngettext` through the active locale: the source
+//!   strings here are English, translated by the view;
+//! - pushing `Action`s onto `App::actions`: the caller reads the rows and
+//!   queues the action each click stands for.
+
+namespace zapfast_ui.ui_communities
+
+/// Source strings for the row and overview labels, translated by the view.
+pub const GROUPS_ONE: str = "{} group"
+pub const GROUPS_MANY: str = "{} groups"
+pub const MEMBERS_ONE: str = "{} member"
+pub const MEMBERS_MANY: str = "{} members"
+pub const ANNOUNCEMENTS: str = "Announcements"
+pub const COMMUNITY: str = "Community"
+pub const NOT_JOINED: str = "Not joined"
+pub const VIEW_ALL: str = "View all"
+pub const JOIN: str = "Join"
+pub const JOINING: str = "Joining…"
+pub const GROUPS_YOURE_IN: str = "Groups you're in"
+pub const GROUPS_YOU_CAN_JOIN: str = "Groups you can join"
+pub const OTHER_GROUPS: str = "Other groups"
+pub const OPEN_ANNOUNCEMENTS: str = "Open Announcements"
+pub const VIEW_COMMUNITY: str = "View community"
+
+/// Most joined groups a community's list row shows under it.
+pub const LIST_GROUPS: u64 = 3
+/// Most other groups the info card lists directly.
+pub const INFO_GROUPS: u64 = 6
+
+/// What a chat card's community badge says and which tint it wears:
+/// Announcements uses the emerald tint, a community's own name the cyan one.
+pub struct Badge {
+    pub name: str = ""
+    pub announcements: bool = false,
+}
+
+/// One community's row in the Communities list, ready to draw.
+pub struct ListRow {
+    pub community: zapfast_ui.model.CommunityInfo = zapfast_ui.model.CommunityInfo {}
+    /// The community's Announcements subgroup when it is not locked.
+    pub announcements: Option<zapfast_ui.model.CommunitySubgroup> = .None
+    /// Up to [`LIST_GROUPS`] joined non-default groups, latest active first,
+    /// matching the search when one is given.
+    pub joined: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    /// How many non-locked, visible subgroups the community has.
+    pub visible_count: u64 = 0
+    /// Unread chats among the community's joined subgroups.
+    pub unread: u64 = 0
+    /// The line under the community's name.
+    pub meta: str = ""
+    /// Whether the row offers View all: there is at least one visible group.
+    pub view_all: bool = false
+}
+
+/// A community's overview split into the groups joined and those offered to
+/// join.
+pub struct Overview {
+    pub joined: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    pub unjoined: Vec<zapfast_ui.model.CommunitySubgroup> = []
+}
+
+/// One row in the conversation header's community switcher.
+pub struct SwitcherRow {
+    pub subgroup: zapfast_ui.model.CommunitySubgroup = zapfast_ui.model.CommunitySubgroup {}
+    pub announcements: bool = false
+    pub joined: bool = false
+}
+
+/// The info card's other groups: the visible non-default groups other than
+/// the open one, at most [`INFO_GROUPS`], and how many there are in all.
+pub struct InfoOthers {
+    pub others: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    pub total: u64 = 0
+}
+
+fn groups_count_label(count: u64) -> str {
+    if count == 1 {
+        return GROUPS_ONE.replace("{}", "${count}")
+    }
+    GROUPS_MANY.replace("{}", "${count}")
+}
+
+fn members_count_label(count: u64) -> str {
+    if count == 1 {
+        return MEMBERS_ONE.replace("{}", "${count}")
+    }
+    MEMBERS_MANY.replace("{}", "${count}")
+}
+
+/// The chat `id` names, when this account has it.
+fn chat_of(chats: Vec<zapfast_ui.model.Chat>, id: str) -> Option<zapfast_ui.model.Chat> {
+    for chat in chats {
+        if chat.id == id {
+            return .Some(chat.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `id` belongs to a locked chat that must stay hidden outside the
+/// locked folder.
+pub fn is_locked(chats: Vec<zapfast_ui.model.Chat>, id: str) -> bool {
+    if chat_of(chats, id) is .Some(chat) {
+        return chat.locked
+    }
+    false
+}
+
+/// The chat for `id` only when it is not locked.
+pub fn visible_chat(chats: Vec<zapfast_ui.model.Chat>, id: str) -> Option<zapfast_ui.model.Chat> {
+    if chat_of(chats, id) is .Some(chat) && !chat.locked {
+        return .Some(chat.clone())
+    }
+    .None
+}
+
+/// A subgroup counts as joined only while its chat exists, is not locked, and
+/// has not been left. Read-only joined Announcements still count as joined.
+pub fn is_joined(chats: Vec<zapfast_ui.model.Chat>, id: str) -> bool {
+    if visible_chat(chats, id) is .Some(chat) {
+        return !chat.left
+    }
+    false
+}
+
+/// The non-locked subgroups of `community` visible now: hidden subgroups show
+/// only while the user is a current member.
+pub fn visible_subgroups(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+) -> Vec<zapfast_ui.model.CommunitySubgroup> {
+    let result: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    for subgroup in community.subgroups {
+        if is_locked(chats.clone(), subgroup.id.clone()) {
+            continue
+        }
+        if subgroup.is_hidden_group && !is_joined(chats.clone(), subgroup.id.clone()) {
+            continue
+        }
+        result.push(subgroup.clone())
+    }
+    result
+}
+
+/// The community's Announcements subgroup when it is not locked.
+pub fn visible_announcements(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+) -> Option<zapfast_ui.model.CommunitySubgroup> {
+    if zapfast_ui.model.CommunityInfo.announcements(community.clone()) is .Some(announce)
+        && !is_locked(chats, announce.id.clone())
+    {
+        return .Some(announce.clone())
+    }
+    .None
+}
+
+/// Whether `chat` is a community's default Announcements subgroup.
+pub fn is_announcements(
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    chat: zapfast_ui.model.Chat,
+) -> bool {
+    if !chat.is_group() {
+        return false
+    }
+    if chat.is_default_sub_group {
+        return true
+    }
+    for community in communities {
+        for subgroup in community.subgroups {
+            if subgroup.id == chat.id && subgroup.is_default_sub_group {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The WhatsApp Community `chat` belongs to, if any.
+pub fn community_of_chat(
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    chat: zapfast_ui.model.Chat,
+) -> Option<zapfast_ui.model.CommunityInfo> {
+    if !chat.is_group() {
+        return .None
+    }
+    if chat.parent_group_jid is .Some(parent) {
+        for community in communities.clone() {
+            if community.id == parent {
+                return .Some(community.clone())
+            }
+        }
+    }
+    for community in communities.clone() {
+        for subgroup in community.subgroups {
+            if subgroup.id == chat.id {
+                return .Some(community.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The community or Announcements badge a chat card shows, if any: only
+/// groups wear one.
+pub fn chat_badge(
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    chat: zapfast_ui.model.Chat,
+) -> Option<Badge> {
+    if !chat.is_group() {
+        return .None
+    }
+    if is_announcements(communities.clone(), chat.clone()) {
+        return .Some(Badge { name: ANNOUNCEMENTS, announcements: true })
+    }
+    if community_of_chat(communities, chat.clone()) is .Some(community) {
+        return .Some(Badge { name: community.name.clone(), announcements: false })
+    }
+    .None
+}
+
+/// What a community's own row says under its name.
+pub fn community_meta(groups: u64, members: Option<u32>) -> str {
+    if members is .Some(m) && groups > 0 {
+        return "${groups_count_label(groups)} · ${members_count_label(m.to_u64())}"
+    }
+    if groups > 0 {
+        return groups_count_label(groups)
+    }
+    if members is .Some(m) {
+        return members_count_label(m.to_u64())
+    }
+    COMMUNITY
+}
+
+/// Total unread chats inside a community: an unread, unarchived, unlocked and
+/// unleft subgroup chat counts once.
+pub fn community_unread(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+) -> u64 {
+    let count: u64 = 0
+    for subgroup in community.subgroups {
+        if chat_of(chats.clone(), subgroup.id.clone()) is .Some(chat)
+            && !chat.archived
+            && !chat.locked
+            && !chat.left
+            && chat.looks_unread()
+        {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// Whether `label` matches the folded search `needle`.
+fn name_matches(label: str, needle: str) -> bool {
+    zapfast_ui.util.search_matches(zapfast_ui.util.search_key(label), needle.clone())
+}
+
+/// Whether `community` matches the trimmed search `search`: its own name, or
+/// a visible subgroup's name.
+pub fn matches_search(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+    search: str,
+) -> bool {
+    let needle = zapfast_ui.util.search_key(std.text.trim(search))
+    if needle.is_empty() {
+        return true
+    }
+    if name_matches(community.name.clone(), needle.clone()) {
+        return true
+    }
+    for subgroup in visible_subgroups(chats, community.clone()) {
+        if name_matches(subgroup.name.clone(), needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// The communities matching the search, in the order given.
+pub fn filter_communities(
+    chats: Vec<zapfast_ui.model.Chat>,
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    search: str,
+) -> Vec<zapfast_ui.model.CommunityInfo> {
+    let result: Vec<zapfast_ui.model.CommunityInfo> = []
+    for community in communities {
+        if matches_search(chats.clone(), community.clone(), search.clone()) {
+            result.push(community.clone())
+        }
+    }
+    result
+}
+
+/// The joined non-default groups a community's list row shows: matching the
+/// search when one is given, latest active first, at most [`LIST_GROUPS`].
+pub fn row_joined_groups(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+    search: str,
+) -> Vec<zapfast_ui.model.CommunitySubgroup> {
+    let needle = zapfast_ui.util.search_key(std.text.trim(search))
+    let joined: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    for subgroup in community.subgroups {
+        if subgroup.is_default_sub_group {
+            continue
+        }
+        if !is_joined(chats.clone(), subgroup.id.clone()) {
+            continue
+        }
+        if !needle.is_empty() && !name_matches(subgroup.name.clone(), needle.clone()) {
+            continue
+        }
+        joined.push(subgroup.clone())
+    }
+    joined.sort_by { a, b =>
+        let left = visible_chat(chats.clone(), a.id.clone())
+        let right = visible_chat(chats.clone(), b.id.clone())
+        let left_at: i64 = 0
+        if left is .Some(chat) {
+            left_at = chat.last_activity
+        }
+        let right_at: i64 = 0
+        if right is .Some(chat) {
+            right_at = chat.last_activity
+        }
+        right_at.cmp(left_at)
+    }
+    let result: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    for subgroup in joined {
+        if result.len() >= LIST_GROUPS {
+            break
+        }
+        result.push(subgroup.clone())
+    }
+    result
+}
+
+/// One community's row in the Communities list, ready to draw.
+pub fn list_row(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+    search: str,
+) -> ListRow {
+    let visible_count = visible_subgroups(chats.clone(), community.clone()).len()
+    ListRow {
+        community: community.clone(),
+        announcements: visible_announcements(chats.clone(), community.clone()),
+        joined: row_joined_groups(chats.clone(), community.clone(), search),
+        visible_count: visible_count,
+        unread: community_unread(chats.clone(), community.clone()),
+        meta: community_meta(visible_count, community.participant_count),
+        view_all: visible_count > 0,
+    }
+}
+
+/// The communities list's rows for the current search.
+pub fn list_rows(
+    chats: Vec<zapfast_ui.model.Chat>,
+    communities: Vec<zapfast_ui.model.CommunityInfo>,
+    search: str,
+) -> Vec<ListRow> {
+    let result: Vec<ListRow> = []
+    for community in filter_communities(chats.clone(), communities, search.clone()) {
+        result.push(list_row(chats.clone(), community.clone(), search.clone()))
+    }
+    result
+}
+
+/// The overview's groups: joined ones (Announcements included, locked ones
+/// excluded) and those offered to join (not locked, not hidden, not joined).
+pub fn overview(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+) -> Overview {
+    let joined: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    let unjoined: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    for subgroup in community.subgroups {
+        if is_joined(chats.clone(), subgroup.id.clone()) {
+            joined.push(subgroup.clone())
+        } else if !is_locked(chats.clone(), subgroup.id.clone()) && !subgroup.is_hidden_group {
+            unjoined.push(subgroup.clone())
+        }
+    }
+    Overview { joined: joined, unjoined: unjoined }
+}
+
+/// The overview's header subtitle: Community, the visible group count and the
+/// member count when known, joined by middots.
+pub fn overview_subtitle(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+) -> str {
+    let visible_count = visible_subgroups(chats, community.clone()).len()
+    let parts: Vec<str> = [COMMUNITY]
+    parts.push(groups_count_label(visible_count))
+    if community.participant_count is .Some(members) {
+        parts.push(members_count_label(members.to_u64()))
+    }
+    join_parts(parts, " · ")
+}
+
+fn join_parts(parts: Vec<str>, separator: str) -> str {
+    let out = ""
+    let first = true
+    for part in parts {
+        if !first {
+            out = "${out}${separator}"
+        }
+        out = "${out}${part}"
+        first = false
+    }
+    out
+}
+
+/// The switcher's rows for a community: every visible subgroup in order, with
+/// Announcements named as such and whether it is joined.
+pub fn switcher_rows(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+) -> Vec<SwitcherRow> {
+    let result: Vec<SwitcherRow> = []
+    for subgroup in visible_subgroups(chats.clone(), community.clone()) {
+        result.push(SwitcherRow {
+            subgroup: subgroup.clone(),
+            announcements: subgroup.is_default_sub_group,
+            joined: is_joined(chats.clone(), subgroup.id.clone()),
+        })
+    }
+    result
+}
+
+/// The info card's other groups: the visible non-default groups other than
+/// `current_chat_id`, at most [`INFO_GROUPS`], and the total count.
+pub fn info_others(
+    chats: Vec<zapfast_ui.model.Chat>,
+    community: zapfast_ui.model.CommunityInfo,
+    current_chat_id: str,
+) -> InfoOthers {
+    let others: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    let total: u64 = 0
+    for subgroup in visible_subgroups(chats.clone(), community.clone()) {
+        if subgroup.id == current_chat_id || subgroup.is_default_sub_group {
+            continue
+        }
+        total = total + 1
+        if others.len() < INFO_GROUPS {
+            others.push(subgroup.clone())
+        }
+    }
+    InfoOthers { others: others, total: total }
+}
+
+/// The title a subgroup's row shows: Announcements for the default subgroup,
+/// its own name otherwise.
+pub fn subgroup_title(subgroup: zapfast_ui.model.CommunitySubgroup, is_announcements: bool) -> str {
+    if is_announcements {
+        return ANNOUNCEMENTS
+    }
+    subgroup.name.clone()
+}
+
+/// What a subgroup's row says under its title when the user has not joined it:
+/// its member count when known, and Not joined; or just Not joined.
+pub fn unjoined_subgroup_line(subgroup: zapfast_ui.model.CommunitySubgroup) -> str {
+    if subgroup.participant_count is .Some(count) {
+        return "${members_count_label(count.to_u64())} · ${NOT_JOINED}"
+    }
+    NOT_JOINED
+}
+
+/// The info card's member line: groups, plus members when the count is known.
+pub fn info_meta(groups: u64, members: Option<u32>) -> str {
+    if members is .Some(count) {
+        return "${groups_count_label(groups)} · ${members_count_label(count.to_u64())}"
+    }
+    groups_count_label(groups)
+}
+
+/// The info card's label for a group not joined yet: its name and Join.
+pub fn info_unjoined_label(subgroup: zapfast_ui.model.CommunitySubgroup) -> str {
+    "${subgroup.name.clone()} (${JOIN})"
+}
+
+test "announcements count as joined and locked or left subgroups do not" {
+    let ann = zapfast_ui.model.Chat {
+        id: "ann@g.us",
+        name: "Announcements",
+        kind: .Group,
+        is_default_sub_group: true,
+        read_only: true,
+    }
+    let locked = zapfast_ui.model.Chat {
+        id: "locked@g.us",
+        name: "Secret Subgroup",
+        kind: .Group,
+        locked: true,
+        unread: 4,
+    }
+    let left = zapfast_ui.model.Chat {
+        id: "left@g.us",
+        name: "Former Subgroup",
+        kind: .Group,
+        left: true,
+        unread: 2,
+    }
+    let chats: Vec<zapfast_ui.model.Chat> = [ann.clone(), locked.clone(), left.clone()]
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Community",
+        participant_count: .Some(10),
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup {
+                id: "ann@g.us",
+                name: "Announcements",
+                participant_count: .Some(10),
+                is_default_sub_group: true,
+            },
+            zapfast_ui.model.CommunitySubgroup {
+                id: "locked@g.us",
+                name: "Secret Subgroup",
+                participant_count: .Some(3),
+            },
+            zapfast_ui.model.CommunitySubgroup {
+                id: "left@g.us",
+                name: "Former Subgroup",
+                participant_count: .Some(5),
+            },
+        ],
+    }
+    assert is_joined(chats.clone(), "ann@g.us")
+    assert !is_joined(chats.clone(), "locked@g.us")
+    assert !is_joined(chats.clone(), "left@g.us")
+    assert is_locked(chats.clone(), "locked@g.us")
+    assert visible_subgroups(chats.clone(), community.clone()).len() == 2
+    assert community_unread(chats.clone(), community.clone()) == 0
+    assert visible_announcements(chats.clone(), community.clone()) is .Some
+}
+
+test "unread counts joined unread chats once and skips hidden or left ones" {
+    let c1 = zapfast_ui.model.Chat { id: "one@g.us", kind: .Group, unread: 3 }
+    let c2 = zapfast_ui.model.Chat { id: "two@g.us", kind: .Group, marked_unread: true }
+    let c3 = zapfast_ui.model.Chat { id: "three@g.us", kind: .Group, unread: 1, archived: true }
+    let chats: Vec<zapfast_ui.model.Chat> = [c1.clone(), c2.clone(), c3.clone()]
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Community",
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup { id: "one@g.us", name: "One" },
+            zapfast_ui.model.CommunitySubgroup { id: "two@g.us", name: "Two" },
+            zapfast_ui.model.CommunitySubgroup { id: "three@g.us", name: "Three" },
+            zapfast_ui.model.CommunitySubgroup { id: "gone@g.us", name: "Gone" },
+        ],
+    }
+    assert community_unread(chats.clone(), community.clone()) == 2
+}
+
+test "badges name Announcements or the community and never a private chat" {
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Rust Berlin Community",
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup {
+                id: "announce@g.us",
+                name: "Rust Berlin Community",
+                is_default_sub_group: true,
+            },
+            zapfast_ui.model.CommunitySubgroup { id: "sub1@g.us", name: "Rust Berlin" },
+        ],
+    }
+    let communities: Vec<zapfast_ui.model.CommunityInfo> = [community.clone()]
+    let announce = zapfast_ui.model.Chat {
+        id: "announce@g.us",
+        name: "Rust Berlin Community",
+        kind: .Group,
+        parent_group_jid: .Some("comm@g.us"),
+        is_default_sub_group: true,
+    }
+    let sub1 = zapfast_ui.model.Chat {
+        id: "sub1@g.us",
+        name: "Rust Berlin",
+        kind: .Group,
+        parent_group_jid: .Some("comm@g.us"),
+    }
+    let direct = zapfast_ui.model.Chat {
+        id: "15550001111@s.whatsapp.net",
+        name: "Ada",
+        kind: .Direct,
+    }
+    let ann_badge = chat_badge(communities.clone(), announce.clone()) ?? Badge {}
+    assert ann_badge.announcements
+    assert ann_badge.name == "Announcements"
+    let sub_badge = chat_badge(communities.clone(), sub1.clone()) ?? Badge {}
+    assert !sub_badge.announcements
+    assert sub_badge.name == "Rust Berlin Community"
+    assert chat_badge(communities.clone(), direct.clone()) is .None
+    let parent = zapfast_ui.model.Chat {
+        id: "comm@g.us",
+        name: "Rust Berlin Community",
+        kind: .Group,
+        parent_group_jid: .Some("comm@g.us"),
+    }
+    assert community_of_chat(communities, parent.clone()) is .Some
+}
+
+test "meta labels count groups and members" {
+    assert community_meta(2, .Some(43)) == "2 groups · 43 members"
+    assert community_meta(1, .None) == "1 group"
+    assert community_meta(0, .Some(1)) == "1 member"
+    assert community_meta(0, .None) == "Community"
+    assert info_meta(2, .Some(43)) == "2 groups · 43 members"
+    assert info_meta(1, .None) == "1 group"
+}
+
+test "search finds communities by name or a visible subgroup" {
+    let c1 = zapfast_ui.model.Chat { id: "sub1@g.us", kind: .Group }
+    let locked = zapfast_ui.model.Chat { id: "secret@g.us", kind: .Group, locked: true }
+    let chats: Vec<zapfast_ui.model.Chat> = [c1.clone(), locked.clone()]
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Rust Berlin Community",
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup { id: "sub1@g.us", name: "Rust Berlin" },
+            zapfast_ui.model.CommunitySubgroup { id: "secret@g.us", name: "Secret" },
+        ],
+    }
+    assert matches_search(chats.clone(), community.clone(), "")
+    assert matches_search(chats.clone(), community.clone(), "rust")
+    assert matches_search(chats.clone(), community.clone(), "berlin")
+    assert !matches_search(chats.clone(), community.clone(), "secret")
+    let communities: Vec<zapfast_ui.model.CommunityInfo> = [community.clone()]
+    assert filter_communities(chats.clone(), communities.clone(), "paris").len() == 0
+    assert filter_communities(chats, communities, "rust").len() == 1
+}
+
+test "list rows join the latest active groups and keep announcements separate" {
+    let active = zapfast_ui.model.Chat {
+        id: "a@g.us",
+        kind: .Group,
+        last_activity: 300,
+    }
+    let older = zapfast_ui.model.Chat {
+        id: "b@g.us",
+        kind: .Group,
+        last_activity: 100,
+    }
+    let last = zapfast_ui.model.Chat {
+        id: "c@g.us",
+        kind: .Group,
+        last_activity: 200,
+    }
+    let ann = zapfast_ui.model.Chat {
+        id: "ann@g.us",
+        kind: .Group,
+        is_default_sub_group: true,
+    }
+    let chats: Vec<zapfast_ui.model.Chat> = [active.clone(), older.clone(), last.clone(), ann.clone()]
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Community",
+        participant_count: .Some(7),
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup {
+                id: "ann@g.us",
+                name: "Announcements",
+                is_default_sub_group: true,
+            },
+            zapfast_ui.model.CommunitySubgroup { id: "a@g.us", name: "Active" },
+            zapfast_ui.model.CommunitySubgroup { id: "b@g.us", name: "Older" },
+            zapfast_ui.model.CommunitySubgroup { id: "c@g.us", name: "Last" },
+        ],
+    }
+    let row = list_row(chats.clone(), community.clone(), "")
+    assert row.announcements is .Some
+    assert row.visible_count == 4
+    assert row.unread == 0
+    assert row.view_all
+    assert row.meta == "4 groups · 7 members"
+    assert row.joined.len() == 3
+    assert row.joined[0].id == "a@g.us"
+    assert row.joined[1].id == "c@g.us"
+    assert row.joined[2].id == "b@g.us"
+    let searched = row_joined_groups(chats, community, "last")
+    assert searched.len() == 1
+    assert searched[0].id == "c@g.us"
+}
+
+test "overview splits joined from groups to join and hides locked or hidden" {
+    let sub = zapfast_ui.model.Chat { id: "sub@g.us", kind: .Group }
+    let locked = zapfast_ui.model.Chat { id: "locked@g.us", kind: .Group, locked: true }
+    let chats: Vec<zapfast_ui.model.Chat> = [sub.clone(), locked.clone()]
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Community",
+        participant_count: .Some(12),
+        subgroups: [
+            zapfast_ui.model.CommunitySubgroup {
+                id: "ann@g.us",
+                name: "Announcements",
+                is_default_sub_group: true,
+            },
+            zapfast_ui.model.CommunitySubgroup { id: "sub@g.us", name: "Sub" },
+            zapfast_ui.model.CommunitySubgroup { id: "locked@g.us", name: "Locked" },
+            zapfast_ui.model.CommunitySubgroup {
+                id: "hidden@g.us",
+                name: "Hidden",
+                is_hidden_group: true,
+                participant_count: .Some(4),
+            },
+            zapfast_ui.model.CommunitySubgroup {
+                id: "open@g.us",
+                name: "Open",
+                participant_count: .Some(9),
+            },
+        ],
+    }
+    let view = overview(chats.clone(), community.clone())
+    assert view.joined.len() == 1
+    assert view.joined[0].id == "sub@g.us"
+    assert view.unjoined.len() == 2
+    assert view.unjoined[0].id == "ann@g.us"
+    assert view.unjoined[1].id == "open@g.us"
+    assert overview_subtitle(chats.clone(), community.clone()) == "Community · 3 groups · 12 members"
+    let rows = switcher_rows(chats.clone(), community.clone())
+    assert rows.len() == 3
+    assert rows[0].announcements
+    assert !rows[0].joined
+    assert rows[1].joined
+    assert unjoined_subgroup_line(zapfast_ui.model.CommunitySubgroup {
+        id: "open@g.us",
+        name: "Open",
+        participant_count: .Some(9),
+    }) == "9 members · Not joined"
+    assert unjoined_subgroup_line(zapfast_ui.model.CommunitySubgroup { id: "x", name: "X" }) == "Not joined"
+}
+
+test "info card lists other groups up to six and skips the current one" {
+    let chats: Vec<zapfast_ui.model.Chat> = []
+    let subgroups: Vec<zapfast_ui.model.CommunitySubgroup> = []
+    let count: u64 = 0
+    while count < 9 {
+        subgroups.push(zapfast_ui.model.CommunitySubgroup {
+            id: "g${count}@g.us",
+            name: "Group ${count}",
+        })
+        count = count + 1
+    }
+    let community = zapfast_ui.model.CommunityInfo {
+        id: "comm@g.us",
+        name: "Community",
+        subgroups: subgroups,
+    }
+    let info = info_others(chats, community, "g3@g.us")
+    assert info.total == 8
+    assert info.others.len() == 6
+    assert info.others[0].id == "g0@g.us"
+    assert info.others[3].id == "g4@g.us"
+    assert info_unjoined_label(info.others[0].clone()) == "Group 0 (Join)"
+    assert subgroup_title(info.others[0].clone(), false) == "Group 0"
+    assert subgroup_title(info.others[0].clone(), true) == "Announcements"
+}

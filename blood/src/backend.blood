@@ -1,0 +1,2029 @@
+//! The interface's handle to the worker: command and event types, and the
+//! queueing rules between them.
+//!
+//! Ported from the pure logic of `src/backend.rs`. This module keeps the
+//! shape of everything that crosses the boundary between the window and the
+//! worker, plus the rules the [`Backend`] handle applies to it:
+//!
+//! - the phone-link states and their non-sensitive log labels;
+//! - every [`Command`] the window queues for the runtime and every [`Event`]
+//!   the runtime hands back;
+//! - offline gating (only `Shutdown` goes through);
+//! - offline demo command capture and demo event delivery;
+//! - draining queued events with `poll`, taking the startup permit once, and
+//!   requesting stop without waiting;
+//! - waiting for the runtime only until a deadline.
+//!
+//! Addresses (`ChatId`) and filesystem paths are strings here; chat and
+//! message payloads use `zapfast_ui.model`. Small values that Rust keeps in
+//! `Arc`, `Box`, channels or egui types are plain data: a shared cancel flag
+//! becomes [`CancelFlag`], picture frames are raw pixel bytes, and a
+//! `HashMap` of sticker emojis is a list of pairs.
+//!
+//! Skipped, because they need tokio, threads, egui, channels, the protocol or
+//! the filesystem:
+//!
+//! - `Backend::spawn`: the multi-thread tokio runtime, the backend thread,
+//!   the bounded/unbounded channels (`mpsc`, `std::sync::mpsc`), the startup
+//!   oneshot pair and joining the thread;
+//! - `detached`'s real event sender and `recording_with_events`'s replacement
+//!   command receiver: the queues here are the handle's own state;
+//! - `send`'s offline demo special case for `PreparePicturePreview`, which
+//!   runs `picture_edit::preview` on a thread and reports
+//!   `PicturePreviewReady` through the waker; the command is simply captured
+//!   or dropped here;
+//! - `attach_demo_window`, `record_demo_commands`'s assertion on thread state
+//!   and `take_demo_commands`'s mutex, plus `deliver_demo_event`'s real event
+//!   sender;
+//! - `take_startup`'s oneshot sender, `shutdown`'s thread join and
+//!   `wait_for_shutdown`'s `Instant`/sleep loop (the last takes the observed
+//!   finish time and returns whether it met the deadline);
+//! - `Waker` (`fastframe_shell::Waker`) and the real wake call, which counts
+//!   as one `wake` in [`Backend`];
+//! - protocol payloads and auxiliary types that belong to their own modules
+//!   (`calls::CallUpdate`, `updates::Prepared`, `archive::chat_export::Counts`,
+//!   `app::AttachmentId`, `i18n::Locale`, `SendTurn`'s channels and gate).
+
+namespace zapfast_ui.backend
+
+/// Result of a deletion request, without protocol errors crossing the bridge.
+@derive(Copy, Eq)
+pub enum MessageRemovalOutcome {
+    Accepted,
+    /// The library cannot establish whether the write was accepted.
+    Uncertain,
+}
+
+/// Phone-link state.
+pub enum LinkStatus {
+    Starting,
+    /// Waiting for QR scanning or pairing-code acceptance.
+    Unlinked {
+        qr: Option<str> = .None,
+        pair_code: Option<str> = .None,
+        pairing_phone: Option<str> = .None,
+    },
+    Connecting,
+    Connected,
+    /// Connection dropped and automatic reconnection is active.
+    Disconnected {
+        reason: str = "",
+    },
+    /// Device unlinked by the phone.
+    LoggedOut,
+    Failed(str),
+}
+
+pub fn LinkStatus.is_connected(status: LinkStatus) -> bool {
+    status is .Connected
+}
+
+/// Stable, non-sensitive description suitable for the desktop log.
+pub fn LinkStatus.log_label(status: LinkStatus) -> str {
+    match status {
+        .Starting => "starting",
+        .Unlinked { .. } => "unlinked",
+        .Connecting => "connecting",
+        .Connected => "connected",
+        .Disconnected { .. } => "disconnected",
+        .LoggedOut => "logged out",
+        .Failed(_) => "failed",
+    }
+}
+
+/// A per-call cancellation flag the window sets when it hangs up while a
+/// call is still being placed. The shared `Arc<AtomicBool>` stays in Rust;
+/// this holds the state it carries.
+pub struct CancelFlag {
+    pub cancelled: bool = false,
+}
+
+/// Oldest loaded message timestamp and id used as a page boundary.
+pub struct PageKey {
+    pub timestamp: i64 = 0,
+    pub id: str = "",
+}
+
+/// A poll created here, returned with its secret so the worker can decrypt
+/// its own votes.
+pub struct CreatedPoll {
+    pub id: str = "",
+    pub secret: Vec<u8> = [],
+    pub creator: str = "",
+    pub recipients: Vec<str> = [],
+}
+
+/// A change to a group's info, as sent to WhatsApp.
+pub enum GroupEdit {
+    /// The new subject.
+    Name(str),
+    /// The new description, empty when removed.
+    Description(str),
+    /// A new photo, or none.
+    Picture { removed: bool },
+    /// The new disappearing-message duration in seconds; zero turns it off.
+    Timer(u32),
+}
+
+/// What WhatsApp said about one person in a member change.
+pub struct MemberAnswer {
+    /// The person's canonical chat id.
+    pub id: str = "",
+    /// WhatsApp's error code for them, such as "403"; `.None` when accepted.
+    pub error: Option<str> = .None,
+}
+
+/// WhatsApp's answer to a group management command, read on the runtime and
+/// filed by the worker.
+pub enum GroupAnswer {
+    Link {
+        reset: bool,
+        result: Result<zapfast_ui.group_admin.InviteLink, zapfast_ui.group_admin.Failure>,
+    },
+    Added(Result<Vec<MemberAnswer>, zapfast_ui.group_admin.Failure>),
+    Permission {
+        permission: zapfast_ui.group_admin.Permission,
+        members: bool,
+        result: Result<(), zapfast_ui.group_admin.Failure>,
+    },
+    Member {
+        member: str,
+        change: zapfast_ui.group_admin.MemberChange,
+        result: Result<Vec<MemberAnswer>, zapfast_ui.group_admin.Failure>,
+    },
+}
+
+/// A group WhatsApp created for `Command::CreateGroup`, read on the runtime
+/// and filed by the worker.
+pub struct CreatedGroup {
+    /// The group's canonical chat id.
+    pub chat: str = "",
+    pub subject: str = "",
+    /// The members under canonical chat ids, ourselves included.
+    pub participants: Vec<str> = [],
+    /// Whether we are an admin, as the creator is.
+    pub admin: bool = false,
+    pub info_locked: bool = false,
+    pub read_only: bool = false,
+    /// Its permissions and admins.
+    pub settings: zapfast_ui.model.GroupSettings = zapfast_ui.model.GroupSettings {},
+    /// When WhatsApp made it, in Unix seconds.
+    pub created_at: i64 = 0,
+    /// The people picked whom WhatsApp did not add. Empty when the members
+    /// could not be confirmed.
+    pub unadded: Vec<str> = [],
+}
+
+/// Where a channel's picture lives on WhatsApp's media servers, as the
+/// channel's metadata names it.
+pub struct ChannelPicture {
+    /// The full-size picture's direct path.
+    pub full: Option<str> = .None,
+    /// The small preview's direct path.
+    pub preview: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum ArchiveFailure {
+    Offline,
+    Read,
+    Sync,
+    Write,
+}
+
+/// Why the worker refused a send.
+@derive(Copy, Eq)
+pub enum Refusal {
+    Blocked,
+    /// There is no WhatsApp connection.
+    Offline,
+    /// The message being replied to cannot be quoted, because its row or its
+    /// original protobuf is missing, unreadable, or deleted.
+    QuoteUnavailable,
+    /// View-once sends must be one photo, not a document or batch.
+    UnsupportedViewOnce,
+}
+
+/// The content of a refused send.
+pub enum Unsent {
+    /// Composer text in wire form, with `@user` mention tokens.
+    Text(str),
+    /// The spot a location was to send, so the dialog can come back with it.
+    Location {
+        latitude: f64,
+        longitude: f64,
+    },
+    Voice(Vec<f32>),
+    Files {
+        paths: Vec<str>,
+        documents: bool,
+        view_once: bool,
+        caption: Option<str>,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        view_once: bool,
+        caption: Option<str>,
+    },
+    Sticker,
+    Gif,
+}
+
+/// Runtime work the window queues for one account.
+pub enum Command {
+    FetchBlocklist,
+    SetBlocked {
+        chat: str,
+        blocked: bool,
+    },
+    /// Internal replies from the library, bound to the requesting session.
+    BlocklistFetched {
+        generation: u64,
+        result: Result<Vec<str>, ()>,
+    },
+    BlockedSet {
+        generation: u64,
+        chat: str,
+        blocked: bool,
+        result: Result<(), ()>,
+    },
+    RefreshPoll {
+        chat: str,
+        message: str,
+    },
+    PollHistoryFailed {
+        chat: str,
+        message: str,
+        /// The time the request was made, in caller-supplied clock ticks.
+        requested: i64,
+    },
+    CreatePoll {
+        chat: str,
+        draft: zapfast_ui.model.PollDraft,
+    },
+    PollCreated {
+        chat: str,
+        draft: zapfast_ui.model.PollDraft,
+        result: Result<CreatedPoll, str>,
+    },
+    VotePoll {
+        chat: str,
+        message: str,
+        choices: Vec<u64>,
+    },
+    PollVoted {
+        chat: str,
+        message: str,
+        choices: Vec<u64>,
+        at: i64,
+        result: Result<str, str>,
+    },
+    PollDecoded {
+        vote: zapfast_ui.archive_polls.PollVote,
+        choices: Option<Vec<u64>>,
+    },
+    SendText {
+        chat: str,
+        text: str,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+        mentions: Vec<str>,
+        /// A preview built here for the first link in `text`.
+        preview: Option<zapfast_ui.model.ComposedPreview>,
+    },
+    /// Reads the page behind a link in the composer; answered by
+    /// `Event::LinkPreview`.
+    FetchLinkPreview {
+        url: str,
+    },
+    SendLocation {
+        chat: str,
+        latitude: f64,
+        longitude: f64,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    ReplyInteractive {
+        chat: str,
+        message: str,
+        button: u64,
+        choice: Option<u64>,
+    },
+    /// Forwards archived messages to each chat in `to_chats`, oldest first.
+    Forward {
+        from_chat: str,
+        messages: Vec<str>,
+        to_chats: Vec<str>,
+    },
+    /// Asks how many chats these messages may be forwarded to at once.
+    ForwardLimit {
+        from_chat: str,
+        messages: Vec<str>,
+    },
+    /// Updates our typing state in a chat.
+    Composing {
+        chat: str,
+        composing: bool,
+    },
+    SetChatExportAllowed(bool),
+    ExportChat {
+        request: u64,
+        chat: str,
+        include_media: bool,
+    },
+    CancelChatExport,
+    ChatExportTarget {
+        request: u64,
+        include_media: bool,
+        target: Option<str>,
+    },
+    ChatExportProgress {
+        request: u64,
+        counts: str,
+    },
+    ChatExportFinished {
+        request: u64,
+        result: Result<Option<(str, str)>, str>,
+    },
+    /// Stores the open chat's unsent text, so it survives a restart.
+    SaveDraft {
+        chat: str,
+        text: str,
+    },
+    /// Marks a visible chat read and optionally sends receipts.
+    MarkRead {
+        chat: str,
+        receipts: bool,
+    },
+    /// Marks a chat with nothing pending as unread, here and on the phone.
+    MarkUnread(str),
+    /// Follows one of our group messages' receipts while "Message info" is
+    /// open, or stops following with `.None`.
+    WatchReceipts(Option<(str, str)>),
+    /// Result of a private read-state update to the other linked devices.
+    ReadSyncFinished {
+        chat: str,
+        through: i64,
+        success: bool,
+    },
+    /// Result of an unread mark sent to the other linked devices.
+    UnreadSyncFinished {
+        chat: str,
+        marked_at: i64,
+        success: bool,
+    },
+    /// Loads archived chat messages before an optional boundary.
+    LoadChat {
+        chat: str,
+        before: Option<PageKey>,
+    },
+    /// Asks for one chat's active pins.
+    LoadPins(str),
+    /// Requests messages before the archive's earliest message.
+    FetchOlder {
+        chat: str,
+        explicit: bool,
+    },
+    /// Requests phone history immediately before an archived message.
+    ReloadHistory {
+        chat: str,
+        message: str,
+    },
+    /// Whether the background may fetch older history, and the chat the
+    /// reader has open.
+    SetHistoryPrefetch {
+        on: bool,
+        focused: Option<str>,
+    },
+    /// A page of the chat's photos and playable videos.
+    LoadChatMedia {
+        chat: str,
+        around: Option<str>,
+    },
+    Download {
+        /// Asked for by the reader: no size limit, a deadline that grows with
+        /// the file.
+        manual: bool,
+        card: Option<u64>,
+        chat: str,
+        message: str,
+    },
+    /// Downloads a motion photo's clip.
+    DownloadMotion {
+        chat: str,
+        message: str,
+    },
+    /// Requests a profile picture.
+    FetchAvatar {
+        id: str,
+        full: bool,
+        force: bool,
+    },
+    /// Loads archived messages from `id` through the current page.
+    LoadUntil {
+        chat: str,
+        id: str,
+        before: PageKey,
+    },
+    /// Searches visible archived message text.
+    SearchMessages {
+        query: str,
+    },
+    /// Searches one chat, optionally inside a Unix-second day range.
+    SearchChatMessages {
+        chat: str,
+        query: str,
+        from: Option<i64>,
+        until: Option<i64>,
+    },
+    /// Stars or unstars one archived message.
+    SetStar {
+        chat: str,
+        message: str,
+        starred: bool,
+    },
+    /// Asks for the starred messages.
+    LoadStarred,
+    /// Result of a star or unstar request.
+    Starred {
+        chat: str,
+        message: str,
+        starred: bool,
+        generation: u64,
+        session: u64,
+        result: Result<(), str>,
+    },
+    /// Lists one chat's pictures, videos, documents and links.
+    ListChatShared {
+        chat: str,
+        request: u64,
+    },
+    /// Creates an archive chat before its first message is sent.
+    EnsureChat {
+        chat: str,
+        name: str,
+    },
+    /// Internal: the id a phone-history request went out under.
+    OlderSent {
+        chat: str,
+        serial: u64,
+        request: str,
+    },
+    /// Internal result for a failed phone-history request.
+    OlderFailed {
+        chat: str,
+        serial: u64,
+        error: str,
+    },
+    /// Internal group-metadata failure.
+    GroupInfoFailed {
+        chat: str,
+        request_generation: u64,
+        permanent: bool,
+    },
+    EditText {
+        chat: str,
+        id: str,
+        text: str,
+        mentions: Vec<str>,
+    },
+    /// Internal: the id an edit sent from here went out under.
+    EditSent {
+        chat: str,
+        id: str,
+        edit: str,
+        session: u64,
+    },
+    /// Internal: WhatsApp's answer to an edit sent from here.
+    EditSettled {
+        chat: str,
+        id: str,
+        generation: u64,
+        accepted: Result<(zapfast_ui.model.Content, Vec<zapfast_ui.model.MentionRef>), str>,
+    },
+    Revoke {
+        chat: str,
+        id: str,
+    },
+    /// Internal: WhatsApp accepted our revoke of `id`.
+    RevokeAccepted {
+        chat: str,
+        id: str,
+        files: Vec<str>,
+    },
+    /// Internal: WhatsApp refused our revoke of `id`.
+    RevokeFailed {
+        chat: str,
+        id: str,
+        restore: Option<(zapfast_ui.model.Content, bool)>,
+        error: str,
+    },
+    DeleteLocal {
+        chat: str,
+        id: str,
+    },
+    /// Completion of the account's deletion sync, before removing our copy.
+    MessageDeletedForMe {
+        generation: u64,
+        chat: str,
+        id: str,
+        outcome: MessageRemovalOutcome,
+    },
+    /// Selects files with the desktop picker for the composer.
+    PickFiles {
+        chat: str,
+        documents: bool,
+    },
+    /// Sends files with the caption on the first.
+    SendFiles {
+        chat: str,
+        paths: Vec<str>,
+        documents: bool,
+        view_once: bool,
+        caption: Option<str>,
+        mentions: Vec<str>,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Sends a clipboard image as straight-alpha RGBA.
+    SendImage {
+        chat: str,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        view_once: bool,
+        caption: Option<str>,
+        mentions: Vec<str>,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Syncs chat mute state. `.Some(0)` is indefinite and `.None` unmutes.
+    SetMuted(str, Option<i64>),
+    /// Locks or unlocks a chat (the locked folder).
+    SetLocked(str, bool),
+    /// Creates a label; the worker owns the clock for its id.
+    CreateLabel {
+        name: str,
+        color_hex: str,
+    },
+    /// Renames and recolours a label.
+    UpdateLabel {
+        id: str,
+        name: str,
+        color_hex: str,
+    },
+    /// Deletes a label and takes it off every chat.
+    DeleteLabel(str),
+    /// Replaces the labels of one chat.
+    SetChatLabels {
+        chat: str,
+        labels: Vec<str>,
+    },
+    /// Normalizes, encodes, and sends mono 48 kHz push-to-talk audio.
+    SendVoice {
+        chat: str,
+        samples: Vec<f32>,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Places a 1:1 call, or starts a call in a group for a group chat.
+    StartCall {
+        chat: str,
+        video: bool,
+        generation: u64,
+        cancel: CancelFlag,
+    },
+    /// Joins a call link by its token, with video for a video call's link.
+    JoinCallLink {
+        token: str,
+        video: bool,
+        generation: u64,
+        cancel: CancelFlag,
+    },
+    /// Answers the ringing incoming call with the real `<accept>`.
+    AnswerCall,
+    /// Declines the ringing incoming call with the real `<reject>`.
+    DeclineCall,
+    /// Ends the current call.
+    HangupCall,
+    /// Mutes or unmutes the current call's microphone through the engine.
+    SetCallMuted(bool),
+    /// Silences the call's speaker here, or lets it play again.
+    SetCallSpeakerMuted(bool),
+    /// Turns the current call's camera on or off.
+    SetCallCamera(bool),
+    /// Rebinds the current call's microphone; `.None` is the system default.
+    SetCallMicrophone(Option<str>),
+    /// Rebinds the current call's speaker; `.None` is the system default.
+    SetCallSpeaker(Option<str>),
+    /// Switches the current call's camera node.
+    SetCallCameraDevice(Option<str>),
+    /// Lists the microphones, speakers and cameras the call screen offers.
+    RefreshCallDevices,
+    /// Reads the account's call entries for the Calls page.
+    LoadCallLog,
+    /// Reads the account's status updates for the Updates page.
+    LoadStatuses,
+    /// Posts a text status, painted on `background` (0xAARRGGBB).
+    SendStatusText {
+        attempt: u64,
+        text: str,
+        background: u32,
+    },
+    /// Posts a picture status, `path` pointing at the picture.
+    SendStatusImage {
+        attempt: u64,
+        path: str,
+        caption: Option<str>,
+    },
+    /// Picks a picture for a status post with the desktop picker.
+    PickStatusImage {
+        token: u64,
+    },
+    /// Marks one status viewed here and, when `receipts`, tells WhatsApp.
+    MarkStatusViewed {
+        id: str,
+        sender: str,
+        receipts: bool,
+    },
+    /// Downloads a status's picture or video from the post's stored protobuf.
+    FetchStatusMedia {
+        id: str,
+    },
+    /// Internal: a status we posted went out, under `session`.
+    StatusPosted {
+        session: u64,
+        attempt: u64,
+        id: str,
+        content: zapfast_ui.model.Content,
+        background: Option<u32>,
+    },
+    /// Internal: a status picture or video finished downloading, or failed.
+    StatusDownloaded {
+        session: u64,
+        id: str,
+        result: Result<str, str>,
+    },
+    /// Internal: posting a status failed, under `session`.
+    StatusFailed {
+        session: u64,
+        attempt: u64,
+        error: str,
+    },
+    /// Sends a played receipt for a voice message.
+    MarkPlayed {
+        chat: str,
+        message: str,
+        sender: str,
+        receipts: bool,
+    },
+    /// Sends a WebP sticker.
+    SendSticker {
+        chat: str,
+        path: str,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Saves a sticker file.
+    SaveSticker {
+        path: str,
+    },
+    /// Internal: the phone received one favorite change, or refused it.
+    FavoritePushed {
+        hash: str,
+        updated_at: i64,
+        result: Result<Vec<u8>, str>,
+    },
+    /// Internal: every queued favorite change was sent.
+    FavoritesPushed,
+    /// Internal: the one-time replay of the phone's favorites finished.
+    FavoritesRecovered {
+        complete: bool,
+    },
+    /// Internal: the one-time replay of the phone's contacts finished.
+    FirstNamesRecovered {
+        complete: bool,
+    },
+    /// Internal: the names of bot chats, from their profiles.
+    BotNames {
+        generation: u64,
+        names: Vec<(str, str)>,
+        failed: bool,
+    },
+    /// Internal: the one-time replay of the phone's stars finished.
+    StarsRecovered {
+        complete: bool,
+    },
+    /// Internal: the replay of `regular_high` for bot root secrets finished.
+    WasaRootsRecovered {
+        generation: u64,
+        complete: bool,
+    },
+    /// Internal: a favorite from the phone finished downloading.
+    FavoriteFetched {
+        hash: str,
+        result: Result<str, str>,
+    },
+    /// Takes a sticker out of Recent here and on the phone.
+    RemoveRecentSticker {
+        path: str,
+    },
+    /// Removes a saved sticker.
+    ForgetSticker {
+        path: str,
+    },
+    /// Imports a pack from a signal.art link.
+    ImportStickerUrl {
+        url: str,
+    },
+    /// Selects and imports a .wastickers or zip archive.
+    PickStickerArchive,
+    /// Asks for an audio file to use as a notification sound.
+    PickNotificationSound {
+        mention: bool,
+    },
+    /// Stores a chat's own notification sound.
+    SetChatSound {
+        chat: str,
+        sound: Option<zapfast_ui.settings.NotificationSound>,
+    },
+    /// Asks for an audio file for one chat's notifications.
+    PickChatSound(str),
+    /// Stores a chat's own voice message speed.
+    SetChatVoiceSpeed {
+        chat: str,
+        speed: Option<f32>,
+    },
+    /// Changes a chat's disappearing-message timer; `0` turns it off.
+    SetDisappearingTimer {
+        chat: str,
+        seconds: u32,
+    },
+    /// Internal: a disappearing-timer change went out.
+    TimerSet {
+        chat: str,
+        session: u64,
+        seconds: u32,
+        result: Result<(str, i64), str>,
+    },
+    /// Asks for a folder for new downloads.
+    PickDownloadFolder,
+    /// Asks for a wallpaper image and copies it into the state directory.
+    PickWallpaperImage,
+    /// Deletes the copied wallpaper image.
+    RemoveWallpaperImage,
+    /// Changes our display name and About text; `.None` keeps the current one.
+    SetProfile {
+        name: Option<str>,
+        about: Option<str>,
+    },
+    /// Asks for a picture and makes it our profile picture.
+    PickProfilePicture,
+    /// Internal: a picked picture, cropped and encoded as JPEG.
+    SetProfilePicture(Vec<u8>),
+    /// Renames a group on WhatsApp, for everyone in it.
+    SetGroupName {
+        chat: str,
+        name: str,
+    },
+    /// Changes a group's description on WhatsApp; empty removes it.
+    SetGroupDescription {
+        chat: str,
+        description: str,
+    },
+    /// Asks for a picture and makes it the group's photo.
+    PickGroupPicture(str),
+    /// Sets the group's photo to a JPEG, or removes it with `.None`.
+    SetGroupPicture {
+        chat: str,
+        jpeg: Option<Vec<u8>>,
+    },
+    /// Asks for a picture for a group being created.
+    PickNewGroupPicture,
+    /// Creates a group with us as its admin.
+    CreateGroup {
+        request: u64,
+        subject: str,
+        members: Vec<str>,
+        picture: Option<str>,
+    },
+    /// Internal: WhatsApp answered `CreateGroup`.
+    GroupCreated {
+        request: u64,
+        result: Result<CreatedGroup, str>,
+        picture: Option<str>,
+    },
+    /// Asks for a group's invite link; `reset` revokes the old link first.
+    GroupInviteLink {
+        chat: str,
+        reset: bool,
+    },
+    /// Adds people to a group, answered by `Event::GroupMembersAdded`.
+    AddGroupMembers {
+        chat: str,
+        members: Vec<str>,
+    },
+    /// Changes one of a group's permissions, for its admins.
+    SetGroupPermission {
+        chat: str,
+        permission: zapfast_ui.group_admin.Permission,
+        members: bool,
+    },
+    /// Makes a member an admin, dismisses one, or removes them.
+    ChangeGroupMember {
+        chat: str,
+        member: str,
+        change: zapfast_ui.group_admin.MemberChange,
+    },
+    /// Internal: WhatsApp answered one of the group management commands.
+    GroupManaged {
+        chat: str,
+        answer: GroupAnswer,
+    },
+    /// Internal: WhatsApp answered a change to a group's name, photo or
+    /// timer.
+    GroupEdited {
+        chat: str,
+        edit: GroupEdit,
+        session: u64,
+        result: Result<(), str>,
+    },
+    /// Internal: the server accepted a profile change.
+    ProfileSaved {
+        name: Option<str>,
+        about: Option<str>,
+        picture: bool,
+    },
+    /// Where new downloads go; `.None` is the cache.
+    SetDownloadFolder(Option<str>),
+    /// The microphone, speaker and camera picked in Settings.
+    SetPreferredDevices(zapfast_ui.settings.DevicePreferences),
+    /// Whether archived chats stay archived when a new message arrives.
+    SetKeepChatsArchived(bool),
+    /// The machine woke up from sleep.
+    Resumed,
+    /// Asks where to save a copy of an attachment, then copies it there.
+    SaveAttachmentAs {
+        source: str,
+        name: str,
+    },
+    /// The reader tried to open this message's attachment and its file is
+    /// gone.
+    AttachmentMissing {
+        chat: str,
+        message: str,
+        card: Option<u64>,
+        path: str,
+    },
+    /// Opens the log, or shows it in its folder, off the interface thread.
+    OpenLog(str),
+    /// Shows a downloaded attachment in its folder off the interface thread.
+    ShowFileInFolder {
+        chat: str,
+        message: str,
+        path: str,
+    },
+    /// Asks for one folder, then saves every named attachment into it.
+    SaveAttachments {
+        files: Vec<(str, str)>,
+    },
+    /// Reads and decodes an image file off the UI thread for clipboard
+    /// writing.
+    PrepareClipboardImage(str),
+    /// Deletes an imported pack directory.
+    DeleteStickerPack {
+        dir: str,
+    },
+    /// Internal pack-import result. An empty error means the picker was
+    /// canceled.
+    StickerPackImported {
+        result: Result<str, str>,
+    },
+    /// Downloads a sticker pack shared in a chat so it can be viewed.
+    ViewStickerPack {
+        chat: str,
+        message: str,
+    },
+    /// Internal: a shared sticker pack finished downloading.
+    StickerPackViewed {
+        result: Result<(zapfast_ui.model.StickerPack, str), str>,
+    },
+    /// Copies a viewed pack into the packs here.
+    AddStickerPack {
+        dir: str,
+        name: str,
+    },
+    /// Sends a pack as a WhatsApp sticker pack message.
+    SendStickerPack {
+        chat: str,
+        dir: str,
+    },
+    /// Chooses a picture to make a sticker from.
+    PickStickerPicture,
+    /// Internal: the chosen picture, its size, and whether it has see-through
+    /// pixels.
+    StickerPicturePicked {
+        result: Result<(str, u32, u32, bool), str>,
+    },
+    /// Makes a sticker from a picture, then adds it to favorites or sends it.
+    MakeSticker {
+        source: str,
+        crop: zapfast_ui.model.StickerCrop,
+        transparent: bool,
+        emojis: Vec<str>,
+        chat: Option<str>,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Internal: a made sticker, and where it goes.
+    StickerMade {
+        result: Result<str, str>,
+        chat: Option<str>,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Builds a bounded pasted-picture preview away from the UI thread.
+    PreparePicturePreview {
+        target: str,
+        width: u64,
+        height: u64,
+        rgba: Vec<u8>,
+    },
+    /// Internal: the bounded preview produced by a blocking worker.
+    PicturePreviewReady {
+        target: str,
+        image: Option<Vec<u8>>,
+    },
+    /// Reads a staged picture's size, so the cropper can open on it.
+    InspectPicture {
+        target: str,
+        path: str,
+    },
+    /// Internal: the inspected picture's size, or why it could not be read.
+    PictureInspected {
+        target: str,
+        result: Result<(u32, u32), str>,
+    },
+    /// Turns and crops a staged picture, writing the result beside the media
+    /// cache.
+    ApplyPictureEdit {
+        target: str,
+        source: zapfast_ui.model.PictureSource,
+        width: u32,
+        height: u32,
+        crop: zapfast_ui.model.PictureCrop,
+        turns: u8,
+    },
+    /// Internal: the edited picture, ready to replace the staged attachment.
+    PictureEdited {
+        target: str,
+        result: Result<str, str>,
+    },
+    /// Creates an empty local sticker pack under the given name.
+    CreateStickerPack {
+        name: str,
+    },
+    /// Files a sticker into a local pack by its content, or takes it out.
+    SetStickerPack {
+        pack: str,
+        sticker: str,
+        member: bool,
+    },
+    /// Saves a name through contact sync.
+    SaveContact {
+        id: str,
+        full_name: str,
+        first_name: Option<str>,
+        to_phone: bool,
+    },
+    /// Internal contact-save result.
+    ContactSaved {
+        generation: u64,
+        id: str,
+        name: str,
+        first_name: Option<str>,
+        error: Option<str>,
+    },
+    /// Checks a number, optionally saves it, and opens its chat.
+    NewContact {
+        request: u64,
+        phone: str,
+        full_name: Option<str>,
+        first_name: Option<str>,
+        to_phone: bool,
+    },
+    /// Internal number-lookup result.
+    ContactChecked {
+        generation: u64,
+        request: u64,
+        phone: str,
+        full_name: Option<str>,
+        first_name: Option<str>,
+        to_phone: bool,
+        /// The number WhatsApp has the account under; `.None` when the number
+        /// is not on WhatsApp.
+        registered: Result<Option<str>, str>,
+    },
+    /// Downloads and sends a GIF as a short looping video.
+    SendGif {
+        chat: str,
+        gif: zapfast_ui.model.Gif,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+    },
+    /// Searches GIPHY or lists trending results for an empty query.
+    SearchGifs {
+        query: str,
+        key: str,
+        offset: u64,
+        request: u64,
+    },
+    /// Downloads one GIF result's animated preview when its tile shows.
+    FetchGifAnimation {
+        id: str,
+        url: str,
+        extension: str,
+    },
+    /// Loads recent and saved stickers for the picker.
+    RecentStickers,
+    React {
+        chat: str,
+        message: str,
+        emoji: str,
+    },
+    SetArchived(str, bool),
+    Archived {
+        chat: str,
+        archived: bool,
+        at: i64,
+        request: u64,
+        result: Result<(), ()>,
+    },
+    /// Leaves a group or channel. `archive` also hides the chat in Archived.
+    LeaveGroup {
+        chat: str,
+        archive: bool,
+    },
+    /// Deletes a chat on the phone, then here once the phone agreed.
+    DeleteChat(str),
+    /// Whether the phone deleted a chat requested through `DeleteChat`.
+    ChatDeleted {
+        chat: str,
+        deleted: bool,
+        through: i64,
+    },
+    /// Clears a chat's messages on the phone, then here once the phone
+    /// agreed.
+    ClearChat(str),
+    /// Whether the phone cleared a chat requested through `ClearChat`.
+    ChatCleared {
+        chat: str,
+        cleared: bool,
+        through: i64,
+    },
+    SetPinned(str, bool),
+    /// Pins or unpins one message for everyone in the chat.
+    SetMessagePinned {
+        chat: str,
+        message: str,
+        pinned: bool,
+    },
+    /// Result of a pin or unpin request.
+    MessagePinned {
+        chat: str,
+        message: str,
+        pinned: bool,
+        at: i64,
+        generation: u64,
+        session: u64,
+        expires_at: i64,
+        result: Result<(), str>,
+    },
+    /// Marks a chat as a favorite, or removes the mark, here and on the
+    /// phone.
+    SetFavorite(str, bool),
+    /// The phone answered a favorites list sent at `at` holding the queued
+    /// changes up to `through`.
+    FavoritesSent {
+        through: i64,
+        at: i64,
+        success: bool,
+    },
+    PairWithPhone(str),
+    /// Unlinks the device remotely and locally.
+    Unlink,
+    /// Unlinks this account and deletes its local folders.
+    RemoveAccount,
+    Reconnect,
+    /// Starts a fresh WhatsApp client over the same device store.
+    Relink,
+    /// Use this proxy setting and reconnect. Empty follows the environment.
+    SetProxy(str),
+    /// The language of the worker's own words to the person.
+    SetLocale(str),
+    /// Sets aside an unreadable archive and the linked session.
+    StartOverArchive,
+    /// Whether the person is looking at ZapFast.
+    SetOnline(bool),
+    Shutdown,
+    /// Internal send result.
+    Sent {
+        chat: str,
+        id: str,
+        error: Option<str>,
+    },
+    /// Internal attachment-download result.
+    Downloaded {
+        card: Option<u64>,
+        chat: str,
+        id: str,
+        result: Result<str, str>,
+    },
+    /// Internal motion-clip download result.
+    MotionDownloaded {
+        chat: str,
+        id: str,
+        result: Result<str, str>,
+    },
+    /// Internal recent-sticker download result.
+    StickerFetched {
+        hash: str,
+        result: Result<str, str>,
+    },
+    /// Internal profile-picture result.
+    AvatarFetched {
+        id: str,
+        full: bool,
+        path: Option<str>,
+        changed: bool,
+    },
+    /// Internal retryable profile-picture failure.
+    AvatarFailed {
+        id: str,
+        full: bool,
+        force: bool,
+        attempt: u32,
+    },
+    /// Internal account about-text result.
+    MeInfo {
+        about: Option<str>,
+    },
+    /// Internal GIPHY result.
+    GifResults {
+        query: str,
+        offset: u64,
+        request: u64,
+        results: Result<zapfast_ui.model.GifPage, zapfast_ui.model.GifError>,
+    },
+    /// Internal GIF animated-preview result.
+    GifAnimated {
+        id: str,
+        path: Option<str>,
+    },
+    /// Measures this account's media cache for Settings.
+    LoadStorageStats {
+        token: u64,
+    },
+    /// Deletes the files in this account's media cache, never the archive.
+    ClearMediaCache {
+        token: u64,
+    },
+    /// Internal: a measurement made off the runtime.
+    StorageMeasured {
+        stats: Option<zapfast_ui.model.StorageStats>,
+        token: u64,
+        cleared: bool,
+    },
+    /// Internal file-picker result.
+    Picked {
+        chat: str,
+        paths: Vec<str>,
+        documents: bool,
+    },
+    /// Internal uploaded attachment ready for archiving and sending. The
+    /// send turn's channels stay in Rust.
+    Outbound {
+        chat: str,
+        row: zapfast_ui.model.Message,
+        raw: Vec<u8>,
+    },
+    /// Phone numbers a group's metadata named, as (privacy id, number).
+    LearnNumbers(Vec<(str, str)>),
+    /// Internal send audience. The sender waits for it to be archived in
+    /// Rust; its channel is omitted here.
+    GroupRecipients {
+        chat: str,
+        id: str,
+        recipients: Vec<str>,
+        lids: Vec<(str, str)>,
+    },
+    /// Internal group metadata result.
+    GroupInfo {
+        chat: str,
+        request_generation: u64,
+        name: Option<str>,
+        description: str,
+        description_generation: u64,
+        participants: Vec<str>,
+        read_only: bool,
+        ephemeral_expiration: Option<u32>,
+        ephemeral_setting_timestamp: Option<i64>,
+        leave_generation: u64,
+        info_locked: bool,
+        admin: bool,
+        subject_generation: u64,
+        settings: zapfast_ui.model.GroupSettings,
+        settings_generation: u64,
+    },
+    /// Refreshes WhatsApp Communities and their linked subgroups.
+    RefreshCommunities,
+    /// Internal community hierarchy metadata.
+    GroupCommunityMeta {
+        chat: str,
+        request_generation: u64,
+        parent_group_jid: Option<str>,
+        is_parent_group: bool,
+        is_default_sub_group: bool,
+    },
+    /// Internal result of refreshing participating communities.
+    CommunitiesLoaded {
+        session: u64,
+        generation: u64,
+        communities: Vec<(zapfast_ui.model.CommunityInfo, bool)>,
+    },
+    /// Internal failure when participating communities could not be
+    /// refreshed.
+    CommunitiesRefreshFailed {
+        session: u64,
+        generation: u64,
+        error: str,
+    },
+    /// Joins a subgroup inside a community.
+    JoinCommunitySubgroup {
+        community: str,
+        subgroup: str,
+    },
+    /// Internal result of joining a community subgroup.
+    JoinSubgroupResult {
+        session: u64,
+        community: str,
+        subgroup: str,
+        result: Result<(), str>,
+    },
+    /// Internal pairing-code result.
+    PairCode {
+        result: Result<str, str>,
+    },
+    /// Internal account read-receipt setting.
+    ReceiptsPrivacy {
+        disabled: bool,
+    },
+    /// Full account privacy snapshot, or a failed fetch.
+    AccountPrivacy {
+        values: Vec<(zapfast_ui.privacy.PrivacyKind, zapfast_ui.privacy.PrivacyChoice)>,
+        failed: bool,
+    },
+    /// Asks the phone for the account privacy snapshot again.
+    FetchAccountPrivacy,
+    /// Writes one account privacy category on the phone.
+    SetAccountPrivacy {
+        kind: zapfast_ui.privacy.PrivacyKind,
+        choice: zapfast_ui.privacy.PrivacyChoice,
+    },
+    /// A confirmed SET for one category.
+    AccountPrivacySaved {
+        kind: zapfast_ui.privacy.PrivacyKind,
+    },
+    /// A failed SET; the interface restores the last snapshot.
+    AccountPrivacyFailed {
+        kind: zapfast_ui.privacy.PrivacyKind,
+    },
+    /// Internal: followed channels and whether each is muted on the server.
+    ChannelMutes(Vec<(str, bool)>),
+    /// Internal: followed channel names from the query numbered `generation`.
+    ChannelNames {
+        generation: u64,
+        names: Vec<(str, str)>,
+    },
+    /// Internal: the pictures of followed channels.
+    ChannelPictures(Option<Vec<(str, ChannelPicture)>>),
+    /// Looks up the group behind an invite code without joining.
+    PreviewInvite(str),
+    /// Joins the group behind an invite code.
+    JoinInvite(str),
+    /// Internal result of joining through an invite.
+    InviteJoined {
+        code: str,
+        result: Result<(str, bool), str>,
+    },
+    /// Ask GitHub whether a newer release exists.
+    CheckForUpdates,
+    InspectUpdate,
+    DownloadUpdate {
+        release: zapfast_ui.ui_update.Release,
+        source: str,
+    },
+    InstallUpdate {
+        prepared: str,
+        arguments: Vec<str>,
+    },
+}
+
+/// What the worker reports back to the window.
+pub enum Event {
+    Blocklist {
+        state: zapfast_ui.blocking.Blocklist,
+        error: Option<zapfast_ui.blocking.Failure>,
+    },
+    /// Apply a privacy-id mapping together with its chat locks and blocklist.
+    BlocklistMapped {
+        from: str,
+        to: str,
+        chats: Vec<zapfast_ui.model.Chat>,
+        state: zapfast_ui.blocking.Blocklist,
+    },
+    /// The phone's "Disable link previews", sent at start and on every change.
+    LinkPreviewsDisabled(bool),
+    /// What the page at `url` says about itself, or `.None` when it said
+    /// nothing.
+    LinkPreview {
+        url: str,
+        preview: Option<zapfast_ui.model.ComposedPreview>,
+    },
+    InteractiveReplyState {
+        chat: str,
+        message: str,
+        pending: bool,
+    },
+    PollCreated {
+        chat: str,
+        error: Option<str>,
+    },
+    /// How many chats these messages may be forwarded to at once.
+    ForwardLimit {
+        from_chat: str,
+        messages: Vec<str>,
+        limit: u64,
+    },
+    PollVoted {
+        chat: str,
+        message: str,
+        error: Option<str>,
+    },
+    Link(LinkStatus),
+    /// Linked account identity.
+    Me {
+        id: str,
+        /// Our privacy id (`@lid`), when known.
+        lid: Option<str>,
+        name: Option<str>,
+        about: Option<str>,
+    },
+    /// Full chat list, newest first.
+    Chats(Vec<zapfast_ui.model.Chat>),
+    /// Every label in creation order.
+    Labels(Vec<zapfast_ui.model.Label>),
+    /// Participating WhatsApp Communities and their linked subgroups.
+    Communities(Vec<zapfast_ui.model.CommunityInfo>),
+    /// Failed attempt to refresh participating WhatsApp Communities.
+    CommunitiesRefreshFailed(str),
+    /// Outcome of joining a community subgroup.
+    SubgroupJoined {
+        community: str,
+        subgroup: str,
+        error: Option<str>,
+    },
+    /// Unsent text stored for each chat, sent once at startup.
+    Drafts(Vec<(str, str)>),
+    /// The starred messages of one chat, for the mark in the conversation.
+    Stars {
+        chat: str,
+        ids: Vec<str>,
+    },
+    /// A star that changed in the archive.
+    StarChanged {
+        chat: str,
+        message: str,
+        starred: bool,
+        local: bool,
+    },
+    /// The starred messages, newest star first.
+    StarredList(Vec<zapfast_ui.stars.Starred>),
+    /// Messages in one chat matching a search, newest first.
+    ChatHits {
+        chat: str,
+        query: str,
+        from: Option<i64>,
+        until: Option<i64>,
+        messages: Vec<zapfast_ui.model.Message>,
+        truncated: bool,
+    },
+    /// One chat's media, documents and links for the info panel.
+    ChatShared {
+        request: u64,
+        result: Result<zapfast_ui.model.ChatMedia, str>,
+    },
+    /// What the info panel lists for a chat changed in the archive.
+    ChatSharedChanged(str),
+    /// A page of a chat's photos and playable videos, oldest first.
+    ChatMedia {
+        chat: str,
+        around: Option<str>,
+        items: Vec<zapfast_ui.model.MediaItem>,
+    },
+    ChatUpdated(zapfast_ui.model.Chat),
+    /// Active pins of one chat, for the line under its header.
+    Pins {
+        chat: str,
+        items: Vec<zapfast_ui.pins.Pinned>,
+    },
+    /// A pin the server accepted, or refused, for one message.
+    PinChanged {
+        chat: str,
+        message: str,
+        pinned: bool,
+    },
+    /// Chat messages in ascending order.
+    Messages {
+        chat: str,
+        messages: Vec<zapfast_ui.model.Message>,
+        older: bool,
+        complete: bool,
+    },
+    /// History toward a message that could not be read, and why.
+    HistoryUnavailable {
+        chat: str,
+        error: str,
+    },
+    MessageUpdated(zapfast_ui.model.Message),
+    ChatExportProgress {
+        request: u64,
+        counts: str,
+    },
+    ChatExportFinished {
+        request: u64,
+        result: Result<Option<(str, str)>, str>,
+    },
+    /// The account's media cache as measured.
+    StorageStats {
+        stats: Option<zapfast_ui.model.StorageStats>,
+        token: u64,
+        cleared: bool,
+    },
+    /// Files selected for the composer.
+    Picked {
+        chat: str,
+        paths: Vec<str>,
+        documents: bool,
+    },
+    /// Live incoming message, for desktop notification when `notify`.
+    Incoming {
+        chat: str,
+        message: zapfast_ui.model.Message,
+        notify: bool,
+    },
+    Contacts(Vec<zapfast_ui.model.Contact>),
+    /// Message search results with their query, newest first.
+    SearchHits {
+        query: str,
+        messages: Vec<zapfast_ui.model.Message>,
+    },
+    Typing {
+        chat: str,
+        sender: str,
+        activity: Option<zapfast_ui.model.ChatActivity>,
+    },
+    Presence {
+        id: str,
+        online: bool,
+        last_seen: Option<i64>,
+    },
+    Avatar {
+        id: str,
+        full: bool,
+        path: Option<str>,
+        /// Whether the file on disk changed.
+        changed: bool,
+    },
+    MessageDeleted {
+        chat: str,
+        id: str,
+    },
+    /// A chat was deleted here or on a linked device.
+    ChatRemoved {
+        chat: str,
+    },
+    /// A chat's messages were cleared while the chat itself stays.
+    ChatCleared {
+        chat: str,
+        through: i64,
+    },
+    /// GIF search results or failure.
+    Gifs {
+        query: str,
+        offset: u64,
+        request: u64,
+        results: Result<zapfast_ui.model.GifPage, zapfast_ui.model.GifError>,
+    },
+    /// A GIF result's animated preview finished downloading.
+    GifAnimated {
+        id: str,
+        path: Option<str>,
+    },
+    /// A picture chosen for the sticker maker.
+    StickerPicture {
+        path: str,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    },
+    /// Bounded preview pixels; only the UI uploads the texture.
+    PicturePreviewReady {
+        target: str,
+        image: Option<Vec<u8>>,
+    },
+    /// A staged picture's size, so the cropper can open on it.
+    PictureInspected {
+        target: str,
+        result: Result<(u32, u32), str>,
+    },
+    /// An edited picture, ready to replace the staged attachment.
+    PictureEdited {
+        target: str,
+        result: Result<str, str>,
+    },
+    /// A shared sticker pack, ready to view, with its publisher.
+    StickerPackPreview(Result<(zapfast_ui.model.StickerPack, str), str>),
+    /// Favorite stickers, packs, recent stickers, and stickers others sent.
+    Stickers {
+        favorites: Vec<str>,
+        packs: Vec<zapfast_ui.model.StickerPack>,
+        recent: Vec<str>,
+        received: Vec<str>,
+        emojis: Vec<(str, Vec<str>)>,
+    },
+    Media {
+        card: Option<u64>,
+        chat: str,
+        message: str,
+        result: Result<str, str>,
+    },
+    /// How far an attachment download has got, for its ring.
+    DownloadProgress {
+        chat: str,
+        message: str,
+        percent: u8,
+    },
+    /// How far a file being sent has gone out.
+    UploadProgress {
+        id: u64,
+        gate: str,
+        chat: str,
+        name: str,
+        percent: u8,
+        seconds_left: Option<u32>,
+    },
+    /// The upload with this id is over, sent or not.
+    UploadEnded {
+        id: u64,
+    },
+    /// A motion photo's clip finished downloading, or failed.
+    Motion {
+        chat: str,
+        message: str,
+        result: Result<str, str>,
+    },
+    /// Link-time history sync state.
+    Syncing(bool),
+    /// Reported history-sync percentage.
+    SyncProgress(u32),
+    /// Phone-history result.
+    OlderFetched {
+        chat: str,
+        more: bool,
+        silent: bool,
+    },
+    /// Whether account privacy disables direct-chat read receipts.
+    ReceiptsPrivacy {
+        disabled: bool,
+    },
+    /// Account privacy snapshot from the phone, or a failed fetch.
+    AccountPrivacy {
+        values: Vec<(zapfast_ui.privacy.PrivacyKind, zapfast_ui.privacy.PrivacyChoice)>,
+        failed: bool,
+    },
+    /// A confirmed SET for one category.
+    AccountPrivacySaved {
+        kind: zapfast_ui.privacy.PrivacyKind,
+    },
+    /// A failed SET.
+    AccountPrivacyFailed {
+        kind: zapfast_ui.privacy.PrivacyKind,
+    },
+    /// How many chats this account may pin: more with WhatsApp Plus.
+    PinLimit(u64),
+    /// The followed message's receipts.
+    Receipts(zapfast_ui.model.MessageReceipts),
+    /// An audio file chosen for one chat's notifications.
+    ChatSoundPicked {
+        chat: str,
+        path: str,
+    },
+    /// A folder chosen for new downloads.
+    DownloadFolderPicked(str),
+    /// The copy of a chosen wallpaper image, or why it could not be used.
+    WallpaperImagePicked(Result<str, str>),
+    /// An audio file chosen as a notification sound.
+    NotificationSoundPicked {
+        mention: bool,
+        path: str,
+    },
+    /// The group behind an invite link.
+    InvitePreview {
+        code: str,
+        result: Result<zapfast_ui.model.InviteInfo, str>,
+    },
+    /// Joining through an invite finished.
+    InviteJoined {
+        code: str,
+        result: Result<(str, bool), str>,
+    },
+    /// A picture picked for a group being created, staged as a JPEG.
+    NewGroupPicture(Result<str, str>),
+    /// A group's invite link, or why it could not be had.
+    GroupInviteLink {
+        chat: str,
+        reset: bool,
+        result: Result<zapfast_ui.group_admin.InviteLink, zapfast_ui.group_admin.Failure>,
+    },
+    /// `Command::AddGroupMembers` finished.
+    GroupMembersAdded {
+        chat: str,
+        result: Result<Vec<str>, zapfast_ui.group_admin.Failure>,
+    },
+    /// `Command::SetGroupPermission` finished.
+    GroupPermissionSaved {
+        chat: str,
+        permission: zapfast_ui.group_admin.Permission,
+        result: Result<(), zapfast_ui.group_admin.Failure>,
+    },
+    /// `Command::ChangeGroupMember` finished.
+    GroupMemberChanged {
+        chat: str,
+        member: str,
+        change: zapfast_ui.group_admin.MemberChange,
+        result: Result<(), zapfast_ui.group_admin.Failure>,
+    },
+    /// `Command::CreateGroup` finished.
+    GroupCreated {
+        request: u64,
+        result: Result<CreatedGroup, str>,
+    },
+    /// Number lookup failed without opening a chat.
+    ContactFailed {
+        request: u64,
+        error: str,
+    },
+    /// Number lookup succeeded and its chat can open.
+    ContactReady {
+        request: u64,
+        id: str,
+        name: Option<str>,
+    },
+    /// The current call changed state.
+    Call(zapfast_ui.call_state.CallUpdate),
+    /// A group call ringing only on the phone.
+    PhoneOnlyCall(zapfast_ui.call_state.CallUpdate),
+    /// The devices the call screen can offer.
+    CallDevices(zapfast_ui.settings.DeviceList),
+    /// The account's call entries, newest first, for the Calls page.
+    CallLog(Vec<zapfast_ui.model.Message>),
+    /// The account's status updates, newest first, for the Updates page.
+    Statuses(Vec<zapfast_ui.model.StatusUpdate>),
+    /// Our status post `attempt` went out.
+    StatusPosted {
+        attempt: u64,
+    },
+    /// Posting a status failed; the draft stays to retry.
+    StatusFailed {
+        attempt: u64,
+        error: str,
+    },
+    /// The picture picked for a status post.
+    StatusImagePicked {
+        token: u64,
+        path: Option<str>,
+    },
+    /// One video frame for the call screen.
+    CallVideo {
+        local: Option<Vec<u8>>,
+        remote: Option<Vec<u8>>,
+        from: Option<str>,
+    },
+    /// Informational toast message.
+    Info(str),
+    /// A decoded image ready to be written to the clipboard.
+    ClipboardImage(Result<zapfast_ui.model.DecodedImage, str>),
+    /// A newer release than this build exists.
+    UpdateAvailable {
+        version: str,
+        url: str,
+    },
+    UpdateSupport(Result<str, str>),
+    UpdateProgress {
+        received: u64,
+        total: u64,
+    },
+    UpdateDownloaded(Result<str, str>),
+    UpdateInstalling(Result<(), str>),
+    /// A send was refused before anything left this computer.
+    SendRefused {
+        chat: str,
+        quoting: Option<zapfast_ui.model.ReplyTarget>,
+        unsent: Unsent,
+        reason: Refusal,
+    },
+    /// The account folders were deleted after RemoveAccount.
+    AccountRemoved,
+    ArchiveFailed {
+        archived: bool,
+        failure: ArchiveFailure,
+    },
+    Error(str),
+    /// WhatsApp refused or replaced this account's connection.
+    ConnectionError(str),
+    /// The phone left the reader's request for older messages unanswered.
+    PhoneSilent(str),
+    /// The phone answered, or is no longer linked, after a `PhoneSilent`.
+    PhoneAnswered,
+    /// A change to a group's name or photo went to WhatsApp (`saving`), or
+    /// WhatsApp answered it.
+    GroupSaving {
+        chat: str,
+        saving: bool,
+    },
+    /// A disappearing-timer change went to WhatsApp (`saving`), or WhatsApp
+    /// answered it.
+    TimerSaving {
+        chat: str,
+        saving: bool,
+    },
+}
+
+/// The UI handle to the backend runtime.
+///
+/// The runtime thread, channels and `Waker` stay in Rust. This holds the
+/// handle's own queues and flags and the rules applied to them.
+pub struct Backend {
+    /// Disables commands except shutdown; a detached or demo backend starts
+    /// offline.
+    pub offline: bool = false,
+    /// Commands queued for the runtime, in the order they were sent.
+    pub command_queue: Vec<Command> = [],
+    /// Events the worker delivered and `poll` has not drained.
+    pub event_queue: Vec<Event> = [],
+    /// Whether the startup permit is still waiting to be taken.
+    pub startup_pending: bool = false,
+    /// Whether a runtime thread was spawned and still needs joining.
+    pub thread_running: bool = false,
+    /// Captures offline commands for an offline demo's local responder.
+    pub recording: bool = false,
+    /// Commands captured while recording.
+    pub recorded: Vec<Command> = [],
+    /// Offline demo events are delivered to the window.
+    pub demo_events: bool = false,
+    /// How many times a delivered event woke the window.
+    pub wakes: u64 = 0,
+}
+
+/// A disconnected backend: no runtime thread and no startup permit, so
+/// commands go nowhere except demo capture.
+pub fn Backend.detached() -> Backend {
+    Backend { offline: true }
+}
+
+/// A recording backend for tests and demos: commands are queued rather
+/// than dropped while offline, and demo events are delivered.
+pub fn Backend.recording_with_events() -> Backend {
+    Backend { offline: false, demo_events: true }
+}
+
+/// Disables commands except shutdown.
+pub fn Backend.set_offline(mut b: Backend, offline: bool) {
+    b.offline = offline
+}
+
+pub fn Backend.is_offline(b: Backend) -> bool {
+    b.offline
+}
+
+/// Queue runtime work, or capture it in an offline demo.
+///
+/// Offline commands are dropped except `Shutdown`, which always reaches
+/// the runtime so a detached backend can still be told to stop. While
+/// `recording`, they are kept in `recorded` instead. Online, every
+/// command is queued in order.
+pub fn Backend.send(mut b: Backend, command: Command) {
+    if b.offline {
+        if command is .Shutdown {
+            b.command_queue.push(command.clone())
+            return
+        }
+        if b.recording {
+            b.recorded.push(command.clone())
+        }
+        return
+    }
+    b.command_queue.push(command.clone())
+}
+
+/// Captures real UI commands for an offline demo's local responder.
+pub fn Backend.record_demo_commands(mut b: Backend) {
+    b.recording = true
+}
+
+/// Takes the captured demo commands, leaving the capture empty.
+pub fn Backend.take_demo_commands(mut b: Backend) -> Vec<Command> {
+    let commands = b.recorded.clone()
+    b.recorded.clear()
+    commands
+}
+
+/// Delivers `event` to the window as the worker would, for an offline
+/// demo playing the other side of a call.
+pub fn Backend.deliver_demo_event(mut b: Backend, event: Event) {
+    if b.demo_events {
+        b.event_queue.push(event.clone())
+        b.wakes += 1
+    }
+}
+
+/// Records an event from the worker and wakes the window.
+pub fn Backend.deliver_event(mut b: Backend, event: Event) {
+    b.event_queue.push(event.clone())
+    b.wakes += 1
+}
+
+/// Drains every event the worker has delivered since the last poll.
+pub fn Backend.poll(mut b: Backend) -> Vec<Event> {
+    let events = b.event_queue.clone()
+    b.event_queue.clear()
+    events
+}
+
+/// Takes the startup permit, returning whether one was still waiting.
+/// Dropping the permit cancels startup.
+pub fn Backend.take_startup(mut b: Backend) -> bool {
+    if b.startup_pending {
+        b.startup_pending = false
+        return true
+    }
+    false
+}
+
+/// Asks the runtime to stop, without waiting for it: drops the startup
+/// permit and queues `Shutdown`.
+pub fn Backend.request_shutdown(mut b: Backend) {
+    b.startup_pending = false
+    b.send(.Shutdown)
+}
+
+/// Stops the runtime and joins its thread. The join itself stays in Rust;
+/// this marks the thread as no longer running.
+pub fn Backend.shutdown(mut b: Backend) {
+    b.request_shutdown()
+    if b.thread_running {
+        b.thread_running = false
+    }
+}
+
+/// Whether waiting for the runtime meets `deadline`.
+///
+/// A backend with no thread returns true at once. Otherwise the wait
+/// returns true only when the thread's observed finish time is at or
+/// before the deadline; a runtime still busy at the deadline is left to
+/// end with the process.
+pub fn Backend.wait_for_shutdown(mut b: Backend, deadline: i64, finished_at: Option<i64>) -> bool {
+    if !b.thread_running {
+        return true
+    }
+    b.thread_running = false
+    if finished_at is .Some(at) {
+        return at <= deadline
+    }
+    false
+}
+
+test "link states report connectivity and redact credentials" {
+    let qr = "qr-payload-that-links-an-account"
+    let code = "12345678"
+    let phone = "573001234567"
+    let status = LinkStatus.Unlinked {
+        qr: .Some(qr.clone()),
+        pair_code: .Some(code.clone()),
+        pairing_phone: .Some(phone.clone()),
+    }
+    assert status.log_label() == "unlinked"
+    assert !status.is_connected()
+    assert status.log_label() == "unlinked"
+    assert LinkStatus.Connected.is_connected()
+    assert LinkStatus.Connected.log_label() == "connected"
+    assert LinkStatus.Starting.log_label() == "starting"
+    assert LinkStatus.Connecting.log_label() == "connecting"
+    assert LinkStatus.Disconnected { reason: "dropped" }.log_label() == "disconnected"
+    assert LinkStatus.LoggedOut.log_label() == "logged out"
+    assert LinkStatus.Failed("boom").log_label() == "failed"
+}
+
+test "offline drops commands except shutdown" {
+    let b = Backend.detached()
+    assert b.is_offline()
+    b.send(.Unlink)
+    b.send(.Reconnect)
+    assert b.command_queue.len() == 0
+    b.send(.Shutdown)
+    assert b.command_queue.len() == 1
+    assert b.command_queue[0] is .Shutdown
+}
+
+test "online queues commands in order" {
+    let b = Backend { offline: false }
+    b.send(.Unlink)
+    b.send(.Reconnect)
+    assert b.command_queue.len() == 2
+    assert b.command_queue[0] is .Unlink
+    assert b.command_queue[1] is .Reconnect
+}
+
+test "recording captures offline commands until taken" {
+    let b = Backend.detached()
+    b.record_demo_commands()
+    b.send(.Unlink)
+    assert b.command_queue.len() == 0
+    assert b.recorded.len() == 1
+    let taken = b.take_demo_commands()
+    assert taken.len() == 1
+    assert taken[0] is .Unlink
+    assert b.take_demo_commands().len() == 0
+}
+
+test "poll drains delivered events" {
+    let b = Backend.recording_with_events()
+    b.deliver_demo_event(.Info("hello"))
+    b.deliver_event(.AccountRemoved)
+    assert b.wakes == 2
+    assert b.event_queue.len() == 2
+    let events = b.poll()
+    assert events.len() == 2
+    assert events[0] is .Info
+    assert events[1] is .AccountRemoved
+    assert b.poll().len() == 0
+}
+
+test "demo events are ignored when demo delivery is off" {
+    let b = Backend.detached()
+    b.deliver_demo_event(.Info("ignored"))
+    assert b.event_queue.len() == 0
+    assert b.wakes == 0
+    b.deliver_event(.Info("kept"))
+    assert b.event_queue.len() == 1
+    assert b.wakes == 1
+}
+
+test "startup permit is taken once and dropped by shutdown" {
+    let b = Backend { startup_pending: true }
+    assert b.take_startup()
+    assert !b.take_startup()
+
+    let c = Backend { startup_pending: true }
+    c.request_shutdown()
+    assert !c.startup_pending
+    assert c.command_queue.len() == 1
+    assert c.command_queue[0] is .Shutdown
+}
+
+test "shutdown joins a running thread and marks it stopped" {
+    let b = Backend { thread_running: true, startup_pending: true }
+    b.shutdown()
+    assert !b.thread_running
+    assert !b.startup_pending
+    assert b.command_queue.len() == 1
+    assert b.command_queue[0] is .Shutdown
+    b.shutdown()
+    assert b.command_queue.len() == 2
+}
+
+test "waiting for shutdown stops at the deadline" {
+    let busy = Backend { thread_running: true }
+    assert !busy.wait_for_shutdown(100, .Some(200))
+    assert !busy.thread_running
+
+    let done = Backend { thread_running: true }
+    assert done.wait_for_shutdown(100, .Some(50))
+    assert done.wait_for_shutdown(100, .Some(100))
+
+    let missing = Backend { thread_running: true }
+    assert !missing.wait_for_shutdown(100, .None)
+
+    let never_started = Backend {}
+    assert never_started.wait_for_shutdown(100, .None)
+}
+
+test "refusals and removal outcomes compare by value" {
+    assert Refusal.Blocked == .Blocked
+    assert Refusal.Offline != .UnsupportedViewOnce
+    assert MessageRemovalOutcome.Accepted != .Uncertain
+}

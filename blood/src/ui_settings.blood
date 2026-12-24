@@ -1,0 +1,607 @@
+//! The settings page's pure logic, ported from `src/ui/settings.rs`: the
+//! page state and search filter, the rows and sections the search leaves, the
+//! rules for which rows a setup offers, and the text and label helpers the
+//! rows use.
+//!
+//! Skipped, since they draw egui widgets or query the app:
+//!
+//! - `show`: the scroll area, the column centring and margins, the caption
+//!   room, the Back button and the "No settings match…" paragraph;
+//! - `search`: the search field, its focus request and scroll, and the
+//!   `Action::SearchSettings` push;
+//! - `sections` and `Section::show`: the drawing of every row, switch,
+//!   picker, combo box, text field, storage bar and card, and the actions
+//!   they push;
+//! - `app_lock_rows`, `app_lock_form`, `theme_picker`, `font_picker`,
+//!   `language_picker`, `wallpaper_show`, `image_buttons`, `storage_usage`,
+//!   `section`, `account`, `about`, `toggle`, `account_toggle`,
+//!   `sound_control`, `privacy_control`, `device_picker` and `theme_option`:
+//!   the egui layout, painted chrome and `App` reads;
+//! - `column_id` and the other `egui::Id`s;
+//! - `gettext` lookups and the live `App` flags (`is_connected`,
+//!   `account_privacy`, `call_devices`, `custom_themes`, `start_with_system`,
+//!   `update`, `storage_stats`), which the caller supplies as plain values;
+//! - the settings page has no tabs in the Rust source; its sections are
+//!   listed in page order in [`SECTION_TITLES`].
+
+namespace zapfast_ui.ui_settings
+
+/// The settings search field, which Ctrl+F focuses on this page.
+pub const SEARCH_ID: str = "settings-search"
+/// Widest the settings column grows.
+pub const COLUMN_WIDTH: f64 = 640.0
+/// Least space beside the settings column.
+pub const SIDE_MARGIN: f64 = 32.0
+/// Space above and below the settings column.
+pub const TOP_MARGIN: f64 = 24.0
+/// What the title row needs beside the caption buttons ZapFast draws: Back
+/// and the title.
+pub const TITLE_MIN_CONTENT: f64 = 220.0
+/// The profile picture's side in Settings > Account.
+pub const ACCOUNT_AVATAR: f64 = 56.0
+/// The gap between the picture, the profile, and each account button.
+pub const ACCOUNT_GAP: f64 = 14.0
+/// The least room the profile keeps for its name and number beside the
+/// account buttons; with less, the buttons take a row of their own.
+pub const ACCOUNT_NAME_MIN: f64 = 200.0
+/// The pencil beside our name that edits it, and the gap before it.
+pub const ACCOUNT_PENCIL: f64 = 15.0
+pub const ACCOUNT_PENCIL_GAP: f64 = 6.0
+
+/// The page's sections, in the order the Rust `sections` builds them. The
+/// view translates the titles through the active locale's catalog.
+pub const SECTION_TITLES: [str; 9] = [
+    "Appearance",
+    "Chats",
+    "Notifications",
+    "Audio and video",
+    "Privacy",
+    "System",
+    "Account",
+    "Files",
+    "About",
+]
+
+/// A settings string with its English source, so the search finds a
+/// translated setting by either wording.
+@derive(Eq)
+pub struct Text {
+    pub shown: str = ""
+    pub source: str = ""
+}
+
+/// A source-only string, before the view translates it.
+pub fn text(source: str) -> Text {
+    Text { shown: source.clone(), source: source.clone() }
+}
+
+/// A translated string that keeps its English source for the search.
+pub fn translated(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    source: str,
+) -> Text {
+    Text {
+        shown: zapfast_ui.i18n.gettext(catalog, locale, source),
+        source: source.clone(),
+    }
+}
+
+/// A translated description that names keys, with Cmd and Option on macOS.
+/// The search still finds it by its English source.
+pub fn keyed(value: Text, macos: bool) -> Text {
+    Text {
+        shown: zapfast_ui.keys.label(value.shown, macos),
+        source: value.source.clone(),
+    }
+}
+
+/// The words a settings row is found by: its title and description, and for
+/// rows that draw themselves, the labels of what they contain.
+@derive(Eq)
+pub struct Row {
+    pub title: Text = Text {}
+    pub description: Text = Text {}
+    pub keywords: Vec<Text> = []
+}
+
+/// The settings search, folded like chat search so case and accents do not
+/// matter. Blood's `util.search_key` handles case and the special letters but
+/// not diacritics, as in the Rust frontend's Blood port.
+pub struct Filter {
+    pub needle: str = ""
+}
+
+pub fn Filter.new(query: str) -> Filter {
+    Filter { needle: zapfast_ui.util.search_key(query.trim()) }
+}
+
+pub fn Filter.is_empty(filter: Filter) -> bool {
+    filter.needle.is_empty()
+}
+
+pub fn Filter.finds(filter: Filter, value: Text) -> bool {
+    zapfast_ui.util.search_key(value.shown.clone()).contains(filter.needle.clone())
+        || zapfast_ui.util.search_key(value.source.clone()).contains(filter.needle.clone())
+}
+
+/// Whether a row shows. A match on the section title keeps the whole
+/// section, as a match on the row keeps the row.
+pub fn Filter.shows(filter: Filter, section: Text, row: Row) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    if filter.finds(section) {
+        return true
+    }
+    if filter.finds(row.title.clone()) {
+        return true
+    }
+    if filter.finds(row.description.clone()) {
+        return true
+    }
+    for keyword in row.keywords.clone() {
+        if filter.finds(keyword) {
+            return true
+        }
+    }
+    false
+}
+
+/// What kind of control sits beside a titled row. The view draws the
+/// control; only its searchable row is data here.
+@derive(Copy, Eq)
+pub enum Control {
+    /// The control beside a titled row.
+    row,
+    /// A switch bound to a setting.
+    toggle,
+    /// A switch bound to the active WhatsApp account.
+    account_toggle,
+    /// Something that lays itself out, like the account card.
+    block,
+}
+
+/// One row of a section with its control kind.
+@derive(Eq)
+pub struct Entry {
+    pub row: Row = Row {}
+    pub control: Control = .row
+}
+
+/// A titled card of settings, drawn only when the search leaves a row in it.
+pub struct Section {
+    pub title: Text = Text {}
+    pub entries: Vec<Entry> = []
+}
+
+pub fn Section.new(title: Text) -> Section {
+    Section { title: title.clone() }
+}
+
+pub fn Section.row(mut section: Section, title: Text, description: Text) {
+    section.entries.push(Entry {
+        row: Row { title: title.clone(), description: description.clone() },
+        control: .row,
+    })
+}
+
+pub fn Section.toggle(mut section: Section, title: Text, description: Text) {
+    section.entries.push(Entry {
+        row: Row { title: title.clone(), description: description.clone() },
+        control: .toggle,
+    })
+}
+
+pub fn Section.account_toggle(mut section: Section, title: Text, description: Text) {
+    section.entries.push(Entry {
+        row: Row { title: title.clone(), description: description.clone() },
+        control: .account_toggle,
+    })
+}
+
+pub fn Section.block(mut section: Section, keywords: Vec<Text>) {
+    section.entries.push(Entry {
+        row: Row { keywords: keywords.clone() },
+        control: .block,
+    })
+}
+
+/// The rows the search leaves, in order, under their section's title.
+pub struct Visible {
+    pub title: Text = Text {}
+    pub entries: Vec<Entry> = []
+}
+
+pub fn Section.visible(section: Section, filter: Filter) -> Visible {
+    let entries: Vec<Entry> = []
+    for entry in section.entries.clone() {
+        if filter.shows(section.title.clone(), entry.row.clone()) {
+            entries.push(entry.clone())
+        }
+    }
+    Visible { title: section.title.clone(), entries: entries }
+}
+
+/// Whether anything in a section matched the search.
+pub fn Visible.shows(shown: Visible) -> bool {
+    shown.entries.len() > 0
+}
+
+/// Whether the page shows its "No settings match" paragraph.
+pub fn no_match(sections: Vec<Section>, filter: Filter) -> bool {
+    for section in sections {
+        if Section.visible(section, filter.clone()).shows() {
+            return false
+        }
+    }
+    true
+}
+
+/// The settings page's own fields: the search text and whether Ctrl+F asked
+/// for the search field.
+pub struct State {
+    pub search: str = ""
+    pub focus_search: bool = false
+}
+
+pub fn State.filter(s: State) -> Filter {
+    Filter.new(s.search.clone())
+}
+
+/// Takes the pending Ctrl+F focus request, so it is honoured once.
+pub fn State.take_focus_search(mut s: State) -> bool {
+    if s.focus_search {
+        s.focus_search = false
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether the Custom title bar row is offered: macOS keeps its own traffic
+/// lights over ZapFast's headers.
+pub fn shows_custom_titlebar(macos: bool) -> bool {
+    !macos
+}
+
+/// Whether the Pause other media row is offered: macOS has no public API to
+/// pause other apps' media (`media_pause::SUPPORTED`).
+pub fn shows_pause_other_media(macos: bool) -> bool {
+    !macos
+}
+
+/// Whether the notification detail rows show: they only appear while the
+/// account's desktop notifications are on.
+pub fn shows_notification_details(notifications: bool) -> bool {
+    notifications
+}
+
+/// Whether the Start at login row is offered: only where the platform can
+/// register one (`start_with_system.is_some()`).
+pub fn shows_start_at_login(available: bool) -> bool {
+    available
+}
+
+/// Whether the Lock after row is offered: only while an app lock password is
+/// set.
+pub fn shows_lock_after(enabled: bool) -> bool {
+    enabled
+}
+
+/// Whether the app lock's password form block shows under its row.
+pub fn shows_app_lock_form(form_open: bool) -> bool {
+    form_open
+}
+
+/// Whether account buttons `buttons` points wide fit beside the profile in a
+/// row `row` points wide, leaving the name its least room.
+pub fn account_buttons_beside(row: f64, buttons: f64) -> bool {
+    row - ACCOUNT_AVATAR - 2.0 * ACCOUNT_GAP - buttons >= ACCOUNT_NAME_MIN
+}
+
+/// What the account pencil takes from the name's row: its button and the
+/// gap (`ACCOUNT_PENCIL_ROOM`).
+pub fn account_pencil_room() -> f64 {
+    ACCOUNT_PENCIL + zapfast_ui.theme.ICON_BUTTON_PAD.to_f64() + ACCOUNT_PENCIL_GAP
+}
+
+/// What the theme setting says under it while the catalogue loads or when
+/// something went wrong. Each message is asked for by itself, so every
+/// language can say it its own way.
+@derive(Copy, Eq)
+pub enum ThemeProblem {
+    unreadable,
+    too_many_entries,
+    too_many_themes,
+    omarchy_unreadable,
+    loader_failed,
+}
+
+@derive(Copy, Eq)
+pub enum ThemeStatus {
+    loading,
+    selected_unavailable,
+    problem(ThemeProblem),
+}
+
+/// The theme setting's detail line for a catalogue status, in source form.
+pub fn theme_status(status: ThemeStatus) -> Text {
+    match status {
+        .loading => text("Loading local themes…"),
+        .selected_unavailable => text(
+            "The selected theme is unavailable. Keeping the last usable appearance. See the log for details.",
+        ),
+        .problem(.unreadable) => text(
+            "The themes folder could not be read. See the log for details.",
+        ),
+        .problem(.too_many_entries) => text(
+            "The themes folder has more than 512 entries. Keep fewer files there to list the custom palettes.",
+        ),
+        .problem(.too_many_themes) => text(
+            "Only 128 custom palettes can be listed. Keep fewer JSON files in the themes folder to see the rest.",
+        ),
+        .problem(.omarchy_unreadable) => text(
+            "The Omarchy palette could not be loaded. Keeping the last usable appearance. See the log for details.",
+        ),
+        .problem(.loader_failed) => text(
+            "Custom themes could not be loaded. Run zapfast reload-themes to try again.",
+        ),
+    }
+}
+
+/// Title and description of the sound for new messages or for mentions and
+/// replies to us.
+pub fn sound_text(mention: bool) -> (Text, Text) {
+    if mention {
+        (
+            text("Mention sound"),
+            text("When a group mentions you or replies to you."),
+        )
+    } else {
+        (text("Message sound"), Text {})
+    }
+}
+
+/// A wallpaper colour's name in the interface language; "Theme" is asked for
+/// with the "wallpaper colour" context.
+pub fn wallpaper_label(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    color: zapfast_ui.settings.WallpaperColor,
+) -> str {
+    match color {
+        .theme => zapfast_ui.i18n.pgettext(catalog, locale, "wallpaper colour", "Theme"),
+        value => value.label(),
+    }
+}
+
+/// One device the machine reports, as the settings picker lists it.
+@derive(Eq)
+pub struct ListedDevice {
+    pub id: str = ""
+    pub label: str = ""
+}
+
+/// What a device picker shows for the current choice: the device's name, the
+/// default, or, for a device that is not plugged in now, the name saved when
+/// it was picked or last seen (its id, for a choice saved before names were)
+/// and that it is not connected.
+pub fn device_label(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    devices: zapfast_ui.settings.DevicePreferences,
+    kind: zapfast_ui.settings.DeviceKind,
+    listed: Vec<ListedDevice>,
+) -> str {
+    let .Some(id) = devices.get(kind) else {
+        return default_device_label(catalog, locale, kind)
+    }
+    for device in listed.clone() {
+        if device.id == id {
+            return device.label.clone()
+        }
+    }
+    let saved = if devices.name(kind) is .Some(name) {
+        name
+    } else {
+        id.clone()
+    }
+    // An empty list means discovery has not answered yet, not that nothing is
+    // plugged in.
+    if listed.is_empty() {
+        return saved
+    }
+    let note = zapfast_ui.i18n.gettext(catalog, locale, "not connected")
+    "$saved ($note)"
+}
+
+/// The picker's first entry: the system default for sound, the first camera
+/// for video, since a camera has no system default.
+pub fn default_device_label(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    kind: zapfast_ui.settings.DeviceKind,
+) -> str {
+    match kind {
+        .camera => zapfast_ui.i18n.gettext(catalog, locale, "First camera"),
+        .microphone => zapfast_ui.i18n.gettext(catalog, locale, "System default"),
+        .speaker => zapfast_ui.i18n.gettext(catalog, locale, "System default"),
+    }
+}
+
+test "an empty search shows every row" {
+    let window = Section.new(text("Notifications"))
+    window.toggle(text("Check for updates"), text("Ask GitHub once a day."))
+    let (title, description) = sound_text(false)
+    window.row(title, description)
+    window.toggle(text("Play sounds for group messages"), Text {})
+    let filter = Filter.new("  ")
+    assert filter.is_empty()
+    assert window.visible(filter).entries.len() == 3
+}
+
+test "the search matches titles and descriptions ignoring case" {
+    let window = Section.new(text("Notifications"))
+    window.toggle(text("Check for updates"), text("Ask GitHub once a day."))
+    let (title, description) = sound_text(false)
+    window.row(title, description)
+    window.toggle(text("Play sounds for group messages"), Text {})
+    let german = zapfast_ui.i18n.Catalog {}
+    german.entries.insert("Message sound", ["Nachrichtenton"])
+    german.entries.insert("Play sounds for group messages", ["Töne für Gruppennachrichten abspielen"])
+
+    let english = window.visible(Filter.new("SOUND"))
+    assert english.entries.len() == 2
+    assert english.entries[0].row.title.shown == "Message sound"
+    assert english.entries[1].row.title.shown == "Play sounds for group messages"
+
+    assert window.visible(Filter.new("github")).entries.len() == 1
+    assert window.visible(Filter.new("proxy")).entries.is_empty()
+
+    // The German row is shown in German but found in English too.
+    let translated_row = Section.new(translated(german, .German, "Notifications"))
+    translated_row.toggle(
+        translated(german, .German, "Play sounds for group messages"),
+        Text {},
+    )
+    // Accents are not folded yet, so the German row is found by a word
+    // without diacritics.
+    let shown = translated_row.visible(Filter.new("GRUPPEN"))
+    assert shown.entries.len() == 1
+    assert shown.entries[0].row.title.shown == "Töne für Gruppennachrichten abspielen"
+    let source = translated_row.visible(Filter.new("message sound"))
+    assert source.entries.is_empty()
+    translated_row.toggle(translated(german, .German, "Message sound"), Text {})
+    let by_source = translated_row.visible(Filter.new("message sound"))
+    assert by_source.entries.len() == 1
+    assert by_source.entries[0].row.title.shown == "Nachrichtenton"
+}
+
+test "a matching section title keeps all its rows" {
+    let window = Section.new(text("Notifications"))
+    window.toggle(text("Check for updates"), text("Ask GitHub once a day."))
+    window.toggle(text("Play sounds for group messages"), Text {})
+    window.row(text("Message sound"), Text {})
+    assert window.visible(Filter.new("notifications")).entries.len() == 3
+    assert window.visible(Filter.new("NOTIFICATIONS")).entries.len() == 3
+}
+
+test "blocks are found only by their keywords" {
+    let account = Section.new(text("Account"))
+    account.block([text("Unlink this computer")])
+    assert account.visible(Filter.new("unlink")).entries.len() == 1
+    let empty = Section.new(text("Account"))
+    empty.block([])
+    assert empty.visible(Filter.new("unlink")).entries.is_empty()
+}
+
+test "the page reports when no setting matches" {
+    let window = Section.new(text("Notifications"))
+    window.toggle(text("Check for updates"), text("Ask GitHub once a day."))
+    assert !no_match([window.clone()], Filter.new(""))
+    assert !no_match([window.clone()], Filter.new("github"))
+    assert no_match([window], Filter.new("proxy"))
+}
+
+test "the search field's focus request is taken once" {
+    let s = State { search: "theme", focus_search: true }
+    assert State.filter(s.clone()).needle == "theme"
+    assert s.take_focus_search()
+    assert !s.take_focus_search()
+    let empty = State {}
+    assert !empty.take_focus_search()
+}
+
+test "row rules follow the platform and the setup" {
+    assert shows_custom_titlebar(false)
+    assert !shows_custom_titlebar(true)
+    assert shows_pause_other_media(false)
+    assert !shows_pause_other_media(true)
+    assert shows_notification_details(true)
+    assert !shows_notification_details(false)
+    assert shows_start_at_login(true)
+    assert !shows_start_at_login(false)
+    assert shows_lock_after(true)
+    assert !shows_lock_after(false)
+    assert shows_app_lock_form(true)
+    assert !shows_app_lock_form(false)
+}
+
+test "account buttons move below the profile when they leave the name too little" {
+    // The picture, two gaps and the buttons, then the name's least room.
+    let buttons = 330.0
+    let fits = ACCOUNT_AVATAR + 2.0 * ACCOUNT_GAP + buttons + ACCOUNT_NAME_MIN
+    assert account_buttons_beside(fits, buttons)
+    assert account_buttons_beside(fits + 300.0, buttons)
+    assert !account_buttons_beside(fits - 1.0, buttons)
+    // Longer labels, as a translation has them, need a wider row.
+    assert !account_buttons_beside(fits, buttons + 40.0)
+    assert !account_buttons_beside(0.0, 0.0)
+    assert account_pencil_room() == 33.0
+}
+
+test "theme statuses and sound text carry their source words" {
+    let loading = theme_status(.loading)
+    assert loading.source == "Loading local themes…"
+    assert loading.shown == loading.source
+    assert theme_status(.problem(.loader_failed)).source
+        == "Custom themes could not be loaded. Run zapfast reload-themes to try again."
+    assert theme_status(.problem(.unreadable)).source
+        == "The themes folder could not be read. See the log for details."
+    assert theme_status(.selected_unavailable).source.starts_with("The selected theme is unavailable")
+
+    let (title, description) = sound_text(false)
+    assert title.shown == "Message sound"
+    assert description.shown.is_empty()
+    let (title, description) = sound_text(true)
+    assert title.shown == "Mention sound"
+    assert description.shown == "When a group mentions you or replies to you."
+    let english = text("When off, Ctrl+Enter sends.")
+    assert keyed(english.clone(), false).shown == english.shown
+    assert keyed(english, true).shown == "When off, ⌘+Enter sends."
+}
+
+test "keyed text keeps its source for the search" {
+    let value = keyed(text("Ctrl+Plus and Ctrl+Minus work anywhere."), true)
+    assert value.shown == "⌘+Plus and ⌘+Minus work anywhere."
+    assert value.source == "Ctrl+Plus and Ctrl+Minus work anywhere."
+}
+
+test "wallpaper labels name the theme through its context" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    catalog.entries.insert(
+        zapfast_ui.i18n.contextual_key("wallpaper colour", "Theme"),
+        ["Design"],
+    )
+    assert wallpaper_label(catalog.clone(), .German, .theme) == "Design"
+    assert wallpaper_label(catalog.clone(), .German, .beige) == "Beige"
+    assert wallpaper_label(catalog, .English, .theme) == "Theme"
+}
+
+test "an unplugged device is shown by its saved name" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let listed: Vec<ListedDevice> = [
+        ListedDevice { id: "0", label: "Integrated Camera" },
+    ]
+    let devices = zapfast_ui.settings.DevicePreferences {
+        camera: .Some("usb-webcam"),
+        camera_name: .Some("USB Webcam"),
+    }
+    assert device_label(catalog.clone(), .English, devices.clone(), .camera, listed.clone())
+        == "USB Webcam (not connected)"
+    assert device_label(catalog.clone(), .English, devices.clone(), .camera, [])
+        == "USB Webcam"
+    let unnamed = zapfast_ui.settings.DevicePreferences { camera: .Some("usb-webcam") }
+    assert device_label(catalog.clone(), .English, unnamed, .camera, listed.clone())
+        == "usb-webcam (not connected)"
+    let plugged = zapfast_ui.settings.DevicePreferences { camera: .Some("0") }
+    assert device_label(catalog.clone(), .English, plugged, .camera, listed)
+        == "Integrated Camera"
+    let default = zapfast_ui.settings.DevicePreferences {}
+    assert device_label(catalog.clone(), .English, default.clone(), .camera, [])
+        == "First camera"
+    assert device_label(catalog.clone(), .English, default.clone(), .microphone, [])
+        == "System default"
+    assert device_label(catalog, .English, default, .speaker, []) == "System default"
+}

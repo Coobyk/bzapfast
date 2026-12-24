@@ -1,0 +1,1461 @@
+//! The window's side of a call, ported from the pure logic of the Rust
+//! `src/app/calls.rs`: the call window's own state (which account the call is
+//! on, the full-screen surface and its gesture state, the dismissal and the
+//! farewell), how updates from the accounts' workers are routed and admitted,
+//! and the rules for when an incoming call rings, notifies or stays quiet.
+//!
+//! One call at a time across every account, since there is one microphone:
+//! an offer to another account while a call is up is declined there, and its
+//! later updates are not this call's. The call's phase comes from the worker
+//! (`Event::Call`) except that a call whose button was just pressed is drawn
+//! as placing at once, before the worker answers.
+//!
+//! Skipped, since they draw egui, own audio media, or talk to the worker:
+//!
+//! - the egui surface and every widget it paints, full-screen viewport
+//!   commands, repaint scheduling and the waker (`set_call_fullscreen`,
+//!   `request_call_repaint`, `tick_call`'s repaint requests);
+//! - the video frames and textures (`handle_call_video`, `drop_call_frames`,
+//!   `call_local_frame`, `call_remote_frame`, `call_member_frames` and
+//!   `call_member_textures`): the host drops its own pictures when
+//!   [`UpdateEffects.drop_frames`] or [`CallWindow.dismiss`] asks;
+//! - the cancel flag handed to the worker (`Arc<AtomicBool>`) and the
+//!   backend command sends: [`CallCommand`] is the routing decision, the host
+//!   sends it to the account [the call is on](CallWindow.account);
+//! - the tone player, the desktop notification and its icon
+//!   (`sync_call_tone`, `notify_incoming_call`, `notify_incoming`,
+//!   `handle_phone_only_call`'s widget drawing): the rules here choose the
+//!   [`Tone`] and whether a notification is raised and rings;
+//! - avatar and contact-name lookups, localization (`gettext`), the app
+//!   lock's password check and the archive: names, titles and translated
+//!   strings are left to the caller, with English source strings kept here;
+//! - `forget_call_of`'s worker teardown and media release, and the keyring
+//!   and account folder work.
+//!
+//! Timestamps are monotonic milliseconds from the caller, so the farewell and
+//! placing timeout are testable and no clock lives here.
+
+namespace zapfast_ui.app_calls
+
+/// The name shown for a call joined through a link, which belongs to no chat.
+pub const CALL_LINK: str = "Call link"
+/// The name shown for a call whose chat the lock hides.
+pub const LOCKED_CHAT: str = "Locked chat"
+/// The notification title while the app lock hides who is calling.
+pub const APP_NAME: str = "ZapFast"
+/// The notification body while the app lock hides who is calling.
+pub const INCOMING_CALL: str = "Incoming call"
+
+/// What the reader is told when a call already holds the microphone.
+pub const HANGUP_FIRST: str = "Hang up the current call first"
+/// What the reader is told when calling a blocked contact.
+pub const UNBLOCK_TO_CALL: str = "Unblock this contact to call them."
+
+/// The phone-only group call line, in the group's tongue.
+pub const PHONE_ONLY_GROUP: str =
+    "{caller} is calling {group}. ZapFast can't join group calls yet: answer on your phone."
+/// The phone-only group call line for a call among several people without a group.
+pub const PHONE_ONLY_OTHERS: str =
+    "{caller} is calling you and others. ZapFast can't join group calls yet: answer on your phone."
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// One person on a group call, as the call screen draws them.
+@derive(Eq)
+pub struct CallPerson {
+    pub id: str = ""
+    pub name: str = ""
+    pub picture: Option<str> = .None
+    /// Whether the call service counts them as in the call, not only asked.
+    pub joined: bool = false
+    /// Whether their camera's picture is arriving.
+    pub video: bool = false,
+}
+
+/// One account as the call window sees it: its id and its chats.
+///
+/// Only the chat rows matter here, to tell a locked chat and to find the
+/// chat a call belongs to; the backend and its settings stay with the host.
+@derive(Eq)
+pub struct WindowAccount {
+    pub id: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+}
+
+/// The window around the accounts: which one is on screen, whether the lock
+/// hides things, and which chats may not be called.
+pub struct WindowContext {
+    pub accounts: Vec<WindowAccount> = []
+    pub active: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    /// Whether the account being handled is not the one on screen.
+    pub events_hidden: bool = false
+    /// Whether the locked folder is open for the account on screen.
+    pub locked_folder_open: bool = false
+    pub blocked: Vec<str> = []
+}
+
+/// A notification to take back, keyed to the call and the account it is on.
+@derive(Eq)
+pub struct NotificationRef {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub chat: str = ""
+}
+
+/// The window's call surface and the rules around it.
+///
+/// The live call snapshot, its account, the surface's visibility and
+/// farewell, and the gesture flags (answering, notified, ringing, dismissed
+/// and placing) live here. None of them touches media, files or egui.
+pub struct CallWindow {
+    /// The call on screen, or the call that just ended while it says how.
+    pub call: Option<zapfast_ui.call_state.CallUpdate> = .None
+    /// The account the call belongs to; its backend gets the call's commands.
+    pub account: Option<zapfast_ui.model.AccountId> = .None
+    /// The generation whose Accept was clicked and has not yet been answered.
+    pub answering: Option<u64> = .None
+    /// The generation whose desktop notification was raised.
+    pub notified: Option<u64> = .None
+    /// The generation whose incoming notification may sound the ringtone.
+    pub rings: Option<u64> = .None
+    /// The generation the reader hung up or declined here; its later updates
+    /// are not drawn.
+    pub dismissed: Option<u64> = .None
+    /// Whether the reader stepped away from the call surface, or the lock
+    /// hides it behind the bar.
+    pub surface_hidden: bool = false
+    /// When the finished call's outcome leaves the screen, monotonic ms.
+    pub surface_until_ms: Option<i64> = .None
+    /// When the call button was pressed, while the call is placing.
+    pub placed_at_ms: Option<i64> = .None
+    /// Whether the call surface asked for the window's full screen.
+    pub fullscreen: bool = false,
+}
+
+/// What handling one call update asks the host to do.
+pub struct UpdateEffects {
+    /// One call at a time: decline the other account's offer.
+    pub decline_other: bool = false,
+    /// A call we announced stopped ringing: take its notification back.
+    pub clear_notification: Option<NotificationRef> = .None,
+    /// The call just began ringing here and should be announced.
+    pub ringing: bool = false,
+    /// Drop the video frames the host keeps, so nothing frozen is drawn.
+    pub drop_frames: bool = false,
+    /// The worker's cancel flag for a call that ended or rang is let go.
+    pub cancel_cleared: bool = false,
+    /// The window should repaint.
+    pub repaint: bool = false,
+}
+
+/// What taking a call down here asks the host to do.
+pub struct DismissEffects {
+    pub clear_notification: Option<NotificationRef> = .None,
+    pub drop_frames: bool = true,
+    /// The worker's cancel flag for a placing call is set.
+    pub cancel_set: bool = true,
+    pub repaint: bool = true,
+}
+
+/// Per-frame upkeep's effects.
+pub struct TickEffects {
+    pub repaint: bool = false,
+    /// The window should leave full screen.
+    pub fullscreen_off: bool = false,
+    /// The placing call was not answered in time and failed.
+    pub timed_out: bool = false,
+    pub drop_frames: bool = false,
+}
+
+/// A backend command the call window decided on.
+@derive(Eq)
+pub enum CallCommand {
+    StartCall {
+        chat: str,
+        video: bool,
+        generation: u64,
+    }
+    JoinCallLink {
+        token: str,
+        video: bool,
+        generation: u64,
+    }
+    AnswerCall
+    DeclineCall
+    HangupCall
+    SetCallCamera(bool)
+    SetCallCameraDevice(Option<str>)
+    SetCallMuted(bool)
+    SetCallSpeakerMuted(bool)
+    SetCallMicrophone(Option<str>)
+    SetCallSpeaker(Option<str>)
+}
+
+/// What an action asked of the call window.
+pub struct ActionEffects {
+    /// The action is not a call action; the caller handles it itself.
+    pub other: bool = false,
+    /// A message to show the reader (the host translates it).
+    pub error: Option<str> = .None,
+    /// A command for the call's own account.
+    pub command: Option<CallCommand> = .None,
+    pub clear_notification: Option<NotificationRef> = .None,
+    /// Returning to a locked chat's call asks for the lock's code instead.
+    pub unlock_locked_folder: bool = false,
+    /// The new full-screen state to apply to the window.
+    pub fullscreen: Option<bool> = .None,
+    pub drop_frames: bool = false,
+    pub repaint: bool = false,
+}
+
+/// What a phone-only group call asks the host to do.
+pub struct PhoneOnlyOutcome {
+    /// The call is over: take its notification back.
+    pub clear_notification: bool = false,
+    /// The text for the toast and the notification body.
+    pub text: str = ""
+    /// The window's toast, when the app lock is not up.
+    pub toast: bool = false,
+    /// Whether a desktop notification is raised.
+    pub notify: bool = false,
+    /// Whether the app lock hides who is calling (generic title and body).
+    pub app_locked: bool = false,
+    /// The sound the notification makes; no ringtone plays for a phone-only call.
+    pub sound: zapfast_ui.settings.NotificationSound = .none,
+}
+
+// ---------------------------------------------------------------------------
+// Account and chat lookups
+// ---------------------------------------------------------------------------
+
+/// The account matching `id`, when the window has it.
+pub fn WindowContext.account_of(ctx: WindowContext, id: zapfast_ui.model.AccountId) -> Option<WindowAccount> {
+    for account in ctx.accounts {
+        if account.id == id {
+            return .Some(account.clone())
+        }
+    }
+    .None
+}
+
+/// The chat `chat_id` of `account`, when this account has it.
+pub fn WindowContext.chat_of(
+    ctx: WindowContext,
+    account: zapfast_ui.model.AccountId,
+    chat_id: str,
+) -> Option<zapfast_ui.model.Chat> {
+    let found = ctx.account_of(account)
+    if found is .Some(owner) {
+        for chat in owner.chats {
+            if chat.id == chat_id {
+                return .Some(chat.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a chat in `ctx.blocked` may not be called.
+pub fn WindowContext.is_blocked(ctx: WindowContext, chat: str) -> bool {
+    for blocked in ctx.blocked {
+        if blocked == chat {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a call in this chat may raise a notification: the quiet rules a
+/// message follows, without the unread one, since a call often comes to a
+/// chat with nothing unread.
+pub fn call_notification_eligible(chat: zapfast_ui.model.Chat, now: i64) -> bool {
+    !chat.archived && !chat.muted(now) && !chat.locked
+}
+
+/// The sound a notification makes, matching `App::notification_sound`:
+/// the chat's own sound first, then the mention sound for us, then the
+/// group rule, then the ordinary message sound.
+pub fn notification_sound(
+    settings: zapfast_ui.settings.Settings,
+    chat_sound: Option<zapfast_ui.settings.NotificationSound>,
+    is_group: bool,
+    for_us: bool,
+) -> zapfast_ui.settings.NotificationSound {
+    if chat_sound is .Some(sound) {
+        return sound.clone()
+    }
+    if for_us {
+        return settings.mention_sound.clone()
+    }
+    if is_group && !settings.group_sounds {
+        return .none
+    }
+    settings.message_sound.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Call window predicates
+// ---------------------------------------------------------------------------
+
+/// Whether a call is up or ringing, on any account.
+pub fn CallWindow.call_live(w: CallWindow) -> bool {
+    if w.call is .Some(call) {
+        return call.phase.is_live()
+    }
+    false
+}
+
+/// Whether the full call screen is what the reader is looking at: a call the
+/// reader has not stepped away from. A ringing call is answered, not stepped
+/// away from, and a finished one is only saying how it ended.
+pub fn CallWindow.call_surface_open(w: CallWindow) -> bool {
+    if w.call is .Some(call) {
+        if call.phase.is_live() && call.phase != .Incoming {
+            return !w.surface_hidden
+        }
+    }
+    false
+}
+
+/// Whether this chat of the account on screen has the live call, which is
+/// what the chat header's call button reflects. A finished call keeps its
+/// snapshot for the farewell, but that is no call to hang up.
+pub fn CallWindow.call_live_here(
+    w: CallWindow,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+) -> bool {
+    if w.account == .Some(account.clone()) {
+        if w.call is .Some(call) {
+            return call.chat == chat && call.phase.is_live()
+        }
+    }
+    false
+}
+
+/// Whether the call on screen is being answered: Accept was clicked and the
+/// call is not up yet.
+pub fn CallWindow.call_being_answered(w: CallWindow) -> bool {
+    if w.call is .Some(call) {
+        return w.answering == .Some(call.generation)
+    }
+    false
+}
+
+/// Whether the call belongs to a chat the lock is hiding right now: a locked
+/// chat says nothing until its folder is open, and a folder is only ever
+/// open for the account on screen.
+pub fn CallWindow.call_is_private(w: CallWindow, ctx: WindowContext) -> bool {
+    if w.call is .None || w.account is .None {
+        return false
+    }
+    let call = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    let account = w.account ?? zapfast_ui.model.AccountId {}
+    let owner = ctx.account_of(account)
+    if owner is .None {
+        return false
+    }
+    let this = owner ?? WindowAccount {}
+    let locked = false
+    for chat in this.chats {
+        if chat.id == call.chat && chat.locked {
+            locked = true
+        }
+    }
+    let on_screen = !ctx.events_hidden && this.id == ctx.active
+    locked && !(on_screen && ctx.locked_folder_open)
+}
+
+/// Whether the call on screen was joined through a call link, which belongs
+/// to no chat.
+pub fn CallWindow.call_is_link(w: CallWindow) -> bool {
+    if w.call is .Some(call) {
+        if call.group is .Some(group) {
+            return group.link
+        }
+    }
+    false
+}
+
+/// The name the call shows for the other side: the chat's own title (which
+/// the host looks up), or "Call link" for a link call and "Locked chat" while
+/// the lock hides it.
+pub fn CallWindow.call_name(w: CallWindow, private: bool, chat_title: str) -> str {
+    if w.call is .None {
+        return ""
+    }
+    if w.call_is_link() {
+        return CALL_LINK
+    }
+    if private {
+        return LOCKED_CHAT
+    }
+    chat_title.clone()
+}
+
+/// The id of who rang a group call: `None` for a one-to-one call, whose chat
+/// already says who, and while the lock hides the chat. The host resolves the
+/// id to a display name.
+pub fn CallWindow.call_caller_id(w: CallWindow, private: bool) -> Option<str> {
+    if private {
+        return .None
+    }
+    if w.call is .Some(call) {
+        if call.group is .Some(group) {
+            return group.caller.clone()
+        }
+    }
+    .None
+}
+
+/// The people on a group call, named and pictured by the call's own account.
+/// Nobody while the lock hides the chat: a member's name says as much about
+/// the chat as its own does.
+pub fn CallWindow.call_people(w: CallWindow, private: bool) -> Vec<zapfast_ui.call_state.Participant> {
+    let out: Vec<zapfast_ui.call_state.Participant> = []
+    if private {
+        return out
+    }
+    if w.call is .Some(call) {
+        if call.group is .Some(group) {
+            for person in group.participants {
+                out.push(person.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Whether we have a tile of our own on this call: one on every group call.
+pub fn CallWindow.has_self_tile(w: CallWindow) -> bool {
+    if w.call is .Some(call) {
+        if call.group is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// The chat whose picture the call shows, when the lock is not hiding it.
+pub fn CallWindow.call_avatar_chat(w: CallWindow, private: bool) -> Option<str> {
+    if private {
+        return .None
+    }
+    if w.call is .Some(call) {
+        if !call.chat.is_empty() {
+            return .Some(call.chat.clone())
+        }
+    }
+    .None
+}
+
+/// The tone the call's phase calls for, if any: ringback while the peer's
+/// phone rings (outgoing), ringtone while a call to us waits and its
+/// notification may sound.
+pub fn CallWindow.call_tone(w: CallWindow) -> Option<zapfast_ui.call_tones.Tone> {
+    if w.call is .Some(call) {
+        if call.phase == .Ringing && call.direction == .Outgoing {
+            return .Some(.ringback)
+        }
+        if call.phase == .Incoming && w.rings == .Some(call.generation) {
+            return .Some(.ringtone)
+        }
+    }
+    .None
+}
+
+/// Puts a live call back behind the bar when its chat is locked and the
+/// folder closes: otherwise a call opened while the folder was open would
+/// keep painting the whole window after it closed. Returns whether the
+/// surface was hidden (and the host should drop its frames).
+pub fn CallWindow.hide_if_private(mut w: CallWindow, ctx: WindowContext) -> bool {
+    if w.call_is_private(ctx) {
+        w.surface_hidden = true
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Placing calls
+// ---------------------------------------------------------------------------
+
+/// The snapshot of a call whose button was just pressed: drawn as placing in
+/// the same frame, and a group's chat is drawn as a group call from the start.
+pub fn placing_for(chat: str, video: bool, generation: u64) -> zapfast_ui.call_state.CallUpdate {
+    let placing = zapfast_ui.call_state.CallUpdate.placing(generation, chat, video)
+    if zapfast_ui.model.ChatKind.from_id(chat) == .Group {
+        placing.group = .Some(zapfast_ui.call_state.GroupCall {})
+    }
+    placing
+}
+
+/// The snapshot of a call link being joined: drawn as connecting at once,
+/// with no chat behind it.
+pub fn link_placing_for(generation: u64, video: bool) -> zapfast_ui.call_state.CallUpdate {
+    let placing = zapfast_ui.call_state.CallUpdate.placing(generation, "", video)
+    placing.group = .Some(zapfast_ui.call_state.GroupCall { link: true })
+    placing
+}
+
+// ---------------------------------------------------------------------------
+// Applying call updates
+// ---------------------------------------------------------------------------
+
+/// Applies one call state from the backend of the account being handled, and
+/// says what the host should do.
+///
+/// A finished call keeps its surface for a moment so the outcome can be
+/// read, then goes; the backend has already released the media.
+pub fn CallWindow.handle_update(
+    mut w: CallWindow,
+    update: zapfast_ui.call_state.CallUpdate,
+    account: zapfast_ui.model.AccountId,
+    ctx: WindowContext,
+    now_ms: i64,
+) -> UpdateEffects {
+    let out = UpdateEffects {}
+    let other_account = false
+    if w.account is .Some(current) {
+        if current != account {
+            other_account = true
+        }
+    }
+    if other_account && w.call_live() {
+        // One call at a time: an offer to another account while a call is up
+        // is declined there, and its later updates are not this call's.
+        if update.phase == .Incoming {
+            out.decline_other = true
+        }
+        return out
+    }
+    // The call the reader hung up or declined here already left the screen;
+    // whatever the worker still says about it is not drawn.
+    if w.dismissed == .Some(update.generation) {
+        return out
+    }
+    if !other_account && w.call is .Some(current) {
+        // An older call's update is stale, except that an incoming call takes
+        // the place of one that is only being placed: the worker refuses the
+        // placing one as busy.
+        if current.generation > update.generation && current.phase != .Placing {
+            return out
+        }
+        // The end of a call other than the one on screen, such as one placed
+        // here and refused because a call to us came first, is not drawn over
+        // the live one.
+        if !update.phase.is_live()
+            && current.generation != update.generation
+            && current.phase.is_live()
+        {
+            return out
+        }
+    }
+    if update.phase != .Placing {
+        w.placed_at_ms = .None
+    }
+    // A call we announced that no longer rings was picked up or given up: its
+    // notification goes, and only its own.
+    if update.phase != .Incoming && w.notified == .Some(update.generation) {
+        w.notified = .None
+        out.clear_notification = .Some(NotificationRef {
+            account: account.clone(),
+            chat: update.chat.clone(),
+        })
+    }
+    let ringing = false
+    if update.phase == .Incoming {
+        if w.call is .Some(current) {
+            if current.generation != update.generation {
+                ringing = true
+            }
+        } else {
+            ringing = true
+        }
+    }
+    let finished = !update.phase.is_live()
+    let incoming = update.direction == .Incoming
+    let was_live = w.call_live() && !other_account
+    w.call = .Some(update.clone())
+    w.account = .Some(account.clone())
+    if finished {
+        if !was_live && w.surface_until_ms is .None {
+            // Nothing was drawn for this call, so there is nothing to take
+            // down or say farewell to.
+            w.call = .None
+            w.account = .None
+            return out
+        }
+        w.surface_until_ms = .Some(now_ms + zapfast_ui.call_state.CALL_FAREWELL_MS.to_i64())
+        out.drop_frames = true
+        // How a call ended is the reason the surface lingers, but a locked
+        // chat still says nothing: its farewell stays behind the bar.
+        w.surface_hidden = w.call_is_private(ctx)
+    } else {
+        w.surface_until_ms = .None
+        // A call that has just begun takes the screen, unless its chat is
+        // locked: then it waits in the bar under the folder's name.
+        if !was_live {
+            w.surface_hidden = w.call_is_private(ctx)
+        }
+    }
+    if finished || incoming {
+        out.cancel_cleared = true
+    }
+    out.repaint = true
+    out.ringing = ringing
+    out
+}
+
+/// Tells the desktop a call is waiting, when its notification would make a
+/// sound at all. Returns whether a notification should be raised; the
+/// notification stays quiet, since the ringtone is the call's own sound.
+pub fn CallWindow.notify_incoming(
+    mut w: CallWindow,
+    chat: Option<zapfast_ui.model.Chat>,
+    chat_sound: Option<zapfast_ui.settings.NotificationSound>,
+    settings: zapfast_ui.settings.Settings,
+    now: i64,
+) -> bool {
+    if w.call is .None {
+        return false
+    }
+    if !settings.notifications {
+        return false
+    }
+    let call = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    // The chat's own rules: a call in a chat that is muted, archived or
+    // locked stays as quiet as a message in it. A caller without a chat row
+    // is a stranger, and rings with the ordinary sound.
+    let sound_choice: Option<zapfast_ui.settings.NotificationSound> = .None
+    if chat is .Some(row) {
+        if !call_notification_eligible(row, now) {
+            return false
+        }
+        sound_choice = chat_sound.clone()
+    }
+    let sound = notification_sound(settings, sound_choice, false, false)
+    if sound != .none {
+        w.rings = .Some(call.generation)
+    }
+    w.notified = .Some(call.generation)
+    true
+}
+
+/// Takes down the call the reader hung up or declined here at once: they know
+/// how it ended, so there is no farewell to wait through. Its notification
+/// goes with it, and the worker's last updates about it are not drawn again.
+pub fn CallWindow.dismiss(mut w: CallWindow) -> DismissEffects {
+    let out = DismissEffects {}
+    if w.call is .None {
+        return out
+    }
+    let call = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    w.call = .None
+    w.dismissed = .Some(call.generation)
+    if w.notified == .Some(call.generation) {
+        w.notified = .None
+        if w.account is .Some(account) {
+            out.clear_notification = .Some(NotificationRef {
+                account: account.clone(),
+                chat: call.chat.clone(),
+            })
+        }
+    }
+    w.account = .None
+    w.surface_until_ms = .None
+    w.placed_at_ms = .None
+    w.rings = .None
+    out
+}
+
+/// Whether the account being removed or unlinked has the call: its backend
+/// ends it, and the surface goes with it.
+pub fn CallWindow.forget_call_of(mut w: CallWindow, account: zapfast_ui.model.AccountId) -> bool {
+    if w.account == .Some(account.clone()) {
+        w.call = .None
+        w.account = .None
+        w.surface_until_ms = .None
+        w.rings = .None
+        w.placed_at_ms = .None
+        return true
+    }
+    false
+}
+
+/// Per-frame upkeep: the farewell's end and a placing call that never heard
+/// back. The host drops its frames when the farewell ends, and its full
+/// screen when the surface closes.
+pub fn CallWindow.tick(mut w: CallWindow, now_ms: i64) -> TickEffects {
+    let out = TickEffects {}
+    if w.surface_until_ms is .Some(until) {
+        if now_ms >= until {
+            w.surface_until_ms = .None
+            w.call = .None
+            w.account = .None
+            out.drop_frames = true
+            out.repaint = true
+        }
+    }
+    if w.placed_at_ms is .Some(placed) {
+        if now_ms - placed >= zapfast_ui.call_state.PLACING_TIMEOUT_MS.to_i64() {
+            let current = w.call.clone()
+            if current is .Some(call) {
+                if call.phase == .Placing {
+                    let failed = zapfast_ui.call_state.CallUpdate.not_placed(call)
+                    w.call = .Some(failed)
+                    w.placed_at_ms = .None
+                    w.surface_until_ms =
+                        .Some(now_ms + zapfast_ui.call_state.CALL_FAREWELL_MS.to_i64())
+                    out.timed_out = true
+                    out.repaint = true
+                }
+            }
+        }
+    }
+    // Full screen belongs to the call surface while the reader is looking at
+    // it: however the surface was put aside, the window comes back.
+    if w.fullscreen && !w.call_surface_open() {
+        w.fullscreen = false
+        out.fullscreen_off = true
+    }
+    if w.call_live() {
+        out.repaint = true
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+/// Applies the call actions the surface and the chat header push. Returns
+/// `other` for an action that is not a call action.
+pub fn CallWindow.apply_action(
+    mut w: CallWindow,
+    action: zapfast_ui.model.Action,
+    account: zapfast_ui.model.AccountId,
+    generation: u64,
+    ctx: WindowContext,
+    now_ms: i64,
+) -> ActionEffects {
+    let out = ActionEffects {}
+    match action {
+        .StartCall(chat) => {
+            w.start_from_action(mut out, chat, false, account, generation, ctx, now_ms)
+        }
+        .StartVideoCall(chat) => {
+            w.start_from_action(mut out, chat, true, account, generation, ctx, now_ms)
+        }
+        .JoinCallLink { token, video } => {
+            if w.call_live() {
+                out.error = .Some(HANGUP_FIRST)
+                return out
+            }
+            let placing = link_placing_for(generation, video)
+            w.handle_update(placing, account.clone(), ctx, now_ms)
+            w.placed_at_ms = .Some(now_ms)
+            out.command = .Some(.JoinCallLink {
+                token: token.clone(),
+                video: video,
+                generation: generation,
+            })
+            out.repaint = true
+        }
+        .AnswerCall => {
+            if w.call is .Some(call) {
+                if w.answering != .Some(call.generation) {
+                    w.answering = .Some(call.generation)
+                    out.command = .Some(.AnswerCall)
+                }
+            }
+        }
+        .DeclineCall => {
+            out.command = .Some(.DeclineCall)
+            let gone = w.dismiss()
+            out.clear_notification = gone.clear_notification
+            out.drop_frames = gone.drop_frames
+            out.repaint = gone.repaint
+        }
+        .HangupCall => {
+            out.command = .Some(.HangupCall)
+            let gone = w.dismiss()
+            out.clear_notification = gone.clear_notification
+            out.drop_frames = gone.drop_frames
+            out.repaint = gone.repaint
+        }
+        .SetCallCamera(on) => {
+            out.command = .Some(.SetCallCamera(on))
+        }
+        .SetCallCameraDevice(device) => {
+            out.command = .Some(.SetCallCameraDevice(device.clone()))
+        }
+        .SetCallMuted(muted) => {
+            out.command = .Some(.SetCallMuted(muted))
+        }
+        .SetCallSpeakerMuted(muted) => {
+            out.command = .Some(.SetCallSpeakerMuted(muted))
+        }
+        .SetCallMicrophone(device) => {
+            out.command = .Some(.SetCallMicrophone(device.clone()))
+        }
+        .SetCallSpeaker(device) => {
+            out.command = .Some(.SetCallSpeaker(device.clone()))
+        }
+        .LeaveCallSurface => {
+            w.surface_hidden = true
+            out.repaint = true
+        }
+        .ReturnToCall => {
+            if w.call is .Some(_) {
+                if !w.call_is_private(ctx) {
+                    w.surface_hidden = false
+                    out.repaint = true
+                } else if w.account == .Some(account.clone()) {
+                    // Returning to a locked chat's call cannot lift the lock on
+                    // its own: it asks for the code instead.
+                    out.unlock_locked_folder = true
+                }
+            }
+        }
+        .ToggleCallFullscreen => {
+            if w.call is .Some(_) {
+                w.fullscreen = !w.fullscreen
+                out.fullscreen = .Some(w.fullscreen)
+                out.repaint = true
+            }
+        }
+        _ => {
+            out.other = true
+        }
+    }
+    out
+}
+
+/// Begins a call from a chat header or the Calls page: refuses a blocked
+/// contact or a second call, otherwise places it and asks for the backend's
+/// StartCall command.
+fn CallWindow.start_from_action(
+    mut w: CallWindow,
+    mut out: ActionEffects,
+    chat: str,
+    video: bool,
+    account: zapfast_ui.model.AccountId,
+    generation: u64,
+    ctx: WindowContext,
+    now_ms: i64,
+) {
+    if w.call_live() {
+        out.error = .Some(HANGUP_FIRST)
+        return
+    }
+    if ctx.is_blocked(chat) {
+        out.error = .Some(UNBLOCK_TO_CALL)
+        return
+    }
+    let placing = placing_for(chat, video, generation)
+    w.handle_update(placing, account.clone(), ctx, now_ms)
+    w.placed_at_ms = .Some(now_ms)
+    out.command = .Some(.StartCall {
+        chat: chat.clone(),
+        video: video,
+        generation: generation,
+    })
+    out.repaint = true
+}
+
+// ---------------------------------------------------------------------------
+// Group calls that ring on the phone only
+// ---------------------------------------------------------------------------
+
+/// Who is calling which group, and to answer on the phone. Names are already
+/// resolved by the host.
+pub fn phone_only_call_text(
+    update: zapfast_ui.call_state.CallUpdate,
+    caller_name: str,
+    group_title: str,
+) -> str {
+    if zapfast_ui.model.ChatKind.from_id(update.chat) == .Group {
+        return PHONE_ONLY_GROUP
+            .replace("{caller}", caller_name)
+            .replace("{group}", group_title)
+    }
+    PHONE_ONLY_OTHERS.replace("{caller}", caller_name)
+}
+
+/// A group call ZapFast cannot join yet, from the backend of the account
+/// being handled. It never takes the call screen and never rings here: while
+/// it rings on the phone the window says who is calling and to answer there,
+/// and once it is over the notification is taken back.
+pub fn phone_only_outcome(
+    update: zapfast_ui.call_state.CallUpdate,
+    chat: Option<zapfast_ui.model.Chat>,
+    chat_sound: Option<zapfast_ui.settings.NotificationSound>,
+    settings: zapfast_ui.settings.Settings,
+    app_locked: bool,
+    now: i64,
+    caller_name: str,
+    group_title: str,
+) -> PhoneOnlyOutcome {
+    let out = PhoneOnlyOutcome {}
+    if update.phase != .Incoming {
+        out.clear_notification = true
+        return out
+    }
+    // A locked chat's call says nothing, as a ringing one does.
+    if chat is .Some(row) {
+        if row.locked {
+            return out
+        }
+    }
+    let eligible = true
+    if chat is .Some(row) {
+        eligible = call_notification_eligible(row, now)
+    }
+    let text = phone_only_call_text(update, caller_name, group_title)
+    out.text = text.clone()
+    out.app_locked = app_locked
+    if !app_locked {
+        out.toast = true
+    }
+    if !settings.notifications || !eligible {
+        return out
+    }
+    out.notify = true
+    // Nothing rings here, so the notification makes the chat's own sound.
+    let group = zapfast_ui.model.ChatKind.from_id(update.chat) == .Group
+    out.sound = notification_sound(settings, chat_sound, group, false)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn ada() -> zapfast_ui.model.Chat {
+    zapfast_ui.model.Chat.new("15550001111@s.whatsapp.net", "Ada")
+}
+
+fn account(value: str, chats: Vec<zapfast_ui.model.Chat>) -> WindowAccount {
+    WindowAccount {
+        id: zapfast_ui.model.AccountId.parse(value) ?? zapfast_ui.model.AccountId.first(),
+        chats: chats.clone(),
+    }
+}
+
+fn single_account(chats: Vec<zapfast_ui.model.Chat>) -> WindowContext {
+    let id = zapfast_ui.model.AccountId.parse("1") ?? zapfast_ui.model.AccountId.first()
+    WindowContext {
+        accounts: [account("1", chats)],
+        active: id,
+    }
+}
+
+fn second_account_ctx(first_chats: Vec<zapfast_ui.model.Chat>) -> WindowContext {
+    let id = zapfast_ui.model.AccountId.parse("1") ?? zapfast_ui.model.AccountId.first()
+    WindowContext {
+        accounts: [
+            account("1", first_chats),
+            account("2", [zapfast_ui.model.Chat.new("15550001111@s.whatsapp.net", "Ada at work")]),
+        ],
+        active: id,
+    }
+}
+
+fn first_id() -> zapfast_ui.model.AccountId {
+    zapfast_ui.model.AccountId.parse("1") ?? zapfast_ui.model.AccountId.first()
+}
+
+fn second_id() -> zapfast_ui.model.AccountId {
+    zapfast_ui.model.AccountId.parse("2") ?? zapfast_ui.model.AccountId.first()
+}
+
+fn update(generation: u64, phase: zapfast_ui.call_state.CallPhase) -> zapfast_ui.call_state.CallUpdate {
+    zapfast_ui.call_state.CallUpdate {
+        generation: generation,
+        chat: "15550001111@s.whatsapp.net",
+        direction: .Incoming,
+        phase: phase,
+    }
+}
+
+fn outgoing(generation: u64, phase: zapfast_ui.call_state.CallPhase) -> zapfast_ui.call_state.CallUpdate {
+    zapfast_ui.call_state.CallUpdate {
+        generation: generation,
+        chat: "15550001111@s.whatsapp.net",
+        direction: .Outgoing,
+        phase: phase,
+    }
+}
+
+fn ended(generation: u64, outcome: zapfast_ui.call_state.CallOutcome) -> zapfast_ui.call_state.CallUpdate {
+    let update = update(generation, .Ended)
+    update.outcome = .Some(outcome)
+    update
+}
+
+test "a ringing call takes the screen and is announced once" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    let fx = w.handle_update(update(1, .Incoming), first_id(), ctx, 1000)
+    assert w.call_live()
+    assert !w.surface_hidden
+    assert !w.call_surface_open()
+    assert fx.ringing
+    assert !fx.decline_other
+    let settings = zapfast_ui.settings.Settings {}
+    let shown = w.notify_incoming(.Some(ada()), .None, settings, 1000)
+    assert shown
+    assert w.notified == .Some(1)
+    assert w.call_tone() is .Some
+    assert w.call_tone() == .Some(.ringtone)
+    // The same call again is not a second ring.
+    let again = w.handle_update(update(1, .Incoming), first_id(), ctx, 1001)
+    assert !again.ringing
+    // Answered, its notification is taken back and the call stays up.
+    let answered = w.handle_update(update(1, .Active), first_id(), ctx, 1002)
+    assert answered.clear_notification is .Some
+    assert w.notified is .None
+    assert w.call_surface_open()
+    assert w.call_tone() is .None
+}
+
+test "a call that ends says how then goes" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(update(1, .Active), first_id(), ctx, 1000)
+    w.surface_hidden = true
+    let fx = w.handle_update(ended(1, .Answered), first_id(), ctx, 1000)
+    assert !w.surface_hidden
+    assert w.call is .Some
+    assert !w.call_live_here(first_id(), "15550001111@s.whatsapp.net")
+    assert fx.drop_frames
+    assert w.surface_until_ms == .Some(1000 + 1500)
+    let before = w.tick(1000 + 1499)
+    assert w.call is .Some
+    assert !before.drop_frames
+    let after = w.tick(1000 + 1500)
+    assert after.drop_frames
+    assert w.call is .None
+    assert w.account is .None
+    assert !w.call_live()
+}
+
+test "a finished call nobody saw is not drawn" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    let fx = w.handle_update(ended(3, .Failed), first_id(), ctx, 1000)
+    assert w.call is .None
+    assert w.surface_until_ms is .None
+    assert !fx.repaint
+}
+
+test "stepping away and full screen leave the call alone" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(update(1, .Active), first_id(), ctx, 1000)
+    let leave = w.apply_action(.LeaveCallSurface, first_id(), 2, ctx, 1000)
+    assert w.surface_hidden
+    assert !w.call_surface_open()
+    assert !leave.other
+    let back = w.apply_action(.ReturnToCall, first_id(), 2, ctx, 1000)
+    assert w.call_surface_open()
+    assert !back.unlock_locked_folder
+    let on = w.apply_action(.ToggleCallFullscreen, first_id(), 2, ctx, 1000)
+    assert on.fullscreen == .Some(true)
+    assert w.fullscreen
+    let off = w.apply_action(.ToggleCallFullscreen, first_id(), 2, ctx, 1000)
+    assert off.fullscreen == .Some(false)
+    assert !w.fullscreen
+    let none = w.apply_action(.HangupCall, first_id(), 2, ctx, 1000)
+    assert none.command == .Some(.HangupCall)
+    assert w.call is .None
+}
+
+test "a call that ends puts the window back out of full screen" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(update(1, .Active), first_id(), ctx, 1000)
+    w.apply_action(.ToggleCallFullscreen, first_id(), 2, ctx, 1000)
+    assert w.fullscreen
+    w.handle_update(ended(1, .Answered), first_id(), ctx, 1000)
+    let fx = w.tick(1000)
+    assert fx.fullscreen_off
+    assert !w.fullscreen
+}
+
+test "a locked chat says nothing on a call until its folder opens" {
+    let chat = ada()
+    chat.locked = true
+    let w = CallWindow {}
+    let ctx = single_account([chat.clone()])
+    w.handle_update(update(1, .Incoming), first_id(), ctx, 1000)
+    assert w.surface_hidden
+    assert w.call_is_private(ctx)
+    assert w.call_name(true, "Ada") == LOCKED_CHAT
+    assert w.call_caller_id(true) is .None
+    assert w.call_avatar_chat(true) is .None
+    assert w.call_people(true).len() == 0
+    let settings = zapfast_ui.settings.Settings {}
+    let shown = w.notify_incoming(.Some(chat.clone()), .None, settings, 1000)
+    assert !shown
+    // Returning asks for the code instead of lifting the lock.
+    let back = w.apply_action(.ReturnToCall, first_id(), 2, ctx, 1000)
+    assert w.surface_hidden
+    assert back.unlock_locked_folder
+    // With the folder open it is an ordinary call.
+    let unlocked = ada()
+    unlocked.locked = true
+    let open_ctx = WindowContext {
+        accounts: [account("1", [unlocked])],
+        active: first_id(),
+        locked_folder_open: true,
+    }
+    assert !w.call_is_private(open_ctx)
+    // Closing the folder sends the call back behind the strip.
+    assert w.hide_if_private(ctx)
+    assert w.surface_hidden
+}
+
+test "a call in a muted, archived or locked chat does not ring" {
+    let now = 10_000
+    let chat = ada()
+    assert call_notification_eligible(chat, now)
+    chat.muted_until = .Some(now + 3600)
+    assert !call_notification_eligible(chat, now)
+    chat.muted_until = .None
+    chat.archived = true
+    assert !call_notification_eligible(chat, now)
+    chat.archived = false
+    chat.locked = true
+    assert !call_notification_eligible(chat, now)
+}
+
+test "with notification sounds off a call shows without ringing" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(update(1, .Incoming), first_id(), ctx, 1000)
+    let settings = zapfast_ui.settings.Settings {}
+    settings.message_sound = .none
+    let shown = w.notify_incoming(.Some(ada()), .None, settings, 1000)
+    assert shown
+    assert w.rings is .None
+    assert w.call_tone() is .None
+
+    let muted = CallWindow {}
+    let chat = ada()
+    chat.muted_until = .Some(10_000 + 3600)
+    let ctx = single_account([chat.clone()])
+    muted.handle_update(update(1, .Incoming), first_id(), ctx, 10_000)
+    let quiet = muted.notify_incoming(.Some(chat), .None, zapfast_ui.settings.Settings {}, 10_000)
+    assert !quiet
+    assert muted.call_tone() is .None
+}
+
+test "accept is sent once per call" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(update(1, .Incoming), first_id(), ctx, 1000)
+    assert !w.call_being_answered()
+    let first = w.apply_action(.AnswerCall, first_id(), 2, ctx, 1000)
+    assert w.call_being_answered()
+    assert first.command == .Some(.AnswerCall)
+    let second = w.apply_action(.AnswerCall, first_id(), 2, ctx, 1000)
+    assert second.command is .None
+    // The next call is answered afresh.
+    w.handle_update(update(1, .Ended), first_id(), ctx, 1000)
+    w.dismiss()
+    w.handle_update(update(2, .Incoming), first_id(), ctx, 1000)
+    assert !w.call_being_answered()
+    let next = w.apply_action(.AnswerCall, first_id(), 2, ctx, 1000)
+    assert next.command == .Some(.AnswerCall)
+}
+
+test "the second account's offer is declined while a call is up" {
+    let w = CallWindow {}
+    let ctx = second_account_ctx([ada()])
+    w.handle_update(update(1, .Active), first_id(), ctx, 1000)
+    let second = w.handle_update(update(2, .Incoming), second_id(), ctx, 1000)
+    assert second.decline_other
+    assert w.call is .Some
+    assert w.account == .Some(first_id())
+    // And no second call is started from the window either.
+    let start = w.apply_action(.StartCall("15550001111@s.whatsapp.net"), first_id(), 3, ctx, 1000)
+    assert start.error == .Some(HANGUP_FIRST)
+    assert start.command is .None
+}
+
+test "the calls actions reach the account it is on" {
+    let w = CallWindow {}
+    let ctx = second_account_ctx([ada()])
+    w.handle_update(update(1, .Incoming), second_id(), ctx, 1000)
+    assert w.account == .Some(second_id())
+    assert w.call_live_here(first_id(), "15550001111@s.whatsapp.net") == false
+    assert w.call_live_here(second_id(), "15550001111@s.whatsapp.net")
+    assert w.call_name(false, "Ada at work") == "Ada at work"
+    let answer = w.apply_action(.AnswerCall, first_id(), 2, ctx, 1000)
+    assert answer.command == .Some(.AnswerCall)
+    let muted = w.apply_action(.SetCallMuted(true), first_id(), 2, ctx, 1000)
+    assert muted.command == .Some(.SetCallMuted(true))
+    let speaker = w.apply_action(.SetCallSpeakerMuted(true), first_id(), 2, ctx, 1000)
+    assert speaker.command == .Some(.SetCallSpeakerMuted(true))
+}
+
+test "an older call's update is stale and a new call takes a placing one" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(update(2, .Active), first_id(), ctx, 1000)
+    let stale = w.handle_update(update(1, .Dialing), first_id(), ctx, 1000)
+    assert !stale.repaint
+    assert w.call is .Some
+    let stayed = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert stayed.generation == 2
+
+    // An incoming call takes the place of one that is only being placed.
+    let placing = CallWindow {}
+    let started = placing.apply_action(
+        .StartCall("15550001111@s.whatsapp.net"),
+        first_id(),
+        5,
+        ctx,
+        1000,
+    )
+    assert started.command == .Some(.StartCall {
+        chat: "15550001111@s.whatsapp.net",
+        video: false,
+        generation: 5,
+    })
+    let over = placing.handle_update(update(0, .Incoming), first_id(), ctx, 1000)
+    assert over.ringing
+    assert placing.call is .Some
+    let current = placing.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert current.phase == .Incoming
+    // The worker refuses the placing call as busy; that is not drawn.
+    let busy = zapfast_ui.call_state.CallUpdate.not_placed(outgoing(5, .Placing))
+    let refused = placing.handle_update(busy, first_id(), ctx, 1000)
+    assert !refused.repaint
+    assert placing.call is .Some
+    let still = placing.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert still.phase == .Incoming
+}
+
+test "hanging up while connecting dismisses at once and stays dismissed" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    let start = w.apply_action(
+        .StartCall("15550001111@s.whatsapp.net"),
+        first_id(),
+        4,
+        ctx,
+        1000,
+    )
+    assert start.command == .Some(.StartCall {
+        chat: "15550001111@s.whatsapp.net",
+        video: false,
+        generation: 4,
+    })
+    assert w.call_live()
+    assert w.placed_at_ms == .Some(1000)
+    let hang = w.apply_action(.HangupCall, first_id(), 5, ctx, 1000)
+    assert hang.command == .Some(.HangupCall)
+    assert w.call is .None
+    assert !w.call_live()
+    assert w.dismissed == .Some(4)
+    // Whatever the worker still reports about it is not drawn again.
+    let after = w.handle_update(outgoing(4, .Dialing), first_id(), ctx, 1000)
+    assert w.call is .None
+    assert !after.repaint
+    assert w.call_tone() is .None
+    // And a new call can be placed straight away.
+    let next = w.apply_action(
+        .StartCall("15550001111@s.whatsapp.net"),
+        first_id(),
+        5,
+        ctx,
+        1000,
+    )
+    assert next.command == .Some(.StartCall {
+        chat: "15550001111@s.whatsapp.net",
+        video: false,
+        generation: 5,
+    })
+    assert w.call is .Some
+    let placed = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert placed.phase == .Placing
+}
+
+test "a placing call that cannot be placed fails and leaves" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.apply_action(.StartCall("15550001111@s.whatsapp.net"), first_id(), 7, ctx, 1000)
+    let current = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    let failed = zapfast_ui.call_state.CallUpdate.not_placed(current)
+    let fx = w.handle_update(failed, first_id(), ctx, 1000)
+    assert w.call is .Some
+    let shown = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert shown.phase == .Failed
+    assert !w.call_live()
+    assert fx.drop_frames
+    assert w.surface_until_ms == .Some(1000 + 1500)
+    w.tick(1000 + 1500)
+    assert w.call is .None
+}
+
+test "a call the worker never answers for does not stay connecting" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.apply_action(.StartCall("15550001111@s.whatsapp.net"), first_id(), 7, ctx, 10_000)
+    assert w.call is .Some
+    let early = w.tick(10_000 + 59_999)
+    assert !early.timed_out
+    assert w.call is .Some
+    let late = w.tick(10_000 + 60_000)
+    assert late.timed_out
+    let call = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert call.phase == .Failed
+    assert call.outcome == .Some(.Failed)
+    assert w.placed_at_ms is .None
+    assert w.surface_until_ms == .Some(10_000 + 60_000 + 1500)
+}
+
+test "ring tones follow the phase" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    w.handle_update(outgoing(1, .Ringing), first_id(), ctx, 1000)
+    assert w.call_tone() == .Some(.ringback)
+    w.handle_update(outgoing(1, .Connecting), first_id(), ctx, 1000)
+    assert w.call_tone() is .None
+    w.handle_update(outgoing(1, .Active), first_id(), ctx, 1000)
+    assert w.call_surface_open()
+}
+
+test "a call link is joined here and cannot start a second call" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    let joined = w.apply_action(.JoinCallLink { token: "AbCdEf1234567890", video: true }, first_id(), 3, ctx, 1000)
+    assert joined.command == .Some(.JoinCallLink {
+        token: "AbCdEf1234567890",
+        video: true,
+        generation: 3,
+    })
+    let call = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert call.phase == .Placing
+    assert w.call_is_link()
+    assert w.call_name(false, "Ada") == CALL_LINK
+    assert w.call_avatar_chat(false) is .None
+    assert w.call_live()
+    // A second link while that call is up is not joined.
+    let second = w.apply_action(.JoinCallLink { token: "AbCdEf1234567890", video: false }, first_id(), 4, ctx, 1000)
+    assert second.error == .Some(HANGUP_FIRST)
+    assert second.command is .None
+}
+
+test "a group's call button starts a group call and shows its people" {
+    let w = CallWindow {}
+    let group = "120363000000000009@g.us"
+    let ctx = single_account([zapfast_ui.model.Chat.new(group, "Book club")])
+    let started = w.apply_action(.StartVideoCall(group.clone()), first_id(), 3, ctx, 1000)
+    assert started.command == .Some(.StartCall {
+        chat: group.clone(),
+        video: true,
+        generation: 3,
+    })
+    let call = w.call.clone() ?? zapfast_ui.call_state.CallUpdate {}
+    assert call.phase == .Placing
+    assert call.group is .Some
+    assert w.has_self_tile()
+    assert w.call_live_here(first_id(), group)
+    // A muted/blocked contact is refused rather than called.
+    let blocked_ctx = WindowContext {
+        accounts: [account("1", [ada()])],
+        active: first_id(),
+        blocked: [group.clone()],
+    }
+    let blocked_call = CallWindow {}
+    let refused = blocked_call.apply_action(.StartCall(group), first_id(), 4, blocked_ctx, 1000)
+    assert refused.error == .Some(UNBLOCK_TO_CALL)
+    assert w.call is .Some
+}
+
+test "a group member's picture lasts as long as their video" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    let update_ = update(1, .Active)
+    update_.group = .Some(zapfast_ui.call_state.GroupCall {
+        caller: .Some("15550001111@s.whatsapp.net"),
+        participants: [zapfast_ui.call_state.Participant {
+            id: "15550001111@s.whatsapp.net",
+            joined: true,
+            video: true,
+        }],
+    })
+    w.handle_update(update_, first_id(), ctx, 1000)
+    assert w.has_self_tile()
+    assert w.call_caller_id(false) == .Some("15550001111@s.whatsapp.net")
+    assert w.call_people(false).len() == 1
+    assert w.call_people(false)[0].video
+    assert w.call_people(true).len() == 0
+}
+
+test "removing the calls account takes its surface away" {
+    let w = CallWindow {}
+    let ctx = second_account_ctx([ada()])
+    w.handle_update(update(1, .Active), second_id(), ctx, 1000)
+    assert w.forget_call_of(second_id())
+    assert w.call is .None
+    assert w.account is .None
+    assert !w.forget_call_of(first_id())
+}
+
+test "a phone-only group call is told and not rung" {
+    let group = "120363000000000009@g.us"
+    let ringing = update(4, .Incoming)
+    ringing.chat = group.clone()
+    ringing.group = .Some(zapfast_ui.call_state.GroupCall {
+        caller: .Some("15550001111@s.whatsapp.net"),
+    })
+    let chat = zapfast_ui.model.Chat.new(group, "Book club")
+    let said = phone_only_call_text(
+        ringing.clone(),
+        "Ada",
+        "Book club",
+    )
+    assert said == "Ada is calling Book club. ZapFast can't join group calls yet: answer on your phone."
+    let settings = zapfast_ui.settings.Settings {}
+    let out = phone_only_outcome(ringing.clone(), .Some(chat.clone()), .None, settings, false, 1000, "Ada", "Book club")
+    assert out.notify
+    assert out.toast
+    assert out.text == said
+    assert out.sound != .none
+    // Behind the app lock the toast is not drawn, but the notification is.
+    let locked = phone_only_outcome(ringing.clone(), .Some(chat.clone()), .None, settings, true, 1000, "Ada", "Book club")
+    assert locked.notify
+    assert !locked.toast
+    assert locked.app_locked
+    // A muted chat does not notify.
+    let muted = zapfast_ui.model.Chat.new(group, "Book club")
+    muted.muted_until = .Some(1000 + 3600)
+    let quiet = phone_only_outcome(ringing.clone(), .Some(muted), .None, settings, false, 1000, "Ada", "Book club")
+    assert !quiet.notify
+    assert quiet.toast    // Over: nothing more is said, and the notification goes.
+    let over = ringing.clone()
+    over.phase = .Ended
+    over.outcome = .Some(.AnsweredElsewhere)
+    let gone = phone_only_outcome(over, .Some(chat.clone()), .None, settings, false, 1000, "Ada", "Book club")
+    assert gone.clear_notification
+    assert !gone.notify
+    // A call among several people with no group says so.
+    let others = update(5, .Incoming)
+    others.chat = "15550002222@s.whatsapp.net"
+    let line = phone_only_call_text(others, "Bob", "")
+    assert line == "Bob is calling you and others. ZapFast can't join group calls yet: answer on your phone."
+}
+
+test "an ordinary action is handed back to the caller" {
+    let w = CallWindow {}
+    let ctx = single_account([ada()])
+    let fx = w.apply_action(.OpenChat("15550001111@s.whatsapp.net"), first_id(), 2, ctx, 1000)
+    assert fx.other
+    assert fx.command is .None
+}

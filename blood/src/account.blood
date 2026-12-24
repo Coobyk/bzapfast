@@ -1,0 +1,681 @@
+//! One linked WhatsApp number's view state, and the rules that pick the
+//! account on screen.
+//!
+//! Ported from the pure logic of the Rust `src/account.rs` (the per-account
+//! view state, the account methods that only read or clear it, and the
+//! account selection rules from `src/app.rs`): what a newly opened account
+//! starts with, whether it is linked, its unread chat count, the name and
+//! number the switcher shows, its status draft, and the active-account rules
+//! (`cycled`, `switch_target`, `active_after_removal`, the unread counts
+//! across accounts and the wheel rest).
+//!
+//! Skipped, since they own the backend, files, the keyring, egui or the
+//! clock:
+//!
+//! - `Account::spawn` and `Account::detached`: the backend thread, tokio,
+//!   the archive, the keyring, the account folders and the waker;
+//! - `Account::save_settings` and `resolve_wallpaper_path`: writing the
+//!   settings file and checking wallpaper paths on disk;
+//! - `Account::avatar` and `Account::revalidate_avatar`: sending fetch
+//!   commands to the worker and reading file modification times;
+//! - the status/flags that are only bookkeeping for a worker request
+//!   (`new_contact_request`, `new_group_request`, `storage_token`, and so on)
+//!   stay as plain numbers here; the host decides when to send;
+//! - `Account::phone`'s formatting (`crate::util::phone`), which needs the
+//!   `phonenumber` crate: this module exposes the raw `phone_digits`;
+//! - `display_label`'s `gettext` lookup: the source string is kept as
+//!   [`ACCOUNT_NAME`] and the view translates it;
+//! - `Conversation`'s egui row heights and key scroll, and `AttachmentDraft`'s
+//!   staged files and picture previews, which hold egui images.
+//!
+//! Timestamps are monotonic or Unix seconds/milliseconds supplied by the
+//! caller, so the rules are testable and no clock lives here.
+
+namespace zapfast_ui.account
+
+/// How old a remembered chat picture may be before opening the chat asks
+/// WhatsApp for it again, in seconds.
+pub const AVATAR_REVALIDATE_SECS: i64 = 15 * 60
+/// The least time between two switches of account by the wheel, in
+/// milliseconds.
+pub const ACCOUNT_WHEEL_REST_MS: i64 = 250
+/// The source string for an account with neither a name nor a number.
+pub const ACCOUNT_NAME: str = "Account {id}"
+/// How many chats WhatsApp pins by default.
+pub const PINNED_CHATS: u64 = 3
+/// How many chats WhatsApp Plus raises the limit to.
+pub const PLUS_PINNED_CHATS: u64 = 20
+/// The first status background, matching `ui/updates.rs`.
+pub const STATUS_BACKGROUND_DEFAULT: u32 = 0xFF1E6E4F
+
+/// A status draft as the composer holds it.
+pub struct StatusDraft {
+    pub text: str = ""
+    pub background: u32 = STATUS_BACKGROUND_DEFAULT
+    pub image: Option<str> = .None
+    pub caption: str = ""
+}
+
+/// A loaded chat's pure view state. The egui row heights and key scroll stay
+/// with the view.
+pub struct Conversation {
+    pub messages: Vec<zapfast_ui.model.Message> = []
+    /// Whether the local archive has no earlier messages.
+    pub complete: bool = false
+    pub loading_older: bool = false
+    /// Whether the initial page was requested.
+    pub requested: bool = false
+    /// Whether a phone history request is active.
+    pub fetching_phone: bool = false
+    /// Whether the active phone request is the reader's own.
+    pub phone_explicit: bool = false
+    /// Whether phone history is exhausted or unavailable.
+    pub phone_exhausted: bool = false
+    /// Last phone response time for request throttling.
+    pub phone_answered_ms: Option<i64> = .None
+    /// Consecutive empty phone responses used for backoff.
+    pub phone_misses: u32 = 0
+    /// Whether messages arrived after the latest phone request.
+    pub phone_delivered: bool = false
+    /// Whether the reader moved the transcript themselves since it stuck.
+    pub reader_moved: bool = false
+    /// The message that was first when older history was asked for.
+    pub keep_place: Option<str> = .None
+}
+
+/// Another participant's presence in a chat.
+struct Presence {
+    pub online: bool = false
+    pub last_seen: Option<i64> = .None
+}
+
+/// One typing or recording activity in a chat.
+struct Typing {
+    pub who: str = ""
+    pub activity: zapfast_ui.model.ChatActivity = .Typing
+    pub at_ms: i64 = 0
+}
+
+/// The pending attachments remembered for a chat while switching accounts.
+/// The staged files and picture previews stay with the host.
+pub struct AttachmentDraft {
+    pub view_once: bool = false
+    pub quoting: Option<zapfast_ui.model.ReplyTarget> = .None
+}
+
+/// A chat and message pair used as a set key for in-flight sends.
+@derive(Eq, Hash)
+pub struct ChatMessageKey {
+    pub chat: str = ""
+    pub message: str = ""
+}
+
+/// The key a profile picture revalidation is remembered under.
+@derive(Eq, Hash)
+pub struct AvatarKey {
+    pub id: str = ""
+    pub full: bool = false
+}
+
+/// One WhatsApp account's runtime view state.
+pub struct Account {
+    pub id: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub settings: zapfast_ui.settings.AccountSettings =
+        zapfast_ui.settings.AccountSettings {}
+    pub settings_dirty: bool = false
+    /// The phone-link state, supplied by the host from the backend's events.
+    pub link: zapfast_ui.backend.LinkStatus = .Starting
+    pub syncing: bool = false
+    pub sync_percent: Option<u32> = .None
+    pub me: Option<str> = .None
+    pub me_lid: Option<str> = .None
+    pub me_name: Option<str> = .None
+    pub me_about: Option<str> = .None
+    /// The phone's "Disable link previews", for this account.
+    pub link_previews_disabled: bool = false
+    /// The warning on screen that this account's phone does not answer.
+    pub phone_silent: Option<str> = .None
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+    pub contacts: Map<str, zapfast_ui.model.Contact> = Map.new()
+    pub conversations: Map<str, Conversation> = Map.new()
+    pub open_chat: Option<str> = .None
+    /// The background-history state last sent to this account's worker: the
+    /// switch and the chat on screen.
+    pub prefetch_sent: Option<(bool, Option<str>)> = .None
+    pub scroll_chat_into_view: Option<str> = .None
+    pub drafts: Map<str, str> = Map.new()
+    /// Whether the open chat had a draft when opened.
+    pub open_draft_priority: bool = false
+    /// This account's media cache as last measured, for Settings.
+    pub storage_stats: Option<zapfast_ui.model.StorageStats> = .None
+    /// The measurement being waited for; an older answer is dropped.
+    pub storage_token: u64 = 0
+    /// Whether the media cache is being emptied.
+    pub storage_clearing: bool = false
+    pub chat_export: Option<(u64, zapfast_ui.chat_export.Counts)> = .None
+    pub chat_export_sequence: u64 = 0
+    pub chat_export_allowed_sent: Option<bool> = .None
+    pub attachment_drafts: Map<str, AttachmentDraft> = Map.new()
+    pub draft_mentions: Map<str, Vec<zapfast_ui.model.ComposerMention>> = Map.new()
+    pub search: str = ""
+    pub search_selected: Option<str> = .None
+    pub search_hits: Vec<zapfast_ui.model.Message> = []
+    /// When the text last typed into the chat list's search is scanned for,
+    /// in milliseconds.
+    pub search_due_ms: Option<i64> = .None
+    /// Normalized names and previews, keyed by the text they came from.
+    pub search_keys: Map<str, str> = Map.new()
+    /// The open forwarding picker's titles.
+    pub forward_titles: Map<str, str> = Map.new()
+    pub typing: Map<str, Vec<Typing>> = Map.new()
+    pub presence: Map<str, Presence> = Map.new()
+    pub account_receipts_off: bool = false
+    pub avatars: Map<str, Option<str>> = Map.new()
+    pub avatar_requests: Set<str> = Set.new()
+    pub avatars_full: Map<str, Option<str>> = Map.new()
+    pub avatar_full_requests: Set<str> = Set.new()
+    /// When each picture was last revalidated, by id and size, in
+    /// milliseconds.
+    pub avatar_revalidations: Map<AvatarKey, i64> = Map.new()
+    pub played_told: Set<str> = Set.new()
+    /// How far each downloading attachment has got, by chat and message.
+    pub download_progress: Map<str, Map<str, u8>> = Map.new()
+    /// Files going out, oldest first.
+    pub uploads: Vec<zapfast_ui.model.Upload> = []
+    pub stickers: Vec<str> = []
+    pub stickers_received: Vec<str> = []
+    pub stickers_saved: Vec<str> = []
+    pub sticker_packs: Vec<zapfast_ui.model.StickerPack> = []
+    pub stickers_pending: bool = false
+    pub sticker_import_pending: bool = false
+    pub sticker_link: str = ""
+    pub poll_draft: zapfast_ui.model.PollDraft = zapfast_ui.model.PollDraft.new()
+    /// What the location dialog has to read, cleared when it opens.
+    pub location_draft: str = ""
+    pub poll_creating: bool = false
+    pub poll_voting: Set<ChatMessageKey> = Set.new()
+    pub contact_edit: Option<(str, str)> = .None
+    pub new_contact_phone: str = ""
+    pub new_contact_name: str = ""
+    pub new_contact_last: str = ""
+    pub new_contact_pending: bool = false
+    pub new_contact_sequence: u64 = 0
+    pub new_contact_request: Option<u64> = .None
+    pub new_contact_dialog_request: Option<u64> = .None
+    /// The group being put together in the New chat dialog, if any.
+    pub new_group: Option<zapfast_ui.ui_new_group.Draft> = .None
+    pub new_group_sequence: u64 = 0
+    pub new_group_request: Option<u64> = .None
+    pub pair_phone: str = ""
+    pub show_archived: bool = false
+    pub chat_filter: zapfast_ui.model.ChatFilter = .All
+    /// The chip the Calls page's history shows.
+    pub call_filter: zapfast_ui.model.CallFilter = .All
+    pub labels: Vec<zapfast_ui.model.Label> = []
+    /// Starred messages, newest star first, and whether the left panel lists
+    /// them instead of the chats.
+    pub starred: Vec<zapfast_ui.stars.Starred> = []
+    pub show_starred: bool = false
+    /// Ids of the starred messages of each chat.
+    pub stars: Map<str, Set<str>> = Map.new()
+    /// Ids of each chat's pinned messages.
+    pub pins: Map<str, Set<str>> = Map.new()
+    /// Active pins of each chat, for the line under its header.
+    pub chat_pins: Map<str, Vec<zapfast_ui.pins.Pinned>> = Map.new()
+    /// A starred row asked to reply: the quote starts once the message it
+    /// points at is loaded.
+    pub reply_when_loaded: Option<(str, str)> = .None
+    pub account_privacy: zapfast_ui.privacy.Snapshot = zapfast_ui.privacy.Snapshot {}
+    pub blocklist: zapfast_ui.blocking.Blocklist = zapfast_ui.blocking.Blocklist {}
+    pub interactive_sending: Set<ChatMessageKey> = Set.new()
+    pub group_saving: Set<str> = Set.new()
+    /// Chats whose disappearing-timer change is on its way to WhatsApp.
+    pub timer_saving: Set<str> = Set.new()
+    pub reported_online: Option<bool> = .None
+    /// Chats this account may pin; WhatsApp Plus raises it once known.
+    pub pin_limit: u64 = PINNED_CHATS
+    /// The call entries the Calls page lists, newest first, once read.
+    pub call_log: Vec<zapfast_ui.model.Message> = []
+    pub call_log_loaded: bool = false
+    /// The call history row last picked on the Calls page.
+    pub picked_call: Option<(str, str)> = .None
+    /// Whether the new-call list covers the call history.
+    pub new_call: bool = false
+    pub calls_search: str = ""
+    pub new_call_search: str = ""
+    /// The status updates the Updates page lists, newest first, once read.
+    pub statuses: Vec<zapfast_ui.model.StatusUpdate> = []
+    pub statuses_loaded: bool = false
+    /// The poster whose statuses the viewer shows, and where in them it is.
+    pub status_viewer: Option<str> = .None
+    pub status_index: u64 = 0
+    /// The video statuses already asked for when the viewer reached them.
+    pub status_videos_asked: Set<str> = Set.new()
+    pub status_composing: bool = false
+    pub status_text: str = ""
+    pub status_background: u32 = STATUS_BACKGROUND_DEFAULT
+    pub status_image: Option<str> = .None
+    pub status_caption: str = ""
+    /// The post in flight, by its attempt number, with the draft it carries.
+    pub status_posting: Option<(u64, StatusDraft)> = .None
+    pub status_attempt: u64 = 0
+    pub status_pick_token: u64 = 0
+    /// Participating Communities and their linked subgroups.
+    pub communities: Vec<zapfast_ui.model.CommunityInfo> = []
+    pub communities_loading: bool = false
+    pub selected_community: Option<str> = .None
+    pub communities_search: str = ""
+    /// Subgroups whose join request is currently in flight.
+    pub joining_subgroups: Set<str> = Set.new()
+}
+
+fn chat_filter_of(settings: zapfast_ui.settings.AccountSettings) -> zapfast_ui.model.ChatFilter {
+    if settings.list_filter is .Some(key) {
+        let parsed = zapfast_ui.model.ListFilter.parse(key.clone())
+        if parsed is .Some(filter) {
+            if filter is .Chip(chip) {
+                return chip
+            }
+        }
+    }
+    .All
+}
+
+/// Creates one account's view state from its saved settings. The backend,
+/// folders and native runtime are attached by the host.
+pub fn Account.new(
+    id: zapfast_ui.model.AccountId,
+    settings: zapfast_ui.settings.AccountSettings,
+) -> Account {
+    Account {
+        id: id.clone(),
+        open_chat: if settings.last_chat is .Some(chat) { .Some(chat.clone()) } else { .None },
+        chat_filter: chat_filter_of(settings.clone()),
+        call_filter: zapfast_ui.model.CallFilter.parse(settings.call_filter.clone()),
+        settings: settings.clone(),
+    }
+}
+
+/// The composer's status draft as it is now.
+pub fn Account.status_draft(a: Account) -> StatusDraft {
+    StatusDraft {
+        text: a.status_text.clone(),
+        background: a.status_background,
+        image: if a.status_image is .Some(image) { .Some(image.clone()) } else { .None },
+        caption: a.status_caption.clone(),
+    }
+}
+
+/// Forgets the status composer's draft once its post is answered.
+pub fn Account.clear_status_draft(mut a: Account) {
+    a.status_text = ""
+    a.status_image = .None
+    a.status_caption = ""
+}
+
+/// Whether the device has linked data, including while offline.
+pub fn Account.is_linked(a: Account) -> bool {
+    match a.link {
+        .Connected => true,
+        .Connecting => true,
+        .Disconnected { .. } => true,
+        .LoggedOut => false,
+        _ => !a.chats.is_empty(),
+    }
+}
+
+/// The taskbar count: unarchived, unmuted, unlocked chats that look unread.
+/// WhatsApp counts chats here, not the messages inside them.
+pub fn Account.unread_chat_count(a: Account, now: i64) -> u64 {
+    let count: u64 = 0
+    for chat in a.chats {
+        if !chat.archived && !chat.locked && !chat.muted(now) && chat.looks_unread() {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Our own phone number's digits, once WhatsApp has told us.
+pub fn Account.phone_digits(a: Account) -> Option<str> {
+    if a.me is .Some(me) {
+        return zapfast_ui.model.phone_of(me.clone())
+    }
+    .None
+}
+
+/// The name the switcher shows: the profile name, else the number, else
+/// "Account" and its id here. The caller translates [`ACCOUNT_NAME`].
+pub fn Account.display_label(a: Account) -> str {
+    if a.me_name is .Some(name) {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() {
+            return trimmed.clone()
+        }
+    }
+    if a.phone_digits() is .Some(phone) {
+        return phone.clone()
+    }
+    ACCOUNT_NAME.replace("{id}", a.id.as_str())
+}
+
+pub fn Account.mark_settings_dirty(mut a: Account) {
+    a.settings_dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Active-account rules
+// ---------------------------------------------------------------------------
+
+/// The index `step` along from `active` among `len` accounts, wrapping round,
+/// when there is another account to go to.
+pub fn cycled(active: u64, len: u64, step: i8) -> Option<u64> {
+    if len <= 1 {
+        return .None
+    }
+    let direction: i64 = if step > 0 {
+        1
+    } else if step < 0 {
+        -1
+    } else {
+        0
+    }
+    let length = len.to_i64()
+    let moved = (active.to_i64() + direction) % length
+    let wrapped = if moved < 0 {
+        moved + length
+    } else {
+        moved
+    }
+    .Some(wrapped.to_u64())
+}
+
+/// Whether enough time has passed since the last wheel switch, in
+/// milliseconds.
+pub fn wheel_rest_passed(last_ms: Option<i64>, now_ms: i64) -> bool {
+    if last_ms is .Some(at) {
+        return now_ms - at >= ACCOUNT_WHEEL_REST_MS
+    }
+    true
+}
+
+/// The account a wheel turn switches to, or nothing while a switch is still
+/// resting or there is only one account.
+pub fn wheel_cycle(
+    active: u64,
+    len: u64,
+    step: i8,
+    last_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<u64> {
+    if !wheel_rest_passed(last_ms, now_ms) {
+        return .None
+    }
+    cycled(active, len, step)
+}
+
+/// The index to switch to when `id` is chosen, or nothing when it is not
+/// listed or is already on screen.
+pub fn switch_target(
+    accounts: Vec<Account>,
+    id: zapfast_ui.model.AccountId,
+    active: u64,
+) -> Option<u64> {
+    let index: u64 = 0
+    for account in accounts {
+        if account.id == id {
+            if index == active {
+                return .None
+            }
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Where the active index lands once the account at `removed` is gone from
+/// the `remaining` accounts.
+pub fn active_after_removal(active: u64, removed: u64, remaining: u64) -> u64 {
+    if remaining == 0 {
+        return 0
+    }
+    if removed < active {
+        return active - 1
+    }
+    if active >= remaining {
+        return remaining - 1
+    }
+    active
+}
+
+/// Whether more than one number is (or is being) linked here.
+pub fn has_several_accounts(accounts: Vec<Account>) -> bool {
+    accounts.len() >= 2
+}
+
+/// Whether any account on this computer has linked data.
+pub fn any_linked(accounts: Vec<Account>) -> bool {
+    for account in accounts {
+        if account.is_linked() {
+            return true
+        }
+    }
+    false
+}
+
+/// Unread chats across every account that is not muted, for the taskbar and
+/// the tray.
+pub fn unread_chat_count_everywhere(accounts: Vec<Account>, now: i64) -> u64 {
+    let total: u64 = 0
+    for account in accounts {
+        if account.settings.notifications {
+            total = total.saturating_add(account.unread_chat_count(now))
+        }
+    }
+    total
+}
+
+/// Unread chats in the accounts that are not on screen and not muted, for
+/// the mark on the account switcher.
+pub fn unread_chat_count_elsewhere(accounts: Vec<Account>, active: u64, now: i64) -> u64 {
+    let total: u64 = 0
+    let index: u64 = 0
+    for account in accounts {
+        if index != active && account.settings.notifications {
+            total = total.saturating_add(account.unread_chat_count(now))
+        }
+        index += 1
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn chat(
+    id: str,
+    unread: u32,
+    archived: bool,
+    locked: bool,
+    muted_until: Option<i64>,
+) -> zapfast_ui.model.Chat {
+    zapfast_ui.model.Chat {
+        id: id.clone(),
+        unread: unread,
+        archived: archived,
+        locked: locked,
+        muted_until: muted_until,
+    }
+}
+
+fn account_with(id: str, unread: u32, notifications: bool) -> Account {
+    let a = Account.new(
+        zapfast_ui.model.AccountId { value: id.clone() },
+        zapfast_ui.settings.AccountSettings { notifications: notifications },
+    )
+    if unread > 0 {
+        a.chats.push(chat(
+            "chat-${id}".clone(),
+            unread,
+            false,
+            false,
+            .None,
+        ))
+    }
+    a
+}
+
+test "a new account starts from its saved settings" {
+    let settings = zapfast_ui.settings.AccountSettings {
+        last_chat: .Some("alice@s.whatsapp.net"),
+        list_filter: .Some("groups"),
+        call_filter: .Some("missed"),
+    }
+    let a = Account.new(zapfast_ui.model.AccountId { value: "1" }, settings)
+    assert a.link is .Starting
+    assert a.open_chat == .Some("alice@s.whatsapp.net")
+    assert a.chat_filter == .Groups
+    assert a.call_filter == .Missed
+    assert a.pin_limit == PINNED_CHATS
+    assert a.status_background == STATUS_BACKGROUND_DEFAULT
+    assert !a.settings_dirty
+    assert !a.is_linked()
+}
+
+test "a label or unknown filter falls back to the All chip" {
+    let label = zapfast_ui.settings.AccountSettings { list_filter: .Some("label:work") }
+    assert Account.new(zapfast_ui.model.AccountId { value: "1" }, label).chat_filter == .All
+    let unknown = zapfast_ui.settings.AccountSettings { list_filter: .Some("nope") }
+    assert Account.new(zapfast_ui.model.AccountId { value: "1" }, unknown).chat_filter == .All
+}
+
+test "linked covers reconnecting and offline history, but not logged out" {
+    let a = Account.new(
+        zapfast_ui.model.AccountId { value: "1" },
+        zapfast_ui.settings.AccountSettings {},
+    )
+    a.link = .Connected
+    assert a.is_linked()
+    a.link = .Connecting
+    assert a.is_linked()
+    a.link = .Disconnected { reason: "dropped" }
+    assert a.is_linked()
+    a.link = .Starting
+    assert !a.is_linked()
+    a.chats.push(chat("c", 0, false, false, .None))
+    assert a.is_linked()
+    a.link = .LoggedOut
+    assert !a.is_linked()
+}
+
+test "unread chats skip archived, locked and muted ones" {
+    let a = Account.new(
+        zapfast_ui.model.AccountId { value: "1" },
+        zapfast_ui.settings.AccountSettings {},
+    )
+    let now: i64 = 1_000
+    a.chats.push(chat("new", 1, false, false, .None))
+    a.chats.push(zapfast_ui.model.Chat { id: "marked", marked_unread: true })
+    a.chats.push(chat("archived", 4, true, false, .None))
+    a.chats.push(chat("locked", 4, false, true, .None))
+    a.chats.push(chat("muted", 4, false, false, .Some(now + 50)))
+    a.chats.push(chat("past-mute", 2, false, false, .Some(now - 1)))
+    assert a.unread_chat_count(now) == 3
+}
+
+test "display label prefers name, then number, then the account id" {
+    let a = Account.new(
+        zapfast_ui.model.AccountId { value: "7" },
+        zapfast_ui.settings.AccountSettings {},
+    )
+    assert a.display_label() == "Account 7"
+    a.me = .Some("4912345@s.whatsapp.net")
+    assert a.phone_digits() == .Some("4912345")
+    assert a.display_label() == "4912345"
+    a.me_name = .Some("  Alice  ")
+    assert a.display_label() == "Alice"
+    a.me_name = .Some("   ")
+    assert a.display_label() == "4912345"
+    a.me = .Some("123@lid")
+    a.me_name = .None
+    assert a.phone_digits() is .None
+    assert a.display_label() == "Account 7"
+}
+
+test "status draft copies and clears" {
+    let a = Account.new(
+        zapfast_ui.model.AccountId { value: "1" },
+        zapfast_ui.settings.AccountSettings {},
+    )
+    a.status_text = "hello"
+    a.status_background = 42
+    a.status_image = .Some("/tmp/pic.jpg")
+    a.status_caption = "cap"
+    let draft = a.status_draft()
+    assert draft.text == "hello"
+    assert draft.background == 42
+    assert draft.image == .Some("/tmp/pic.jpg")
+    assert draft.caption == "cap"
+    a.clear_status_draft()
+    assert a.status_text.is_empty()
+    assert a.status_image is .None
+    assert a.status_caption.is_empty()
+    assert a.status_background == 42
+}
+
+test "marking settings dirty only raises the flag" {
+    let a = Account.new(
+        zapfast_ui.model.AccountId { value: "1" },
+        zapfast_ui.settings.AccountSettings {},
+    )
+    assert !a.settings_dirty
+    a.mark_settings_dirty()
+    assert a.settings_dirty
+}
+
+test "cycling wraps and ignores a single account" {
+    assert cycled(0, 3, 1) == .Some(1)
+    assert cycled(2, 3, 1) == .Some(0)
+    assert cycled(0, 3, -1) == .Some(2)
+    assert cycled(1, 3, 5) == .Some(2)
+    assert cycled(0, 1, 1) is .None
+    assert cycled(0, 0, 1) is .None
+    assert wheel_cycle(0, 2, 1, .Some(100), 200) is .None
+    assert wheel_cycle(0, 2, 1, .Some(100), 350) == .Some(1)
+    assert wheel_cycle(0, 2, 1, .None, 100) == .Some(1)
+}
+
+test "switching ignores the current or an unknown account" {
+    let accounts: Vec<Account> = [
+        account_with("1", 0, true),
+        account_with("2", 0, true),
+    ]
+    assert switch_target(accounts.clone(), zapfast_ui.model.AccountId { value: "2" }, 0) == .Some(1)
+    assert switch_target(accounts.clone(), zapfast_ui.model.AccountId { value: "1" }, 0) is .None
+    assert switch_target(accounts, zapfast_ui.model.AccountId { value: "9" }, 0) is .None
+}
+
+test "removing an account keeps the active index on a listed account" {
+    assert active_after_removal(2, 0, 2) == 1
+    assert active_after_removal(0, 1, 2) == 0
+    assert active_after_removal(2, 2, 2) == 1
+    assert active_after_removal(1, 1, 1) == 0
+    assert active_after_removal(0, 0, 0) == 0
+}
+
+test "unread counts across accounts respect the notification switch" {
+    let accounts: Vec<Account> = [
+        account_with("1", 2, true),
+        account_with("2", 3, false),
+        account_with("3", 4, true),
+    ]
+    assert has_several_accounts(accounts.clone())
+    let single: Vec<Account> = [account_with("1", 0, true)]
+    assert !has_several_accounts(single.clone())
+    assert any_linked(accounts.clone())
+    assert !any_linked(single)
+    assert unread_chat_count_everywhere(accounts.clone(), 0) == 2
+    assert unread_chat_count_elsewhere(accounts, 0, 0) == 1
+}

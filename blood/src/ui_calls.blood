@@ -1,0 +1,1051 @@
+//! Calls-page data: one call as its entry reads, the folding of alike calls
+//! into history rows, the Calls tab's filter and search rules, the history
+//! row's state, and the new-call list's frequent contacts.
+//!
+//! Ported from the pure logic of the Rust `src/ui/calls.rs`. The Calls page
+//! itself, its list, its history rows, the filter chips, the new-call list
+//! and the start-of-call pane all draw egui or read `App`, so they stay in
+//! Rust for now. This module carries the decisions they make and the row
+//! state they paint.
+//!
+//! Skipped, because they draw egui widgets, mint egui ids, or read `App`:
+//!
+//! - `list`, `history`, `history_row`, `new_call_list`, `person`, `section`,
+//!   `filter_chips`, `paint_summary`, `show` and `start`: layout, painting,
+//!   hit boxes, scroll areas, tooltips and `Action` pushes. [`History`] and
+//!   [`HistoryRow`] are the state those views draw, and [`next_filter`] is
+//!   the chip toggle rule;
+//! - `filter_chip_id` and `row_id`: stable egui ids;
+//! - `visible_calls`'s chat lookup, `row_name`'s `App::display_name`, and
+//!   `contact_choices`: the caller supplies [`ChatInfo`] and contact ids;
+//! - `util::chat_stamp` (local time is not ported to Blood), which the
+//!   caller passes as the row's `stamp`;
+//! - `Entry::icon` and `Entry::direction_icon` return the theme's `Icon`
+//!   value; the view paints it.
+
+namespace zapfast_ui.ui_calls
+
+/// How many people the new-call list offers as frequently contacted.
+pub const FREQUENT: u64 = 3
+
+// Source strings. The view translates them through `zapfast_ui.i18n`.
+pub const CALL_LINK_NAME: str = "Call link"
+pub const ALL: str = "All"
+pub const MISSED: str = "Missed"
+pub const NO_CALLS_YET: str = "No calls yet"
+pub const NO_CALLS_BODY: str =
+    "Calls from your phone's call log and the ones you make here appear here."
+pub const LOADING: str = "Loading…"
+pub const LOADING_BODY: str = "Reading this account's calls."
+pub const NO_MISSED_CALLS: str = "No missed calls"
+pub const NO_MISSED_BODY: str = "Choose All to see every call."
+pub const NO_MATCHING_CALLS: str = "No matching calls"
+
+pub const MISSED_VOICE_CALL: str = "Missed voice call"
+pub const MISSED_VIDEO_CALL: str = "Missed video call"
+pub const MISSED_GROUP_VOICE_CALL: str = "Missed group voice call"
+pub const MISSED_GROUP_VIDEO_CALL: str = "Missed group video call"
+pub const VOICE_CALL: str = "Voice call"
+pub const VIDEO_CALL: str = "Video call"
+pub const GROUP_VOICE_CALL: str = "Group voice call"
+pub const GROUP_VIDEO_CALL: str = "Group video call"
+
+pub const ANSWERED_ON_ANOTHER_DEVICE: str = "Answered on another device"
+pub const DECLINED: str = "Declined"
+pub const DECLINED_ON_ANOTHER_DEVICE: str = "Declined on another device"
+pub const BUSY: str = "Busy"
+pub const COULD_NOT_CONNECT: str = "Could not connect"
+pub const NO_ANSWER: str = "No answer"
+pub const CONNECTION_LOST: str = "Connection lost"
+
+pub const PARTICIPANT_ONE: str = "{} participant"
+pub const PARTICIPANT_MANY: str = "{} participants"
+
+/// One call, as its entry reads it.
+@derive(Copy, Eq)
+pub struct Entry {
+    /// Whether this account placed the call.
+    pub from_me: bool = false
+    pub video: bool = false
+    pub status: zapfast_ui.model.CallStatus = .Missed
+    /// Seconds the call was up.
+    pub duration: u64 = 0
+    pub group: bool = false
+    /// How many people were on a group call, this account counted once,
+    /// from the entry's own record; `.None` for a one-to-one call and for a
+    /// group call whose record never named who took part.
+    pub participants: Option<u32> = .None
+}
+
+/// A chat as the Calls page's decisions read it: its id, display name, and
+/// whether it is locked.
+@derive(Eq)
+pub struct ChatInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub locked: bool = false
+}
+
+/// What became of the history list.
+@derive(Copy, Eq)
+pub enum Empty {
+    /// Calls are listed (or matched the search).
+    None,
+    /// The account's call log has not loaded yet.
+    Loading,
+    /// The account has no calls.
+    NoCalls,
+    /// The Missed chip has no calls to show.
+    NoMissed,
+    /// The search matched no calls.
+    NoMatching,
+}
+
+/// The Calls page's history list: folded rows and, with no row to draw, why.
+pub struct History {
+    pub rows: Vec<Vec<zapfast_ui.model.Message>> = []
+    pub empty: Empty = .None
+}
+
+/// The state one history row draws: its person, count, summary, selection,
+/// glyphs and whether a call-back button is offered.
+pub struct HistoryRow {
+    pub chat: str = ""
+    pub message: str = ""
+    pub name: str = ""
+    /// The name with the folded row's count, when it has more than one call.
+    pub label: str = ""
+    /// The number of calls folded into this row.
+    pub count: u64 = 1
+    pub summary: str = ""
+    pub kind: str = ""
+    pub detail: Option<str> = .None
+    pub stamp: str = ""
+    /// The accessible text the row announces.
+    pub spoken: str = ""
+    /// A call joined through a call link: it belongs to no chat.
+    pub link: bool = false
+    pub selected: bool = false
+    /// Whether the row offers a call-back button.
+    pub can_call_back: bool = false,
+    pub callback_video: bool = false,
+    pub callback_icon: zapfast_ui.theme.Icon = .Phone,
+    pub callback_tooltip: str = VOICE_CALL,
+    /// Whether this was a call to us that nobody took.
+    pub missed: bool = false,
+    pub icon: zapfast_ui.theme.Icon = .Phone,
+    pub direction_icon: zapfast_ui.theme.Icon = .PhoneIncoming,
+    pub bad: bool = false
+}
+
+/// What the new-call list offers.
+pub struct NewCallList {
+    /// Frequently contacted people, most called first.
+    pub frequent: Vec<str> = []
+    /// The contacts that matched the search, as the caller listed them.
+    pub contacts: Vec<str> = []
+    /// Whether the contact list is empty and the empty state shows.
+    pub empty_contacts: bool = false
+}
+
+/// The entry of a call message, if it is one.
+pub fn Entry.of(message: zapfast_ui.model.Message) -> Option<Entry> {
+    match message.content {
+        .Call { video, status, duration, group, participants } => .Some(Entry {
+            from_me: message.from_me,
+            video: video,
+            status: status,
+            duration: duration,
+            group: group,
+            participants: participants,
+        }),
+        _ => .None,
+    }
+}
+
+/// One glyph for the state: the arrow says which way an answered call went,
+/// the camera what it carried, and a call that never connected has the
+/// missed or the slashed handset.
+pub fn Entry.icon(e: Entry) -> zapfast_ui.theme.Icon {
+    if e.status == .Missed || e.status == .NoAnswer {
+        return .PhoneMissed
+    }
+    if e.status == .Declined
+        || e.status == .DeclinedElsewhere
+        || e.status == .Busy
+        || e.status == .Failed
+        || e.status == .ConnectionLost
+    {
+        return .PhoneOff
+    }
+    if e.video {
+        .Video
+    } else if e.from_me {
+        .PhoneOutgoing
+    } else {
+        .PhoneIncoming
+    }
+}
+
+/// Whether this was a call to us that nobody took.
+pub fn Entry.missed(e: Entry) -> bool {
+    e.status == .Missed && !e.from_me
+}
+
+/// The history's glyph: which way the call went, and a missed call's own.
+pub fn Entry.direction_icon(e: Entry) -> zapfast_ui.theme.Icon {
+    if e.missed() {
+        .PhoneMissed
+    } else if e.from_me {
+        .PhoneOutgoing
+    } else {
+        .PhoneIncoming
+    }
+}
+
+/// What the call was: "Missed voice call", "Video call", "Group voice call".
+pub fn Entry.title(
+    e: Entry,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let missed = e.missed()
+    let source = if missed {
+        if e.group {
+            if e.video { MISSED_GROUP_VIDEO_CALL } else { MISSED_GROUP_VOICE_CALL }
+        } else {
+            if e.video { MISSED_VIDEO_CALL } else { MISSED_VOICE_CALL }
+        }
+    } else {
+        if e.group {
+            if e.video { GROUP_VIDEO_CALL } else { GROUP_VOICE_CALL }
+        } else {
+            if e.video { VIDEO_CALL } else { VOICE_CALL }
+        }
+    }
+    zapfast_ui.i18n.gettext(catalog, locale, source)
+}
+
+/// How it went: its length when it was up, else what became of it. A missed
+/// call says it in its title.
+pub fn Entry.detail(
+    e: Entry,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> Option<str> {
+    if e.status == .Answered {
+        if e.duration > 0 {
+            return .Some(call_length(catalog, locale, e.duration))
+        }
+        return .None
+    }
+    if e.status == .Missed {
+        return .None
+    }
+    let source = if e.status == .AnsweredElsewhere {
+        ANSWERED_ON_ANOTHER_DEVICE
+    } else if e.status == .Declined {
+        DECLINED
+    } else if e.status == .DeclinedElsewhere {
+        DECLINED_ON_ANOTHER_DEVICE
+    } else if e.status == .Busy {
+        BUSY
+    } else if e.status == .Failed {
+        COULD_NOT_CONNECT
+    } else if e.status == .NoAnswer {
+        NO_ANSWER
+    } else {
+        CONNECTION_LOST
+    }
+    .Some(zapfast_ui.i18n.gettext(catalog, locale, source))
+}
+
+/// A finished call's length in words, as WhatsApp's call info gives it:
+/// "45 s" under a minute, "12 min 34 s" under an hour, "1 h 2 min" past one.
+/// `util::call_length` is not ported to Blood, so the same source forms live
+/// here.
+pub fn call_length(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    seconds: u64,
+) -> str {
+    let hours = seconds / 3600
+    let minutes = (seconds % 3600) / 60
+    let secs = seconds % 60
+    let source = if hours == 0 && minutes == 0 {
+        "{seconds} s"
+    } else if hours == 0 && secs == 0 {
+        "{minutes} min"
+    } else if hours == 0 {
+        "{minutes} min {seconds} s"
+    } else if minutes == 0 {
+        "{hours} h"
+    } else {
+        "{hours} h {minutes} min"
+    }
+    let text = zapfast_ui.i18n.gettext(catalog, locale, source)
+    text.replace("{hours}", std.text.show(hours))
+        .replace("{minutes}", std.text.show(minutes))
+        .replace("{seconds}", std.text.show(secs))
+}
+
+/// How many people were on a call, in this language's own plural form.
+pub fn participants(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    count: u32,
+) -> str {
+    let template = zapfast_ui.i18n.ngettext(
+        catalog,
+        locale,
+        PARTICIPANT_ONE,
+        PARTICIPANT_MANY,
+        count.to_u64(),
+    )
+    template.replace("{}", std.text.show(count))
+}
+
+/// [`summary`] in its two pieces: the call's kind, and how it went after the
+/// separator, its length or outcome and, for a group call, how many were on
+/// it.
+pub fn summary_parts(
+    e: Entry,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> (str, Option<str>) {
+    let count: Option<str> = .None
+    if e.participants is .Some(n) {
+        count = .Some(participants(catalog, locale, n))
+    }
+    let detail = Entry.detail(e, catalog, locale)
+    let rest: Option<str> = if detail is .Some(d) {
+        if count is .Some(c) {
+            .Some("${d} · ${c}")
+        } else {
+            .Some(d.clone())
+        }
+    } else {
+        count
+    }
+    (Entry.title(e, catalog, locale), rest)
+}
+
+/// What a call was and how it went, on one line: "Video call · 12 min 34 s",
+/// with how many people were on a group call once its record says: "Group
+/// video call · 12 min 34 s · 4 participants".
+pub fn summary(
+    e: Entry,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let (kind, detail) = summary_parts(e, catalog, locale)
+    if detail is .Some(d) {
+        "${kind} · ${d}"
+    } else {
+        kind
+    }
+}
+
+/// Calls that share one history row: consecutive calls with the same chat
+/// that went the same way and ended alike, as WhatsApp folds them into one
+/// row with a count. `calls` runs newest first, and so do the rows; each
+/// row's first call is its newest.
+pub fn rows(calls: Vec<zapfast_ui.model.Message>) -> Vec<Vec<zapfast_ui.model.Message>> {
+    let out: Vec<Vec<zapfast_ui.model.Message>> = []
+    for message in calls {
+        let entry = Entry.of(message.clone())
+        if entry is .None {
+            continue
+        }
+        let current = entry ?? Entry {}
+        let joins = false
+        if out.len() > 0 {
+            let last_row = out[out.len() - 1]
+            if last_row.len() > 0 {
+                let last = last_row[last_row.len() - 1]
+                let before = Entry.of(last.clone())
+                if before is .Some(b) {
+                    joins = last.chat == message.chat
+                        && b.from_me == current.from_me
+                        && b.missed() == current.missed()
+                        && b.group == current.group
+                }
+            }
+        }
+        if joins {
+            out[out.len() - 1].push(message.clone())
+        } else {
+            let row: Vec<zapfast_ui.model.Message> = []
+            row.push(message.clone())
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// Whether the chat `id` is locked, as [`ChatInfo`] lists it.
+fn locked_chat(chats: Vec<ChatInfo>, id: str) -> bool {
+    for chat in chats {
+        if chat.id == id {
+            return chat.locked
+        }
+    }
+    false
+}
+
+/// The name the history shows for `chat`: its chat's display name, or "Call
+/// link" for the calls joined through one, which belong to no chat.
+pub fn row_name(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    chat: str,
+    chats: Vec<ChatInfo>,
+) -> str {
+    if chat == zapfast_ui.model.CALL_LINK_CHAT {
+        return zapfast_ui.i18n.gettext(catalog, locale, CALL_LINK_NAME)
+    }
+    for info in chats {
+        if info.id == chat {
+            if !info.name.is_empty() {
+                return info.name.clone()
+            }
+        }
+    }
+    chat.clone()
+}
+
+/// The calls the Calls tab lists: a locked chat's stay out while its folder
+/// is closed.
+pub fn visible_calls(
+    calls: Vec<zapfast_ui.model.Message>,
+    chats: Vec<ChatInfo>,
+    locked_folder_open: bool,
+) -> Vec<zapfast_ui.model.Message> {
+    let out: Vec<zapfast_ui.model.Message> = []
+    for message in calls {
+        if !locked_chat(chats.clone(), message.chat.clone()) || locked_folder_open {
+            out.push(message.clone())
+        }
+    }
+    out
+}
+
+/// Whether `id`'s name or number matches `needle`, a `search_key`.
+pub fn matches(
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    id: str,
+    chats: Vec<ChatInfo>,
+    needle: str,
+) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if zapfast_ui.util
+        .search_key(row_name(catalog, locale, id.clone(), chats))
+        .contains(needle)
+    {
+        return true
+    }
+    if zapfast_ui.model.phone_of(id) is .Some(phone) {
+        if phone.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a folded row is shown under `filter`: a missed-call chip shows
+/// only rows whose newest call was a missed call to us.
+pub fn row_shown(row: Vec<zapfast_ui.model.Message>, filter: zapfast_ui.model.CallFilter) -> bool {
+    if filter != .Missed {
+        return true
+    }
+    if row.len() == 0 {
+        return false
+    }
+    if Entry.of(row[0].clone()) is .Some(entry) {
+        return entry.missed()
+    }
+    false
+}
+
+/// The history list the Calls tab draws: folded rows filtered by the chip
+/// and search, or the reason the list is empty.
+pub fn history(
+    calls: Vec<zapfast_ui.model.Message>,
+    chats: Vec<ChatInfo>,
+    locked_folder_open: bool,
+    loaded: bool,
+    filter: zapfast_ui.model.CallFilter,
+    search: str,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> History {
+    let visible = visible_calls(calls, chats.clone(), locked_folder_open)
+    if visible.is_empty() {
+        if loaded {
+            return History { empty: .NoCalls }
+        }
+        return History { empty: .Loading }
+    }
+    let folded = rows(visible)
+    let any_shown = false
+    for row in folded.clone() {
+        if row_shown(row, filter) {
+            any_shown = true
+        }
+    }
+    if !any_shown {
+        return History { empty: .NoMissed }
+    }
+    let needle = zapfast_ui.util.search_key(search.trim())
+    let out: Vec<Vec<zapfast_ui.model.Message>> = []
+    for row in folded.clone() {
+        if row_shown(row.clone(), filter)
+            && matches(catalog, locale, row[0].chat.clone(), chats.clone(), needle.clone())
+        {
+            out.push(row.clone())
+        }
+    }
+    if out.is_empty() {
+        return History { rows: out, empty: .NoMatching }
+    }
+    History { rows: out, empty: .None }
+}
+
+/// The filter a click on `clicked` leaves: a second click on the selected
+/// Missed chip returns to every call.
+pub fn next_filter(
+    current: zapfast_ui.model.CallFilter,
+    clicked: zapfast_ui.model.CallFilter,
+) -> zapfast_ui.model.CallFilter {
+    if clicked == current {
+        .All
+    } else {
+        clicked
+    }
+}
+
+/// A filter chip's source label.
+pub fn CallFilter.label(
+    filter: zapfast_ui.model.CallFilter,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    if filter == .Missed {
+        zapfast_ui.i18n.gettext(catalog, locale, MISSED)
+    } else {
+        zapfast_ui.i18n.gettext(catalog, locale, ALL)
+    }
+}
+
+/// One folded history row's state, or `.None` when its first message is not
+/// a call. `stamp` is the caller's `util::chat_stamp` for the newest call.
+pub fn history_row(
+    row: Vec<zapfast_ui.model.Message>,
+    chats: Vec<ChatInfo>,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    stamp: str,
+    picked: Option<(str, str)>,
+    group_calls_on: bool,
+) -> Option<HistoryRow> {
+    if row.is_empty() {
+        return .None
+    }
+    let message = row[0].clone()
+    let found = Entry.of(message.clone())
+    if found is .None {
+        return .None
+    }
+    let entry = found ?? Entry {}
+    let link = message.chat == zapfast_ui.model.CALL_LINK_CHAT
+    let name = row_name(catalog, locale, message.chat.clone(), chats.clone())
+    let count = row.len()
+    let label = if count > 1 {
+        "${name} (${std.text.show(count)})"
+    } else {
+        name.clone()
+    }
+    let (kind, detail) = summary_parts(entry, catalog, locale)
+    let summary_text = summary(entry, catalog, locale)
+    let spoken = "${label}, ${summary_text}, ${stamp}"
+    let selected = false
+    if picked is .Some(pick) {
+        let (picked_chat, picked_message) = pick
+        if picked_chat == message.chat && picked_message == message.id {
+            selected = true
+        }
+    }
+    let group_chat = zapfast_ui.model.ChatKind.from_id(message.chat.clone()) == .Group
+        && group_calls_on
+    let can_call_back = !link && (!entry.group || group_chat)
+    let callback_icon = if entry.video {
+        zapfast_ui.theme.Icon.Video
+    } else {
+        zapfast_ui.theme.Icon.Phone
+    }
+    let callback_tooltip = if entry.video { VIDEO_CALL } else { VOICE_CALL }
+    .Some(HistoryRow {
+        chat: message.chat.clone(),
+        message: message.id.clone(),
+        name: name.clone(),
+        label: label,
+        count: count,
+        summary: summary_text,
+        kind: kind,
+        detail: detail,
+        stamp: stamp.clone(),
+        spoken: spoken,
+        link: link,
+        selected: selected,
+        can_call_back: can_call_back,
+        callback_video: entry.video,
+        callback_icon: callback_icon,
+        callback_tooltip: callback_tooltip,
+        missed: entry.missed(),
+        icon: Entry.icon(entry),
+        direction_icon: Entry.direction_icon(entry),
+        bad: entry.status.is_bad(),
+    })
+}
+
+/// The people called most often, most first, from the call history; the
+/// newer call breaks a tie. Groups and ourselves stay out.
+struct FrequentCount {
+    chat: str = ""
+    count: u64 = 0
+    newest: i64 = 0
+}
+
+pub fn frequent(
+    calls: Vec<zapfast_ui.model.Message>,
+    me: Option<str>,
+) -> Vec<str> {
+    let counts: Vec<FrequentCount> = []
+    for message in calls {
+        let direct = zapfast_ui.model.ChatKind.from_id(message.chat.clone()) == .Direct
+        let myself = me is .Some(my_chat) && my_chat == message.chat
+        if !direct || myself || message.chat == zapfast_ui.model.CALL_LINK_CHAT {
+            continue
+        }
+        let found = false
+        let index: u64 = 0
+        for entry in counts.clone() {
+            if entry.chat == message.chat {
+                found = true
+                break
+            }
+            index += 1
+        }
+        if found {
+            let next_count = counts[index].count + 1
+            let next_newest = if message.timestamp > counts[index].newest {
+                message.timestamp
+            } else {
+                counts[index].newest
+            }
+            counts[index].count = next_count
+            counts[index].newest = next_newest
+        } else {
+            counts.push(FrequentCount {
+                chat: message.chat.clone(),
+                count: 1,
+                newest: message.timestamp,
+            })
+        }
+    }
+    counts.sort_by { a, b =>
+        let order = b.count.cmp(a.count)
+        if order == .Equal {
+            b.newest.cmp(a.newest)
+        } else {
+            order
+        }
+    }
+    let out: Vec<str> = []
+    for item in counts {
+        if out.len() < FREQUENT {
+            out.push(item.chat.clone())
+        }
+    }
+    out
+}
+
+/// WhatsApp's new-call list: the people called most often (while no search
+/// is typed), then the contacts that matched the search, with locked chats
+/// kept out of the frequent section.
+pub fn new_call_list(
+    calls: Vec<zapfast_ui.model.Message>,
+    chats: Vec<ChatInfo>,
+    me: Option<str>,
+    search: str,
+    contacts: Vec<str>,
+    locked_folder_open: bool,
+) -> NewCallList {
+    let needle = zapfast_ui.util.search_key(search.trim())
+    let frequent_out: Vec<str> = []
+    if needle.is_empty() {
+        let visible = visible_calls(calls, chats.clone(), locked_folder_open)
+        for chat in frequent(visible, me) {
+            if !locked_chat(chats.clone(), chat.clone()) {
+                frequent_out.push(chat.clone())
+            }
+        }
+    }
+    let empty_contacts = contacts.is_empty()
+    NewCallList {
+        frequent: frequent_out,
+        contacts: contacts.clone(),
+        empty_contacts: empty_contacts,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn catalog() -> zapfast_ui.i18n.Catalog {
+    zapfast_ui.i18n.Catalog {}
+}
+
+fn locale() -> zapfast_ui.i18n.Locale {
+    zapfast_ui.i18n.Locale.English
+}
+
+const ADA: str = "4917000000001@s.whatsapp.net"
+const GRACE: str = "4917000000002@s.whatsapp.net"
+const GROUP: str = "120363000000000009@g.us"
+
+fn call(
+    chat: str,
+    id: str,
+    from_me: bool,
+    timestamp: i64,
+    status: zapfast_ui.model.CallStatus,
+) -> zapfast_ui.model.Message {
+    zapfast_ui.model.Message {
+        id: id.clone(),
+        chat: chat.clone(),
+        from_me: from_me,
+        timestamp: timestamp,
+        content: zapfast_ui.model.Content.Call {
+            video: false,
+            status: status,
+            duration: 0,
+            group: false,
+            participants: .None,
+        },
+    }
+}
+
+fn entry(from_me: bool, video: bool, status: zapfast_ui.model.CallStatus) -> Entry {
+    Entry {
+        from_me: from_me,
+        video: video,
+        status: status,
+        duration: 0,
+        group: false,
+        participants: .None,
+    }
+}
+
+fn chats() -> Vec<ChatInfo> {
+    [
+        ChatInfo { id: ADA, name: "Ada" },
+        ChatInfo { id: GRACE, name: "Grace" },
+        ChatInfo { id: GROUP, name: "Team" },
+    ]
+}
+
+test "alike calls in a row fold into one history row" {
+    let log: Vec<zapfast_ui.model.Message> = [
+        call(ADA, "1", false, 60, .Missed),
+        call(ADA, "2", false, 50, .Missed),
+        call(ADA, "3", false, 40, .Answered),
+        call(GRACE, "4", true, 30, .Answered),
+        call(ADA, "5", false, 20, .Answered),
+    ]
+    let folded = rows(log)
+    assert folded.len() == 4
+    assert folded[0].len() == 2
+    assert folded[0][0].id == "1"
+    assert folded[0][1].id == "2"
+    assert folded[1][0].id == "3"
+    assert folded[2][0].id == "4"
+    assert folded[3][0].id == "5"
+}
+
+test "non-call messages are skipped when folding" {
+    let log: Vec<zapfast_ui.model.Message> = [
+        zapfast_ui.model.Message {
+            id: "text",
+            chat: ADA,
+            content: zapfast_ui.model.Content.text("hi"),
+        },
+        call(ADA, "1", false, 60, .Missed),
+        call(ADA, "2", false, 50, .Missed),
+    ]
+    let folded = rows(log)
+    assert folded.len() == 1
+    assert folded[0].len() == 2
+}
+
+test "the frequent list offers the people called most, at most three" {
+    let log: Vec<zapfast_ui.model.Message> = [
+        call(GRACE, "1", true, 60, .Answered),
+        call(ADA, "2", false, 50, .Missed),
+        call(ADA, "3", false, 40, .Answered),
+        call(GROUP, "4", false, 30, .Missed),
+        call("me@s.whatsapp.net", "5", true, 20, .Answered),
+        call(zapfast_ui.model.CALL_LINK_CHAT, "6", true, 10, .Answered),
+        call("4917000000003@s.whatsapp.net", "7", true, 70, .Answered),
+        call("4917000000004@s.whatsapp.net", "8", true, 80, .Answered),
+        call("4917000000004@s.whatsapp.net", "9", true, 90, .Answered),
+    ]
+    let got = frequent(log, .Some("me@s.whatsapp.net"))
+    assert got.len() == 3
+    assert got[0] == "4917000000004@s.whatsapp.net"
+    assert got[1] == ADA
+    assert got[2] == "4917000000003@s.whatsapp.net"
+}
+
+test "a group call reads its participant count in one or many form" {
+    let cat = catalog()
+    let loc = locale()
+    let alone = entry(true, false, .Answered)
+    alone.group = true
+    alone.participants = .Some(1)
+    assert summary(alone, cat, loc) == "Group voice call · 1 participant"
+    let many = entry(true, false, .Answered)
+    let many = Entry { group: true, participants: .Some(12), ..many }
+    assert summary(many, cat, loc) == "Group voice call · 12 participants"
+    let missed = Entry {
+        from_me: false,
+        status: .Missed,
+        group: true,
+        participants: .Some(3),
+        ..many
+    }
+    assert summary(missed, cat, loc) == "Missed group voice call · 3 participants"
+}
+
+test "a group row without a count keeps its title and length" {
+    let cat = catalog()
+    let loc = locale()
+    let homer = entry(true, true, .Answered)
+    homer.group = true
+    homer.duration = 754
+    assert homer.participants is .None
+    assert summary(homer, cat, loc) == "Group video call · 12 min 34 s"
+}
+
+test "an entry says what the call was and how it went" {
+    let cat = catalog()
+    let loc = locale()
+    let answered = entry(true, false, .Answered)
+    answered.duration = 221
+    assert Entry.title(answered, cat, loc) == "Voice call"
+    let detail = Entry.detail(answered, cat, loc) ?? ""
+    assert detail == "3 min 41 s"
+    let missed = entry(false, true, .Missed)
+    assert Entry.title(missed, cat, loc) == "Missed video call"
+    assert Entry.detail(missed, cat, loc) is .None
+    let refused = entry(true, false, .NoAnswer)
+    let refused_detail = Entry.detail(refused, cat, loc) ?? ""
+    assert refused_detail == "No answer"
+}
+
+test "the states a reader tells apart have different glyphs" {
+    let glyphs = [
+        Entry.icon(entry(false, false, .Answered)),
+        Entry.icon(entry(true, false, .Answered)),
+        Entry.icon(entry(false, false, .Missed)),
+        Entry.icon(entry(true, false, .Declined)),
+        Entry.icon(entry(true, true, .Answered)),
+    ]
+    let i = 0
+    while i < glyphs.len() {
+        let j = i + 1
+        while j < glyphs.len() {
+            assert glyphs[i] != glyphs[j]
+            j += 1
+        }
+        i += 1
+    }
+    assert Entry.direction_icon(entry(false, false, .Missed)) == .PhoneMissed
+    assert Entry.direction_icon(entry(true, false, .Answered)) == .PhoneOutgoing
+    assert Entry.direction_icon(entry(false, false, .Answered)) == .PhoneIncoming
+}
+
+test "a call row reads its count off the message" {
+    let message = zapfast_ui.model.Message {
+        id: "g",
+        chat: GROUP,
+        from_me: true,
+        content: zapfast_ui.model.Content.Call {
+            video: true,
+            status: .Answered,
+            duration: 754,
+            group: true,
+            participants: .Some(4),
+        },
+    }
+    let found = Entry.of(message)
+    assert found is .Some
+    let e = found ?? Entry {}
+    assert e.participants is .Some(4)
+    assert e.group
+    let one = Entry.of(call(ADA, "1", true, 60, .Answered)) ?? Entry {}
+    assert one.participants is .None
+}
+
+test "locked chats stay out of the history unless their folder is open" {
+    let calls: Vec<zapfast_ui.model.Message> = [
+        call(ADA, "1", false, 60, .Missed),
+        call(GRACE, "2", true, 30, .Answered),
+    ]
+    let list: Vec<ChatInfo> = [
+        ChatInfo { id: ADA, name: "Ada", locked: true },
+        ChatInfo { id: GRACE, name: "Grace" },
+    ]
+    let closed = visible_calls(calls.clone(), list.clone(), false)
+    assert closed.len() == 1
+    assert closed[0].chat == GRACE
+    let open = visible_calls(calls, list, true)
+    assert open.len() == 2
+}
+
+test "the missed chip filters after folding and reports empty states" {
+    let cat = catalog()
+    let loc = locale()
+    let log: Vec<zapfast_ui.model.Message> = [
+        call(ADA, "1", false, 60, .Missed),
+        call(ADA, "2", false, 50, .Missed),
+        call(GRACE, "3", true, 30, .Answered),
+    ]
+    let loading = history(log.clone(), chats(), false, false, .Missed, "", cat, loc)
+    assert loading.empty == .None
+    let all = history(log.clone(), chats(), false, true, .All, "", cat, loc)
+    assert all.empty == .None
+    assert all.rows.len() == 2
+    let missed = history(log.clone(), chats(), false, true, .Missed, "", cat, loc)
+    assert missed.rows.len() == 1
+    assert missed.rows[0].len() == 2
+    let none = history([call(GRACE, "3", true, 30, .Answered)], chats(), false, true, .Missed, "", cat, loc)
+    assert none.empty == .NoMissed
+    let unmatched = history(log.clone(), chats(), false, true, .All, "zzz", cat, loc)
+    assert unmatched.empty == .NoMatching
+    let empty = history([], chats(), false, true, .All, "", cat, loc)
+    assert empty.empty == .NoCalls
+    let not_loaded = history([], chats(), false, false, .All, "", cat, loc)
+    assert not_loaded.empty == .Loading
+}
+
+test "the call link row has no chat to open and no call back" {
+    let cat = catalog()
+    let loc = locale()
+    let log = [call(zapfast_ui.model.CALL_LINK_CHAT, "9", true, 90, .Answered)]
+    let row = history_row(log[0..1].to_vec(), chats(), cat, loc, "10:00", .None, true)
+    assert row is .Some
+    let state = row ?? HistoryRow {}
+    assert state.link
+    assert state.name == "Call link"
+    assert !state.can_call_back
+}
+
+test "a history row carries its label, summary, selection and callback" {
+    let cat = catalog()
+    let loc = locale()
+    let row: Vec<zapfast_ui.model.Message> = [call(ADA, "1", false, 60, .Missed), call(ADA, "2", false, 50, .Missed)]
+    let state = history_row(row, chats(), cat, loc, "10:00", .Some((ADA, "1")), true) ?? HistoryRow {}
+    assert state.chat == ADA
+    assert state.message == "1"
+    assert state.name == "Ada"
+    assert state.label == "Ada (2)"
+    assert state.count == 2
+    assert state.summary == "Missed voice call"
+    assert state.spoken == "Ada (2), Missed voice call, 10:00"
+    assert state.selected
+    assert state.missed
+    assert state.can_call_back
+    assert state.callback_icon == .Phone
+    assert state.callback_tooltip == "Voice call"
+
+    let group = zapfast_ui.model.Message {
+        id: "8",
+        chat: GROUP,
+        from_me: true,
+        content: zapfast_ui.model.Content.Call {
+            video: true,
+            status: .Answered,
+            duration: 10,
+            group: true,
+            participants: .None,
+        },
+    }
+    let group_row = history_row([group], chats(), cat, loc, "10:00", .None, false) ?? HistoryRow {}
+    assert !group_row.can_call_back
+    let group_on = history_row(
+        [zapfast_ui.model.Message {
+            id: "8",
+            chat: GROUP,
+            from_me: true,
+            content: zapfast_ui.model.Content.Call {
+                video: true,
+                status: .Answered,
+                duration: 10,
+                group: true,
+                participants: .None,
+            },
+        }],
+        chats(),
+        cat,
+        loc,
+        "10:00",
+        .None,
+        true,
+    ) ?? HistoryRow {}
+    assert group_on.can_call_back
+    assert group_on.callback_video
+    assert group_on.callback_icon == .Video
+    assert group_on.callback_tooltip == "Video call"
+}
+
+test "a row's search matches its name or its phone number" {
+    let cat = catalog()
+    let loc = locale()
+    assert matches(cat, loc, ADA, chats(), zapfast_ui.util.search_key("ada"))
+    assert !matches(cat, loc, ADA, chats(), zapfast_ui.util.search_key("grace"))
+    assert matches(cat, loc, ADA, chats(), "4917000000001")
+    assert matches(cat, loc, GRACE, chats(), "")
+}
+
+test "a second click on the missed chip returns to all calls" {
+    assert next_filter(.All, .Missed) == .Missed
+    assert next_filter(.Missed, .All) == .All
+    assert next_filter(.Missed, .Missed) == .All
+    assert next_filter(.All, .All) == .All
+    assert CallFilter.label(.All, catalog(), locale()) == "All"
+    assert CallFilter.label(.Missed, catalog(), locale()) == "Missed"
+}
+
+test "the new-call list offers frequent contacts while the search is empty" {
+    let log: Vec<zapfast_ui.model.Message> = [
+        call(ADA, "1", false, 60, .Missed),
+        call(ADA, "2", false, 50, .Missed),
+        call(GRACE, "3", true, 30, .Answered),
+    ]
+    let with_locked: Vec<ChatInfo> = [
+        ChatInfo { id: ADA, name: "Ada", locked: true },
+        ChatInfo { id: GRACE, name: "Grace" },
+    ]
+    let list = new_call_list(log.clone(), with_locked, .None, "", [], false)
+    assert list.frequent == [GRACE]
+    assert list.empty_contacts
+    let searched = new_call_list(log, chats(), .None, "ada", [ADA], true)
+    assert searched.frequent.is_empty()
+    assert searched.contacts == [ADA]
+    assert !searched.empty_contacts
+}

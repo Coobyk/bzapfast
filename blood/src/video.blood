@@ -1,0 +1,702 @@
+//! Playback timing and frame scheduling for in-app video messages.
+//!
+//! Ported from the pure logic of the Rust `src/video.rs`: the playback clock,
+//! playback state transitions, due-frame selection and repaint scheduling, the
+//! MP4 sample timeline, the rotation and fit rules, the square-crop and
+//! progress-arc geometry, and the sound clock and retry backoff.
+//!
+//! Skipped, because they need decoders, textures, audio devices or threads:
+//! - MP4 demuxing and H.264 decoding (`decode`, `spawn_decoder`, `Output`,
+//!   `Frames`, `picture`);
+//! - YUV-to-RGB conversion (`convert`, `rgb`, `rgb_image`, `Planes`);
+//! - the texture upload and egui repaint calls (`Session::show`, `Player::poll`);
+//! - the AAC sound decoder, rodio sink and device handling (`AacTrack`, `Sound`,
+//!   `Stretched`, `sound_decoder`, `sound_codec`);
+//! - the waker, `Instant`/`Duration` and the `Path` file identity; callers
+//!   pass monotonic milliseconds (`now_ms`) and millisecond positions, and
+//!   speed cycling still comes from `audio.rs` (`next_cycled_speed`,
+//!   `supported_speed`).
+
+namespace zapfast_ui.video
+
+/// Longest side of a decoded frame in pixels: about twice the widest bubble.
+pub const MAX_SIDE: u32 = 720
+/// Longest side of a frame while the video covers the window.
+pub const EXPANDED_SIDE: u32 = 1920
+/// Frames decoded ahead of the clock.
+pub const AHEAD: u64 = 4
+/// How far the clock may drift from the sound before it follows it.
+pub const DRIFT_MS: i64 = 60
+/// How far ahead of the clock a decoder at another size starts.
+pub const LEAD_MS: i64 = 400
+/// How long a playing video may stay off screen before it pauses.
+pub const UNSEEN_MS: i64 = 1500
+/// Longest wait between repaints while a video plays, for the progress.
+pub const TICK_MS: i64 = 40
+/// Shortest wait between repaints; a frame due sooner is not shown early.
+pub const MIN_REPAINT_MS: i64 = 4
+/// Longest wait after a frame before repainting for the progress.
+pub const FRAME_LEAD_MS: i64 = 100
+/// First retry delay after a video's sound output failed.
+pub const SOUND_RETRY_MS: i64 = 1000
+/// Longest retry delay for a video's sound output.
+pub const SOUND_RETRY_LONGEST_MS: i64 = 30000
+
+/// Waiting for the first frame after starting or seeking.
+@derive(Copy, Eq)
+pub enum PlaybackState {
+    Loading,
+    Playing,
+    Paused,
+}
+
+/// Pure playback state: what the video is doing and whether it starts once
+/// the first frame arrives.
+pub struct Playback {
+    pub state: PlaybackState = .Loading
+    /// Whether playback starts once the first frame arrives.
+    pub resume: bool = true
+}
+
+/// Playback state of the video being shown, with its shown position clamped
+/// to the video's length.
+pub struct Status {
+    pub state: PlaybackState = .Loading
+    pub position_ms: i64 = 0
+    /// Length of the video, or zero until the file has been read.
+    pub total_ms: i64 = 0
+}
+
+/// Played fraction, from 0 to 1.
+pub fn Status.fraction(s: Status) -> f32 {
+    if s.total_ms <= 0 {
+        return 0.0
+    }
+    std.f32.clamp(s.position_ms.to_f32() / s.total_ms.to_f32(), 0.0, 1.0)
+}
+
+/// Position shown to the interface: never past the end once the length is
+/// known.
+pub fn Status.shown_position(s: Status) -> i64 {
+    if s.total_ms <= 0 {
+        s.position_ms
+    } else {
+        std.num.min(s.position_ms, s.total_ms)
+    }
+}
+
+/// Playback time: wall time, scaled by the playback speed, while no sound
+/// steers it. Times are monotonic milliseconds.
+pub struct Clock {
+    /// Position when the clock last stopped or jumped.
+    anchor_ms: i64 = 0
+    /// When it started running from `anchor_ms`, while it runs.
+    since_ms: Option<i64> = .None
+    /// Video time per wall time in thousandths; 0 is the default 1x.
+    permille: u32 = 0
+}
+
+pub fn Clock.position(c: Clock, now_ms: i64) -> i64 {
+    if c.since_ms is .Some(since) {
+        let waited = std.num.max(now_ms - since, 0)
+        return c.anchor_ms + (waited.to_f64() * c.rate()).round().to_i64()
+    }
+    c.anchor_ms
+}
+
+priv fn Clock.rate(c: Clock) -> f64 {
+    if c.permille == 0 {
+        1.0
+    } else {
+        c.permille.to_f64() / 1000.0
+    }
+}
+
+/// Runs at `speed` times wall time from here on, without a jump.
+pub fn Clock.set_speed(mut c: Clock, speed: f32, now_ms: i64) {
+    c.anchor_ms = c.position(now_ms)
+    if c.since_ms is .Some(_) {
+        c.since_ms = .Some(now_ms)
+    }
+    let clamped = std.f32.max(speed, 0.0)
+    c.permille = (clamped.to_f64() * 1000.0).round().to_u32()
+}
+
+pub fn Clock.running(c: Clock) -> bool {
+    c.since_ms is .Some(_)
+}
+
+pub fn Clock.pause(mut c: Clock, now_ms: i64) {
+    c.anchor_ms = c.position(now_ms)
+    c.since_ms = .None
+}
+
+pub fn Clock.resume(mut c: Clock, now_ms: i64) {
+    if c.since_ms is .None {
+        c.since_ms = .Some(now_ms)
+    }
+}
+
+/// Jumps to `to`, keeping the clock running or stopped.
+pub fn Clock.seek(mut c: Clock, to_ms: i64, now_ms: i64) {
+    c.anchor_ms = to_ms
+    if c.since_ms is .Some(_) {
+        c.since_ms = .Some(now_ms)
+    }
+}
+
+/// Follows the sound's position once it drifts further than `DRIFT_MS`.
+/// Small differences are left alone so the picture does not stutter over the
+/// sound device's stepped position.
+pub fn Clock.follow(mut c: Clock, sound_ms: i64, now_ms: i64) {
+    let difference = sound_ms - c.position(now_ms)
+    let distance = if difference < 0 { -difference } else { difference }
+    if distance > DRIFT_MS {
+        c.seek(sound_ms, now_ms)
+    }
+}
+
+/// Pauses the video, or stops a loading one from starting.
+pub fn Playback.pause(mut p: Playback) {
+    if p.state == .Loading {
+        p.resume = false
+    } else if p.state == .Playing {
+        p.state = .Paused
+    }
+}
+
+/// Resumes the video, or lets a loading one start.
+pub fn Playback.play(mut p: Playback) {
+    if p.state == .Loading {
+        p.resume = true
+    } else if p.state == .Paused {
+        p.state = .Playing
+    }
+}
+
+/// Whether tapping the video pauses it rather than playing it.
+pub fn Playback.toggles_to_pause(p: Playback) -> bool {
+    if p.state == .Loading {
+        return p.resume
+    }
+    p.state == .Playing
+}
+
+/// A tap either pauses or plays, whichever the state asks for.
+pub fn Playback.toggle(mut p: Playback) {
+    if p.toggles_to_pause() {
+        p.pause()
+    } else {
+        p.play()
+    }
+}
+
+/// The first frame arrived: a loading video shows it and starts if it was
+/// asked to.
+pub fn Playback.first_frame(mut p: Playback) {
+    if p.state == .Loading {
+        p.state = .Paused
+        if p.resume {
+            p.play()
+        }
+    }
+}
+
+/// Whether the video is playing or about to.
+pub fn Playback.is_active(p: Playback) -> bool {
+    p.state == .Playing || (p.state == .Loading && p.resume)
+}
+
+/// Whether the playing video has been off screen for longer than `UNSEEN_MS`.
+pub fn unseen_too_long(seen_ms: i64, now_ms: i64) -> bool {
+    std.num.max(now_ms - seen_ms, 0) > UNSEEN_MS
+}
+
+/// A frame queued for a presentation time.
+pub struct TimedFrame {
+    pub at_ms: i64 = 0
+    /// Test payload standing in for the decoded image.
+    pub ordinal: u32 = 0
+}
+
+/// Removes every frame that is due at `position_ms` and returns the newest of
+/// them. Frames that were late are skipped rather than shown in a burst.
+pub fn take_due(mut queue: Vec<TimedFrame>, position_ms: i64) -> Option<TimedFrame> {
+    let due: Option<TimedFrame> = .None
+    while queue.len() > 0 && queue[0].at_ms <= position_ms {
+        due = .Some(queue[0].clone())
+        let _ = try { queue.remove(0)?; () } catch { std.NotFound { .. } => () }
+    }
+    due
+}
+
+/// The wait until the next repaint while a video plays: the front frame's
+/// time, or the progress tick, clamped to `MIN_REPAINT_MS..=TICK_MS`.
+pub fn next_repaint_ms(front_at_ms: Option<i64>, position_ms: i64) -> i64 {
+    let delay = match front_at_ms {
+        .Some(at) => std.num.max(at - position_ms, 0),
+        .None => TICK_MS,
+    }
+    std.num.clamp(delay, MIN_REPAINT_MS, TICK_MS)
+}
+
+/// Whether the video has run out: every frame is decoded and shown, no sound
+/// is left, and the clock has reached the end.
+pub fn finished(
+    decoded: bool,
+    queue_empty: bool,
+    sound_present: bool,
+    position_ms: i64,
+    total_ms: i64,
+) -> bool {
+    decoded && queue_empty && !sound_present && position_ms >= total_ms
+}
+
+/// Whether a decoder at another size may take over: its first frame is due.
+pub fn resize_due(front_at_ms: Option<i64>, position_ms: i64) -> bool {
+    if front_at_ms is .Some(at) {
+        return at <= position_ms
+    }
+    false
+}
+
+/// Where a seek to `fraction` of the video lands, in milliseconds.
+pub fn seek_target_ms(total_ms: i64, fraction: f32) -> i64 {
+    let clamped = std.f32.clamp(fraction, 0.0, 1.0)
+    (total_ms.to_f64() * clamped.to_f64()).round().to_i64()
+}
+
+/// The video time reached after `played_ms` of sound queued from `base_ms` at
+/// `factor` times speed: each second heard covers `factor` of the video.
+pub fn sound_position(base_ms: i64, played_ms: i64, factor: f32) -> i64 {
+    base_ms + (played_ms.to_f32() * factor).round().to_i64()
+}
+
+/// How long to wait before opening a failed sound output again: one second at
+/// first, doubling with each failure up to thirty seconds.
+pub fn sound_retry_wait(previous_ms: Option<i64>) -> i64 {
+    match previous_ms {
+        .Some(wait) => std.num.min(wait * 2, SOUND_RETRY_LONGEST_MS),
+        .None => SOUND_RETRY_MS,
+    }
+}
+
+/// A 2D point, as `egui::Pos2`.
+@derive(Copy)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Point.new(x: f32, y: f32) -> Point {
+    Point { x: x, y: y }
+}
+
+/// A rectangle in UV space, as `egui::Rect`.
+@derive(Copy)
+pub struct Rect {
+    pub min: Point = Point {}
+    pub max: Point = Point {}
+}
+
+pub fn Rect.from_min_max(min: Point, max: Point) -> Rect {
+    Rect { min: min, max: max }
+}
+
+/// The part of a `width` by `height` picture that fills a circle: its
+/// centred square, in texture coordinates.
+pub fn square_uv(width: f32, height: f32) -> Rect {
+    let full = Rect.from_min_max(Point.new(0.0, 0.0), Point.new(1.0, 1.0))
+    if width <= 0.0 || height <= 0.0 {
+        return full
+    }
+    let side = std.f32.min(width, height)
+    let u = side / width
+    let v = side / height
+    Rect.from_min_max(
+        Point.new((1.0 - u) / 2.0, (1.0 - v) / 2.0),
+        Point.new((1.0 + u) / 2.0, (1.0 + v) / 2.0),
+    )
+}
+
+/// Points along a circle from twelve o'clock clockwise, covering `fraction`
+/// of it: the progress ring around a video note.
+pub fn arc(center: Point, radius: f32, fraction: f32) -> Vec<Point> {
+    let clamped = std.f32.clamp(fraction, 0.0, 1.0)
+    // About one point every three degrees.
+    let steps: u64 = std.num.max(std.f32.ceil(clamped * 120.0).to_u64(), 1)
+    let points: Vec<Point> = []
+    for step in 0..=steps {
+        let angle = std.f32.TAU * clamped * step.to_f32() / steps.to_f32()
+        points.push(Point.new(
+            center.x + radius * angle.sin(),
+            center.y - radius * angle.cos(),
+        ))
+    }
+    points
+}
+
+/// Sample timing of a video track, in the track's own time units.
+pub struct Timeline {
+    pub timescale: u64 = 0
+    /// Decode time of each sample, in sample order.
+    pub starts: Vec<u64> = []
+    /// Sample numbers, from 1, that decode on their own. Empty when all do.
+    pub sync: Vec<u32> = []
+    /// Media time the edit list starts showing from.
+    pub shift: u64 = 0
+}
+
+pub fn Timeline.ticks(t: Timeline, time_ms: i64) -> u64 {
+    let ms = std.num.max(time_ms, 0).to_u64()
+    ms * t.timescale / 1000 + t.shift
+}
+
+/// Presentation time of a sample's composition time, in video milliseconds.
+pub fn Timeline.time(t: Timeline, ticks: i64) -> i64 {
+    let after = std.num.max(ticks - t.shift.to_i64(), 0).to_u64()
+    let scale = std.num.max(t.timescale, 1)
+    (after * 1000 / scale).to_i64()
+}
+
+/// The sample to start decoding from to show `time_ms`: the last keyframe
+/// that decodes at or before it.
+pub fn Timeline.first_sample(t: Timeline, time_ms: i64) -> u32 {
+    let target = t.ticks(time_ms)
+    // Samples are numbered from 1.
+    let count: u32 = 0
+    for start in t.starts {
+        if start <= target {
+            count += 1
+        }
+    }
+    let wanted: u32 = std.num.max(count, 1)
+    if t.sync.len() == 0 {
+        return wanted
+    }
+    let best: u32 = 0
+    for sample in t.sync {
+        if sample <= wanted && sample > best {
+            best = sample
+        }
+    }
+    if best == 0 {
+        1
+    } else {
+        best
+    }
+}
+
+/// Presentation times of samples sent to the decoder, handed back in display
+/// order: the earliest pending time first.
+pub struct Reorder {
+    pub times: Vec<i64> = []
+}
+
+pub fn Reorder.push(mut r: Reorder, time: i64) {
+    r.times.push(time)
+    r.times.sort_by { a, b => a.cmp(b) }
+}
+
+pub fn Reorder.pop(mut r: Reorder) -> Option<i64> {
+    let time: Option<i64> = try {
+        Option.Some(r.times.remove(0)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    time
+}
+
+priv fn sign(value: i32) -> i32 {
+    if value > 0 {
+        1
+    } else if value < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// How many quarter turns clockwise a track's matrix rotates the picture.
+/// The matrix is `[a b; c d]` in 16.16 fixed point.
+pub fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
+    let (sa, sb, sc, sd) = (sign(a), sign(b), sign(c), sign(d))
+    if sa == 0 && sb == 1 && sc == -1 && sd == 0 {
+        1
+    } else if sa == -1 && sb == 0 && sc == 0 && sd == -1 {
+        2
+    } else if sa == 0 && sb == -1 && sc == 1 && sd == 0 {
+        3
+    } else {
+        0
+    }
+}
+
+/// How many quarter turns clockwise a peer's `device_orientation` asks the
+/// picture to take. WhatsApp's low two bits count counter-clockwise turns.
+pub fn orientation_turns(orientation: u8) -> u8 {
+    match orientation & 0x03 {
+        1 => 3,
+        2 => 2,
+        3 => 1,
+        _ => 0,
+    }
+}
+
+/// Size that fits `width` by `height` within `max_side` on its longest side.
+pub fn fitted(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let longest = std.num.max(width, height)
+    if longest <= max_side || longest == 0 {
+        return (width, height)
+    }
+    let w = std.num.max(
+        width.to_u64() * max_side.to_u64() / longest.to_u64(),
+        1,
+    )
+    let h = std.num.max(
+        height.to_u64() * max_side.to_u64() / longest.to_u64(),
+        1,
+    )
+    (w.to_u32(), h.to_u32())
+}
+
+test "the clock runs, pauses and seeks" {
+    let start: i64 = 1000
+    let clock = Clock {}
+    assert clock.position(start + 500) == 0
+    clock.resume(start)
+    assert clock.position(start + 500) == 500
+    clock.pause(start + 500)
+    assert clock.position(start + 900) == 500
+    clock.seek(2000, start + 900)
+    assert !clock.running()
+    assert clock.position(start + 1000) == 2000
+    clock.resume(start + 1000)
+    assert clock.position(start + 1250) == 2250
+}
+
+test "the clock runs faster at a higher speed without a jump" {
+    let second: i64 = 1000
+    let clock = Clock {}
+    clock.resume(0)
+    assert clock.position(second) == 1000
+    clock.set_speed(2.0, second)
+    assert clock.position(second) == 1000
+    assert clock.position(second + 2000) == 5000
+    clock.set_speed(1.0, second + 2000)
+    assert clock.position(second + 3000) == 6000
+}
+
+test "the clock follows the sound only past the drift" {
+    let clock = Clock {}
+    clock.resume(0)
+    let now: i64 = 1000
+    clock.follow(1030, now)
+    assert clock.position(now) == 1000
+    // A late device start leaves the sound well behind: wait for it.
+    clock.follow(800, now)
+    assert clock.position(now) == 800
+    assert clock.position(now + 100) == 900
+}
+
+test "sped-up sound reports the video time it reached" {
+    assert sound_position(3000, 1000, 2.0) == 5000
+    assert sound_position(3000, 2000, 1.5) == 6000
+    let clock = Clock {}
+    clock.seek(3000, 0)
+    clock.resume(0)
+    clock.set_speed(2.0, 0)
+    let later: i64 = 1000
+    clock.follow(sound_position(3000, 1000, 2.0), later)
+    assert clock.position(later) == 5000
+}
+
+test "playback pauses and resumes in every state" {
+    let loading = Playback {}
+    assert loading.is_active()
+    loading.toggle()
+    assert !loading.is_active()
+    assert !loading.toggles_to_pause()
+    loading.toggle()
+    assert loading.is_active()
+    // The first frame starts a loading video that asked to play.
+    loading.first_frame()
+    assert loading.state == .Playing
+    loading.toggle()
+    assert loading.state == .Paused
+    assert !loading.is_active()
+    loading.toggle()
+    assert loading.state == .Playing
+    loading.pause()
+    assert loading.state == .Paused
+}
+
+test "the status clamps its position and fraction" {
+    let status = Status { state: .Playing, position_ms: 3500, total_ms: 3000 }
+    assert status.shown_position() == 3000
+    assert status.fraction() == 1.0
+    let half = Status { position_ms: 500, total_ms: 1000 }
+    assert half.fraction() == 0.5
+    let unknown = Status { position_ms: 500 }
+    assert unknown.shown_position() == 500
+    assert unknown.fraction() == 0.0
+    assert seek_target_ms(3000, 0.5) == 1500
+    assert seek_target_ms(3000, 2.0) == 3000
+    assert seek_target_ms(3000, -1.0) == 0
+}
+
+test "due frames skip to the newest" {
+    let queue: Vec<TimedFrame> = [
+        TimedFrame { at_ms: 0, ordinal: 0 },
+        TimedFrame { at_ms: 40, ordinal: 1 },
+        TimedFrame { at_ms: 80, ordinal: 2 },
+        TimedFrame { at_ms: 120, ordinal: 3 },
+    ]
+    let first = take_due(mut queue, 10)
+    assert first is .Some
+    assert (first ?? TimedFrame {}).ordinal == 0
+    assert take_due(mut queue, 20) is .None
+    let newest = take_due(mut queue, 100)
+    assert newest is .Some
+    assert (newest ?? TimedFrame {}).ordinal == 2
+    assert queue.len() == 1
+}
+
+test "the next repaint waits for the next frame within the tick" {
+    assert next_repaint_ms(.None, 100) == TICK_MS
+    assert next_repaint_ms(.Some(130), 100) == 30
+    assert next_repaint_ms(.Some(101), 100) == MIN_REPAINT_MS
+    // A frame already due must still wait the shortest interval.
+    assert next_repaint_ms(.Some(90), 100) == MIN_REPAINT_MS
+    // Farther than a tick waits only a tick for the progress bar.
+    assert next_repaint_ms(.Some(500), 100) == TICK_MS
+}
+
+test "the video finishes once everything is shown and at the end" {
+    assert finished(true, true, false, 3000, 3000)
+    assert !finished(true, true, true, 3000, 3000)
+    assert !finished(false, true, false, 3000, 3000)
+    assert !finished(true, false, false, 3000, 3000)
+    assert !finished(true, true, false, 2999, 3000)
+}
+
+test "an unseen video pauses after the unseen limit" {
+    assert !unseen_too_long(1000, 1000 + UNSEEN_MS)
+    assert unseen_too_long(1000, 1000 + UNSEEN_MS + 1)
+    assert !unseen_too_long(1000, 500)
+}
+
+test "resizing takes over only when its first frame is due" {
+    assert resize_due(.Some(100), 100)
+    assert !resize_due(.Some(101), 100)
+    assert !resize_due(.None, 100)
+}
+
+test "the timeline starts at the keyframe before a seek" {
+    let starts: Vec<u64> = []
+    let index: u64 = 0
+    while index < 30 {
+        starts.push(index * 100)
+        index += 1
+    }
+    let timeline = Timeline {
+        timescale: 1000,
+        starts: starts.clone(),
+        sync: [1, 11, 21],
+        shift: 0,
+    }
+    assert timeline.first_sample(0) == 1
+    assert timeline.first_sample(950) == 1
+    assert timeline.first_sample(1000) == 11
+    assert timeline.first_sample(2500) == 21
+    let all_sync = Timeline {
+        timescale: 1000,
+        starts: starts.clone(),
+        sync: [],
+        shift: 0,
+    }
+    assert all_sync.first_sample(1250) == 13
+}
+
+test "the edit list shift moves presentation times" {
+    let timeline = Timeline { timescale: 15360, shift: 2048 }
+    assert timeline.time(2048) == 0
+    assert timeline.time(2048 + 15360) == 1000
+    assert timeline.time(0) == 0
+    assert timeline.ticks(1000) == 2048 + 15360
+}
+
+test "reordering hands back display order" {
+    let order = Reorder {}
+    order.push(0)
+    order.push(3)
+    order.push(1)
+    order.push(2)
+    assert (order.pop() ?? -1) == 0
+    assert (order.pop() ?? -1) == 1
+    assert (order.pop() ?? -1) == 2
+    assert (order.pop() ?? -1) == 3
+    assert order.pop() is .None
+}
+
+test "quarter turns follow the track matrix and peer orientation" {
+    assert quarter_turns(0x10000, 0, 0, 0x10000) == 0
+    assert quarter_turns(0, 0x10000, -0x10000, 0) == 1
+    assert quarter_turns(-0x10000, 0, 0, -0x10000) == 2
+    assert quarter_turns(0, -0x10000, 0x10000, 0) == 3
+
+    assert orientation_turns(0) == 0
+    assert orientation_turns(1) == 3
+    assert orientation_turns(2) == 2
+    assert orientation_turns(3) == 1
+    assert orientation_turns(0x08 | 1) == 3
+}
+
+test "fit keeps the aspect ratio" {
+    assert fitted(320, 180, 720) == (320, 180)
+    assert fitted(1920, 1080, 720) == (720, 405)
+    assert fitted(1080, 1920, 720) == (405, 720)
+}
+
+test "square crop takes the middle of a picture" {
+    let wide = square_uv(1280.0, 720.0)
+    assert (wide.min.x - 0.21875).abs() < 1e-5
+    assert (wide.max.x - 0.78125).abs() < 1e-5
+    assert wide.min.y == 0.0
+    assert wide.max.y == 1.0
+    let tall = square_uv(480.0, 640.0)
+    assert tall.min.x == 0.0
+    assert tall.max.x == 1.0
+    assert (tall.min.y - 0.125).abs() < 1e-5
+    let square = square_uv(400.0, 400.0)
+    assert square.min.x == 0.0
+    assert square.min.y == 0.0
+    assert square.max.x == 1.0
+    assert square.max.y == 1.0
+    let empty = square_uv(0.0, 10.0)
+    assert empty.min.x == 0.0
+    assert empty.max.x == 1.0
+}
+
+test "the progress arc runs clockwise from the top" {
+    let center = Point.new(100.0, 100.0)
+    let quarter = arc(center, 50.0, 0.25)
+    let first = quarter[0]
+    let last = quarter[quarter.len() - 1]
+    assert (first.x - 100.0).abs() < 1e-3
+    assert (first.y - 50.0).abs() < 1e-3
+    assert (last.x - 150.0).abs() < 1e-3
+    assert (last.y - 100.0).abs() < 1e-3
+    let full = arc(center, 50.0, 1.0)
+    let end = full[full.len() - 1]
+    assert (end.x - full[0].x).abs() < 1e-3
+    assert (end.y - full[0].y).abs() < 1e-3
+}
+
+test "a failed sound output retries with doubling backoff" {
+    assert sound_retry_wait(.None) == 1000
+    assert sound_retry_wait(.Some(1000)) == 2000
+    assert sound_retry_wait(.Some(2000)) == 4000
+    assert sound_retry_wait(.Some(16000)) == 30000
+    assert sound_retry_wait(.Some(30000)) == 30000
+}

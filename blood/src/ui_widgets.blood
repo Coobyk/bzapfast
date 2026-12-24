@@ -1,0 +1,453 @@
+//! Shared widget sizing, layout and text-run state helpers.
+//!
+//! Ported from the pure logic of the Rust `src/ui/widgets.rs`: the scrolling
+//! text run clock, the menu letter navigation helpers and width formulas, the
+//! badge label, the delivery-mark mapping, avatar placeholders, the dialog
+//! scroll height, and the bubble and Messages balloon geometry constants.
+//!
+//! Skipped, since they draw egui widgets or read its layout:
+//!
+//! - `Line` (its `size`, `paint` and `show`), `paragraph`, `line`, `rtl_line`,
+//!   `rich_text` and `selectable_rich_text`: egui galleys, colour emoji
+//!   placement, bidi layout, text selection and painting;
+//! - `scrolling_text` itself: widget allocation, clipping, fades, temp data
+//!   ids and repaint scheduling (the clock is [`scroll_offset`]);
+//! - `file_image`, `scaled_image`, `avatar`, `clickable_avatar`,
+//!   `paint_avatar` and `paint_disappearing_badge`: images, textures and
+//!   painting;
+//! - `ticks`, `ticks_in`, `badge`, `icon_badge`, `mention_badge`,
+//!   `unread_dot` and `unread_indicator`: painting and layout; their labels
+//!   and marks are [`badge_label`] and [`tick_status`];
+//! - `scroll_offset_later`, `take_scroll_offset` and `pending_offset_id`:
+//!   egui memory ids;
+//! - `menu_width`'s and `submenu_width`'s label measurement: egui lays out the
+//!   labels; the caller passes the widest measured width to [`menu_width`] and
+//!   [`submenu_width`];
+//! - `submenu`, `menu_item`, `menu_item_enabled`, `menu_item_response`,
+//!   `menu_item_named`, `menu_item_focusable`, `menu_separator`, `raised`,
+//!   `menu_frame` and `empty_state`: widgets and painting;
+//! - `MenuRow`, `MenuRows`, `menu_rows_id`, `note_menu_row`, `last_menu_rows`,
+//!   `menu_letters`, `take_typed` and `types_a_character`: egui input, focus
+//!   and temp memory; the letter matching is [`first_letter`],
+//!   [`fold_letter`] and [`next_with_letter`];
+//! - `ink_middle`, `search_galley_id` and `search_field`: galleys, egui ids
+//!   and input widgets;
+//! - `switch`, `credit`, `setting_row`, `paint_vertical_gradient`,
+//!   `row_highlight`, `highlight_card`, `round_check`, `dialog_row_highlight`,
+//!   `fade_right`, `fade_left`, `fade_top`, `fade_bottom`, `vertical_fade`,
+//!   `chip_scroll_row`, `paint_shadow_below`, `paint_edge_beside`,
+//!   `paint_shadow_beside` and `shadow_mesh`: painting and scrolling;
+//! - `bubble_shape`, `soft_triangle`, `chip`, `filter_chip`, `unread_chip`,
+//!   `dotted_chip` and `unread_chats_label`: colour, translation and painting;
+//!   the corner geometry stays here as [`bubble_corners`].
+
+namespace zapfast_ui.ui_widgets
+
+/// How long a scrolling text rests at each end before it moves, in seconds.
+pub const SCROLL_REST: f64 = 3.0
+/// The average speed of a scrolling text crossing, in points a second.
+pub const SCROLL_SPEED: f64 = 40.0
+/// How wide the faded edge of a scrolling text is where it is cut.
+pub const SCROLL_FADE: f32 = 24.0
+
+/// Where a line `overflow` points wider than its room is `elapsed` seconds
+/// after it appeared: how far it has moved left, and how long until it next
+/// needs repainting, in nanoseconds. It rests at its start, eases across to
+/// its end, rests there, and eases back, over and over.
+pub fn scroll_offset(elapsed: f64, overflow: f32) -> (f32, Option<i64>) {
+    if overflow <= 0.0 {
+        return (0.0, .None)
+    }
+    let travel = overflow.to_f64() / SCROLL_SPEED
+    let cycle = 2.0 * (SCROLL_REST + travel)
+    let phase = std.f64.rem_euclid(std.f64.max(elapsed, 0.0), cycle)
+    if phase < SCROLL_REST {
+        (0.0, .Some(seconds_to_ns(SCROLL_REST - phase)))
+    } else if phase < SCROLL_REST + travel {
+        (crossing(phase - SCROLL_REST, travel, overflow), .Some(0))
+    } else if phase < 2.0 * SCROLL_REST + travel {
+        (
+            overflow,
+            .Some(seconds_to_ns(2.0 * SCROLL_REST + travel - phase)),
+        )
+    } else {
+        let back = phase - 2.0 * SCROLL_REST - travel
+        (overflow - crossing(back, travel, overflow), .Some(0))
+    }
+}
+
+/// Smoothstep: starts and stops gently, as fast as [`SCROLL_SPEED`] on
+/// average.
+priv fn crossing(at: f64, travel: f64, overflow: f32) -> f32 {
+    let t = std.f64.clamp(at / travel, 0.0, 1.0)
+    (t * t * (3.0 - 2.0 * t)).to_f32() * overflow
+}
+
+priv fn seconds_to_ns(seconds: f64) -> i64 {
+    (seconds * 1_000_000_000.0).to_i64()
+}
+
+/// How much of a scrolling line is hidden past the left edge: right-to-left
+/// text starts at its right edge, where it begins.
+pub fn scroll_shift(overflow: f32, travelled: f32, rtl: bool) -> f32 {
+    if rtl {
+        std.f32.max(overflow, 0.0) - travelled
+    } else {
+        travelled
+    }
+}
+
+/// How strongly a fade shows for `hidden` points of text past the edge,
+/// across a fade `fade` points wide.
+pub fn fade_strength(hidden: f32, fade: f32) -> f32 {
+    std.f32.clamp(hidden / fade, 0.0, 1.0)
+}
+
+/// The letter a label is found by: its first letter or digit, past any emoji,
+/// quote, symbol or direction mark before it.
+pub fn first_letter(label: str) -> Option<std.text.Char> {
+    for letter in label.chars() {
+        if std.text.is_alphanumeric(letter) {
+            return .Some(fold_letter(letter))
+        }
+    }
+    .None
+}
+
+/// A letter as letter navigation compares it: in lower case, and an alef
+/// with a hamza or madda as the plain alef, the key most layouts type it
+/// with.
+pub fn fold_letter(letter: std.text.Char) -> std.text.Char {
+    if letter == std.text.Char(0x623)
+        || letter == std.text.Char(0x625)
+        || letter == std.text.Char(0x622)
+        || letter == std.text.Char(0x671)
+    {
+        return std.text.Char(0x627)
+    }
+    std.text.lower_char(letter)
+}
+
+/// The index of the next of `letters` after `from` (from the start when
+/// None) that is `typed`, wrapping; `from` itself when it is the only one.
+/// None when no row starts with it.
+pub fn next_with_letter(
+    letters: [Option<std.text.Char>],
+    from: Option<u64>,
+    typed: std.text.Char,
+) -> Option<u64> {
+    if !std.text.is_alphanumeric(typed) {
+        return .None
+    }
+    let folded = fold_letter(typed)
+    let count = letters.len()
+    if count == 0 {
+        return .None
+    }
+    let start = match from {
+        .Some(index) => (index + 1) % count,
+        .None => 0,
+    }
+    let step: u64 = 0
+    while step < count {
+        let index = (start + step) % count
+        if letters[index] is .Some(letter) {
+            if letter == folded {
+                return .Some(index)
+            }
+        }
+        step += 1
+    }
+    .None
+}
+
+/// A badge's count, capped at "99+".
+pub fn badge_label(count: u64) -> str {
+    if count > 99 {
+        "99+"
+    } else {
+        "${count}"
+    }
+}
+
+/// Height of an icon badge, without its ring.
+pub const ICON_BADGE_HEIGHT: f32 = 14.0
+/// The ring around an icon badge, in the colour behind it.
+pub const ICON_BADGE_RING: f32 = 1.5
+
+/// The mark for a delivery state, if it has one: a clock while sending, one
+/// tick when sent, two ticks when delivered, read or played, and an alert
+/// when sending failed. Matches fastframe-ui's `MessageStatus`.
+@derive(Copy, Eq)
+pub enum StatusMark {
+    Sending,
+    Sent,
+    Delivered,
+    Read,
+    Played,
+    Failed,
+}
+
+/// The mark for a delivery state, if it has one.
+pub fn tick_status(status: zapfast_ui.model.Delivery) -> Option<StatusMark> {
+    match status {
+        .None => .None,
+        .Pending => .Some(.Sending),
+        .Sent => .Some(.Sent),
+        .Delivered => .Some(.Delivered),
+        .Read => .Some(.Read),
+        .Played => .Some(.Played),
+        .Failed => .Some(.Failed),
+    }
+}
+
+/// What an avatar without a picture shows on its coloured circle.
+pub enum Placeholder {
+    Icon(zapfast_ui.theme.Icon),
+    Initials(str),
+}
+
+/// A group gets the people icon. A person known only by their number gets
+/// the person icon: a number's first and last digits would read as a country
+/// code they are not (#1209). Everyone else gets their initials.
+pub fn placeholder(name: str, id: str) -> Placeholder {
+    if zapfast_ui.model.ChatKind.from_id(id) == .Group {
+        .Icon(zapfast_ui.theme.Icon.Users)
+    } else if zapfast_ui.model.is_number_only(name) {
+        .Icon(zapfast_ui.theme.Icon.User)
+    } else {
+        .Initials(zapfast_ui.util.initials(name))
+    }
+}
+
+/// What `menu_frame` adds to a menu's width: its 6-point margin and its
+/// 1-point stroke, on each side.
+pub const MENU_FRAME_EXTRA: f32 = 2.0 * (6.0 + 1.0)
+/// The room a submenu leaves between itself and the window's edges.
+pub const SUBMENU_WINDOW_GAP: f32 = 8.0
+
+/// Minimum width needed for menu labels, given the widest label's measured
+/// width.
+pub fn menu_width(widest_label: f32, icons: bool) -> f32 {
+    let icon_room = if icons { 26.0 } else { 0.0 }
+    widest_label + icon_room + 20.0 + MENU_FRAME_EXTRA
+}
+
+/// The width of a submenu's rows: as wide as the widest of its labels, but
+/// never wider than the window, where a long label ends in an ellipsis instead
+/// of running off screen.
+pub fn submenu_width(widest_label: f32, content_width: f32) -> f32 {
+    let fit = menu_width(widest_label, true) - MENU_FRAME_EXTRA
+    let room = content_width - MENU_FRAME_EXTRA - 2.0 * SUBMENU_WINDOW_GAP
+    std.f32.min(fit, std.f32.max(room, 0.0))
+}
+
+/// How much of the window's height a dialog's title and whatever stays in
+/// place above the scroll area takes.
+pub const DIALOG_WINDOW_MARGIN: f32 = 158.0
+/// The tallest a dialog's scrolling body grows before it scrolls.
+pub const DIALOG_SCROLL_CAP: f32 = 592.0
+/// The shortest a dialog's scrolling body is given.
+pub const DIALOG_SCROLL_MIN: f32 = 100.0
+
+/// The height of a dialog's scrolling body: it grows with the content until
+/// the whole dialog takes the window's height less a margin, up to a cap, and
+/// then scrolls. `above` is what the dialog has laid out above the scroll
+/// area, its title and anything else that stays in place.
+pub fn dialog_scroll_height(content_height: f32, above: f32) -> f32 {
+    let above = std.f32.max(above, 0.0)
+    let by_window = content_height - DIALOG_WINDOW_MARGIN - above
+    let by_cap = DIALOG_SCROLL_CAP - above
+    std.f32.max(std.f32.min(by_window, by_cap), DIALOG_SCROLL_MIN)
+}
+
+/// How far the shadow of a bar or panel reaches over the content beside it.
+pub const SHADOW_REACH: f32 = 9.0
+
+/// The author's website, linked from the credit line.
+pub const AUTHOR_URL: str = "https://paolino.me"
+
+/// Corner radius of a message bubble.
+pub const BUBBLE_RADIUS: u8 = 10
+/// How far a bubble's tail reaches out from its side.
+pub const TAIL_WIDTH: f32 = 8.0
+/// How far down a bubble's tail reaches from its top.
+pub const TAIL_HEIGHT: f32 = 11.0
+
+/// The side a message bubble's tail leaves.
+@derive(Copy, Eq)
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// A message bubble's four corner radii.
+@derive(Copy, Eq)
+pub struct BubbleCorners {
+    pub nw: u8 = BUBBLE_RADIUS
+    pub ne: u8 = BUBBLE_RADIUS
+    pub sw: u8 = BUBBLE_RADIUS
+    pub se: u8 = BUBBLE_RADIUS
+}
+
+/// The corners of a message bubble: the one its tail leaves is square.
+pub fn bubble_corners(tail: Option<Side>) -> BubbleCorners {
+    let corners = BubbleCorners {}
+    if tail == .Some(.Left) {
+        corners.nw = 0
+    } else if tail == .Some(.Right) {
+        corners.ne = 0
+    }
+    corners
+}
+
+/// The size of a message's text in ZapFast, every theme alike.
+pub const MESSAGE_TEXT_SIZE: f32 = 14.5
+/// Messages' own text size, which its balloon geometry is drawn for.
+pub const MESSAGES_TEXT_SIZE: f32 = 13.0
+/// How much larger than Messages' own a ZapFast balloon is drawn: its
+/// geometry keeps Apple's proportions to the text it holds.
+pub const MESSAGES_SCALE: f32 = MESSAGE_TEXT_SIZE / MESSAGES_TEXT_SIZE
+/// How round a picture without a bubble is in the Messages style: a single
+/// line's corner, [`BALLOON_PILL_RADIUS`] at [`MESSAGES_SCALE`], rounded.
+pub const MESSAGES_BUBBLE_RADIUS: u8 = 15
+
+/// A single line's corner radius of the Messages balloon: half the 27-point
+/// line.
+pub const BALLOON_PILL_RADIUS: f32 = 13.5
+/// A multi-line balloon's continuous corner, this far each way.
+pub const BALLOON_CORNER: f32 = 14.0
+/// How far above the balloon's bottom edge the tail leaves its side.
+pub const BALLOON_TAIL_RISE: f32 = 7.5
+/// The tail's tip: how far out past the body's side and how far up from its
+/// bottom edge.
+pub const BALLOON_TIP: [f32; 2] = [4.7935, 0.3958611]
+
+test "a scrolling line rests at each end and crosses in between" {
+    let idle = scroll_offset(10.0, 0.0)
+    assert idle.0 == 0.0
+    assert idle.1 is .None
+
+    // 80 points over: two seconds each way, a ten-second round trip.
+    let at_start = scroll_offset(0.0, 80.0)
+    assert at_start.0 == 0.0
+    assert at_start.1 == .Some(3_000_000_000)
+    assert scroll_offset(2.0, 80.0).0 == 0.0
+
+    let middle = scroll_offset(4.0, 80.0)
+    assert std.f32.abs(middle.0 - 40.0) < 0.0001
+    assert middle.1 == .Some(0)
+
+    let early = scroll_offset(3.2, 80.0).0
+    assert early < 80.0 * 0.1 / 2.0
+
+    let at_end = scroll_offset(5.0, 80.0)
+    assert at_end.0 == 80.0
+    assert at_end.1 == .Some(3_000_000_000)
+    assert scroll_offset(7.5, 80.0).0 == 80.0
+
+    assert std.f32.abs(scroll_offset(9.0, 80.0).0 - 40.0) < 0.0001
+    assert scroll_offset(10.0, 80.0).0 == 0.0
+    assert std.f32.abs(scroll_offset(14.0, 80.0).0 - 40.0) < 0.0001
+
+    assert scroll_shift(80.0, 20.0, false) == 20.0
+    assert scroll_shift(80.0, 20.0, true) == 60.0
+    assert scroll_shift(0.0, 0.0, true) == 0.0
+    assert std.f32.abs(fade_strength(10.0, 24.0) - 10.0 / 24.0) < 0.0001
+    assert fade_strength(30.0, 24.0) == 1.0
+}
+
+test "menu letter navigation folds alefs and wraps" {
+    if first_letter("  (Reply)") is .Some(letter) {
+        assert letter == std.text.Char('r')
+    } else {
+        assert false
+    }
+    if first_letter("123") is .Some(letter) {
+        assert letter == std.text.Char('1')
+    } else {
+        assert false
+    }
+    assert first_letter("  !!!") is .None
+
+    let hamza = first_letter("أحمد")
+    let plain = first_letter("احمد")
+    if hamza is .Some(first) && plain is .Some(second) {
+        assert first == second
+    } else {
+        assert false
+    }
+
+    let r = std.text.Char('r')
+    let c = std.text.Char('c')
+    let letters: [Option<std.text.Char>; 3] = [.Some(r), .Some(c), .Some(r)]
+    assert next_with_letter(letters, .None, r) == .Some(0)
+    assert next_with_letter(letters, .Some(0), r) == .Some(2)
+    assert next_with_letter(letters, .Some(2), r) == .Some(0)
+    assert next_with_letter(letters, .None, std.text.Char('c')) == .Some(1)
+    assert next_with_letter(letters, .None, std.text.Char('x')) is .None
+    assert next_with_letter(letters, .None, std.text.Char(' ')) is .None
+    assert next_with_letter([], .None, r) is .None
+}
+
+test "badge labels cap at ninety-nine plus" {
+    assert badge_label(0) == "0"
+    assert badge_label(99) == "99"
+    assert badge_label(100) == "99+"
+    assert badge_label(1_000) == "99+"
+}
+
+test "delivery states map to their tick marks" {
+    assert tick_status(.None) is .None
+    assert tick_status(.Pending) == .Some(.Sending)
+    assert tick_status(.Sent) == .Some(.Sent)
+    assert tick_status(.Delivered) == .Some(.Delivered)
+    assert tick_status(.Read) == .Some(.Read)
+    assert tick_status(.Played) == .Some(.Played)
+    assert tick_status(.Failed) == .Some(.Failed)
+}
+
+test "a number-only avatar shows the person icon" {
+    let person = "4915123456789@s.whatsapp.net"
+    for number in ["+49 151 23456789", "+1 (555) 010-4477", "+55∙∙∙∙∙∙∙∙12"] {
+        assert placeholder(number, person) is .Icon(zapfast_ui.theme.Icon.User)
+    }
+    let named = placeholder("Ada Lovelace", person)
+    assert named is .Initials("AL")
+    let digits = placeholder("Agent 47", person)
+    assert digits is .Initials("A4")
+    assert placeholder("+49 151 23456789", "120363000000000000@g.us") is .Icon(
+        zapfast_ui.theme.Icon.Users,
+    )
+}
+
+test "menu and dialog widths follow their labels and the window" {
+    assert std.f32.abs(menu_width(100.0, false) - 134.0) < 0.0001
+    assert std.f32.abs(menu_width(100.0, true) - 160.0) < 0.0001
+    assert std.f32.abs(submenu_width(100.0, 1600.0) - 146.0) < 0.0001
+    assert std.f32.abs(submenu_width(100.0, 170.0) - 140.0) < 0.0001
+    assert submenu_width(100.0, 10.0) == 0.0
+
+    assert std.f32.abs(dialog_scroll_height(1_000.0, 100.0) - 492.0) < 0.0001
+    assert dialog_scroll_height(300.0, 100.0) == 100.0
+    assert std.f32.abs(dialog_scroll_height(1_000.0, -50.0) - 592.0) < 0.0001
+}
+
+test "a bubble tail squares its own corner" {
+    let round = bubble_corners(.None)
+    assert round == BubbleCorners {}
+    let left = bubble_corners(.Some(.Left))
+    assert left.nw == 0
+    assert left.ne == BUBBLE_RADIUS
+    assert left.sw == BUBBLE_RADIUS
+    assert left.se == BUBBLE_RADIUS
+    let right = bubble_corners(.Some(.Right))
+    assert right.nw == BUBBLE_RADIUS
+    assert right.ne == 0
+    assert right.sw == BUBBLE_RADIUS
+    assert right.se == BUBBLE_RADIUS
+
+    assert std.f32.abs(MESSAGES_SCALE - MESSAGE_TEXT_SIZE / MESSAGES_TEXT_SIZE) < 0.0001
+    assert MESSAGES_BUBBLE_RADIUS == 15
+    assert std.f32.abs(BALLOON_PILL_RADIUS * MESSAGES_SCALE - 15.0577) < 0.001
+}

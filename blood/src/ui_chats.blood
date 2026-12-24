@@ -1,0 +1,957 @@
+//! The chat list: filtering, ordering, grouping and the state of each row.
+//!
+//! Ported from the pure logic of the Rust `src/ui/chats.rs` (and the list
+//! shaping it calls in `App::visible_chats` and `App::unread_chats`): the
+//! header buttons, the filter chips and their counts, which list a page
+//! shows, the empty states, the list's search and filter and ordering,
+//! the scroll arithmetic, the row's badges and announcement, and the
+//! collapsed rail's geometry.
+//!
+//! Skipped, since they draw egui widgets or query the app:
+//!
+//! - `show`, `full_show`, `list`, `results`, `starred_list`, `all_unread_list`,
+//!   `locked_list`, `compact_list` and every row painter (`row`,
+//!   `starred_row`, `all_unread_row`, `compact_row`, `paint_row_head`): egui
+//!   panels, scrolling, virtualised rows, painting, input, tooltips, focus and
+//!   `Action` pushes;
+//! - the preview renderer (`row`'s typing, draft and last-message branches and
+//!   `full_preview_tooltip`): widgets, markup, mentions and translation;
+//! - `search_keyboard`: reading egui's keys, focus and memory;
+//! - `header`, `macos_header`, `search_and_filters`, `filter_chips` and
+//!   `filter_chips`' context menu: widget drawing and the label chip row;
+//! - `context_menu`, `sound_menu`, `mute_menu` and `voice_speed_menu`: menu
+//!   widgets and the actions they queue;
+//! - `chat_row_id`, `chat_menu_id`, `filter_chip_id`, `compact_chat_id`,
+//!   `shared_offset_id`, `slide_copy_id` and `list_offset_id`: they mint
+//!   egui ids;
+//! - `gettext` lookups: the constants here are the source strings.
+
+namespace zapfast_ui.ui_chats
+
+/// The size of the header buttons' icons.
+pub const HEADER_ICON: f32 = 18.0
+/// What the list header's first row needs beside the caption buttons
+/// ZapFast draws: the title and its buttons.
+pub const LIST_HEADER_MIN_CONTENT: f32 = 230.0
+/// Width of the fade over the filter chips' right edge.
+pub const CHIP_FADE: f32 = 16.0
+/// The least width of a chat's context menu.
+pub const MENU_MIN_WIDTH: f32 = 190.0
+/// Width of the full-preview tooltip.
+pub const FULL_PREVIEW_WIDTH: f32 = 360.0
+/// Most lines the full-preview tooltip shows.
+pub const FULL_PREVIEW_ROWS: u64 = 12
+/// Most characters of the full message the tooltip takes.
+pub const FULL_PREVIEW_CHARS: u64 = 2_000
+/// Side of the account badge on an all-accounts unread row.
+pub const ACCOUNT_BADGE: f32 = 20.0
+/// Height of one avatar cell in the collapsed list.
+pub const COMPACT_CELL: f32 = 52.0
+/// Avatar size inside a collapsed cell.
+pub const COMPACT_AVATAR: f32 = 36.0
+/// Height of the fade over the rail's avatars where they scroll on.
+pub const COMPACT_FADE: f32 = 16.0
+
+/// A button on the right of the chat list header, rightmost first.
+@derive(Copy, Eq)
+pub enum HeaderButton {
+    NewChat,
+    NewCall,
+    NewStatus,
+    RefreshCommunities,
+    HideList,
+}
+
+/// The right-to-left list of buttons on the chat list header.
+pub fn header_buttons(calls: bool, narrow: bool) -> Vec<HeaderButton> {
+    if calls {
+        return [.NewCall]
+    }
+    let buttons: Vec<HeaderButton> = [.NewChat]
+    if !narrow {
+        buttons.push(.HideList)
+    }
+    buttons
+}
+
+/// The buttons the list header draws for what it shows: none over the
+/// new-call list or the starred messages, whose Back leads out of them.
+pub fn list_header_buttons(
+    page: zapfast_ui.model.Page,
+    new_call: bool,
+    show_starred: bool,
+    show_all_unread: bool,
+    narrow: bool,
+) -> Vec<HeaderButton> {
+    if page == .Communities {
+        return [.RefreshCommunities]
+    }
+    let calls = page == .Calls
+    if page == .Updates {
+        return [.NewStatus]
+    }
+    if (calls && new_call) || (!calls && (show_starred || show_all_unread)) {
+        return []
+    }
+    header_buttons(calls, narrow)
+}
+
+/// Whether the list column shows every account's unread chats.
+pub fn every_accounts_unread(page: zapfast_ui.model.Page, show_all_unread: bool) -> bool {
+    page != .Calls && show_all_unread
+}
+
+/// The header's title beside our avatar: the tab the list shows.
+pub fn tab_title(page: zapfast_ui.model.Page) -> str {
+    match page {
+        .Calls => "Calls",
+        .Updates => "Updates",
+        .Communities => "Communities",
+        _ => "Chats",
+    }
+}
+
+/// How wide `count` items `edge` points wide are with `spacing` between them.
+pub fn row_width(count: u64, edge: f32, spacing: f32) -> f32 {
+    if count == 0 {
+        return 0.0
+    }
+    count.to_f32() * edge + (count - 1).to_f32() * spacing
+}
+
+/// Whether a title `width` points wide fits in `available` beside a row of
+/// buttons `buttons` points wide, with `spacing` between the two.
+pub fn title_fits(width: f32, available: f32, buttons: f32, spacing: f32) -> bool {
+    width + spacing + buttons <= available
+}
+
+/// What one filter chip shows and what clicking it does.
+@derive(Eq)
+pub struct Chip {
+    pub filter: zapfast_ui.model.ChatFilter = .All
+    /// Unread chats the chip counts; zero on All, which shows no count.
+    pub count: u64 = 0
+    pub selected: bool = false
+    /// The filter a click selects; a second click on the selected chip returns
+    /// to every chat.
+    pub next: zapfast_ui.model.ChatFilter = .All,
+}
+
+/// Whether the filter chip row is shown at all.
+pub fn show_filter_chips(
+    show_starred: bool,
+    locked_folder_open: bool,
+    search: str,
+) -> bool {
+    if show_starred {
+        return false
+    }
+    if !locked_folder_open && !search.trim().is_empty() {
+        return false
+    }
+    true
+}
+
+/// Unarchived chats with unread messages that a filter would list.
+pub fn unread_chats(chats: Vec<zapfast_ui.model.Chat>, filter: zapfast_ui.model.ChatFilter) -> u64 {
+    let count: u64 = 0
+    for chat in chats {
+        if !chat.archived && !chat.locked && chat.looks_unread() && filter.matches(chat) {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// The chips under the search field, in [`ChatFilter.EVERY`] order.
+pub fn filter_chips(
+    chats: Vec<zapfast_ui.model.Chat>,
+    chat_filter: zapfast_ui.model.ChatFilter,
+    label_filter: Option<str>,
+    show_archived: bool,
+    locked_folder_open: bool,
+) -> Vec<Chip> {
+    let chips: Vec<Chip> = []
+    for filter in zapfast_ui.model.ChatFilter.EVERY {
+        let count = if filter == .All { 0 } else { unread_chats(chats.clone(), filter) }
+        let selected = !locked_folder_open
+            && !show_archived
+            && label_filter is .None
+            && chat_filter == filter
+        let next = if selected { zapfast_ui.model.ChatFilter.All } else { filter }
+        chips.push(Chip { filter: filter, count: count, selected: selected, next: next })
+    }
+    chips
+}
+
+/// Whether every channel in the list is muted at `now`; the Channels chip's
+/// context menu then offers to unmute them, otherwise to mute them.
+pub fn all_channels_muted(chats: Vec<zapfast_ui.model.Chat>, now: i64) -> bool {
+    for chat in chats {
+        if chat.is_channel() && !chat.muted(now) {
+            return false
+        }
+    }
+    true
+}
+
+/// Which list the chat column shows under its header.
+@derive(Eq)
+pub enum ListMode {
+    AllUnread,
+    LockedFolder,
+    /// The typed secret code reveals only the way into the locked folder.
+    LockedEntry,
+    Starred,
+    SearchResults,
+    Chats,
+}
+
+/// The order the list's branches are checked in `list`.
+pub fn list_mode(
+    show_all_unread: bool,
+    locked_folder_open: bool,
+    secret_code_matched: bool,
+    show_starred: bool,
+    search: str,
+) -> ListMode {
+    if show_all_unread {
+        return .AllUnread
+    }
+    if locked_folder_open {
+        return .LockedFolder
+    }
+    if secret_code_matched {
+        return .LockedEntry
+    }
+    if show_starred {
+        return .Starred
+    }
+    if !search.trim().is_empty() {
+        return .SearchResults
+    }
+    .Chats
+}
+
+/// The title and body of the main list's empty state.
+@derive(Eq)
+pub struct EmptyState {
+    pub title: str = ""
+    pub body: str = "",
+}
+
+/// What the main list says when no chat passes the search, folder and filter.
+pub fn empty_state(
+    show_archived: bool,
+    filter: zapfast_ui.model.ChatFilter,
+    syncing: bool,
+) -> EmptyState {
+    if show_archived {
+        return EmptyState {
+            title: "Nothing archived",
+            body: "Archived chats appear here.",
+        }
+    }
+    if filter != .All {
+        let title = match filter {
+            .Unread => "No unread chats",
+            .Private => "No private chats",
+            .Channels => "No channels",
+            .Favorites => "No favorites yet",
+            _ => "No groups",
+        }
+        return EmptyState { title: title, body: "Choose All to see every chat." }
+    }
+    if syncing {
+        return EmptyState {
+            title: "Loading your chats",
+            body: "Receiving history from your phone.",
+        }
+    }
+    EmptyState {
+        title: "No chats yet",
+        body: "Use New chat to message a contact or yourself.",
+    }
+}
+
+/// The three sections of the search results, in the order they are drawn.
+@derive(Copy, Eq)
+pub enum ResultSection {
+    Chats,
+    Messages,
+    Contacts,
+}
+
+/// The search results' sections that have rows.
+pub fn result_sections(
+    has_chats: bool,
+    has_hits: bool,
+    has_contacts: bool,
+    offer_self: bool,
+) -> Vec<ResultSection> {
+    let sections: Vec<ResultSection> = []
+    if has_chats {
+        sections.push(.Chats)
+    }
+    if has_hits {
+        sections.push(.Messages)
+    }
+    if has_contacts || offer_self {
+        sections.push(.Contacts)
+    }
+    sections
+}
+
+/// Whether the search results are empty: no chats, messages or contacts, and
+/// no offer to message ourselves.
+pub fn no_results(has_chats: bool, has_hits: bool, has_contacts: bool, offer_self: bool) -> bool {
+    !has_chats && !has_hits && !has_contacts && !offer_self
+}
+
+/// The state the list filters and sorts with. The caller fills it from the
+/// account (`App::visible_chat_indices`).
+pub struct Query {
+    pub search: str = ""
+    pub show_archived: bool = false
+    pub chat_filter: zapfast_ui.model.ChatFilter = .All
+    pub label_filter: Option<str> = .None
+    pub open_chat: Option<str> = .None,
+    /// The folder is unlocked, so its chats are listed.
+    pub locked_folder_open: bool = false,
+    /// The locked folder is open as a folder but its secret code was not
+    /// typed, where search text is treated as the code, not a query.
+    pub locked_folder: bool = false,
+    /// Parent chat ids of communities, which the list leaves out.
+    pub community_parents: Vec<str> = []
+    /// Unread chats the reader asked to keep in the Unread chip.
+    pub unread_kept: Vec<str> = []
+    /// Chats with a parked draft (or the open chat with unsent text).
+    pub drafts: Vec<str> = []
+}
+
+/// Whether a chat is an unlisted stranger: a direct chat never written to,
+/// not pinned, favourite, unread, labelled, locked or holding a draft. The
+/// main list hides them unless searched for or open.
+pub fn unlisted_stranger(chat: zapfast_ui.model.Chat, has_draft: bool) -> bool {
+    chat.kind == .Direct
+        && chat.never_messaged()
+        && !chat.pinned
+        && !chat.favorite
+        && !chat.looks_unread()
+        && chat.labels.is_empty()
+        && !chat.locked
+        && !has_draft
+}
+
+/// Whether the list keeps the phone's favorites order instead of the latest
+/// activity, so a sent message does not move its chat up.
+pub fn favorites_order(q: Query) -> bool {
+    q.label_filter is .None
+        && q.chat_filter == .Favorites
+        && !q.show_archived
+        && zapfast_ui.util.search_key(q.search.trim()).is_empty()
+        && !q.locked_folder_open
+}
+
+/// The searchable title of a chat: its name, or its phone number when it has
+/// none.
+fn chat_title(chat: zapfast_ui.model.Chat) -> str {
+    if !chat.name.is_empty() {
+        return chat.name.clone()
+    }
+    if chat.phone() is .Some(phone) {
+        return "+${phone}"
+    }
+    ""
+}
+
+/// Whether `needle` (a search key) finds the chat in its title, phone, or
+/// last message summary.
+pub fn search_matches_chat(chat: zapfast_ui.model.Chat, needle: str) -> bool {
+    let title = chat_title(chat.clone())
+    if !title.is_empty() {
+        if zapfast_ui.util.search_matches(zapfast_ui.util.search_key(title), needle) {
+            return true
+        }
+    }
+    if chat.phone() is .Some(phone) {
+        if phone.contains(needle) {
+            return true
+        }
+        if zapfast_ui.util.international_phone(phone) is .Some(formatted) {
+            if zapfast_ui.util.search_matches(zapfast_ui.util.search_key(formatted), needle) {
+                return true
+            }
+        }
+    }
+    if chat.last is .Some(last) {
+        if zapfast_ui.util.search_key(last.summary).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `chat` (at `index` in the account's chats) is visible under `q`.
+pub fn chat_visible(chat: zapfast_ui.model.Chat, q: Query, has_draft: bool) -> bool {
+    let needle = zapfast_ui.util.search_key(q.search.trim())
+    let locked = q.locked_folder_open
+    let filtering = !locked && needle.is_empty() && !q.show_archived
+    if chat.is_parent_group || q.community_parents.contains(chat.id) {
+        return false
+    }
+    if chat.locked != locked {
+        return false
+    }
+    if !(locked || chat.archived == q.show_archived || !needle.is_empty()) {
+        return false
+    }
+    let open = q.open_chat is .Some(id) && id == chat.id
+    if !(!needle.is_empty() || open || !unlisted_stranger(chat.clone(), has_draft)) {
+        return false
+    }
+    if filtering {
+        if q.label_filter is .Some(label) {
+            if !chat.labels.contains(label) {
+                return false
+            }
+        } else if !q.chat_filter.matches(chat.clone()) {
+            if !(q.chat_filter == .Unread && q.unread_kept.contains(chat.id)) {
+                return false
+            }
+        }
+    }
+    // Inside the locked folder the typed text is the secret code, not a
+    // query to match.
+    if q.locked_folder && !q.locked_folder_open {
+        return true
+    }
+    if needle.is_empty() {
+        return true
+    }
+    search_matches_chat(chat, needle)
+}
+
+/// One chat with its position in the account's list, while sorting.
+struct Positioned {
+    index: u64
+    chat: zapfast_ui.model.Chat
+}
+
+/// The indices of the chats the main list shows, in the order it shows them:
+/// pins first (newest pin first), then parked drafts and latest activity, or
+/// the phone's favorites order for the Favorites chip.
+pub fn visible_order(chats: Vec<zapfast_ui.model.Chat>, q: Query) -> Vec<u64> {
+    let entries: Vec<Positioned> = []
+    let index: u64 = 0
+    let drafts = q.drafts.clone()
+    let query = q.clone()
+    for chat in chats {
+        if chat_visible(chat.clone(), query.clone(), drafts.contains(chat.id)) {
+            entries.push(Positioned { index: index, chat: chat.clone() })
+        }
+        index = index + 1
+    }
+    let fav = favorites_order(q.clone())
+    entries.sort_by { a, b =>
+        if a.chat.pinned != b.chat.pinned {
+            if a.chat.pinned { .Less } else { .Greater }
+        } else if a.chat.pinned {
+            match b.chat.pinned_at.cmp(a.chat.pinned_at) {
+                .Equal => a.chat.id.cmp(b.chat.id),
+                other => other,
+            }
+        } else if fav {
+            match a.chat.favorite_position.cmp(b.chat.favorite_position) {
+                .Equal => a.chat.id.cmp(b.chat.id),
+                other => other,
+            }
+        } else {
+            let a_draft = drafts.contains(a.chat.id)
+            let b_draft = drafts.contains(b.chat.id)
+            if a_draft != b_draft {
+                if a_draft { .Less } else { .Greater }
+            } else {
+                match b.chat.last_activity.cmp(a.chat.last_activity) {
+                    .Equal => a.chat.id.cmp(b.chat.id),
+                    other => other,
+                }
+            }
+        }
+    }
+    let order: Vec<u64> = []
+    for entry in entries {
+        order.push(entry.index)
+    }
+    order
+}
+
+/// The narrow-window list's row state: what the row draws beside its preview.
+@derive(Eq)
+pub struct RowState {
+    pub selected: bool = false
+    pub muted: bool = false
+    pub unread: bool = false
+    /// The unread count, or zero for marked-unread without a count.
+    pub count: u32 = 0
+    pub marked_unread: bool = false
+    /// A mention calls even in a muted chat.
+    pub mention: bool = false
+    pub disappearing: bool = false,
+    pub pinned: bool = false,
+    /// When the chat last moved, for the time in its corner; 0 for none.
+    pub last_activity: i64 = 0,
+}
+
+/// Whether a chat row is selected. While searching, the result reached with
+/// the arrows is the selection; before any arrow press it stays the open
+/// chat, as a click leaves it.
+pub fn row_selected(
+    chat_id: str,
+    search: str,
+    search_selected: Option<str>,
+    open_chat: Option<str>,
+) -> bool {
+    let searching = !search.trim().is_empty()
+    let target = if searching && search_selected is .Some(id) {
+        search_selected
+    } else {
+        open_chat
+    }
+    target is .Some(id) && id == chat_id
+}
+
+/// The row's badge and state flags for `chat` at `now`.
+pub fn row_state(
+    chat: zapfast_ui.model.Chat,
+    selected: bool,
+    now: i64,
+) -> RowState {
+    RowState {
+        selected: selected,
+        muted: chat.muted(now),
+        unread: chat.looks_unread(),
+        count: chat.unread,
+        marked_unread: chat.marked_unread,
+        mention: chat.unread > 0 && chat.unread_mention is .Some,
+        disappearing: chat.disappearing_timer() is .Some,
+        pinned: chat.pinned,
+        last_activity: chat.last_activity,
+    }
+}
+
+/// The state part of a chat row's screen-reader announcement, without the
+/// title. A marked-unread chat with no count never announces zero.
+pub fn unread_state(chat: zapfast_ui.model.Chat) -> str {
+    if chat.marked_unread && chat.unread == 0 {
+        return "unread"
+    }
+    let count = chat.unread
+    let unit = if count == 1 { "message" } else { "messages" }
+    if chat.unread_mention is .Some {
+        return "${count} unread ${unit}, mentioned you"
+    }
+    "${count} unread ${unit}"
+}
+
+/// A chat row's screen-reader announcement: its title and unread state.
+pub fn row_announcement(title: str, chat: zapfast_ui.model.Chat) -> str {
+    "${title}, ${unread_state(chat)}"
+}
+
+/// Which preview line a row shows, in precedence order.
+@derive(Copy, Eq)
+pub enum PreviewKind {
+    Typing,
+    Draft,
+    Last,
+    Empty,
+}
+
+/// The preview a row draws: typing while someone types, else an unsent draft,
+/// else the last message, else nothing.
+pub fn preview_kind(has_typing: bool, has_draft: bool, has_last: bool) -> PreviewKind {
+    if has_typing {
+        return .Typing
+    }
+    if has_draft {
+        return .Draft
+    }
+    if has_last {
+        return .Last
+    }
+    .Empty
+}
+
+/// Whether a row of `height` about to be laid out at `top` lies entirely
+/// outside the viewport whose clip starts at `clip_top` and ends at
+/// `clip_bottom`.
+pub fn offscreen(top: f32, height: f32, clip_top: f32, clip_bottom: f32) -> bool {
+    top + height <= clip_top || top >= clip_bottom
+}
+
+/// Whether the list scrolled to `offset` is near enough its top to follow a
+/// sent message's chat there: at most one row down, so its first row still
+/// shows at least in part.
+pub fn near_top(offset: f32, row_height: f32) -> bool {
+    offset <= row_height
+}
+
+/// Returns the smallest offset that fully reveals a fixed-height row.
+pub fn row_scroll_offset(
+    current: f32,
+    viewport_height: f32,
+    row: u64,
+    row_height: f32,
+    spacing: f32,
+) -> f32 {
+    let top = row.to_f32() * (row_height + spacing)
+    let bottom = top + row_height
+    if top < current {
+        top
+    } else if bottom > current + viewport_height {
+        std.f32.max(bottom - viewport_height, 0.0)
+    } else {
+        current
+    }
+}
+
+/// The collapsed rail's width: the navigation rail's width.
+pub fn compact_width() -> f64 {
+    zapfast_ui.ui_rail.WIDTH
+}
+
+test "header buttons follow the page and the window width" {
+    let calls = header_buttons(true, false)
+    assert calls.len() == 1
+    match calls[0] {
+        .NewCall => assert true
+        _ => assert false,
+    }
+    let wide = header_buttons(false, false)
+    assert wide.len() == 2
+    match wide[0] {
+        .NewChat => assert true
+        _ => assert false,
+    }
+    match wide[1] {
+        .HideList => assert true
+        _ => assert false,
+    }
+    assert header_buttons(false, true).len() == 1
+
+    let communities = list_header_buttons(.Communities, false, false, false, false)
+    assert communities.len() == 1
+    match communities[0] {
+        .RefreshCommunities => assert true
+        _ => assert false,
+    }
+    let updates = list_header_buttons(.Updates, false, false, false, false)
+    assert updates.len() == 1
+    match updates[0] {
+        .NewStatus => assert true
+        _ => assert false,
+    }
+    assert list_header_buttons(.Chats, false, true, false, false).is_empty()
+    assert list_header_buttons(.Chats, false, false, true, false).is_empty()
+    assert list_header_buttons(.Calls, true, false, false, false).is_empty()
+    assert list_header_buttons(.Calls, false, false, false, false).len() == 1
+    assert every_accounts_unread(.Chats, true)
+    assert !every_accounts_unread(.Calls, true)
+    assert tab_title(.Calls) == "Calls"
+    assert tab_title(.Chats) == "Chats"
+}
+
+test "row and title widths and scroll positions" {
+    assert row_width(0, 18.0, 8.0) == 0.0
+    assert row_width(1, 18.0, 8.0) == 18.0
+    assert row_width(3, 18.0, 8.0) == 70.0
+    assert title_fits(100.0, 200.0, 80.0, 8.0)
+    assert !title_fits(113.0, 200.0, 80.0, 8.0)
+
+    assert near_top(68.0, 68.0)
+    assert !near_top(68.5, 68.0)
+
+    // A row already fully in view keeps the offset.
+    assert row_scroll_offset(0.0, 300.0, 2, 68.0, 0.0) == 0.0
+    // A row above the viewport scrolls to its top.
+    assert row_scroll_offset(200.0, 300.0, 1, 68.0, 0.0) == 68.0
+    // A row below scrolls so its bottom meets the viewport's bottom.
+    assert row_scroll_offset(0.0, 100.0, 3, 68.0, 0.0) == 172.0
+    assert row_scroll_offset(0.0, 10.0, 0, 68.0, 0.0) == 58.0
+}
+
+test "filter chips follow the active filter and second click resets" {
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        zapfast_ui.model.Chat {
+            id: "a@s.whatsapp.net",
+            name: "Alice",
+            unread: 2,
+            kind: .Direct,
+        },
+        zapfast_ui.model.Chat {
+            id: "g@g.us",
+            name: "Group",
+            unread: 1,
+            kind: .Group,
+        },
+        zapfast_ui.model.Chat {
+            id: "m@s.whatsapp.net",
+            name: "Muted",
+            unread: 4,
+            archived: true,
+            kind: .Direct,
+        },
+        zapfast_ui.model.Chat {
+            id: "c@newsletter",
+            name: "Channel",
+            unread: 3,
+            kind: .Broadcast,
+        },
+    ]
+    assert show_filter_chips(false, false, "")
+    assert !show_filter_chips(false, false, "ada")
+    assert show_filter_chips(false, true, "secret")
+    assert !show_filter_chips(true, false, "")
+
+    assert unread_chats(chats.clone(), .All) == 2
+    assert unread_chats(chats.clone(), .Unread) == 2
+    assert unread_chats(chats.clone(), .Groups) == 1
+    assert unread_chats(chats.clone(), .Channels) == 1
+    assert unread_chats(chats.clone(), .Private) == 1
+
+    let chips = filter_chips(chats.clone(), .Groups, .None, false, false)
+    assert chips.len() == 6
+    let groups = chips[4].clone()
+    assert groups.filter == .Groups
+    assert groups.count == 1
+    assert groups.selected
+    assert groups.next == .All
+    let all = chips[0].clone()
+    assert !all.selected
+    assert all.next == .All
+    assert unread_chats(chats.clone(), .All) == 2
+    // Unread filter keeps a chat explicitly kept by the reader.
+    let kept = Query {
+        chat_filter: .Unread,
+        unread_kept: ["c@newsletter"],
+    }
+    assert chat_visible(chats[3].clone(), kept, false)
+}
+
+test "list mode picks the first branch in order" {
+    assert list_mode(true, true, true, true, "q") == .AllUnread
+    assert list_mode(false, true, true, true, "q") == .LockedFolder
+    assert list_mode(false, false, true, true, "q") == .LockedEntry
+    assert list_mode(false, false, false, true, "q") == .Starred
+    assert list_mode(false, false, false, false, "q") == .SearchResults
+    assert list_mode(false, false, false, false, "  ") == .Chats
+}
+
+test "empty states name the reason the list is empty" {
+    assert empty_state(true, .All, false).title == "Nothing archived"
+    assert empty_state(false, .Unread, false).title == "No unread chats"
+    assert empty_state(false, .Private, false).title == "No private chats"
+    assert empty_state(false, .Channels, false).title == "No channels"
+    assert empty_state(false, .Favorites, false).title == "No favorites yet"
+    assert empty_state(false, .Groups, false).title == "No groups"
+    assert empty_state(false, .Groups, false).body == "Choose All to see every chat."
+    assert empty_state(false, .All, true).title == "Loading your chats"
+    assert empty_state(false, .All, false).title == "No chats yet"
+}
+
+test "search results group sections and report emptiness" {
+    let sections = result_sections(true, false, true, false)
+    assert sections.len() == 2
+    assert sections[0] == .Chats
+    assert sections[1] == .Contacts
+    let self_only = result_sections(false, false, false, true)
+    assert self_only.len() == 1
+    assert self_only[0] == .Contacts
+    assert result_sections(false, true, false, false)[0] == .Messages
+    assert no_results(false, false, false, false)
+    assert !no_results(false, false, false, true)
+}
+
+test "visible order filters archives, locks, communities, strangers and search" {
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        zapfast_ui.model.Chat {
+            id: "alice@s.whatsapp.net",
+            name: "Alice",
+            last_activity: 100,
+            unread: 1,
+        },
+        zapfast_ui.model.Chat {
+            id: "bob@s.whatsapp.net",
+            name: "Bob",
+            last_activity: 300,
+        },
+        zapfast_ui.model.Chat {
+            id: "archived@s.whatsapp.net",
+            name: "Old",
+            archived: true,
+            last_activity: 50,
+            unread: 1,
+        },
+        zapfast_ui.model.Chat {
+            id: "locked@s.whatsapp.net",
+            name: "Secret",
+            locked: true,
+            last_activity: 400,
+            unread: 1,
+        },
+        zapfast_ui.model.Chat {
+            id: "community@g.us",
+            name: "Community",
+            is_parent_group: true,
+            last_activity: 500,
+        },
+        zapfast_ui.model.Chat {
+            id: "stranger@s.whatsapp.net",
+            name: "Stranger",
+        },
+    ]
+    // Unread keeps Alice and Bob; Bob has the newest activity.
+    let order = visible_order(chats.clone(), Query {})
+    assert order.len() == 2
+    assert order[0] == 1
+    assert order[1] == 0
+    assert chat_visible(chats[3].clone(), Query {}, false) == false
+    assert chat_visible(chats[2].clone(), Query { show_archived: true }, false)
+    assert chat_visible(chats[3].clone(), Query { locked_folder_open: true }, false)
+    // Strangers stay out unless searched for, open, or given a draft.
+    assert !chat_visible(chats[5].clone(), Query {}, false)
+    assert chat_visible(chats[5].clone(), Query {}, true)
+    assert chat_visible(chats[5].clone(), Query { open_chat: .Some("stranger@s.whatsapp.net") }, false)
+    let searched = visible_order(chats.clone(), Query { search: "strang" })
+    assert searched.len() == 1
+    assert searched[0] == 5
+}
+
+test "visible order sorts pins, favorites and drafts" {
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        zapfast_ui.model.Chat {
+            id: "a@s.whatsapp.net",
+            name: "A",
+            last_activity: 100,
+            favorite: true,
+            favorite_position: 2,
+            kind: .Direct,
+        },
+        zapfast_ui.model.Chat {
+            id: "b@s.whatsapp.net",
+            name: "B",
+            last_activity: 300,
+            favorite: true,
+            favorite_position: 1,
+            kind: .Direct,
+        },
+        zapfast_ui.model.Chat {
+            id: "c@s.whatsapp.net",
+            name: "C",
+            last_activity: 200,
+            pinned: true,
+            pinned_at: 10,
+            kind: .Direct,
+        },
+        zapfast_ui.model.Chat {
+            id: "d@s.whatsapp.net",
+            name: "D",
+            last_activity: 200,
+            pinned: true,
+            pinned_at: 20,
+            kind: .Direct,
+        },
+    ]
+    let activity = visible_order(chats.clone(), Query { chat_filter: .All })
+    // Pins first, newest pin first, then latest activity.
+    assert activity[0] == 3
+    assert activity[1] == 2
+    assert activity[2] == 1
+    assert activity[3] == 0
+
+    let favorites = visible_order(
+        chats.clone(),
+        Query {
+            chat_filter: .Favorites,
+            label_filter: .None,
+        },
+    )
+    // Only favorites pass the Favorites chip, in the phone's order: B (1)
+    // then A (2), while the pins C and D are left out.
+    assert favorites.len() == 2
+    assert favorites[0] == 1
+    assert favorites[1] == 0
+
+    let with_draft = visible_order(
+        chats.clone(),
+        Query {
+            chat_filter: .All,
+            drafts: ["a@s.whatsapp.net"],
+        },
+    )
+    // Drafts come before newer activity, below pins.
+    assert with_draft[0] == 3
+    assert with_draft[1] == 2
+    assert with_draft[2] == 0
+    assert with_draft[3] == 1
+}
+
+test "row state carries badges, muted and selected" {
+    let chat = zapfast_ui.model.Chat {
+        id: "a@s.whatsapp.net",
+        name: "Alice",
+        unread: 3,
+        marked_unread: true,
+        unread_mention: .Some("Alice"),
+        ephemeral_expiration: .Some(60),
+        pinned: true,
+        last_activity: 123,
+        muted_until: .Some(999),
+    }
+    let state = row_state(chat.clone(), true, 100)
+    assert state.selected
+    assert state.muted
+    assert state.unread
+    assert state.count == 3
+    assert state.marked_unread
+    assert state.mention
+    assert state.disappearing
+    assert state.pinned
+    assert state.last_activity == 123
+    assert row_announcement("Alice", chat.clone())
+        == "Alice, 3 unread messages, mentioned you"
+
+    let marked = zapfast_ui.model.Chat {
+        id: "m@s.whatsapp.net",
+        marked_unread: true,
+    }
+    assert unread_state(marked) == "unread"
+    let one = zapfast_ui.model.Chat {
+        id: "o@s.whatsapp.net",
+        unread: 1,
+    }
+    assert unread_state(one) == "1 unread message"
+    assert row_announcement("One", one) == "One, 1 unread message"
+
+    assert row_selected("a", "ada", .Some("a"), .None)
+    // Before an arrow press while searching, the open chat stays selected.
+    assert row_selected("a", "ada", .None, .Some("a"))
+    assert row_selected("a", "", .Some("b"), .Some("a"))
+    assert !row_selected("a", "", .None, .None)
+}
+
+test "preview kind prefers typing, then draft, then the last message" {
+    assert preview_kind(true, true, true) == .Typing
+    assert preview_kind(false, true, true) == .Draft
+    assert preview_kind(false, false, true) == .Last
+    assert preview_kind(false, false, false) == .Empty
+}
+
+test "offscreen and collapsed rail geometry" {
+    assert offscreen(0.0, 68.0, 100.0, 400.0)
+    assert offscreen(400.0, 68.0, 100.0, 400.0)
+    assert !offscreen(0.0, 120.0, 100.0, 400.0)
+    assert compact_width() == 52.0
+    assert COMPACT_CELL == 52.0
+}

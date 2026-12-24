@@ -1,0 +1,553 @@
+//! Call audio rules, ported from the pure logic of `src/call_audio.rs`.
+//!
+//! The call's audio clock is 16 kHz mono, 960 samples to an engine frame. A
+//! device delivers whatever rate, channel count and block size it likes, and
+//! this module holds the rules that turn that into whole engine frames and
+//! the engine's frames into the layout a speaker stream wants: mixing to
+//! mono, linear resampling, carrying a partial read, fading a resumed stream
+//! in, and the cushion queued ahead of the first frame after the speaker ran
+//! dry.
+//!
+//! It also holds the stream bookkeeping: the speaker queue's newest-frames
+//! rule, the stall versus start-up windows (widened while a relink settles),
+//! the fallback to the system default after a selected device fails, is
+//! silent or never plays, and what a muted speaker plays.
+//!
+//! Skipped from the Rust module (kept in the native audio layer because they
+//! open devices or own threads): the `fastframe_audio`/`rodio`/`MixOutput`
+//! and `async_channel` plumbing, the tokio pumps and reader/writer threads,
+//! the echo canceller and its `FarEnd` tap and raw-chunk buffering, the
+//! device pickers' real discovery and open calls, the `AtomicBool`/`Instant`
+//! shared state (timestamps here are monotonic milliseconds supplied by the
+//! caller, and the counters are plain fields), logging and the tests that
+//! open real hardware.
+
+namespace zapfast_ui.call_audio
+
+/// The engine's audio clock: 16 kHz mono.
+pub const RATE: u32 = 16_000
+/// Samples in one engine frame: 60 ms at [`RATE`].
+pub const FRAME_SAMPLES: u64 = 960
+/// Device audio is converted a block at a time.
+const BLOCK_MS: u64 = 20
+/// How many engine frames the speaker queue holds before it sheds.
+pub const SPEAKER_QUEUE: u64 = 5
+/// Silence queued ahead of the peer's audio whenever the speaker starts or
+/// runs dry.
+const CUSHION_MS: u64 = 40
+/// How long audio that resumes after the speaker ran dry takes to fade in.
+const FADE_IN_MS: u64 = 5
+/// How long a sink that was playing may hold audio without draining before
+/// the stream is restarted.
+pub const STALLED_MS: u64 = 500
+/// How long a stream that has not played a sample yet is given to start.
+pub const STARTUP_MS: u64 = 2_000
+/// How long the sink is excused from the stall clock after a new media
+/// stream relinks the audio graph.
+pub const RELINK_GRACE_MS: u64 = 3_000
+/// How many streams that never played before a selected speaker is given up
+/// for the system default.
+pub const UNPLAYED_RESTARTS_BEFORE_DEFAULT: u64 = 3
+/// How long a pump waits before reopening a device that would not open.
+pub const RETRY_MS: u64 = 500
+/// How long a microphone reader waits for the next sample.
+pub const BACKOFF_MS: u64 = 5
+/// How long a microphone may deliver nothing before it is taken for gone.
+pub const MIC_SILENT_MS: u64 = 1_000
+/// How often the echo canceller reports.
+pub const ECHO_REPORT_MS: u64 = 10_000
+
+// ---------------------------------------------------------------------------
+// Conversion
+// ---------------------------------------------------------------------------
+
+/// The rate and channel count one device wants.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub rate: u32 = 0
+    pub channels: u16 = 0
+}
+
+/// Mixes interleaved device samples down to one channel.
+pub fn mono(interleaved: [f32], channels: u16) -> Vec<f32> {
+    let count = std.num.max(channels, 1).to_u64()
+    if count == 1 {
+        return interleaved.to_vec()
+    }
+    let out: Vec<f32> = []
+    let at = 0
+    while at < interleaved.len() {
+        let take = std.num.min(count, interleaved.len() - at)
+        let sum: f32 = 0.0
+        for offset in 0..take {
+            sum += interleaved[at + offset]
+        }
+        out.push(sum / take.to_f32())
+        at += take
+    }
+    out
+}
+
+/// Resamples one channel of `f32` between two rates by linear interpolation,
+/// keeping pitch.
+pub fn resample(input: [f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || input.is_empty() || from == 0 || to == 0 {
+        return input.to_vec()
+    }
+    let step = from.to_f64() / to.to_f64()
+    let out_len = std.f64.floor(input.len().to_f64() / step).to_u64()
+    let out: Vec<f32> = []
+    for index in 0..out_len {
+        let at = index.to_f64() * step
+        let first = at.to_u64()
+        let fraction = (at - first.to_f64()).to_f32()
+        let a = input[first]
+        let b = if first + 1 < input.len() {
+            input[first + 1]
+        } else {
+            a
+        }
+        out.push(a + (b - a) * fraction)
+    }
+    out
+}
+
+/// Turns device audio into whole engine frames.
+pub struct Converter {
+    pub layout: Layout = Layout {}
+    /// Samples at [`RATE`] not yet packed into a frame.
+    pub pending: Vec<f32> = []
+}
+
+pub fn Converter.new(channels: u16, rate: u32) -> Converter {
+    Converter {
+        layout: Layout { rate: rate, channels: channels },
+        pending: [],
+    }
+}
+
+/// The interleaved samples one read should pull: one block of them.
+pub fn Converter.block(c: Converter) -> u64 {
+    let per_channel = std.num.max(c.layout.rate.to_u64() / (1000 / BLOCK_MS), 1)
+    per_channel * std.num.max(c.layout.channels, 1).to_u64()
+}
+
+/// Converts interleaved device samples and returns every whole engine frame.
+/// The remainder of a read is carried into the next one rather than padded or
+/// dropped.
+pub fn Converter.push(mut c: Converter, interleaved: [f32]) -> Vec<Vec<i16>> {
+    let mixed = mono(interleaved, c.layout.channels)
+    let at_rate = resample(mixed, c.layout.rate, RATE)
+    for sample in at_rate {
+        c.pending.push(sample)
+    }
+    let frames: Vec<Vec<i16>> = []
+    let whole = c.pending.len() / FRAME_SAMPLES
+    for index in 0..whole {
+        let frame: Vec<i16> = []
+        let base = index * FRAME_SAMPLES
+        for offset in 0..FRAME_SAMPLES {
+            let clamped = std.f32.clamp(c.pending[base + offset], -1.0, 1.0)
+            frame.push((clamped * 32767.0).to_i16())
+        }
+        frames.push(frame)
+    }
+    let consumed = whole * FRAME_SAMPLES
+    if consumed > 0 {
+        c.pending = c.pending.slice(consumed, c.pending.len())
+    }
+    frames
+}
+
+// ---------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------
+
+/// Turns the engine's frames into the interleaved samples one speaker stream
+/// wants, carrying the interpolation from one frame into the next so the
+/// stream is continuous at every frame boundary.
+pub struct Playback {
+    pub layout: Layout = Layout {}
+    /// Where the next output sample lies after `last`, in `1 / layout.rate`
+    /// of an input sample.
+    phase: u64 = 0
+    /// The last engine sample converted, as `f32`.
+    last: f32 = 0.0
+}
+
+pub fn Playback.new(layout: Layout) -> Playback {
+    Playback { layout: layout, phase: 0, last: 0.0 }
+}
+
+/// Turns an engine frame into the interleaved samples this device wants.
+pub fn Playback.convert(mut p: Playback, frame: [i16]) -> Vec<f32> {
+    let channels = std.num.max(p.layout.channels, 1).to_u64()
+    let to = std.num.max(p.layout.rate, 1).to_u64()
+    let from = RATE.to_u64()
+    let out: Vec<f32> = []
+    for raw in frame {
+        let sample = raw.to_f32() / 32767.0
+        if to == from {
+            for _ in 0..channels {
+                out.push(sample)
+            }
+            continue
+        }
+        while p.phase < to {
+            let fraction = p.phase.to_f32() / to.to_f32()
+            let value = p.last + (sample - p.last) * fraction
+            for _ in 0..channels {
+                out.push(value)
+            }
+            p.phase += from
+        }
+        p.phase -= to
+        p.last = sample
+    }
+    out
+}
+
+/// Ramps the start of interleaved `samples` up from silence over
+/// [`FADE_IN_MS`], so audio that resumes after the speaker ran dry does not
+/// start on a step.
+pub fn fade_in(mut samples: Vec<f32>, channels: u16, rate: u32) -> Vec<f32> {
+    let count = std.num.max(channels, 1).to_u64()
+    let ramp = std.num.max(rate.to_u64() * FADE_IN_MS / 1000, 1)
+    let frames = std.num.min(samples.len() / count, ramp)
+    for index in 0..frames {
+        let gain = index.to_f32() / ramp.to_f32()
+        let base = index * count
+        for offset in 0..count {
+            samples[base + offset] = samples[base + offset] * gain
+        }
+    }
+    samples.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Devices
+// ---------------------------------------------------------------------------
+
+/// Keeps one entry per device id, in label order, which is what a picker
+/// wants. Entries are `(id, label)`.
+pub fn dedupe_devices(mut found: Vec<(str, str)>) -> Vec<(str, str)> {
+    found.sort_by { a, b =>
+        match a.1.cmp(b.1) {
+            .Equal => a.0.cmp(b.0),
+            other => other,
+        }
+    }
+    let kept: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for device in found {
+        if !seen.contains(device.0) {
+            seen.push(device.0.clone())
+            kept.push(device.clone())
+        }
+    }
+    kept
+}
+
+/// Whether the device a call would open can be had: the one the user picked,
+/// or the system default when nothing is picked.
+///
+/// `listed` is `None` when discovery could not run at all, which is not the
+/// same as an empty machine: a broken helper must not refuse a call, so a
+/// selection stands on it.
+pub fn chosen_available(selected: Option<str>, listed: Option<Vec<str>>, default_ok: bool) -> bool {
+    if selected is .Some(name) {
+        if listed is .Some(names) {
+            return names.contains(name)
+        }
+        return true
+    }
+    default_ok
+}
+
+/// What a call needs that this machine cannot open, if anything.
+@derive(Copy, Eq)
+pub enum Missing {
+    Microphone,
+    Speaker,
+}
+
+pub fn unavailable(input_available: bool, output_available: bool) -> Option<Missing> {
+    if !input_available {
+        return .Some(.Microphone)
+    }
+    if !output_available {
+        return .Some(.Speaker)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Speaker buffering and stream state
+// ---------------------------------------------------------------------------
+
+/// The peer's frame as the speaker should play it: silence of the same length
+/// while the person has silenced the speaker, so the stream keeps its pace
+/// and is never judged stalled.
+pub fn silenced(mut frame: Vec<i16>, muted: bool) -> Vec<i16> {
+    if muted {
+        for sample in mut frame {
+            sample = 0
+        }
+    }
+    frame.clone()
+}
+
+/// What [`queue_frame`] hands to the player: the flat interleaved samples
+/// (a cushion of silence, then the faded-in voice, when the stream was
+/// empty) and how many buffers that took.
+@derive(Eq)
+pub struct Queued {
+    pub samples: Vec<f32> = []
+    pub buffers: u64 = 0
+}
+
+/// Queues one converted frame ahead of the rest, with a cushion of silence
+/// and a fade in when nothing is queued (the stream is starting or the
+/// speaker ran dry).
+pub fn queue_frame(mut samples: Vec<f32>, layout: Layout, empty: bool) -> Queued {
+    let channels = std.num.max(layout.channels, 1).to_u64()
+    let out: Vec<f32> = []
+    let buffers: u64 = 1
+    if empty {
+        let frames = layout.rate.to_u64() * CUSHION_MS / 1000
+        for _ in 0..(frames * channels) {
+            out.push(0.0)
+        }
+        for sample in fade_in(mut samples, layout.channels, layout.rate) {
+            out.push(sample)
+        }
+        buffers += 1
+    } else {
+        for sample in samples {
+            out.push(sample)
+        }
+    }
+    Queued { samples: out, buffers: buffers }
+}
+
+/// Whether a microphone frame was sent, replaced the queue's oldest frame,
+/// or found the queue closed.
+@derive(Copy, Eq)
+pub enum Offered {
+    Sent,
+    /// The queue was full, so the oldest frame in it was let go to make room.
+    Replaced,
+    /// Nobody reads the queue any more.
+    Closed,
+}
+
+/// The microphone's bounded queue, keeping the newest frames and letting the
+/// oldest go rather than waiting for a reader.
+pub struct FrameQueue {
+    pub capacity: u64 = 0
+    pub frames: Vec<Vec<i16>> = []
+    pub open: bool = true
+}
+
+pub fn FrameQueue.new(capacity: u64) -> FrameQueue {
+    FrameQueue { capacity: capacity, frames: [], open: true }
+}
+
+pub fn FrameQueue.offer(mut q: FrameQueue, frame: Vec<i16>) -> Offered {
+    if !q.open {
+        return .Closed
+    }
+    if q.frames.len() < q.capacity {
+        q.frames.push(frame.clone())
+        return .Sent
+    }
+    if q.frames.len() > 0 {
+        q.frames = q.frames.slice(1, q.frames.len())
+    }
+    q.frames.push(frame.clone())
+    .Replaced
+}
+
+/// What one speaker stream learned: whether it took a frame, whether it
+/// stopped draining, whether it ever played, and whether it ended for a
+/// device change rather than on its own.
+@derive(Copy, Eq)
+pub struct StreamEnd {
+    pub accepted: bool = false
+    pub stalled: bool = false
+    pub played: bool = false
+    pub swapped: bool = false,
+}
+
+/// What the pump should do after a stream ends.
+@derive(Copy, Eq)
+pub struct PumpResult {
+    pub reopen: bool = true
+    pub drop_queue: bool = false
+    pub pause_ms: u64 = 0
+    pub fell_back: bool = false,
+}
+
+/// The speaker pump's device choice and its run of streams that never played.
+pub struct SpeakerPump {
+    pub target: Option<str> = .None
+    pub unplayed: u64 = 0
+    pub opens: u64 = 0
+    pub stalls: u64 = 0
+    pub restarts: u64 = 0,
+}
+
+pub fn SpeakerPump.new(target: Option<str>) -> SpeakerPump {
+    SpeakerPump {
+        target: target.clone(),
+        unplayed: 0,
+        opens: 0,
+        stalls: 0,
+        restarts: 0,
+    }
+}
+
+/// The pump opened a writer stream on its current device.
+pub fn SpeakerPump.stream_opened(mut p: SpeakerPump) {
+    p.opens += 1
+}
+
+/// The pump's writer stream ended. Applies the stall/restart accounting and
+/// the fallback to the system default when the selected device took frames
+/// without ever playing one, or accepted no audio at all.
+pub fn SpeakerPump.stream_ended(mut p: SpeakerPump, end: StreamEnd) -> PumpResult {
+    let result = PumpResult { reopen: true }
+    if end.stalled && end.accepted {
+        p.restarts += 1
+        result.drop_queue = true
+        result.pause_ms = 100
+        if end.played {
+            // It had been playing: a device that stopped draining.
+            p.unplayed = 0
+            p.stalls += 1
+        } else {
+            p.unplayed += 1
+            if p.unplayed >= UNPLAYED_RESTARTS_BEFORE_DEFAULT && p.target is .Some {
+                p.target = .None
+                p.unplayed = 0
+                result.fell_back = true
+            }
+        }
+        // A stream that played frames keeps the device the user picked. What
+        // is queued is older than the restart, so it is dropped.
+        return result
+    }
+    if end.played {
+        p.unplayed = 0
+    }
+    if !end.accepted && !end.swapped && p.target is .Some {
+        p.target = .None
+        result.fell_back = true
+    }
+    result
+}
+
+/// How long the sink is still excused from the stall clock, if a relink is in
+/// flight.
+pub fn relink_left_ms(relink_until_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    if relink_until_ms is .Some(until) {
+        if until > now_ms {
+            return .Some(until - now_ms)
+        }
+        return .Some(0)
+    }
+    .None
+}
+
+/// Watches one speaker stream: whether it is playing, and how long it has
+/// held queued audio without playing any of it.
+pub struct SpeakerWatch {
+    pub last_position_ms: u64 = 0
+    pub played: bool = false
+    pub quiet_since_ms: Option<u64> = .None,
+}
+
+pub fn SpeakerWatch.new() -> SpeakerWatch {
+    SpeakerWatch { last_position_ms: 0, played: false, quiet_since_ms: .None }
+}
+
+/// Records one written frame and whether the sink has stalled.
+///
+/// `position_ms` is how far the stream has played, `empty` whether everything
+/// handed to it was played, and `relink_until_ms` when a relink grace window
+/// closes if one is open. A stream that has never played gets the start-up
+/// window; one that was playing gets the stall window; either is widened
+/// while a relink settles.
+pub fn SpeakerWatch.observe(
+    mut w: SpeakerWatch,
+    position_ms: u64,
+    empty: bool,
+    now_ms: u64,
+    relink_until_ms: Option<u64>,
+) -> bool {
+    let stalled: bool = false
+    if position_ms > w.last_position_ms {
+        w.played = true
+        w.quiet_since_ms = .None
+    } else if !empty {
+        let base = if w.played { STALLED_MS } else { STARTUP_MS }
+        let limit = if relink_left_ms(relink_until_ms, now_ms) is .Some(left) {
+            std.num.max(base, left)
+        } else {
+            base
+        }
+        let since = if w.quiet_since_ms is .Some(at) {
+            at
+        } else {
+            now_ms
+        }
+        w.quiet_since_ms = .Some(since)
+        if now_ms - since > limit {
+            stalled = true
+        }
+    } else {
+        w.quiet_since_ms = .None
+    }
+    w.last_position_ms = position_ms
+    stalled
+}
+
+// ---------------------------------------------------------------------------
+// Microphone pump fallback
+// ---------------------------------------------------------------------------
+
+/// The microphone pump's choice of device.
+pub struct MicPump {
+    pub target: Option<str> = .None
+}
+
+pub fn MicPump.new(target: Option<str>) -> MicPump {
+    MicPump { target: target.clone() }
+}
+
+/// What the pump does after its selected microphone could not be opened.
+@derive(Copy, Eq)
+pub struct MicResult {
+    pub fell_back: bool = false
+    pub reopen: bool = true,
+}
+
+/// A selected device that will not open is given up for the system default;
+/// the default itself is retried.
+pub fn MicPump.on_open_failed(mut p: MicPump) -> MicResult {
+    if p.target is .Some {
+        p.target = .None
+        return MicResult { fell_back: true }
+    }
+    MicResult { fell_back: false }
+}
+
+/// A reader that ended without delivering a frame on a selected device (and
+/// not because the user swapped devices) is given up for the default input.
+pub fn MicPump.reader_ended(mut p: MicPump, delivered: bool, swapped: bool) -> MicResult {
+    if !delivered && !swapped && p.target is .Some {
+        p.target = .None
+        return MicResult { fell_back: true }
+    }
+    MicResult { fell_back: false }
+}

@@ -1,0 +1,1129 @@
+//! Dialog state and validation rules.
+//!
+//! Ported from the pure logic of the Rust `src/ui/dialogs.rs`: the shortcuts
+//! and dialog widths, the forward picker's filtering, sorting and recipient
+//! rules, the contact picker, the confirmation and delete copy, and the
+//! readiness checks of the unlock, pair-with-phone, new-contact and sticker
+//! dialogs.
+//!
+//! Skipped, since they draw egui widgets or query the running app:
+//!
+//! - `show` itself: the modal frame, palette, backdrop, close handling and
+//!   dispatching to each dialog's drawing function;
+//! - `title`, `cancel_row`, `danger_button`, `confirm_buttons`,
+//!   `confirm_destructive`'s drawing and `disappearing_timer_row`:
+//!   theme fonts, colours, spacing, icons, buttons, focus and layout;
+//! - `interactive_list`, `interactive_option`, `shortcuts`, `about`,
+//!   `sticker_pack`, `sticker_maker`'s drag/crop/slider widgets and all
+//!   text-field and keyboard-focus handling;
+//! - `modal_id`, `disappearing_timer_id` and `TimerRow`'s `egui::Rect`:
+//!   egui ids and geometry kept for tests and demo builds;
+//! - `gettext`/`ngettext` lookups: the constants here are source strings,
+//!   and the view translates them through `zapfast_ui.i18n`;
+//! - `forward_title`'s `App::forward_titles` cache: the caller supplies the
+//!   already-resolved title;
+//! - the phone-number formatting part of `phone_fallback_matches`
+//!   (`util::phone` is not ported yet); the raw-digit matching is here.
+
+namespace zapfast_ui.ui_dialogs
+
+// Source strings shown by the dialogs. The view translates them through the
+// active locale's catalog.
+pub const CANCEL: str = "Cancel"
+pub const CLOSE: str = "Close"
+pub const NEW_CHAT: str = "New chat"
+pub const NEW_GROUP: str = "New group"
+pub const ADD_CONTACT: str = "Add contact"
+pub const SEARCH_CONTACTS: str = "Search contacts"
+pub const NO_MATCHING_CONTACTS: str = "No matching contacts"
+pub const SEARCH_CHATS: str = "Search chats"
+pub const NO_WRITABLE_CHATS: str = "No writable chats found"
+pub const MESSAGE_YOURSELF: str = "Message yourself"
+pub const YOU: str = "You"
+
+pub const SHORTCUTS_WIDE: f32 = 920.0
+pub const SHORTCUTS_NARROW: f32 = 540.0
+pub const SHORTCUTS_GUTTER: f32 = 32.0
+
+/// The forward heading; [`forward_heading`] fills the count.
+pub const FORWARD_ONE: str = "Forward message"
+pub const FORWARD_MANY: str = "Forward {count} message"
+pub const FORWARD_MORE: str = "Forward {count} messages"
+pub const FORWARD: str = "Forward"
+pub const REVIEW_RECIPIENTS: str = "Review recipients"
+pub const FORWARD_REVIEWING: str = "Forward to these chats?"
+pub const BACK: str = "Back"
+pub const FORWARD_ONE_NOTE: str =
+    "Messages forwarded many times can be sent to one chat at a time"
+pub const FORWARD_LIMIT_ONE: str = "You can forward to up to {count} chat"
+pub const FORWARD_LIMIT_MANY: str = "You can forward to up to {count} chats"
+pub const RECIPIENT_ONE: str = "{count} recipient selected"
+pub const RECIPIENT_MANY: str = "{count} recipients selected"
+
+pub const UNLOCK_TITLE_SETUP: str = "Set up locked chats"
+pub const UNLOCK_TITLE: str = "Locked chats"
+pub const UNLOCK_READY: str = "Set code and open"
+pub const UNLOCK_OPEN: str = "Open locked chats"
+pub const LOCK_TITLE: str = "Lock this chat?"
+pub const LOCK_ACTION: str = "Lock chat"
+pub const LOCK_MISMATCH: str = "That code did not match. Try again."
+
+pub const PAIR_TITLE: str = "Link with a phone number"
+pub const PAIR_READY: str = "Get a code"
+pub const PAIR_HINT: str =
+    "Enter the whole number, starting with the country code"
+
+pub const NEW_CONTACT_TITLE: str = "New contact"
+pub const SAVE_CONTACT: str = "Save contact"
+pub const MESSAGE: str = "Message"
+pub const CHECKING_NUMBER: str = "Checking the number…"
+
+pub const MAKE_STICKER_TITLE: str = "Make a sticker"
+pub const SEND: str = "Send"
+pub const ADD_TO_FAVORITES: str = "Add to favorites"
+pub const STICKER_PACK_TITLE: str = "Sticker pack"
+pub const DOWNLOADING_PACK: str = "Downloading the pack…"
+pub const ADD_TO_MY_STICKERS: str = "Add to my stickers"
+
+pub const JOIN_TITLE: str = "Group invite"
+pub const JOIN_LOOKING_UP: str = "Looking up the group…"
+pub const JOIN_OPEN_CHAT: str = "Open chat"
+pub const JOIN_REQUEST: str = "Request to join"
+pub const JOIN: str = "Join group"
+pub const JOINING: str = "Joining…"
+pub const JOIN_APPROVAL_NOTE: str =
+    "An admin must approve your request before you join."
+pub const MEMBER_ONE: str = "{} member"
+pub const MEMBER_MANY: str = "{} members"
+
+pub const LEAVE_GROUP_QUESTION: str = "Leave this group?"
+pub const LEAVE_CHANNEL_QUESTION: str = "Leave this channel?"
+pub const LEAVE_GROUP: str = "Leave group"
+pub const LEAVE_CHANNEL: str = "Leave channel"
+pub const LEAVE_GROUP_ARCHIVE: str = "Leave group and archive"
+pub const LEAVE_CHANNEL_ARCHIVE: str = "Leave channel and archive"
+
+pub const DELETE_FOR_EVERYONE_TITLE: str = "Delete for everyone?"
+pub const DELETE_FOR_ME_TITLE: str = "Delete for me?"
+pub const DELETE: str = "Delete"
+pub const DELETE_FOR_ME_BODY: str =
+    "This removes the message from your phone and linked devices. Other people keep their copy. Connect to WhatsApp to delete it. This cannot be undone."
+pub const DELETE_FOR_EVERYONE_BODY: str =
+    "Everyone in this chat will see \"This message was deleted\" instead. It cannot be undone."
+pub const DELETE_FOR_ME_SELECTION_BODY: str =
+    "This removes these messages from your phone and linked devices. Other people keep their copy. Connect to WhatsApp to delete them. This cannot be undone."
+pub const DELETE_FOR_EVERYONE_SELECTION_ONE: str =
+    "Everyone in this chat will see \"This message was deleted\" in place of the selected message. This cannot be undone."
+pub const DELETE_FOR_EVERYONE_SELECTION_MANY: str =
+    "Everyone in this chat will see \"This message was deleted\" in place of the selected messages. This cannot be undone."
+pub const SELECTED_MESSAGE_ONE: str = "{count} selected message"
+pub const SELECTED_MESSAGE_MANY: str = "{count} selected messages"
+
+pub const REMOVE_STICKER_PACK_TITLE: str = "Remove sticker pack?"
+pub const REMOVE_STICKER_PACK_BODY: str =
+    "This deletes \"{name}\" and its stickers from this computer. To use it again, import it again."
+pub const REMOVE: str = "Remove"
+pub const UNLINK_TITLE: str = "Unlink this computer?"
+pub const UNLINK: str = "Unlink"
+pub const REMOVE_ACCOUNT_TITLE: str = "Remove this account?"
+pub const CLEAR_MEDIA_TITLE: str = "Clear the media cache?"
+pub const CLEAR_MEDIA_BODY: str =
+    "This deletes the photos, videos, stickers and files {account} downloaded to this computer. Messages stay, and attachments download again when you open them, while WhatsApp still has them."
+pub const CLEAR_MEDIA_KEEP: str = "Files in a download folder you chose are kept."
+pub const CLEAR: str = "Clear"
+pub const START_OVER_TITLE: str = "Start over?"
+pub const START_OVER: str = "Start over"
+pub const RESET_INVITE_TITLE: str = "Reset the invite link?"
+pub const RESET_LINK: str = "Reset link"
+pub const JOIN_CALL_TITLE: str = "Join the call?"
+pub const JOIN_CALL_VIDEO_BODY: str =
+    "This link joins a video call. Your microphone and camera turn on as you join."
+pub const JOIN_CALL_VOICE_BODY: str =
+    "This link joins a voice call. Your microphone turns on as you join."
+pub const JOIN_CALL: str = "Join"
+pub const REMOVE_MEMBER_TITLE: str = "Remove from the group?"
+pub const REMOVE_MEMBER_BODY: str =
+    "{name} will no longer receive messages from {group}. You can add them again later."
+pub const CONFIRM_UNLINK_BODY: str =
+    "This removes the device from WhatsApp and deletes the chats stored here. You can link again with a new code."
+pub const CONFIRM_REMOVE_BODY: str =
+    "This unlinks the number on this computer and deletes its local chats. Other accounts stay."
+pub const CONFIRM_LOCK_BODY: str =
+    "This moves the chat to the Locked tab, hiding it from the normal chat list, search, unread badges, and notifications. The lock status also syncs to your phone. Open Locked with a separate local ZapFast code to read it."
+pub const CONFIRM_LEAVE_BODY: str =
+    "You will not receive new messages. The local history stays on this computer."
+pub const CONFIRM_RESET_INVITE_BODY: str =
+    "The current link will stop working, and nobody can join with it any more. A new link replaces it."
+
+/// The shortcuts dialog's width in a window `window` wide: two columns where
+/// they fit, one otherwise, and never wider than the window.
+pub fn shortcuts_width(window: f32) -> f32 {
+    let room = window - 64.0
+    if room >= SHORTCUTS_WIDE {
+        SHORTCUTS_WIDE
+    } else {
+        std.num.max(std.num.min(SHORTCUTS_NARROW, room), 180.0)
+    }
+}
+
+/// The width the modal takes for `dialog` in a window `window` wide.
+pub fn dialog_width(dialog: zapfast_ui.model.Dialog, window: f32, new_group: bool) -> f32 {
+    if new_group && (dialog is .NewChat || dialog is .AddGroupMembers(_)) {
+        return std.num.min(420.0, std.num.max(window - 48.0, 1.0))
+    }
+    match dialog {
+        .Shortcuts => shortcuts_width(window),
+        .About
+        | .ConfirmUnlink
+        | .ConfirmRemoveAccount(_)
+        | .ConfirmClearMediaCache(_)
+        | .ConfirmLeaveGroup(_)
+        | .PairWithPhone
+        | .NewContact
+        | .UnlockLockedChats
+        | .ConfirmLockChat(_)
+        | .ConfirmDeleteChat(_)
+        | .ConfirmClearChat(_)
+        | .ConfirmBlock { .. }
+        | .ConfirmDeleteMessage { .. }
+        | .ConfirmDeleteSelection { .. }
+        | .ConfirmRemoveStickerPack { .. }
+        | .JoinGroup
+        | .ConfirmStartOver
+        | .ConfirmResetInviteLink(_)
+        | .ConfirmRemoveMember { .. }
+        | .ConfirmJoinCallLink { .. } => 380.0,
+        .NewChat => 420.0,
+        .AddGroupMembers(_) => 420.0,
+        .ExportChat { .. } => std.num.min(380.0, std.num.max(window - 48.0, 180.0)),
+        .BlockedContacts => std.num.min(420.0, std.num.max(window - 48.0, 180.0)),
+        .StickerPack => 420.0,
+        .StickerMaker => 400.0,
+        .Forward { .. } => {
+            let preferred = std.num.max(std.num.min(window * 0.6, 760.0), 420.0)
+            std.num.min(preferred, std.num.max(window - 48.0, 1.0))
+        }
+        .CreatePoll(_) | .SendLocation(_) => 420.0,
+        .PollResults { .. } | .InteractiveList { .. } | .MessageInfo { .. } => {
+            std.num.min(420.0, std.num.max(window - 64.0, 180.0))
+        }
+        .Labels => 460.0,
+    }
+}
+
+/// Whether a phone-only id may be offered in the New chat or New call list:
+/// a direct phone number, not ourselves and not a locked chat.
+pub fn contact_choice(
+    id: str,
+    contact: Option<zapfast_ui.model.Contact>,
+    chat: Option<zapfast_ui.model.Chat>,
+    me: Option<str>,
+    needle: str,
+) -> Option<(str, str)> {
+    let .Some(phone) = zapfast_ui.model.phone_of(id.clone()) else { return .None }
+    if me is .Some(own) {
+        if own == id {
+            return .None
+        }
+    }
+    if chat.clone() is .Some(found) {
+        if found.locked {
+            return .None
+        }
+    }
+    let display: Option<str> = .None
+    if contact.clone() is .Some(person) {
+        if person.full_name is .Some(name) {
+            if !name.is_empty() {
+                display = .Some(name.clone())
+            }
+        }
+        if display is .None {
+            if person.push_name is .Some(name) {
+                if !name.is_empty() {
+                    display = .Some("~${name}")
+                }
+            }
+        }
+    }
+    if display is .None {
+        if chat.clone() is .Some(found) {
+            if !found.name.is_empty() && !zapfast_ui.model.is_number_only(found.name.clone()) {
+                display = .Some(found.name.clone())
+            }
+        }
+    }
+    let key = match display.clone() {
+        .Some(name) => zapfast_ui.util.search_key(name),
+        .None => "+${phone}"
+    }
+    if !needle.is_empty() {
+        let named = false
+        if display is .Some(_) {
+            named = zapfast_ui.util.search_matches(key.clone(), needle.clone())
+        }
+        let matched_phone = if display is .Some(_) {
+            phone.contains(needle.clone())
+        } else {
+            phone_fallback_matches(phone.clone(), needle.clone())
+        }
+        if !named && !matched_phone {
+            return .None
+        }
+    }
+    .Some((key, id.clone()))
+}
+
+/// The people New chat and New call offer, by name: the contacts and the
+/// one-to-one chats, without ourselves or a locked chat, matching `needle`
+/// (a `search_key`) by name or number. The ids come back sorted by their
+/// folded display key.
+pub fn contact_choices(
+    contacts: Vec<zapfast_ui.model.Contact>,
+    chats: Vec<zapfast_ui.model.Chat>,
+    me: Option<str>,
+    needle: str,
+) -> Vec<str> {
+    let chats_by_id: Map<str, zapfast_ui.model.Chat> = Map.new()
+    for chat in chats.clone() {
+        chats_by_id.insert(chat.id.clone(), chat.clone())
+    }
+    let contact_ids: Set<str> = Set.new<str>()
+    for contact in contacts.clone() {
+        contact_ids.insert(contact.id.clone())
+    }
+    let choices: Vec<(str, str)> = []
+    for contact in contacts.clone() {
+        let found = contact_choice(
+            contact.id.clone(),
+            .Some(contact.clone()),
+            chats_by_id.lookup(contact.id.clone()),
+            me.clone(),
+            needle.clone(),
+        )
+        if found is .Some(pair) {
+            choices.push(pair)
+        }
+    }
+    for chat in chats {
+        if chat.kind == .Direct && contact_ids.contains(chat.id.clone()) == false {
+            let found = contact_choice(
+                chat.id.clone(),
+                .None,
+                .Some(chat.clone()),
+                me.clone(),
+                needle.clone(),
+            )
+            if found is .Some(pair) {
+                choices.push(pair)
+            }
+        }
+    }
+    choices.sort_by { a, b => a.0.cmp(b.0) }
+    let ids: Vec<str> = []
+    for (_, id) in choices {
+        ids.push(id.clone())
+    }
+    ids
+}
+
+/// Whether an unnamed phone contact matches `needle` by its displayed number.
+/// A formatted query (`333 123`, `333.123`) matches when its digit words
+/// appear in order in the raw digits.
+fn is_ascii_punctuation(c: u32) -> bool {
+    (c >= 33 && c <= 47)
+        || (c >= 58 && c <= 64)
+        || (c >= 91 && c <= 96)
+        || (c >= 123 && c <= 126)
+}
+
+fn split_part(part: str, separator_seen: bool, phone: str, found_any: bool) -> Option<(str, bool)> {
+    if part.is_empty() {
+        return .Some((phone.clone(), found_any))
+    }
+    for character in part.chars() {
+        if character < '0' || character > '9' {
+            return .None
+        }
+    }
+    let at: Option<u64> = try {
+        .Some(phone.find(part.clone())?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(found) = at else { return .None }
+    .Some((phone[found + part.len()..phone.len()].clone(), true))
+}
+
+pub fn phone_fallback_matches(phone: str, needle: str) -> bool {
+    if phone.contains(needle.clone()) || needle == "+" {
+        return true
+    }
+    for character in needle.chars() {
+        let digit = character >= '0' && character <= '9'
+        if !digit && !std.text.is_whitespace(character) && !is_ascii_punctuation(character) {
+            return false
+        }
+    }
+    let rest = phone.clone()
+    let part = std.text.with_capacity(needle.len())
+    let found_any = false
+    for character in needle.chars() {
+        if std.text.is_whitespace(character) || is_ascii_punctuation(character) {
+            let checked = split_part(part.clone(), true, rest.clone(), found_any)
+            let .Some(pair) = checked else { return false }
+            rest = pair.0
+            found_any = pair.1
+            part = std.text.with_capacity(needle.len())
+        } else {
+            part.push_char(character)
+        }
+    }
+    let checked = split_part(part.clone(), true, rest.clone(), found_any)
+    let .Some(pair) = checked else { return false }
+    found_any = pair.1
+    // The Rust code formats `phone` through `util::phone` and matches the
+    // folded display; that formatter is not ported yet, so only the ordered
+    // digit matching above decides here.
+    found_any
+}
+
+/// Whether the New chat dialog offers "Message yourself" for `needle`.
+pub fn offers_self(
+    me: Option<str>,
+    self_title: str,
+    chats: Vec<zapfast_ui.model.Chat>,
+    needle: str,
+) -> bool {
+    let .Some(own) = me else { return false }
+    for chat in chats {
+        if chat.id == own && chat.locked {
+            return false
+        }
+    }
+    if needle.is_empty() {
+        return true
+    }
+    for text in [self_title.clone(), MESSAGE_YOURSELF, YOU] {
+        if zapfast_ui.util.search_matches(zapfast_ui.util.search_key(text), needle.clone()) {
+            return true
+        }
+    }
+    if zapfast_ui.model.phone_of(own) is .Some(phone) {
+        return phone.contains(needle)
+    }
+    false
+}
+
+/// Whether a chat can be picked as a forward destination.
+pub fn forwardable(chat: zapfast_ui.model.Chat) -> bool {
+    zapfast_ui.model.Chat.can_send(chat.clone()) && !chat.locked
+}
+
+/// Whether the forward search `needle` (a `search_key`) finds a chat by the
+/// already-built `title`, ignoring case and accents, or by its number.
+pub fn forward_matches(chat: zapfast_ui.model.Chat, title: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if zapfast_ui.util.search_key(title).contains(needle.clone()) {
+        return true
+    }
+    if zapfast_ui.model.Chat.phone(chat) is .Some(phone) {
+        return phone.contains(needle)
+    }
+    false
+}
+
+/// The forwarding destinations for `needle`: writable, unblocked chats
+/// matching the search, newest activity first. `titles` supplies the
+/// resolved chat titles (the caller's `forward_title` cache).
+pub fn forward_destinations(
+    chats: Vec<zapfast_ui.model.Chat>,
+    blocked: Set<str>,
+    needle: str,
+    titles: Map<str, str>,
+) -> Vec<str> {
+    let chosen: Vec<(i64, str)> = []
+    for chat in chats {
+        if !forwardable(chat.clone()) || blocked.contains(chat.id.clone()) {
+            continue
+        }
+        let title = if titles.lookup(chat.id.clone()) is .Some(found) {
+            found
+        } else {
+            chat.name.clone()
+        }
+        if forward_matches(chat.clone(), title, needle.clone()) {
+            chosen.push((chat.last_activity, chat.id.clone()))
+        }
+    }
+    chosen.sort_by { a, b => b.0.cmp(a.0) }
+    let ids: Vec<str> = []
+    for (_, id) in chosen {
+        ids.push(id.clone())
+    }
+    ids
+}
+
+/// The forward picker's state.
+pub struct Forward {
+    pub recipients: Vec<str> = []
+    pub limit: u64 = zapfast_ui.model.FORWARD_LIMIT
+    pub reviewing: bool = false
+    pub search: str = ""
+}
+
+/// Whether the recipient list is at its limit, so unselected chats are
+/// blocked from being added.
+pub fn Forward.full(f: Forward) -> bool {
+    f.limit > 1 && f.recipients.len() >= f.limit
+}
+
+pub fn Forward.selected(f: Forward, id: str) -> bool {
+    f.recipients.contains(id)
+}
+
+/// Toggles a destination. With a one-chat limit the new choice replaces the
+/// old one, as a radio button would. Blocked, unwritable or reviewing
+/// pickers ignore the click.
+pub fn Forward.toggle(mut f: Forward, id: str, writable: bool, blocked: bool) {
+    if f.reviewing || blocked || !writable {
+        return
+    }
+    if f.recipients.contains(id.clone()) {
+        let kept: Vec<str> = []
+        for recipient in f.recipients {
+            if recipient != id {
+                kept.push(recipient.clone())
+            }
+        }
+        f.recipients = kept
+    } else if f.limit == 1 {
+        f.recipients = [id.clone()]
+    } else if f.recipients.len() < f.limit {
+        f.recipients.push(id.clone())
+    }
+}
+
+/// Whether the picker offers its review step: two or more recipients.
+pub fn Forward.can_review(f: Forward) -> bool {
+    f.recipients.len() > 1
+}
+
+/// Moves to the review step when two or more recipients are picked.
+pub fn Forward.review(mut f: Forward) {
+    if f.can_review() {
+        f.reviewing = true
+    }
+}
+
+pub fn Forward.back(mut f: Forward) {
+    f.reviewing = false
+}
+
+/// Whether ConfirmForward may dispatch. One recipient goes at once; several
+/// only from their review. The caller rechecks writability before sending.
+pub fn Forward.confirm_ready(f: Forward, message_count: u64) -> bool {
+    if message_count == 0 || f.recipients.len() > f.limit {
+        return false
+    }
+    if f.recipients.len() == 0 {
+        return false
+    }
+    if f.recipients.len() == 1 {
+        return true
+    }
+    f.reviewing
+}
+
+/// The footer's primary button label.
+pub fn Forward.primary_label(f: Forward) -> str {
+    if f.reviewing {
+        FORWARD
+    } else if f.recipients.len() > 1 {
+        REVIEW_RECIPIENTS
+    } else {
+        FORWARD
+    }
+}
+
+/// The action the footer's primary button emits, if it is enabled.
+pub fn Forward.primary_action(f: Forward) -> Option<zapfast_ui.model.Action> {
+    if f.recipients.len() == 0 {
+        return .None
+    }
+    if f.reviewing || f.recipients.len() <= 1 {
+        .Some(.ConfirmForward)
+    } else {
+        .Some(.ReviewForward)
+    }
+}
+
+/// The recipient count line, with its number filled in.
+pub fn recipients_label(count: u64) -> str {
+    let template = if count == 1 { RECIPIENT_ONE } else { RECIPIENT_MANY }
+    template.replace("{count}", std.text.show(count))
+}
+
+/// The limit note shown above the forward footer, if any.
+pub fn Forward.limit_note(f: Forward) -> Option<str> {
+    if f.limit == 1 {
+        return .Some(FORWARD_ONE_NOTE.clone())
+    }
+    if Forward.full(f) {
+        return .Some(FORWARD_LIMIT_MANY.replace("{count}", std.text.show(f.limit)))
+    }
+    .None
+}
+
+/// The forward heading for one or several messages.
+pub fn forward_heading(count: u64) -> str {
+    if count == 1 {
+        return FORWARD_ONE.clone()
+    }
+    let template = if count == 1 { FORWARD_MANY } else { FORWARD_MORE }
+    template.replace("{count}", std.text.show(count))
+}
+
+/// The confirmation heading for deleting one or several messages.
+pub fn delete_heading(for_everyone: bool) -> str {
+    if for_everyone {
+        DELETE_FOR_EVERYONE_TITLE
+    } else {
+        DELETE_FOR_ME_TITLE
+    }
+}
+
+/// Formats the localized singular or plural selected-message count (source
+/// strings; the view translates it).
+pub fn selected_message_count(count: u64) -> str {
+    let template = if count == 1 { SELECTED_MESSAGE_ONE } else { SELECTED_MESSAGE_MANY }
+    template.replace("{count}", std.text.show(count))
+}
+
+/// Formats deletion guidance for a single message or a selection, and the
+/// chosen scope.
+pub fn deletion_body(for_everyone: bool, count: Option<u64>) -> str {
+    if for_everyone {
+        if count is .Some(selected) {
+            let template = if selected == 1 {
+                DELETE_FOR_EVERYONE_SELECTION_ONE
+            } else {
+                DELETE_FOR_EVERYONE_SELECTION_MANY
+            }
+            return template.clone()
+        }
+        return DELETE_FOR_EVERYONE_BODY.clone()
+    }
+    if count is .Some(_) {
+        return DELETE_FOR_ME_SELECTION_BODY.clone()
+    }
+    DELETE_FOR_ME_BODY.clone()
+}
+
+/// Whether the destructive confirmation's primary button is enabled: every
+/// dialog except ConfirmBlock, where the account must be connected and the
+/// blocklist editable.
+pub fn confirm_enabled(
+    confirming_block: bool,
+    connected: bool,
+    blocklist_editable: bool,
+) -> bool {
+    !confirming_block || (connected && blocklist_editable)
+}
+
+/// Whether the unlock/setup dialog can submit: a non-empty local code, and
+/// for setup the confirmation must match after trimming.
+pub fn unlock_ready(setup: bool, entry: str, confirm: str) -> bool {
+    if entry.trim().is_empty() {
+        return false
+    }
+    !setup || entry.trim() == confirm.trim()
+}
+
+/// The action submitted from the unlock/setup dialog. The code is taken
+/// untrimmed, as the dialog does.
+pub fn unlock_action(
+    setup: bool,
+    ready: bool,
+    submit: bool,
+    entry: str,
+) -> Option<zapfast_ui.model.Action> {
+    if !ready || !submit {
+        return .None
+    }
+    if setup {
+        .Some(.CreateChatLockCode(entry.clone()))
+    } else {
+        .Some(.UnlockLockedFolder(entry.clone()))
+    }
+}
+
+/// Whether the pair-with-phone number is long enough: at least seven ASCII
+/// digits anywhere in the field.
+pub fn pair_phone_ready(phone: str) -> bool {
+    let digits: u64 = 0
+    for character in phone.chars() {
+        if character >= '0' && character <= '9' {
+            digits += 1
+        }
+    }
+    digits >= 7
+}
+
+/// The action the pair dialog emits on Enter or the Get a code button.
+pub fn pair_phone_action(
+    phone: str,
+    ready: bool,
+    clicked: bool,
+    submitted: bool,
+) -> Option<zapfast_ui.model.Action> {
+    if ready && (clicked || submitted) {
+        .Some(.PairWithPhone(phone.clone()))
+    } else {
+        .None
+    }
+}
+
+/// Whether the new-contact phone number is complete and not being checked.
+pub fn new_contact_ready(phone: str, pending: bool) -> bool {
+    !pending && zapfast_ui.util.international_phone(phone) is .Some(_)
+}
+
+/// Whether a first or last name was given, so the contact can be saved.
+pub fn new_contact_named(first: str, last: str) -> bool {
+    !first.trim().is_empty() || !last.trim().is_empty()
+}
+
+/// The action the new-contact dialog emits: save trims the names, while an
+/// unnamed number messages without saving.
+pub fn new_contact_action(
+    phone: str,
+    first: str,
+    last: str,
+    pending: bool,
+    to_phone: bool,
+    save: bool,
+    message: bool,
+    submitted: bool,
+) -> Option<zapfast_ui.model.Action> {
+    let ready = new_contact_ready(phone.clone(), pending)
+    let named = new_contact_named(first.clone(), last.clone())
+    if ready && (save || (submitted && named)) {
+        return .Some(.NewContact {
+            phone: phone.clone(),
+            first: first.trim(),
+            last: last.trim(),
+            to_phone: .Some(to_phone),
+        })
+    }
+    if ready && (message || submitted) {
+        return .Some(.NewContact {
+            phone: phone.clone(),
+            first: "",
+            last: "",
+            to_phone: .None,
+        })
+    }
+    .None
+}
+
+/// Whether Enter in the New chat search opens the first match.
+pub fn new_chat_open_first(search: str, focused: bool, enter_pressed: bool) -> bool {
+    !search.trim().is_empty() && focused && enter_pressed
+}
+
+/// The group-invite dialog's confirmation label.
+pub fn join_label(member: bool, approval: bool, joining: bool) -> str {
+    if joining {
+        return JOINING.clone()
+    }
+    if member {
+        return JOIN_OPEN_CHAT.clone()
+    }
+    if approval {
+        return JOIN_REQUEST.clone()
+    }
+    JOIN.clone()
+}
+
+/// Whether the group-invite dialog explains that an admin must approve.
+pub fn join_shows_approval(approval: bool, member: bool) -> bool {
+    approval && !member
+}
+
+/// The member count line shown under an invite's subject.
+pub fn members_label(count: u64) -> str {
+    let template = if count == 1 { MEMBER_ONE } else { MEMBER_MANY }
+    template.replace("{}", std.text.show(count))
+}
+
+/// The leaving-a-group/channel confirmation's question.
+pub fn leave_question(channel: bool) -> str {
+    if channel {
+        LEAVE_CHANNEL_QUESTION
+    } else {
+        LEAVE_GROUP_QUESTION
+    }
+}
+
+/// A leave button's label, with or without archiving.
+pub fn leave_label(channel: bool, archive: bool) -> str {
+    if channel {
+        if archive {
+            return LEAVE_CHANNEL_ARCHIVE.clone()
+        }
+        return LEAVE_CHANNEL.clone()
+    }
+    if archive {
+        return LEAVE_GROUP_ARCHIVE.clone()
+    }
+    LEAVE_GROUP.clone()
+}
+
+/// Whether the leave dialog offers "leave and archive": only while the chat
+/// is not already archived.
+pub fn leave_shows_archive(archived: bool) -> bool {
+    !archived
+}
+
+/// Whether the sticker maker's Send button is enabled: there must be an open
+/// chat to send it to.
+pub fn sticker_send_enabled(has_open_chat: bool) -> bool {
+    has_open_chat
+}
+
+/// The action the sticker maker emits: Send or Add to favorites.
+pub fn sticker_action(send: bool, has_open_chat: bool) -> Option<zapfast_ui.model.Action> {
+    if send && !has_open_chat {
+        return .None
+    }
+    .Some(.MakeSticker { send: send })
+}
+
+test "shortcuts and dialog widths follow the window" {
+    assert shortcuts_width(1400.0) == SHORTCUTS_WIDE
+    assert shortcuts_width(1000.0) == SHORTCUTS_WIDE
+    assert shortcuts_width(700.0) == SHORTCUTS_NARROW
+    assert shortcuts_width(300.0) == 236.0
+    assert shortcuts_width(100.0) == 180.0
+
+    assert dialog_width(zapfast_ui.model.Dialog.About, 1000.0, false) == 380.0
+    assert dialog_width(zapfast_ui.model.Dialog.Labels, 1000.0, false) == 460.0
+    assert dialog_width(zapfast_ui.model.Dialog.StickerMaker, 1000.0, false) == 400.0
+    assert dialog_width(zapfast_ui.model.Dialog.NewChat, 1000.0, false) == 420.0
+    assert dialog_width(zapfast_ui.model.Dialog.NewChat, 200.0, true) == 152.0
+    assert dialog_width(zapfast_ui.model.Dialog.AddGroupMembers("g"), 300.0, false) == 420.0
+    assert dialog_width(zapfast_ui.model.Dialog.AddGroupMembers("g"), 300.0, true) == 252.0
+    assert dialog_width(
+        zapfast_ui.model.Dialog.Forward { chat: "a", messages: ["m"] },
+        1000.0,
+        false
+    ) == 600.0
+    assert dialog_width(
+        zapfast_ui.model.Dialog.Forward { chat: "a", messages: ["m"] },
+        2000.0,
+        false
+    ) == 760.0
+    assert dialog_width(
+        zapfast_ui.model.Dialog.Forward { chat: "a", messages: ["m"] },
+        400.0,
+        false
+    ) == 352.0
+    assert dialog_width(zapfast_ui.model.Dialog.BlockedContacts, 500.0, false) == 420.0
+    assert dialog_width(zapfast_ui.model.Dialog.BlockedContacts, 200.0, false) == 180.0
+    assert dialog_width(
+        zapfast_ui.model.Dialog.PollResults { chat: "a", message: "m" },
+        200.0,
+        false
+    ) == 180.0
+}
+
+test "contact choices list named chats and contacts once without locked ones" {
+    let ada = "491700000001@s.whatsapp.net"
+    let chat = "491700000003@s.whatsapp.net"
+    let locked = "491700000002@s.whatsapp.net"
+    let phone = "5511999999999@s.whatsapp.net"
+    let contacts: Vec<zapfast_ui.model.Contact> = [
+        zapfast_ui.model.Contact {
+            id: "491700000001@s.whatsapp.net",
+            full_name: .Some("Debora"),
+        },
+    ]
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        zapfast_ui.model.Chat.new("491700000003@s.whatsapp.net", "Chat Name"),
+        zapfast_ui.model.Chat { id: locked, name: "Locked", locked: true },
+        zapfast_ui.model.Chat.new("5511999999999@s.whatsapp.net", ""),
+    ]
+    let me = "490000000000@s.whatsapp.net"
+    assert contact_choices(contacts.clone(), chats.clone(), .Some(me.clone()), "") == [phone.clone(), chat.clone(), ada.clone()]
+    assert contact_choices(contacts.clone(), chats.clone(), .Some(me.clone()), "chat") == [chat.clone()]
+    assert contact_choices(contacts.clone(), chats.clone(), .Some(me.clone()), "debora") == [ada.clone()]
+    assert contact_choices(contacts.clone(), chats.clone(), .Some(me.clone()), "55119999") == [phone.clone()]
+    let only_locked: Vec<zapfast_ui.model.Chat> = [
+        zapfast_ui.model.Chat { id: "491700000002@s.whatsapp.net", name: "Locked", locked: true },
+    ]
+    assert contact_choices([], only_locked.clone(), .None, "locked").len() == 0
+    // Ourselves are never offered.
+    assert contact_choices(
+        [],
+        [zapfast_ui.model.Chat.new("5511900000000@s.whatsapp.net", "")],
+        .Some("5511900000000@s.whatsapp.net"),
+        ""
+    ).len() == 0
+}
+
+test "a formatted phone query matches its digits in order" {
+    assert phone_fallback_matches("393331234567", "333 123")
+    assert phone_fallback_matches("393331234567", "333.123")
+    assert phone_fallback_matches("5511999990000", "5511")
+    assert !phone_fallback_matches("5511999990000", "5555")
+    assert phone_fallback_matches("5511999990000", "+")
+    assert !phone_fallback_matches("5511999990000", "alice")
+    assert phone_fallback_matches("5511999990000", "")
+}
+
+test "offers self unless a locked chat hides it" {
+    let me = "5511900000000@s.whatsapp.net"
+    assert offers_self(.Some(me.clone()), "Ada", [], "")
+    assert offers_self(.Some(me.clone()), "Ada", [], "5511")
+    assert offers_self(.Some(me.clone()), "Ada", [], "ada")
+    assert !offers_self(.Some(me.clone()), "Ada", [], "bob")
+    assert !offers_self(.None, "Ada", [], "")
+    let locked: Vec<zapfast_ui.model.Chat> = [zapfast_ui.model.Chat {
+        id: "5511900000000@s.whatsapp.net",
+        name: "Me",
+        locked: true,
+    }]
+    assert !offers_self(.Some(me), "Ada", locked, "")
+}
+
+test "forward matches titles and numbers and hides locked or read-only chats" {
+    let ada = zapfast_ui.model.Chat.new("5511999990000@s.whatsapp.net", "Ada")
+    assert forwardable(ada.clone())
+    assert forward_matches(ada.clone(), "Ada", "")
+    assert forward_matches(ada.clone(), "Ada", "ada")
+    assert forward_matches(ada.clone(), "Ada", "5511")
+    assert !forward_matches(ada.clone(), "Ada", "bob")
+    let locked = ada.clone()
+    locked.locked = true
+    assert !forwardable(locked)
+    let channel = zapfast_ui.model.Chat.new("1@newsletter", "News")
+    assert !forwardable(channel)
+}
+
+test "forward destinations sort by activity and drop blocked or locked chats" {
+    let a = zapfast_ui.model.Chat { last_activity: 10, ..zapfast_ui.model.Chat.new("a@s.whatsapp.net", "Alice") }
+    let b = zapfast_ui.model.Chat { last_activity: 30, ..zapfast_ui.model.Chat.new("b@s.whatsapp.net", "Bob") }
+    let c = zapfast_ui.model.Chat { last_activity: 20, ..zapfast_ui.model.Chat.new("c@s.whatsapp.net", "Carol") }
+    let blocked = Set.new<str>()
+    blocked.insert("c@s.whatsapp.net")
+    let titles: Map<str, str> = Map.new()
+    titles.insert("a@s.whatsapp.net", "Alice")
+    titles.insert("b@s.whatsapp.net", "Bob")
+    let ids = forward_destinations([a.clone(), b.clone(), c], blocked, "", titles)
+    assert ids == ["b@s.whatsapp.net", "a@s.whatsapp.net"]
+    // A needle filters by title.
+    let titles2: Map<str, str> = Map.new()
+    titles2.insert("b@s.whatsapp.net", "Bob")
+    let some = forward_destinations([b.clone(), a.clone()], Set.new<str>(), "bo", titles2)
+    assert some == ["b@s.whatsapp.net"]
+}
+
+test "forward recipients respect the limit, review step and dispatch rules" {
+    let f = Forward {}
+    assert f.recipients.len() == 0
+    assert !f.confirm_ready(1)
+    assert f.primary_action() is .None
+    f.toggle("a", true, false)
+    f.toggle("b", true, false)
+    assert f.recipients == ["a", "b"]
+    assert f.can_review()
+    assert f.primary_label() == REVIEW_RECIPIENTS
+    let action = f.primary_action()
+    assert action is .Some
+    // Reviewing refuses new picks, and Confirm needs reviewing for several.
+    assert !f.confirm_ready(1)
+    f.review()
+    assert f.reviewing
+    f.toggle("c", true, false)
+    assert !f.selected("c")
+    assert f.confirm_ready(1)
+    assert f.primary_label() == FORWARD
+    match f.primary_action() {
+        .Some(.ConfirmForward) => {}
+        _ => assert false
+    }
+    f.back()
+    assert !f.reviewing
+    // Adding past the limit is ignored, and a full list shows the note.
+    f.toggle("c", true, false)
+    f.toggle("d", true, false)
+    f.toggle("e", true, false)
+    f.toggle("f", true, false)
+    assert f.recipients.len() == 5
+    assert Forward.full(f.clone())
+    assert f.limit_note() is .Some
+    // Blocked or unwritable chats are ignored too.
+    f.toggle("g", false, false)
+    f.toggle("h", true, true)
+    assert f.recipients.len() == 5
+    // Toggling a selected one removes it.
+    f.toggle("a", true, false)
+    assert !f.selected("a")
+
+    // A single-chat limit swaps the recipient.
+    let once = Forward { limit: 1 }
+    once.toggle("a", true, false)
+    once.toggle("b", true, false)
+    assert once.recipients == ["b"]
+    assert once.confirm_ready(1)
+    assert once.limit_note() == .Some(FORWARD_ONE_NOTE)
+}
+
+test "forward and deletion copy fills counts" {
+    assert forward_heading(1) == "Forward message"
+    assert forward_heading(2) == "Forward 2 messages"
+    assert recipients_label(1) == "1 recipient selected"
+    assert recipients_label(2) == "2 recipients selected"
+    assert selected_message_count(1) == "1 selected message"
+    assert selected_message_count(2) == "2 selected messages"
+    assert delete_heading(true) == DELETE_FOR_EVERYONE_TITLE
+    assert delete_heading(false) == DELETE_FOR_ME_TITLE
+    assert deletion_body(false, .None) == DELETE_FOR_ME_BODY
+    assert deletion_body(true, .None) == DELETE_FOR_EVERYONE_BODY
+    assert deletion_body(false, .Some(1)) == DELETE_FOR_ME_SELECTION_BODY
+    assert deletion_body(true, .Some(1)) == DELETE_FOR_EVERYONE_SELECTION_ONE
+    assert deletion_body(true, .Some(3)) == DELETE_FOR_EVERYONE_SELECTION_MANY
+}
+
+test "confirmations are enabled unless blocking lacks a connection" {
+    assert confirm_enabled(false, false, false)
+    assert confirm_enabled(true, true, true)
+    assert !confirm_enabled(true, false, true)
+    assert !confirm_enabled(true, true, false)
+}
+
+test "locked-chat code setup requires matching fields" {
+    assert !unlock_ready(true, "", "")
+    assert !unlock_ready(true, "1234", "")
+    assert !unlock_ready(true, "1234", "1235")
+    assert unlock_ready(true, " 1234 ", "1234")
+    assert unlock_ready(false, "1234", "anything")
+    assert !unlock_ready(false, "   ", "")
+    let created = unlock_action(true, true, true, " 1234 ")
+    assert created is .Some
+    match created {
+        .Some(.CreateChatLockCode(code)) => assert code == " 1234 ",
+        _ => assert false
+    }
+    let opened = unlock_action(false, true, true, "1234")
+    match opened {
+        .Some(.UnlockLockedFolder(code)) => assert code == "1234",
+        _ => assert false
+    }
+    assert unlock_action(false, false, true, "1234") is .None
+    assert unlock_action(false, true, false, "1234") is .None
+}
+
+test "pair phone needs seven digits and submits the raw field" {
+    assert !pair_phone_ready("123456")
+    assert pair_phone_ready("1234567")
+    assert pair_phone_ready("+1 (555) 123-4567")
+    assert !pair_phone_ready("abcdefg")
+    assert pair_phone_action("1234567", false, true, true) is .None
+    let action = pair_phone_action("1234567", true, true, false)
+    match action {
+        .Some(.PairWithPhone(phone)) => assert phone == "1234567",
+        _ => assert false
+    }
+    assert pair_phone_action("1234567", true, false, true) is .Some
+}
+
+test "new contact validates the number and chooses save or message" {
+    assert !new_contact_ready("", false)
+    assert !new_contact_ready("+1 555 123 4567", true)
+    assert new_contact_ready("+1 555 123 4567", false)
+    assert !new_contact_ready("+1 abc", false)
+    assert !new_contact_named("  ", "")
+    assert new_contact_named("Ada", "")
+    assert new_contact_named("", "Lovelace")
+
+    let saved = new_contact_action(
+        "+1 555 123 4567", " Ada ", " Lovelace ", false, true, true, false, false,
+    )
+    match saved {
+        .Some(.NewContact { phone, first, last, to_phone }) => {
+            assert phone == "+1 555 123 4567"
+            assert first == "Ada"
+            assert last == "Lovelace"
+            assert to_phone == .Some(true)
+        }
+        _ => assert false
+    }
+    // Enter with a name saves; without a name it messages the number.
+    let entered = new_contact_action("+15551234567", "Ada", "", false, false, false, false, true)
+    match entered {
+        .Some(.NewContact { first, to_phone, .. }) => {
+            assert first == "Ada"
+            assert to_phone == .Some(false)
+        }
+        _ => assert false
+    }
+    let unnamed = new_contact_action("+15551234567", "  ", "  ", false, true, false, false, true)
+    match unnamed {
+        .Some(.NewContact { first, last, to_phone, .. }) => {
+            assert first.is_empty()
+            assert last.is_empty()
+            assert to_phone is .None
+        }
+        _ => assert false
+    }
+    // Pending or invalid numbers emit nothing.
+    assert new_contact_action("+15551234567", "", "", true, true, true, false, false) is .None
+    assert new_contact_action("abc", "", "", false, true, true, false, false) is .None
+}
+
+test "new chat opens the first match only on Enter with text" {
+    assert !new_chat_open_first("", true, true)
+    assert !new_chat_open_first("  ", true, true)
+    assert !new_chat_open_first("ada", false, true)
+    assert !new_chat_open_first("ada", true, false)
+    assert new_chat_open_first(" ada ", true, true)
+}
+
+test "join and leave labels follow membership, approval and channel kind" {
+    assert join_label(true, false, false) == JOIN_OPEN_CHAT
+    assert join_label(false, true, false) == JOIN_REQUEST
+    assert join_label(false, false, false) == JOIN
+    assert join_label(false, false, true) == JOINING
+    assert join_shows_approval(true, false)
+    assert !join_shows_approval(true, true)
+    assert !join_shows_approval(false, false)
+    assert members_label(1) == "1 member"
+    assert members_label(5) == "5 members"
+
+    assert leave_question(true) == LEAVE_CHANNEL_QUESTION
+    assert leave_question(false) == LEAVE_GROUP_QUESTION
+    assert leave_label(false, false) == LEAVE_GROUP
+    assert leave_label(false, true) == LEAVE_GROUP_ARCHIVE
+    assert leave_label(true, false) == LEAVE_CHANNEL
+    assert leave_label(true, true) == LEAVE_CHANNEL_ARCHIVE
+    assert leave_shows_archive(false)
+    assert !leave_shows_archive(true)
+}
+
+test "the sticker maker sends only with an open chat" {
+    assert !sticker_send_enabled(false)
+    assert sticker_send_enabled(true)
+    assert sticker_action(true, false) is .None
+    match sticker_action(true, true) {
+        .Some(.MakeSticker { send }) => assert send,
+        _ => assert false
+    }
+    match sticker_action(false, false) {
+        .Some(.MakeSticker { send }) => assert !send,
+        _ => assert false
+    }
+}

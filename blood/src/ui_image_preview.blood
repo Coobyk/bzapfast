@@ -1,0 +1,513 @@
+//! The media viewer's transform state, ported from the pure logic of the
+//! Rust `src/image_preview.rs`.
+//!
+//! The viewer shows one photo of a chat's album, or a clip, full-window, and
+//! lets the person zoom in and out, return to fitting the window, and step
+//! through the album. These rules decide what may open in the viewer, the
+//! fitted and zoomed picture sizes, the scroll offset that keeps the point
+//! under the pointer fixed while zooming, and the zoom and fit state of an
+//! open preview.
+//!
+//! Skipped, because they draw egui widgets, read files or talk to the app:
+//!
+//! - the whole `src/ui/image_preview.rs` view: the header, stage, album strip,
+//!   sticker card, backdrop and field clicks, zoom gestures, video playback
+//!   and the `Action`s it pushes;
+//! - the egui layer ids (`modal_id`, `sticker_modal_id`,
+//!   `sticker_favorite_id`);
+//! - `preview_action` and `consumes_key`: egui key/modifier events. The key
+//!   table this port uses has no Left/Right arrows yet, and the modal
+//!   navigation set is UI input routing;
+//! - `StickerPreview`'s file work: reading the file, animation detection,
+//!   content hashing, metadata and the unicode grapheme cut of pack labels.
+//!   Its favorite lookup and labels belong to the sticker preview, not the
+//!   viewer's transform state.
+
+namespace zapfast_ui.ui_image_preview
+
+/// Whether a rendered file opens in the viewer or in the system application.
+@derive(Copy, Eq)
+pub enum OpenTarget {
+    Preview
+    External
+}
+
+/// Whether the full-window viewer can open this file: a photo it can decode,
+/// or a clip it can play. A GIF is an inline animation the album leaves out.
+pub fn can_view(path: str) -> bool {
+    zapfast_ui.model.gallery_kind_for_path(path) is .Some
+}
+
+/// Whether this file is a clip, from its name alone.
+pub fn is_video(path: str) -> bool {
+    let kind = zapfast_ui.model.gallery_kind_for_path(path)
+    if kind is .Some(.Video) {
+        return true
+    }
+    false
+}
+
+/// Chooses the native viewer for an image rendered successfully by the
+/// conversation view.
+pub fn open_target(path: str, rendered: bool) -> OpenTarget {
+    if rendered && can_view(path) {
+        .Preview
+    } else {
+        .External
+    }
+}
+
+/// A 2D vector in window points, as `egui::Vec2` and `egui::Pos2`.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+/// Fitted image size for a canvas, keeping the aspect ratio and never
+/// enlarging past the original pixels. `(0, 0)` original sizes get `(0, 0)`.
+pub fn fit_size(width: f32, height: f32, canvas_width: f32, canvas_height: f32) -> (f32, f32) {
+    if width <= 0.0 || height <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let scale = std.f32.min(
+        std.f32.min(canvas_width / width, canvas_height / height),
+        1.0,
+    )
+    (width * scale, height * scale)
+}
+
+/// Image size for the zoom level, relative to the original pixels.
+pub fn zoomed_size(width: f32, height: f32, zoom: f32) -> (f32, f32) {
+    (width * zoom, height * zoom)
+}
+
+priv fn clamp_f32(value: f32, low: f32, high: f32) -> f32 {
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+/// Scroll offset that brings the picture point at `from` to `to` once the
+/// picture is resized from `old` to `new`, both points relative to the
+/// viewport's top left. The preview centres the picture in content of
+/// `viewport.max(size)`, so that is the layout inverted here.
+pub fn anchored_offset(
+    viewport: Vec2,
+    old: Vec2,
+    new: Vec2,
+    offset: Vec2,
+    from: Vec2,
+    to: Vec2,
+) -> Vec2 {
+    Vec2.new(
+        axis_offset(viewport.x, old.x, new.x, offset.x, from.x, to.x),
+        axis_offset(viewport.y, old.y, new.y, offset.y, from.y, to.y),
+    )
+}
+
+priv fn axis_offset(
+    viewport: f32,
+    old: f32,
+    new: f32,
+    offset: f32,
+    from: f32,
+    to: f32,
+) -> f32 {
+    let old_origin = (std.f32.max(viewport, old) - old) / 2.0
+    let fraction = if old > 0.0 {
+        (offset + from - old_origin) / old
+    } else {
+        0.5
+    }
+    let new_origin = (std.f32.max(viewport, new) - new) / 2.0
+    let limit = std.f32.max(viewport, new) - viewport
+    clamp_f32(new_origin + fraction * new - to, 0.0, limit)
+}
+
+/// The open preview's file, scroll-anchored zoom state and identity.
+pub struct PreviewState {
+    /// The file being shown, or `None` for an album item whose attachment is
+    /// not downloaded yet.
+    pub path: Option<str> = .None
+    pub zoom: f32 = 1.0
+    pub fit: bool = true
+    /// Scale the fitted image is drawn at, so zooming starts from what is on
+    /// screen rather than from the original pixels.
+    pub fit_scale: f32 = 1.0
+    /// The chat whose album the viewer browses.
+    pub chat: str = ""
+    /// The message this picture came from.
+    pub message: str = ""
+    /// Which of an interactive message's pictures, as `MediaItem::card`.
+    pub card: Option<u64> = .None
+    /// Whether this item is known to be a clip although neither the album nor
+    /// the file's name says so: a video opened from its own bubble.
+    pub clip: bool = false
+    /// A motion photo's clip, playing over its photo, when one is.
+    pub motion: Option<str> = .None
+}
+
+/// The zoom step for the header buttons and the wheel.
+pub const ZOOM_STEP: f32 = 1.25
+const MIN_ZOOM: f32 = 0.25
+const MAX_ZOOM: f32 = 4.0
+
+pub fn PreviewState.new(path: Option<str>, chat: str, message: str) -> PreviewState {
+    PreviewState {
+        path: path.clone()
+        chat: chat.clone()
+        message: message.clone()
+        card: .None
+        zoom: 1.0
+        fit: true
+        fit_scale: 1.0
+        clip: false
+        motion: .None
+    }
+}
+
+/// A viewer opened on a video from its own bubble: a clip, whatever its file
+/// is called.
+pub fn PreviewState.new_clip(path: str, chat: str, message: str) -> PreviewState {
+    PreviewState {
+        path: .Some(path.clone())
+        chat: chat.clone()
+        message: message.clone()
+        clip: true
+    }
+}
+
+/// Plays a motion photo's clip over the photo on screen.
+pub fn PreviewState.play_motion(mut p: PreviewState, clip: str) {
+    p.motion = .Some(clip.clone())
+}
+
+/// The motion photo clip playing over the photo, when one is.
+pub fn PreviewState.motion(p: PreviewState) -> Option<str> {
+    p.motion.clone()
+}
+
+/// The file the stage plays when it shows a clip: a motion photo's clip, or
+/// the item's own file.
+pub fn PreviewState.clip_path(p: PreviewState) -> Option<str> {
+    if p.motion is .Some(clip) {
+        return .Some(clip.clone())
+    }
+    p.path.clone()
+}
+
+/// The same picture as one of an interactive message's, as
+/// `MediaItem::card` counts them.
+pub fn PreviewState.with_card(p: PreviewState, card: Option<u64>) -> PreviewState {
+    let next = p.clone()
+    next.card = card
+    next
+}
+
+/// Which of an interactive message's pictures this is.
+pub fn PreviewState.card(p: PreviewState) -> Option<u64> {
+    p.card
+}
+
+/// The chat whose album the viewer browses.
+pub fn PreviewState.chat(p: PreviewState) -> str {
+    p.chat.clone()
+}
+
+/// Whether this picture belongs to no chat, as a profile picture opened from
+/// the info panel does.
+pub fn PreviewState.stands_alone(p: PreviewState) -> bool {
+    p.chat.is_empty()
+}
+
+/// The message this picture came from.
+pub fn PreviewState.message(p: PreviewState) -> str {
+    p.message.clone()
+}
+
+/// Where this picture sits in the album, when the album holds it.
+pub fn PreviewState.position(
+    p: PreviewState,
+    album: Vec<zapfast_ui.model.MediaItem>,
+) -> Option<u64> {
+    let index: u64 = 0
+    for item in album {
+        if item.id == p.message && item.card == p.card {
+            return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Whether the viewer is showing a clip: the album item says so when the
+/// album holds this message, and the file's own name otherwise.
+pub fn PreviewState.shows_video(
+    p: PreviewState,
+    album: Vec<zapfast_ui.model.MediaItem>,
+) -> bool {
+    if p.motion is .Some || p.clip {
+        return true
+    }
+    if p.position(album.clone()) is .Some(index) {
+        if index < album.len() {
+            let item = album[index].clone()
+            return item.video
+        }
+    }
+    if p.path is .Some(file) {
+        return is_video(file)
+    }
+    false
+}
+
+/// Points the viewer at another item, back to fitting the window.
+pub fn PreviewState.show_item(mut p: PreviewState, path: Option<str>, message: str) {
+    p.show_album_item(path, message, .None)
+}
+
+/// Points the viewer at an album item, a card picture included.
+pub fn PreviewState.show_album_item(
+    mut p: PreviewState,
+    path: Option<str>,
+    message: str,
+    card: Option<u64>,
+) {
+    p.path = path.clone()
+    p.message = message.clone()
+    p.card = card.clone()
+    p.clip = false
+    p.motion = .None
+    p.fit = true
+    p.zoom = 1.0
+}
+
+/// The file on screen, when the item has one.
+pub fn PreviewState.path(p: PreviewState) -> Option<str> {
+    p.path.clone()
+}
+
+pub fn PreviewState.zoom(p: PreviewState) -> f32 {
+    p.zoom
+}
+
+pub fn PreviewState.is_fit(p: PreviewState) -> bool {
+    p.fit
+}
+
+/// The scale on screen: the fitted scale while fitting, else the zoom.
+pub fn PreviewState.scale(p: PreviewState) -> f32 {
+    if p.fit {
+        p.fit_scale
+    } else {
+        p.zoom
+    }
+}
+
+/// Records the scale the view fitted the image at.
+pub fn PreviewState.set_fit_scale(mut p: PreviewState, scale: f32) {
+    if std.f32.is_finite(scale) && scale > 0.0 {
+        p.fit_scale = scale
+    }
+}
+
+pub fn PreviewState.zoom_in(mut p: PreviewState) {
+    p.zoom_by(ZOOM_STEP)
+}
+
+pub fn PreviewState.zoom_out(mut p: PreviewState) {
+    p.zoom_by(1.0 / ZOOM_STEP)
+}
+
+/// Scales what is on screen by `factor` within the zoom limits. The limits
+/// never reverse the direction: a picture fitted below the minimum does not
+/// grow when zoomed out, so it stays fitted.
+pub fn PreviewState.zoom_by(mut p: PreviewState, factor: f32) {
+    if !std.f32.is_finite(factor) || factor <= 0.0 {
+        return
+    }
+    let scale = p.scale()
+    let zoom = if factor > 1.0 {
+        std.f32.max(std.f32.min(scale * factor, MAX_ZOOM), scale)
+    } else {
+        std.f32.min(std.f32.max(scale * factor, MIN_ZOOM), scale)
+    }
+    if zoom != scale {
+        p.zoom = zoom
+        p.fit = false
+    }
+}
+
+pub fn PreviewState.fit(mut p: PreviewState) {
+    p.fit = true
+    p.zoom = 1.0
+}
+
+/// Shows the original pixels at 100%.
+pub fn PreviewState.actual_size(mut p: PreviewState) {
+    p.fit = false
+    p.zoom = 1.0
+}
+
+priv fn fixture() -> PreviewState {
+    PreviewState.new(.Some("photo.png"), "1@s.whatsapp.net", "m1")
+}
+
+priv fn item(id: str) -> zapfast_ui.model.MediaItem {
+    zapfast_ui.model.MediaItem {
+        card: .None
+        id: id.clone()
+        timestamp: 0
+        video: false
+        path: .None
+        thumbnail: .None
+        sender: ""
+        sender_name: .None
+    }
+}
+
+test "the viewer opens photos and clips but not anything else" {
+    assert can_view("photo.png")
+    assert can_view("clip.mp4")
+    assert can_view("holiday.MOV")
+    assert !can_view("anim.gif")
+    assert !can_view("sticker.webp.png.gif")
+    assert !can_view("notes.pdf")
+    assert !can_view("song.mp3")
+    assert !can_view("no-extension")
+    assert open_target("photo.PNG", true) is .Preview
+    assert open_target("clip.mp4", true) is .Preview
+    assert open_target("anim.gif", true) is .External
+    assert open_target("photo.heic", true) is .External
+    assert open_target("photo.png", false) is .External
+    assert is_video("clip.mp4")
+    assert is_video("holiday.MOV")
+    assert !is_video("photo.png")
+    assert !is_video("anim.gif")
+}
+
+test "the album item says whether a clip is on screen" {
+    let preview = fixture()
+    let empty: Vec<zapfast_ui.model.MediaItem> = []
+    assert !preview.shows_video(empty.clone())
+    let clip_preview = PreviewState.new(.Some("clip.mp4"), "1@s.whatsapp.net", "m1")
+    assert clip_preview.shows_video(empty)
+    let clip = zapfast_ui.model.MediaItem { id: "m1", video: true }
+    let album: Vec<zapfast_ui.model.MediaItem> = [clip, item("m2"), item("m3")]
+    assert clip_preview.shows_video(album)
+    clip_preview.show_item(.Some("clip.mp4"), "m2")
+    assert !clip_preview.shows_video(album)
+    clip_preview.show_item(.Some("clip.mp4"), "elsewhere")
+    assert clip_preview.shows_video(album)
+}
+
+test "the album position comes from the message id" {
+    let preview = fixture()
+    let album: Vec<zapfast_ui.model.MediaItem> = [item("m1"), item("m2"), item("m3")]
+    assert preview.position(album) == .Some(0)
+    preview.show_item(.Some("other.png"), "m3")
+    assert preview.position(album) == .Some(2)
+    preview.show_item(.Some("other.png"), "nope")
+    assert preview.position(album) is .None
+}
+
+test "showing another item returns to fitting" {
+    let preview = fixture()
+    preview.zoom_in()
+    assert !preview.is_fit()
+    preview.show_item(.Some("next.png"), "m2")
+    assert preview.is_fit()
+    assert preview.path() == .Some("next.png")
+    assert preview.message() == "m2"
+    preview.show_item(.None, "m3")
+    assert preview.path() is .None
+    assert preview.message() == "m3"
+}
+
+test "zooming from fit starts at the fitted scale" {
+    let preview = fixture()
+    preview.set_fit_scale(0.4)
+    preview.zoom_in()
+    assert !preview.is_fit()
+    assert (preview.zoom() - 0.5).abs() < 0.000001
+    preview.actual_size()
+    assert preview.zoom() == 1.0
+    preview.fit()
+    preview.zoom_out()
+    assert (preview.zoom() - 0.32).abs() < 0.000001
+}
+
+test "preview starts fitted and zoom has sensible limits" {
+    let preview = fixture()
+    assert preview.path() == .Some("photo.png")
+    assert preview.is_fit()
+    preview.zoom_in()
+    assert !preview.is_fit()
+    assert preview.zoom() == 1.25
+    let turns: u64 = 0
+    while turns < 20 {
+        preview.zoom_in()
+        turns += 1
+    }
+    assert preview.zoom() == 4.0
+    turns = 0
+    while turns < 40 {
+        preview.zoom_out()
+        turns += 1
+    }
+    assert preview.zoom() == 0.25
+    preview.fit()
+    assert preview.is_fit()
+    assert preview.zoom() == 1.0
+}
+
+test "zooming at the limits never goes the wrong way" {
+    let preview = fixture()
+    preview.set_fit_scale(0.1)
+    preview.zoom_by(0.8)
+    assert preview.scale() == 0.1
+    assert preview.is_fit()
+    preview.zoom_by(1.1)
+    assert (preview.zoom() - 0.11).abs() < 0.000001
+    preview.actual_size()
+    preview.zoom_by(3.9)
+    preview.zoom_by(1.1)
+    assert preview.zoom() == 4.0
+    preview.zoom_by(0.001)
+    assert preview.zoom() == 0.25
+}
+
+test "fit and zoom sizes keep the aspect ratio" {
+    assert fit_size(1600.0, 1200.0, 800.0, 700.0) == (800.0, 600.0)
+    assert fit_size(320.0, 240.0, 800.0, 700.0) == (320.0, 240.0)
+    assert fit_size(600.0, 1200.0, 800.0, 700.0) == (350.0, 700.0)
+    assert fit_size(0.0, 0.0, 800.0, 700.0) == (0.0, 0.0)
+    assert zoomed_size(320.0, 240.0, 2.0) == (640.0, 480.0)
+    assert zoomed_size(320.0, 240.0, 0.25) == (80.0, 60.0)
+}
+
+test "a picture smaller than the viewport stays centred" {
+    let offset = anchored_offset(
+        Vec2.new(800.0, 600.0),
+        Vec2.new(1600.0, 1200.0),
+        Vec2.new(400.0, 300.0),
+        Vec2.new(500.0, 400.0),
+        Vec2.new(10.0, 20.0),
+        Vec2.new(10.0, 20.0),
+    )
+    assert offset.x == 0.0
+    assert offset.y == 0.0
+}

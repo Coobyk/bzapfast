@@ -1,0 +1,871 @@
+//! Startup flag parsing and boot decisions.
+//!
+//! Ported from the pure logic of `src/main.rs`: the control subcommands and
+//! what they report, the default log filter, the protocol log redaction rule,
+//! the demo/tour command-line shape (`Cli` and its validation), the target
+//! and invite lookup, the single-instance verb and outcome messages, the
+//! hidden-start rule, the demo window size and synthetic pointer parsers,
+//! and the tour-script names.
+//!
+//! Skipped, since they need the window, graphics, processes or runtime:
+//! - `fastframe_update::intercept`, the single-instance acquire/send calls,
+//!   directory discovery and adoption, logging setup, keyring migration,
+//!   audio app info, title-bar/dock setup and settings loading;
+//! - `Shell::new`, `run_native`, eframe/native options, the demo capture and
+//!   tour loop, Windows Win32 window raising, the taskbar badge and the
+//!   startup failure message box (`startup_failure_dialog` and its i18n
+//!   catalogs; `is_graphics_failure` also inspects eframe errors);
+//! - clap's generated `--help` and `--version` output: a failed parse here
+//!   is `.None`.
+//!
+//! The demo flags are ported as built with the `demo` feature; without it
+//! the Rust build treats every run as non-demo.
+
+namespace zapfast_ui.app_main
+
+/// A control subcommand that only talks to a running copy.
+@derive(Copy, Eq)
+pub enum Control {
+    /// Reload palettes in an already-running ZapFast without showing its window.
+    ReloadThemes,
+    /// Quit an already-running ZapFast, which closing its window leaves in the tray.
+    Quit,
+}
+
+/// The request the running copy is sent.
+pub fn Control.verb(command: Control) -> str {
+    match command {
+        .ReloadThemes => "reload-themes",
+        .Quit => "quit",
+    }
+}
+
+/// The exit code and the line for stderr after `command` was sent.
+///
+/// Quitting when nothing runs is what was asked for, so it succeeds quietly;
+/// a copy too old to take the request is left running, with a pointer to its
+/// tray. `error_detail` is the failed send's own message, used only for
+/// `Failed`.
+pub fn control(
+    command: Control,
+    sent: zapfast_ui.single_instance.Sent,
+    error_detail: str,
+) -> (i32, Option<str>) {
+    if sent is .Taken {
+        return (0, .None)
+    }
+    if sent is .NotRunning {
+        if command is .Quit {
+            return (0, .None)
+        }
+        return (
+            1,
+            .Some("ZapFast is not running, so there are no themes to reload."),
+        )
+    }
+    if sent is .Older {
+        if command is .Quit {
+            return (
+                1,
+                .Some(
+                    "The running ZapFast is too old to quit from the command line; use Quit in its tray menu.",
+                ),
+            )
+        }
+        return (
+            1,
+            .Some("The running ZapFast is too old to reload themes from the command line."),
+        )
+    }
+    (
+        1,
+        .Some("Could not reach the running ZapFast: ${error_detail}"),
+    )
+}
+
+/// Default log filter, used when `RUST_LOG` is unset.
+pub fn default_log_filter(verbose: bool) -> str {
+    if verbose {
+        "info,zapfast=debug,whatsapp_rust=debug,wacore=debug"
+    } else {
+        "warn,zapfast=info,fastframe_fonts=info,Client=info,arboard=error"
+    }
+}
+
+/// The tour a `--demo-tour-script` argument names.
+@derive(Copy, Eq)
+pub enum TourScript {
+    Launch,
+    WhatsNew,
+    Calls,
+    WhatsNew21,
+}
+
+/// Names accepted by `--demo-tour-script`.
+pub const TOUR_SCRIPTS: [str; 4] = ["launch", "whats-new", "calls", "whats-new-21"]
+
+/// The tour a name picks, or `.None` for a name clap would refuse.
+pub fn tour_script_from_name(name: str) -> Option<TourScript> {
+    if name == "launch" {
+        return .Some(.Launch)
+    }
+    if name == "whats-new" {
+        return .Some(.WhatsNew)
+    }
+    if name == "calls" {
+        return .Some(.Calls)
+    }
+    if name == "whats-new-21" {
+        return .Some(.WhatsNew21)
+    }
+    .None
+}
+
+/// The tour `--demo-tour-script` names; the default when clap accepted it.
+pub fn tour_script(name: str) -> TourScript {
+    if tour_script_from_name(name) is .Some(script) {
+        return script
+    }
+    .Launch
+}
+
+/// The command line after clap's parsing and validation.
+@derive(Eq)
+pub struct Cli {
+    pub command: Option<Control> = .None,
+    pub verbose: bool = false,
+    pub start_hidden: bool = false,
+    pub demo: bool = false,
+    pub demo_tour: bool = false,
+    pub demo_tour_delay: Option<u64> = .None,
+    pub demo_tour_events: Option<str> = .None,
+    pub demo_tour_script: str = "launch",
+    pub demo_tour_frames: Option<str> = .None,
+    pub demo_fps: Option<u32> = .None,
+    pub demo_macos: bool = false,
+    pub demo_titlebar: bool = false,
+    pub demo_page: Option<str> = .None,
+    pub demo_shot: Option<str> = .None,
+    pub demo_size: Option<str> = .None,
+    pub demo_shot_delay: u64 = 1500,
+    pub demo_hover: Option<str> = .None,
+    pub target: Option<str> = .None,
+}
+
+/// Whether this launch is an offline demo run.
+pub fn Cli.is_demo(cli: Cli) -> bool {
+    cli.demo || cli.demo_shot.is_some() || cli.demo_tour
+}
+
+/// Parses and checks a whole command line, `argv[0]` included.
+///
+/// Implements the clap definition from `Cli`: `-v`/`--verbose`,
+/// `--start-hidden`, the demo flags with their `requires` and `conflicts_with`
+/// rules, the two subcommands, and one optional positional target. A value
+/// may follow its long option or sit after `=`; a bare `--` makes the rest
+/// positionals. Returns `.None` where clap would fail.
+pub fn parse_args(args: Vec<str>) -> Option<Cli> {
+    let cli = Cli {}
+    let i: u64 = 1
+    let only_positionals = false
+    let saw_demo = false
+    let saw_tour_script = false
+    let saw_tour_delay = false
+    let saw_macos = false
+    let saw_titlebar = false
+    let saw_page = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        if only_positionals {
+            if !take_positional(mut cli, arg) {
+                return .None
+            }
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            only_positionals = true
+            i += 1
+            continue
+        }
+        if arg == "--verbose" || arg == "-v" {
+            cli.verbose = true
+            i += 1
+            continue
+        }
+        if arg == "--start-hidden" {
+            cli.start_hidden = true
+            i += 1
+            continue
+        }
+        if arg == "--demo" {
+            cli.demo = true
+            saw_demo = true
+            i += 1
+            continue
+        }
+        if arg == "--demo-tour" {
+            cli.demo_tour = true
+            i += 1
+            continue
+        }
+        if arg == "--demo-macos" {
+            cli.demo_macos = true
+            saw_macos = true
+            i += 1
+            continue
+        }
+        if arg == "--demo-titlebar" {
+            cli.demo_titlebar = true
+            saw_titlebar = true
+            i += 1
+            continue
+        }
+        let parsed = split_long(arg)
+        if parsed is .Some(parts) {
+            let (name, inline) = parts
+            if name == "--demo-tour-delay" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                let millis = parse_u64_arg(raw)
+                if millis is .None {
+                    return .None
+                }
+                cli.demo_tour_delay = millis
+                saw_tour_delay = true
+                i = next + 1
+                continue
+            }
+            if name == "--demo-tour-events" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                cli.demo_tour_events = .Some(raw.clone())
+                i = next + 1
+                continue
+            }
+            if name == "--demo-tour-script" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                if tour_script_from_name(raw) is .None {
+                    return .None
+                }
+                cli.demo_tour_script = raw.clone()
+                saw_tour_script = true
+                i = next + 1
+                continue
+            }
+            if name == "--demo-tour-frames" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                cli.demo_tour_frames = .Some(raw.clone())
+                i = next + 1
+                continue
+            }
+            if name == "--demo-fps" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                let fps = parse_u64_arg(raw)
+                if fps is .None {
+                    return .None
+                }
+                let .Some(fps) = fps else { return .None }
+                if fps < 1 || fps > 120 {
+                    return .None
+                }
+                cli.demo_fps = .Some(fps.to_u32())
+                i = next + 1
+                continue
+            }
+            if name == "--demo-page" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                cli.demo_page = .Some(raw.clone())
+                saw_page = true
+                i = next + 1
+                continue
+            }
+            if name == "--demo-shot" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                cli.demo_shot = .Some(raw.clone())
+                i = next + 1
+                continue
+            }
+            if name == "--demo-size" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                cli.demo_size = .Some(raw.clone())
+                i = next + 1
+                continue
+            }
+            if name == "--demo-shot-delay" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                let millis = parse_u64_arg(raw)
+                if millis is .None {
+                    return .None
+                }
+                let .Some(millis) = millis else { return .None }
+                cli.demo_shot_delay = millis
+                i = next + 1
+                continue
+            }
+            if name == "--demo-hover" {
+                let value = option_value(args, i, inline)
+                if value is .None {
+                    return .None
+                }
+                let .Some((raw, next)) = value else { return .None }
+                cli.demo_hover = .Some(raw.clone())
+                i = next + 1
+                continue
+            }
+            return .None
+        }
+        if arg.starts_with("-") {
+            return .None
+        }
+        if cli.command.is_none() && cli.target.is_none() {
+            if arg == "reload-themes" {
+                cli.command = .Some(.ReloadThemes)
+                i += 1
+                continue
+            }
+            if arg == "quit" {
+                cli.command = .Some(.Quit)
+                i += 1
+                continue
+            }
+        }
+        if !take_positional(mut cli, arg) {
+            return .None
+        }
+        i += 1
+    }
+    if cli.command is .Some(_) && cli.target is .Some(_) {
+        return .None
+    }
+    if saw_tour_script && !cli.demo_tour {
+        return .None
+    }
+    if saw_tour_delay && !cli.demo_tour {
+        return .None
+    }
+    if cli.demo_tour_frames is .Some(_) && !cli.demo_tour {
+        return .None
+    }
+    if cli.demo_fps is .Some(_) && cli.demo_tour_frames is .None {
+        return .None
+    }
+    if saw_macos && !saw_demo {
+        return .None
+    }
+    if saw_macos && saw_titlebar {
+        return .None
+    }
+    if cli.demo_tour && saw_page {
+        return .None
+    }
+    if cli.demo_tour_frames is .Some(_) && saw_tour_delay {
+        return .None
+    }
+    .Some(cli)
+}
+
+priv fn take_positional(mut cli: Cli, value: str) -> bool {
+    if cli.command.is_some() {
+        return false
+    }
+    if cli.target.is_some() {
+        return false
+    }
+    cli.target = .Some(value.clone())
+    true
+}
+
+priv fn split_long(arg: str) -> Option<(str, Option<str>)> {
+    if !arg.starts_with("--") {
+        return .None
+    }
+    for i in 0..arg.len() {
+        if arg.byte(i) == '=' {
+            return .Some((
+                arg[0..i].clone(),
+                .Some(arg[i + 1..arg.len()].clone()),
+            ))
+        }
+    }
+    .Some((arg.clone(), .None))
+}
+
+priv fn option_value(args: Vec<str>, at: u64, inline: Option<str>) -> Option<(str, u64)> {
+    if inline is .Some(value) {
+        return .Some((value.clone(), at))
+    }
+    if at + 1 >= args.len() {
+        return .None
+    }
+    .Some((args[at + 1].clone(), at + 1))
+}
+
+priv fn parse_u64_arg(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// What the positional launch argument names.
+@derive(Eq)
+pub struct TargetResolution {
+    /// The chat a number or link asks to open.
+    pub request: Option<zapfast_ui.target.Request> = .None,
+    /// The group invite code a group link carries.
+    pub invite: Option<str> = .None,
+    /// A line for stderr when the argument names neither.
+    pub error: Option<str> = .None,
+}
+
+/// Reads the target argument as a chat link, a group invite link, or a
+/// refusal. A group invite link names a group, not a number, so it opens the
+/// invite dialog instead of a chat.
+pub fn resolve_target(argument: Option<str>) -> TargetResolution {
+    let resolution = TargetResolution {}
+    if argument is .None {
+        return resolution
+    }
+    let .Some(raw) = argument else { return resolution }
+    resolution.request = zapfast_ui.target.parse(raw)
+    resolution.invite = zapfast_ui.safety.group_invite_code(raw)
+    if resolution.request is .None && resolution.invite is .None {
+        resolution.error = .Some(
+            "ZapFast cannot read a phone number or group invite link from ${raw}",
+        )
+    }
+    resolution
+}
+
+/// The verb another launch sends the copy holding the slot.
+pub fn instance_verb(
+    start_hidden: bool,
+    request: Option<zapfast_ui.target.Request>,
+    invite: Option<str>,
+) -> str {
+    if request is .Some(found) {
+        return found.verb()
+    }
+    if invite is .Some(code) {
+        return "invite ${code}"
+    }
+    if start_hidden {
+        "ping"
+    } else {
+        "show"
+    }
+}
+
+/// What the first launch does after it knows the single-instance outcome.
+@derive(Eq)
+pub struct InstanceHandling {
+    /// Whether this process keeps starting instead of returning.
+    pub starts: bool = false,
+    /// A line to print on stderr before returning.
+    pub message: Option<str> = .None,
+}
+
+/// Reads the outcome of taking the single-instance slot.
+///
+/// Only the launch that took the slot keeps starting. A hidden start that
+/// surfaced another copy reports that copy is already running; an outdated
+/// or silent copy gets its own line.
+pub fn instance_handling(
+    outcome: zapfast_ui.single_instance.Outcome,
+    start_hidden: bool,
+    has_target: bool,
+    has_invite: bool,
+) -> InstanceHandling {
+    if outcome is .Only {
+        return InstanceHandling { starts: true, message: .None }
+    }
+    if outcome is .Surfaced {
+        if start_hidden && !has_target && !has_invite {
+            return InstanceHandling {
+                starts: false,
+                message: .Some("ZapFast is already running"),
+            }
+        }
+        let asked = if has_target {
+            "open the chat"
+        } else if has_invite {
+            "show the group invite"
+        } else {
+            "show its window"
+        }
+        return InstanceHandling {
+            starts: false,
+            message: .Some("ZapFast or FastsApp is already running; asked it to ${asked}"),
+        }
+    }
+    if outcome is .Outdated {
+        return InstanceHandling {
+            starts: false,
+            message: .Some(
+                "ZapFast is already running, but that copy is too old to open the link; asked it to show its window instead. Quit it and try again to open the link.",
+            ),
+        }
+    }
+    InstanceHandling {
+        starts: false,
+        message: .Some("ZapFast is already running but did not answer"),
+    }
+}
+
+/// Whether the first window starts in the tray.
+///
+/// A link overrides a hidden start: the chat it named would otherwise open
+/// behind a tray nobody is looking at. A demo and an update receipt have
+/// their own reasons to keep it hidden.
+pub fn start_hidden(requested: bool, has_target: bool, demo: bool, receipt: bool) -> bool {
+    requested && !has_target && !demo && !receipt
+}
+
+/// Parses `--demo-size WxH` from a command line.
+pub fn demo_size_arg(args: Vec<str>) -> Option<(f32, f32)> {
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--demo-size" && i + 1 < args.len() {
+            return demo_size_value(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses the `WxH` of `--demo-size`.
+pub fn demo_size_value(value: str) -> Option<(f32, f32)> {
+    let split = find_byte(value, 'x')
+    if split is .None {
+        return .None
+    }
+    let .Some(split) = split else { return .None }
+    let width = parse_f32(value[0..split].clone())
+    let height = parse_f32(value[split + 1..value.len()].clone())
+    if width is .Some(w) && height is .Some(h) {
+        return .Some((w, h))
+    }
+    .None
+}
+
+/// Parses `--demo-hover X,Y` (logical points).
+pub fn parse_demo_hover(value: str) -> Option<(f32, f32)> {
+    let split = find_byte(value, ',')
+    if split is .None {
+        return .None
+    }
+    let .Some(split) = split else { return .None }
+    let x = parse_f32(value[0..split].trim())
+    let y = parse_f32(value[split + 1..value.len()].trim())
+    if x is .Some(x) && y is .Some(y) {
+        return .Some((x, y))
+    }
+    .None
+}
+
+priv fn parse_f32(text: str) -> Option<f32> {
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if parsed is .Some(value) {
+        return .Some(value.to_f32())
+    }
+    .None
+}
+
+priv fn find_byte(text: str, target: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The protocol log lines' redaction rule: a line from the WhatsApp library
+/// (by target or module path) keeps only its fixed summary; anything else is
+/// left untouched.
+pub fn redact_protocol(target: str, module_path: str, message: str) -> Option<str> {
+    if zapfast_ui.diagnostics.is_protocol_target(target)
+        || zapfast_ui.diagnostics.is_protocol_target(module_path)
+    {
+        return .Some(zapfast_ui.diagnostics.protocol_summary(message))
+    }
+    .None
+}
+
+const CHAT: str = "20123456789@s.whatsapp.net"
+
+test "a target argument names a chat" {
+    for argument in [
+        "whatsapp://send?phone=20123456789",
+        "https://wa.me/20123456789",
+        "+20123456789",
+    ] {
+        let cli = parse_args(["zapfast", argument.clone()]) ?? Cli {}
+        let resolved = resolve_target(cli.target)
+        assert resolved.error is .None
+        let request = resolved.request ?? zapfast_ui.target.Request {}
+        assert request.chat == CHAT
+        assert request.text is .None
+    }
+}
+
+test "an invite argument is recognised" {
+    for argument in [
+        "https://chat.whatsapp.com/KqTP1zA4tFJLolS2usUzpA",
+        "chat.whatsapp.com/KqTP1zA4tFJLolS2usUzpA",
+        "whatsapp://chat/?code=KqTP1zA4tFJLolS2usUzpA",
+        "whatsapp://chat?code=KqTP1zA4tFJLolS2usUzpA",
+    ] {
+        let cli = parse_args(["zapfast", argument.clone()]) ?? Cli {}
+        let resolved = resolve_target(cli.target)
+        assert resolved.invite == .Some("KqTP1zA4tFJLolS2usUzpA")
+        assert resolved.error is .None
+    }
+}
+
+test "a target argument carries its template" {
+    let cli = parse_args(["zapfast", "whatsapp://send?phone=20123456789&text=Hi%20there"]) ?? Cli {}
+    let request = resolve_target(cli.target).request ?? zapfast_ui.target.Request {}
+    assert (request.text ?? "") == "Hi there"
+    let verb = request.verb()
+    assert verb.starts_with("open 20123456789@s.whatsapp.net\t")
+    let back = zapfast_ui.target.Request.from_verb(verb[5..verb.len()].clone())
+    assert back == .Some(request.clone())
+}
+
+test "an unreadable target is refused with its argument" {
+    let cli = parse_args(["zapfast", "not a link or number"]) ?? Cli {}
+    let resolved = resolve_target(cli.target)
+    assert resolved.request is .None
+    assert resolved.invite is .None
+    let error = resolved.error ?? ""
+    assert error == "ZapFast cannot read a phone number or group invite link from not a link or number"
+}
+
+test "the subcommand and the target stay apart" {
+    let reload = parse_args(["zapfast", "reload-themes"]) ?? Cli {}
+    assert reload.command == .Some(.ReloadThemes)
+    assert parse_args(["zapfast", "reload-themes", "20123456789"]) is .None
+    let target = parse_args(["zapfast", "wa.me/20123456789"]) ?? Cli {}
+    assert target.command is .None
+    assert target.target == .Some("wa.me/20123456789")
+}
+
+test "quit is a subcommand" {
+    let quit = parse_args(["zapfast", "quit"]) ?? Cli {}
+    assert quit.command == .Some(.Quit)
+    assert quit.target is .None
+    assert Control.Quit.verb() == "quit"
+    assert parse_args(["zapfast", "quit", "20123456789"]) is .None
+}
+
+test "quit reports what the running copy did" {
+    let (code, message) = control(.Quit, .Taken, "")
+    assert code == 0
+    assert message is .None
+    let (code, message) = control(.Quit, .NotRunning, "")
+    assert code == 0
+    assert message is .None
+    let (code, message) = control(.Quit, .Older, "")
+    assert code == 1
+    assert (message ?? "").contains("tray menu")
+    let (code, message) = control(.Quit, .Failed, "timed out")
+    assert code == 1
+    assert (message ?? "").contains("timed out")
+    let (code, message) = control(.ReloadThemes, .NotRunning, "")
+    assert code == 1
+    assert (message ?? "").contains("not running")
+    let (code, message) = control(.ReloadThemes, .Taken, "")
+    assert code == 0
+    assert message is .None
+}
+
+test "a launch without a target still parses" {
+    let plain = parse_args(["zapfast"]) ?? Cli {}
+    assert plain.target is .None
+    assert !plain.verbose
+    let hidden = parse_args(["zapfast", "--start-hidden"]) ?? Cli {}
+    assert hidden.start_hidden
+    assert hidden.target is .None
+    let verbose = parse_args(["zapfast", "-v"]) ?? Cli {}
+    assert verbose.verbose
+}
+
+test "a link overrides a hidden start" {
+    assert !start_hidden(true, true, false, false)
+    assert start_hidden(true, false, false, false)
+    assert !start_hidden(false, false, false, false)
+    assert !start_hidden(true, false, true, false)
+    assert !start_hidden(true, false, false, true)
+}
+
+test "the default log filter quiets arboard and keeps fonts" {
+    let filter = default_log_filter(false)
+    assert filter.contains("arboard=error")
+    assert filter.contains("fastframe_fonts=info")
+    assert filter.contains("Client=info")
+    assert default_log_filter(true).contains("whatsapp_rust=debug")
+}
+
+test "protocol lines are summarised and other lines left alone" {
+    let redacted = redact_protocol(
+        "Client/AppState",
+        "whatsapp_rust::client::app_state",
+        "Recovered the regular_low collection from the primary device: 12345@s.whatsapp.net",
+    )
+    assert redacted == .Some("app-state regular_low recovery reply applied by library")
+    let untouched = redact_protocol(
+        "zapfast::backend::worker",
+        "zapfast::backend::worker",
+        "private 12345@s.whatsapp.net",
+    )
+    assert untouched is .None
+}
+
+test "the single-instance verb follows the launch" {
+    let request = zapfast_ui.target.Request { chat: CHAT, text: .None }
+    assert instance_verb(false, .Some(request.clone()), .None) == "open 20123456789@s.whatsapp.net"
+    assert instance_verb(true, .None, .Some("AbCdEf1234567890XyZ")) == "invite AbCdEf1234567890XyZ"
+    assert instance_verb(true, .None, .None) == "ping"
+    assert instance_verb(false, .None, .None) == "show"
+}
+
+test "the single-instance outcome chooses whether to keep starting" {
+    let only = instance_handling(.Only, false, false, false)
+    assert only.starts
+    assert only.message is .None
+
+    let hidden = instance_handling(.Surfaced, true, false, false)
+    assert !hidden.starts
+    assert hidden.message == .Some("ZapFast is already running")
+
+    let target = instance_handling(.Surfaced, false, true, false)
+    assert !target.starts
+    assert (target.message ?? "").contains("open the chat")
+
+    let invite = instance_handling(.Surfaced, false, false, true)
+    assert (invite.message ?? "").contains("show the group invite")
+
+    let window = instance_handling(.Surfaced, false, false, false)
+    assert (window.message ?? "").contains("show its window")
+
+    let outdated = instance_handling(.Outdated, false, true, false)
+    assert !outdated.starts
+    assert (outdated.message ?? "").contains("too old")
+
+    let silent = instance_handling(.Unanswered, false, false, false)
+    assert !silent.starts
+    assert silent.message == .Some("ZapFast is already running but did not answer")
+}
+
+test "the demo size and hover parse" {
+    let size = demo_size_arg(["zapfast", "--demo-size", "1200x800"]) ?? (0.0, 0.0)
+    assert size.0 == 1200.0
+    assert size.1 == 800.0
+    assert demo_size_arg(["zapfast", "--demo-size"]) is .None
+    assert demo_size_arg(["zapfast", "--demo-size", "1200"]) is .None
+    assert demo_size_arg(["zapfast", "--demo-size", "ax800"]) is .None
+    let hover = parse_demo_hover(" 12.5 , -3 ") ?? (0.0, 0.0)
+    assert hover.0 == 12.5
+    assert hover.1 == -3.0
+    assert parse_demo_hover("12.5") is .None
+}
+
+test "demo flags require their pair and conflict" {
+    assert parse_args(["zapfast", "--demo-tour-delay", "5000"]) is .None
+    let delayed = parse_args(["zapfast", "--demo-tour", "--demo-tour-delay", "5000"]) ?? Cli {}
+    assert delayed.demo_tour_delay == .Some(5000)
+    assert parse_args(["zapfast", "--demo-tour", "--demo-page", "login"]) is .None
+    assert parse_args(["zapfast", "--demo-tour", "--demo-tour-script", "other"]) is .None
+    assert parse_args(["zapfast", "--demo-tour-script", "whats-new"]) is .None
+    assert parse_args(["zapfast", "--demo-tour", "--demo-fps", "30"]) is .None
+    assert parse_args([
+        "zapfast",
+        "--demo-tour",
+        "--demo-tour-frames",
+        "frames",
+        "--demo-tour-delay",
+        "5000",
+    ]) is .None
+    assert parse_args(["zapfast", "--demo-fps", "30"]) is .None
+    assert parse_args(["zapfast", "--demo-macos"]) is .None
+    assert parse_args(["zapfast", "--demo", "--demo-macos", "--demo-titlebar"]) is .None
+    assert parse_args(["zapfast", "--demo-tour", "--demo-fps", "0", "--demo-tour-frames", "f"]) is .None
+    assert parse_args(["zapfast", "--demo-fps=121", "--demo-tour-frames=f"]) is .None
+}
+
+test "demo tours parse and pick a script" {
+    let cli = parse_args(["zapfast", "--demo-tour"]) ?? Cli {}
+    assert cli.demo_tour
+    assert cli.demo_tour_delay is .None
+    assert cli.is_demo()
+    assert tour_script(cli.demo_tour_script) == .Launch
+    let cli = parse_args([
+        "zapfast",
+        "--demo-tour",
+        "--demo-tour-script",
+        "whats-new",
+        "--demo-tour-frames",
+        "frames",
+        "--demo-fps",
+        "60",
+    ]) ?? Cli {}
+    assert tour_script(cli.demo_tour_script) == .WhatsNew
+    assert cli.demo_tour_frames == .Some("frames")
+    assert cli.demo_fps == .Some(60)
+    assert cli.is_demo()
+    let shot = parse_args(["zapfast", "--demo-shot", "out.png"]) ?? Cli {}
+    assert shot.is_demo()
+    assert parse_args(["zapfast", "--demo-tour", "--demo-tour-delay", "5000"]) is .Some
+}

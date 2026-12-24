@@ -1,0 +1,674 @@
+//! Frame timing, playback state and frame-cache rules for animated media.
+//!
+//! Ported from the pure parts of the Rust `src/animation.rs`: the frame
+//! clock and repaint delay, pause/resume/restart, poster delivery rules, the
+//! idle sweep, and the resident-frame budget that trims paused animations to
+//! their poster or evicts unseen ones.
+//!
+//! Decoding, codec probes, image scaling, texture uploads, egui scheduling,
+//! decoder slots and the per-scope caches stay in the native side. Callers
+//! pass the current monotonic time in milliseconds (`now_ms`) and the frame
+//! pass number (`pass`).
+
+namespace zapfast_ui.animation
+
+/// Maximum frame width uploaded to the GPU.
+pub const MAX_WIDTH: u32 = 320
+
+/// Maximum frames kept per animation.
+pub const MAX_FRAMES: u64 = 150
+
+/// Time an unseen animation remains decoded, in milliseconds.
+pub const IDLE_MS: u64 = 20_000
+
+/// A playing animation not drawn within this window has left the viewport.
+pub const VISIBLE_MS: u64 = 500
+
+/// Maximum concurrent decoders.
+pub const MAX_DECODERS: u64 = 2
+
+/// Bound source pixels before either poster decoder allocates its full canvas.
+pub const MAX_IMAGE_SIDE: u32 = 4096
+
+/// Encoded sources and each image decoder use at most this allocation allowance.
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024
+
+/// Global texture-frame budget. Least-recently-used animations are removed first.
+pub const MAX_RESIDENT_FRAMES: u64 = 450
+
+/// Shortest animation loop, so a zero or tiny delay never divides by zero.
+pub const MIN_TOTAL_MS: u64 = 50
+
+/// Never ask for a repaint sooner than this, even mid-frame.
+pub const MIN_REPAINT_MS: u64 = 10
+
+/// Fallback wait when the clock lands past every frame's delay.
+pub const DEFAULT_REPAINT_MS: u64 = 40
+
+/// Retry wait while all decoder slots are busy.
+pub const BUSY_RETRY_MS: u64 = 150
+
+/// A decoded animation's frame delays (in milliseconds), matching the
+/// texture frames the native side keeps beside the clock state.
+pub struct Playing {
+    /// Delay of each decoded frame in milliseconds. A poster has one entry.
+    pub delays: Vec<u64> = []
+    /// Total loop duration, at least `MIN_TOTAL_MS`.
+    pub total_ms: u64 = 0
+    /// When the current loop started, or the last restart.
+    pub started_ms: u64 = 0
+    /// The last draw that saw this animation.
+    pub last_drawn_ms: u64 = 0
+    /// Whether frames advance with the clock.
+    pub animating: bool = false
+    /// The last pass that drew it playing. A paused draw in another place
+    /// must not restart it from the first frame on every pass.
+    pub played_in: u64 = 0
+    /// Whether every frame is decoded.
+    pub complete: bool = false
+    /// A decode of every frame is running for this poster.
+    pub upgrading: bool = false
+}
+
+/// One playback tick's chosen frame.
+pub struct Chosen {
+    pub index: u64 = 0
+    /// Wait before the next repaint. Zero means no repaint is requested: a
+    /// single-frame still holds its frame.
+    pub repaint_ms: u64 = 0
+}
+
+/// The loop duration of a list of frame delays, floored at `MIN_TOTAL_MS`.
+pub fn total_of(delays: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for delay in delays {
+        total += delay
+    }
+    if total < MIN_TOTAL_MS {
+        MIN_TOTAL_MS
+    } else {
+        total
+    }
+}
+
+/// Picks the frame due at `now_ms` and how long until the next one.
+/// The frame follows the clock, so a stepped animation skips frames rather
+/// than slowing down.
+pub fn Playing.frame_at(p: Playing, now_ms: u64) -> Chosen {
+    if p.delays.is_empty() {
+        return Chosen {}
+    }
+    let total = if p.total_ms == 0 { 1 } else { p.total_ms }
+    let elapsed = if now_ms > p.started_ms {
+        now_ms - p.started_ms
+    } else {
+        0
+    }
+    let position = elapsed % total
+    let left = position
+    let index: u64 = 0
+    let until_next: u64 = DEFAULT_REPAINT_MS
+    let at: u64 = 0
+    for delay in p.delays {
+        if left < delay {
+            index = at
+            until_next = delay - left
+            break
+        }
+        left -= delay
+        at += 1
+    }
+    if p.delays.len() > 1 {
+        let repaint = if until_next < MIN_REPAINT_MS {
+            MIN_REPAINT_MS
+        } else {
+            until_next
+        }
+        Chosen { index: index, repaint_ms: repaint }
+    } else {
+        Chosen { index: 0, repaint_ms: 0 }
+    }
+}
+
+/// A paused draw stops the clock once another pass has played the same
+/// animation elsewhere, so a chat bubble behind a sticker viewer does not
+/// keep it running.
+pub fn Playing.pause(mut p: Playing, pass: u64) {
+    if p.played_in + 1 < pass {
+        p.animating = false
+    }
+}
+
+/// A playing draw records the pass, starts the clock when it was paused, and
+/// returns the frame due now. A poster still waiting for its frames stays on
+/// its first frame.
+pub fn Playing.play(mut p: Playing, now_ms: u64, pass: u64) -> Chosen {
+    p.played_in = pass
+    if !p.complete || p.delays.is_empty() {
+        return Chosen { index: 0, repaint_ms: 0 }
+    }
+    if !p.animating {
+        p.started_ms = now_ms
+        p.animating = true
+    }
+    p.frame_at(now_ms)
+}
+
+/// Starts the animation over from its first frame now, its other frames too
+/// if they are still decoding, so an audio sticker's picture keeps time with
+/// its sound.
+pub fn Playing.restart(mut p: Playing, now_ms: u64) {
+    p.started_ms = now_ms
+    p.animating = true
+}
+
+/// Whether a delivered decode result should be stored. A late poster for an
+/// animation that already holds every frame adds nothing.
+pub fn accepts(current: Option<Entry>, complete: bool) -> bool {
+    if current is .Some(entry) {
+        if entry is .Ready(old) {
+            if !complete && old.complete {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// A cached animation in any state, ready to draw or not.
+pub enum Entry {
+    Decoding,
+    Failed,
+    Ready(Playing),
+}
+
+/// Resident animations plus the bookkeeping the eviction sweep needs.
+pub struct Animations {
+    pub entries: Map<str, Entry> = Map.new()
+    /// Paths a sweep found idle. A draw for the path clears the mark, so only
+    /// an animation that misses a whole sweep interval undrawn is evicted.
+    pub idle: Set<str> = Set.new()
+    /// When the eviction sweep last ran.
+    pub last_sweep_ms: Option<u64> = .None
+}
+
+/// Stores one decoded delivery for `path`. It keeps a playing animation's
+/// clock, replaces the entry with a complete animation, turns a failed
+/// upgade of a poster into a still picture, or records a failure.
+pub fn Animations.arrive(
+    mut a: Animations,
+    path: str,
+    delays: Vec<u64>,
+    complete: bool,
+    now_ms: u64,
+) {
+    let current: Option<Entry> = a.entries.lookup(path.clone())
+    if !accepts(current, complete) {
+        return
+    }
+    if !delays.is_empty() {
+        let total = total_of(delays.clone())
+        let started = now_ms
+        if current is .Some(entry) {
+            if entry is .Ready(old) {
+                if old.animating {
+                    started = old.started_ms
+                }
+            }
+        }
+        let animating = complete && delays.len() > 1
+        a.entries.insert(path.clone(), .Ready(Playing {
+            delays: delays.clone(),
+            total_ms: total,
+            started_ms: started,
+            last_drawn_ms: now_ms,
+            animating: animating,
+            played_in: 0,
+            complete: complete,
+            upgrading: false,
+        }))
+        return
+    }
+    if current is .Some(entry) {
+        if entry is .Ready(old) {
+            let still = old
+            still.upgrading = false
+            still.complete = true
+            a.entries.insert(path.clone(), .Ready(still))
+            return
+        }
+    }
+    a.entries.insert(path.clone(), .Failed)
+}
+
+/// Records that `path` was drawn at `now_ms`, clearing its idle mark. The
+/// current draw happens before the sweep so a sibling drawn later in the
+/// same pass is not evicted before its own call.
+pub fn Animations.touch(mut a: Animations, path: str, now_ms: u64) {
+    a.idle.remove(path.clone())
+    if a.entries.lookup(path.clone()) is .Some(entry) {
+        if entry is .Ready(p) {
+            let touched = p
+            touched.last_drawn_ms = now_ms
+            a.entries.insert(path.clone(), .Ready(touched))
+        }
+    }
+}
+
+/// Starts `path` over at `now_ms` if it is ready.
+pub fn Animations.restart(mut a: Animations, path: str, now_ms: u64) {
+    if a.entries.lookup(path.clone()) is .Some(entry) {
+        if entry is .Ready(p) {
+            let restarted = p
+            restarted.started_ms = now_ms
+            restarted.animating = true
+            a.entries.insert(path.clone(), .Ready(restarted))
+        }
+    }
+}
+
+/// Forgets what is known of `path`, a failure included.
+pub fn Animations.forget(mut a: Animations, path: str) {
+    let _ = a.entries.remove(path.clone())
+    let _ = a.idle.remove(path)
+}
+
+/// Drops everything a cache scope holds.
+pub fn Animations.release(mut a: Animations) {
+    let fresh: Map<str, Entry> = Map.new()
+    let idle: Set<str> = Set.new()
+    a.entries = fresh
+    a.idle = idle
+}
+
+/// How many decoded frames all resident animations hold.
+pub fn Animations.resident(a: Animations) -> u64 {
+    let total: u64 = 0
+    for key in a.entries.keys_view() {
+        if a.entries.lookup(key.clone()) is .Some(entry) {
+            if entry is .Ready(p) {
+                total += p.delays.len()
+            }
+        }
+    }
+    total
+}
+
+/// Whether a sweep is due: one sweep runs per `IDLE_MS` interval at most.
+pub fn Animations.sweep_due(a: Animations, now_ms: u64) -> bool {
+    if a.last_sweep_ms is .Some(last) {
+        now_ms - last >= IDLE_MS
+    } else {
+        true
+    }
+}
+
+/// One eviction sweep. It marks animations idle for a full interval before
+/// evicting them, because a sweep cannot tell an off-screen animation from
+/// one that has not had its draw yet in this pass. Afterwards it enforces
+/// the resident-frame budget.
+pub fn Animations.sweep(mut a: Animations, path: str, now_ms: u64) {
+    a.last_sweep_ms = .Some(now_ms)
+    let previously_idle = a.idle.clone()
+    let next_idle: Set<str> = Set.new()
+    let next_entries: Map<str, Entry> = Map.new()
+    for key in a.entries.keys_view() {
+        if a.entries.lookup(key.clone()) is .Some(entry) {
+            let keep = true
+            if entry is .Ready(p) {
+                if now_ms - p.last_drawn_ms >= IDLE_MS {
+                    if previously_idle.contains(key.clone()) {
+                        keep = false
+                    } else {
+                        next_idle.insert(key.clone())
+                    }
+                }
+            }
+            if keep {
+                next_entries.insert(key.clone(), entry)
+            }
+        }
+    }
+    a.entries = next_entries
+    a.idle = next_idle
+    a.enforce_budget(path, now_ms)
+}
+
+/// Runs the sweep when due, or only the budget when new frames arrived since
+/// the last sweep.
+pub fn Animations.maintain(mut a: Animations, path: str, now_ms: u64, uploaded: bool) {
+    if a.sweep_due(now_ms) {
+        a.sweep(path, now_ms)
+    } else if uploaded {
+        a.enforce_budget(path, now_ms)
+    }
+}
+
+/// Trims animations until the resident frames fit the budget, sparing the
+/// one being drawn and any animation still playing on screen. Paused
+/// entries lose their decoded frames and fall back to their poster; unseen
+/// entries are evicted.
+pub fn Animations.enforce_budget(mut a: Animations, path: str, now_ms: u64) {
+    let resident: u64 = a.resident()
+    loop {
+        if resident <= MAX_RESIDENT_FRAMES {
+            break
+        }
+        let keys: Vec<str> = []
+        for key in a.entries.keys_view() {
+            keys.push(key.clone())
+        }
+        let found = false
+        let victim = ""
+        let best_idle: u64 = 2
+        let best_anim: u64 = 2
+        let best_drawn: u64 = 0
+        for key in keys {
+            if key != path {
+                if a.entries.lookup(key.clone()) is .Some(entry) {
+                    if entry is .Ready(p) {
+                        let on_screen = p.animating && now_ms - p.last_drawn_ms < VISIBLE_MS
+                        if !on_screen {
+                            let idle_score: u64 = if a.idle.contains(key.clone()) { 0 } else { 1 }
+                            let anim_score: u64 = if p.animating { 1 } else { 0 }
+                            let better = !found
+                                || idle_score < best_idle
+                                || (idle_score == best_idle && anim_score < best_anim)
+                                || (idle_score == best_idle
+                                    && anim_score == best_anim
+                                    && p.last_drawn_ms < best_drawn)
+                            if better {
+                                found = true
+                                victim = key.clone()
+                                best_idle = idle_score
+                                best_anim = anim_score
+                                best_drawn = p.last_drawn_ms
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        if a.entries.lookup(victim.clone()) is .Some(entry) {
+            if entry is .Ready(p) {
+                if !p.animating && p.delays.len() > 1 {
+                    let trimmed = p
+                    let removed = trimmed.delays.len() - 1
+                    trimmed.delays = trimmed.delays.slice(0, 1)
+                    trimmed.total_ms = trimmed.delays[0]
+                    trimmed.complete = false
+                    trimmed.upgrading = false
+                    a.entries.insert(victim.clone(), .Ready(trimmed))
+                    resident -= removed
+                } else {
+                    let removed = p.delays.len()
+                    let _ = a.entries.remove(victim.clone())
+                    resident -= removed
+                }
+            } else {
+                let _ = a.entries.remove(victim.clone())
+            }
+        } else {
+            break
+        }
+    }
+}
+
+test "frames follow the clock and wrap around the loop" {
+    let p = Playing {
+        delays: [50, 100],
+        total_ms: 150,
+        started_ms: 1000,
+        complete: true,
+        animating: true,
+    }
+    let first = p.frame_at(1010)
+    assert first.index == 0
+    assert first.repaint_ms == 40
+    let second = p.frame_at(1060)
+    assert second.index == 1
+    assert second.repaint_ms == 90
+    // The last 40 ms of the second frame wait only 40 ms for the wrap.
+    let last = p.frame_at(1110)
+    assert last.index == 1
+    assert last.repaint_ms == 40
+    // Wrapped back to the first frame.
+    let wrapped = p.frame_at(1150)
+    assert wrapped.index == 0
+    assert wrapped.repaint_ms == 50
+}
+
+test "repaint waits are floored and stills never ask" {
+    let p = Playing {
+        delays: [100, 20],
+        total_ms: 120,
+        started_ms: 0,
+        complete: true,
+        animating: true,
+    }
+    // 5 ms before the second frame: clamped to MIN_REPAINT_MS.
+    let near = p.frame_at(95)
+    assert near.index == 0
+    assert near.repaint_ms == MIN_REPAINT_MS
+    let still = Playing {
+        delays: [50],
+        total_ms: 50,
+        started_ms: 0,
+        complete: true,
+        animating: false,
+    }
+    let chosen = still.frame_at(500)
+    assert chosen.index == 0
+    assert chosen.repaint_ms == 0
+}
+
+test "the loop total is floored at 50 ms" {
+    assert total_of([10, 20]) == MIN_TOTAL_MS
+    assert total_of([60, 60]) == 120
+}
+
+test "pausing keeps the poster and playing resumes from now" {
+    let p = Playing {
+        delays: [50, 50],
+        total_ms: 100,
+        started_ms: 0,
+        complete: true,
+        animating: true,
+        played_in: 10,
+    }
+    let paused = p
+    paused.pause(12)
+    assert !paused.animating
+    let resumed = paused
+    let chosen = resumed.play(5000, 13)
+    assert resumed.animating
+    assert resumed.started_ms == 5000
+    assert chosen.index == 0
+    // Drawn again in the same pass, the pause does not stop the clock.
+    let fresh = Playing {
+        delays: [50, 50],
+        total_ms: 100,
+        started_ms: 0,
+        complete: true,
+        animating: true,
+        played_in: 10,
+    }
+    fresh.pause(10)
+    assert fresh.animating
+}
+
+test "a poster only shows the first frame while playing" {
+    let p = Playing {
+        delays: [50],
+        total_ms: 50,
+        started_ms: 0,
+        complete: false,
+        animating: false,
+    }
+    let chosen = p.play(1000, 1)
+    assert chosen.index == 0
+    assert chosen.repaint_ms == 0
+    assert !p.animating
+    let restarted = p
+    restarted.restart(2000)
+    assert restarted.started_ms == 2000
+    assert restarted.animating
+}
+
+test "a late poster adds nothing once every frame is here" {
+    let complete: Option<Entry> = .Some(.Ready(Playing {
+        delays: [50, 50],
+        complete: true,
+    }))
+    assert !accepts(complete, false)
+    assert accepts(complete, true)
+    assert accepts(.Some(.Decoding), false)
+    assert accepts(.None, false)
+}
+
+test "deliveries keep a playing clock and turn failed upgrades into stills" {
+    let a = Animations {}
+    a.arrive("a", [50, 50], true, 100)
+    if a.entries.lookup("a") is .Some(entry1) {
+        if entry1 is .Ready(p1) {
+            assert p1.started_ms == 100
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    a.arrive("a", [50, 50], true, 300)
+    if a.entries.lookup("a") is .Some(entry2) {
+        if entry2 is .Ready(p2) {
+            assert p2.started_ms == 100
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // A failed upgrade of a poster leaves a still, not a failure.
+    let b = Animations {}
+    b.arrive("b", [50], false, 100)
+    b.arrive("b", [], true, 200)
+    if b.entries.lookup("b") is .Some(entry3) {
+        if entry3 is .Ready(p3) {
+            assert p3.complete
+            assert !p3.upgrading
+            assert p3.delays.len() == 1
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "a sweep marks idle once and evicts on the next sweep" {
+    let a = Animations {}
+    a.arrive("stale", [50, 50], true, 0)
+    a.arrive("fresh", [50, 50], true, 0)
+    // 25 seconds later the stale one has been unseen past IDLE_MS, while
+    // the fresh one is drawn in this pass.
+    a.touch("fresh", 25_000)
+    a.maintain("fresh", 25_000, false)
+    assert a.entries.lookup("stale") is .Some
+    assert a.idle.contains("stale")
+    assert !a.idle.contains("fresh")
+    // A whole sweep later, still undrawn, it goes.
+    a.touch("fresh", 60_000)
+    a.maintain("fresh", 60_000, false)
+    assert a.entries.lookup("stale") is .None
+    assert a.entries.lookup("fresh") is .Some
+}
+
+test "drawn paths survive an idle sweep" {
+    let a = Animations {}
+    a.arrive("p", [50, 50], true, 0)
+    a.maintain("p", 25_000, false)
+    assert a.entries.lookup("p") is .Some
+    assert a.idle.contains("p")
+    a.touch("p", 25_001)
+    assert !a.idle.contains("p")
+    a.maintain("p", 30_000, false)
+    assert a.entries.lookup("p") is .Some
+}
+
+test "the budget trims paused animations to posters and evicts the rest" {
+    let a = Animations {}
+    let per_file: u64 = 100
+    let names = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"]
+    let i: u64 = 0
+    while i < 9 {
+        let path = names[i]
+        let delays: Vec<u64> = []
+        let j: u64 = 0
+        while j < per_file {
+            delays.push(20)
+            j += 1
+        }
+        a.arrive(path.clone(), delays, true, 0)
+        if a.entries.lookup(path.clone()) is .Some(entry) {
+            if entry is .Ready(p) {
+                let paused = p
+                paused.animating = false
+                a.entries.insert(path.clone(), .Ready(paused))
+            }
+        }
+        i += 1
+    }
+    // The current path is spared even when it is the eldest paused entry.
+    a.arrive("current", [50, 50], true, 0)
+    a.enforce_budget("current", 10)
+    assert a.resident() <= MAX_RESIDENT_FRAMES
+    assert a.entries.lookup("current") is .Some
+    let trimmed = a.entries.lookup("f0")
+    if trimmed is .Some(entry) {
+        if entry is .Ready(p0) {
+            assert p0.delays.len() == 1
+            assert !p0.complete
+            assert p0.total_ms == p0.delays[0]
+        }
+    }
+}
+
+test "visible playing animations are not evicted" {
+    let a = Animations {}
+    a.arrive("playing", [20, 20, 20], true, 0)
+    if a.entries.lookup("playing") is .Some(entry) {
+        if entry is .Ready(p) {
+            let active = p
+            active.animating = true
+            active.last_drawn_ms = 0
+            a.entries.insert("playing", .Ready(active))
+        }
+    }
+    let per_file: u64 = 100
+    let names = ["q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9"]
+    let i: u64 = 0
+    while i < 9 {
+        let path = names[i]
+        let delays: Vec<u64> = []
+        let j: u64 = 0
+        while j < per_file {
+            delays.push(20)
+            j += 1
+        }
+        a.arrive(path.clone(), delays, true, 100)
+        if a.entries.lookup(path.clone()) is .Some(entry) {
+            if entry is .Ready(p) {
+                let paused = p
+                paused.animating = false
+                a.entries.insert(path.clone(), .Ready(paused))
+            }
+        }
+        i += 1
+    }
+    // Drawn within VISIBLE_MS, so it counts as on screen.
+    a.enforce_budget("q0", 200)
+    assert a.entries.lookup("playing") is .Some
+}

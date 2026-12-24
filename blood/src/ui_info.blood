@@ -1,0 +1,667 @@
+//! The chat-info panel's state and pure row shaping.
+//!
+//! Ported from the pure logic of `src/ui/info.rs`: the overview's snapshot of
+//! the chat and its capabilities, which view the panel settles on when a
+//! requested view is not allowed, the media view's tabs, counts and body, the
+//! members' search state and matching, the groups in common with a person,
+//! a link's site name, and the thumbnail texture name.
+//!
+//! Skipped, since they draw egui widgets or query the live app:
+//!
+//! - `show`, `show_overlay`, `contents`, `header`, `identity`, `actions`,
+//!   `member_row`, `members`, `members_view`, `common_groups`, `media_row`,
+//!   `failure_line`, `media_view`, `media_grid`, `media_cell`, `go_to`,
+//!   `thumbnail`, `docs_list`, `links_list`, `item_row`, `truncated_note`,
+//!   `text_link`, `nav_row`, `invite_link`, `member_menu`,
+//!   `member_menu_item`, `permissions_view`, `permission_row`, `group_photo`,
+//!   `linked_text`, `group_description_field` and `group_name_field`:
+//!   layout, painting, input, focus, scrolling, menus and `Action` pushes;
+//! - `release_thumbnails`' texture map and image-cache eviction: egui
+//!   context and texture bookkeeping;
+//! - `docked_id`, `header_edge_id` and the other `*_id` helpers: egui ids;
+//! - `Shown::of`'s `App` lookups (`chat`, `display_name`, `our_ids`,
+//!   `chat_title`): the Blood caller supplies the chat, its own ids and the
+//!   current time; the chat's title here is its name or phone;
+//! - `tab_label`, `media_title` and the other `gettext`/`pgettext` lookups:
+//!   the constants here are the source strings;
+//! - `domain`'s `reqwest::Url` parse: a small host parser is used instead, so
+//!   international hosts are lowercased but not punycoded;
+//! - the egui interaction tests; the pure shaping is tested below.
+
+namespace zapfast_ui.ui_info
+
+/// The media view's title.
+pub const MEDIA_TITLE: str = "Media, links and docs"
+/// The overview's title, by the kind of chat.
+pub const TITLE_COMMUNITY: str = "Community info"
+pub const TITLE_GROUP: str = "Group info"
+pub const TITLE_CHANNEL: str = "Channel info"
+pub const TITLE_CONTACT: str = "Contact info"
+/// The media view's tab labels and their translation context.
+pub const TAB_MEDIA: str = "Media"
+pub const TAB_DOCS: str = "Docs"
+pub const TAB_LINKS: str = "Links"
+/// The tab translation context.
+pub const TAB_CONTEXT: str = "info tab"
+
+/// The members the overview lists before View all opens the Members page.
+pub const MEMBERS_SHOWN: u64 = 10
+/// The groups in common the overview lists before View all shows the rest.
+pub const COMMON_GROUPS_SHOWN: u64 = 5
+/// The lines of a group's description shown before Read more.
+pub const DESCRIPTION_LINES: u64 = 6
+
+/// What the overview shows of the chat, read once per frame from the chat
+/// list without copying its member list.
+pub struct Shown {
+    pub id: str = ""
+    /// The name the chat list shows.
+    pub name: str = ""
+    /// The group's subject as the phone named it, for the rename editor.
+    pub subject: str = ""
+    pub subject_known: bool = false
+    pub group: bool = false
+    pub channel: bool = false
+    pub phone: Option<str> = .None
+    pub members: u64 = 0
+    pub can_leave: bool = false
+    pub can_edit_info: bool = false
+    pub can_add: bool = false
+    pub can_share_link: bool = false
+    pub can_manage: bool = false
+    pub muted_until: Option<i64> = .None
+    pub muted: bool = false
+    pub pinned: bool = false
+    pub archived: bool = false
+    /// A chat we have left. It stays readable but takes no new settings.
+    pub left: bool = false
+    /// A group's description, when it has one.
+    pub description: Option<str> = .None
+    /// The disappearing-message duration, when it is on.
+    pub timer_seconds: Option<u32> = .None
+}
+
+/// Snapshots the chat the overview shows. `ours` is every id that may name
+/// us in a member list, and `now` is Unix seconds for the mute check.
+pub fn Shown.of(chat: zapfast_ui.model.Chat, ours: [str], now: i64) -> Shown {
+    let description: Option<str> = .None
+    if chat.is_group() && chat.group_description is .Some(text) {
+        if !text.trim().is_empty() {
+            description = .Some(text.clone())
+        }
+    }
+    Shown {
+        id: chat.id.clone(),
+        name: chat_title(chat.clone()),
+        subject: chat.name.clone(),
+        subject_known: chat.group_subject_known,
+        group: chat.is_group(),
+        channel: chat.is_channel(),
+        phone: chat.phone(),
+        members: chat.participants.len(),
+        can_leave: chat.can_leave(ours),
+        can_edit_info: chat.can_edit_info(),
+        can_add: chat.can_add_members(),
+        can_share_link: chat.can_share_invite_link(),
+        can_manage: chat.can_manage_group(),
+        muted_until: chat.muted_until,
+        muted: chat.muted(now),
+        pinned: chat.pinned,
+        archived: chat.archived,
+        left: chat.left,
+        description: description,
+        timer_seconds: chat.disappearing_timer(),
+    }
+}
+
+/// The chat-list title: its name, or its phone number when it has none.
+fn chat_title(chat: zapfast_ui.model.Chat) -> str {
+    if !chat.name.is_empty() {
+        return chat.name.clone()
+    }
+    if chat.phone() is .Some(phone) {
+        return "+${phone}"
+    }
+    ""
+}
+
+/// The overview's title, given whether the chat is a community's
+/// announcements chat, a group, or a channel.
+pub fn overview_title(is_announcements: bool, group: bool, channel: bool) -> str {
+    if is_announcements {
+        TITLE_COMMUNITY
+    } else if group {
+        TITLE_GROUP
+    } else if channel {
+        TITLE_CHANNEL
+    } else {
+        TITLE_CONTACT
+    }
+}
+
+/// The view the panel actually shows. A locked chat's media, a group's
+/// permissions without the admin right, and a members page for a group we
+/// left or a chat that is not a group all fall back to the overview.
+pub fn resolved_view(
+    panel: zapfast_ui.model.InfoPanel,
+    media_allowed: bool,
+    group: bool,
+    left: bool,
+    participants: u64,
+    can_manage: bool
+) -> zapfast_ui.model.InfoView {
+    match panel.view {
+        .Overview => .Overview,
+        .Media(_) => if media_allowed { panel.view } else { .Overview },
+        .Permissions => if can_manage { .Permissions } else { .Overview },
+        .Members => if group && !left && participants > 0 {
+            .Members
+        } else {
+            .Overview
+        },
+    }
+}
+
+/// A tab's label. The caller translates the source string in [`TAB_CONTEXT`].
+pub fn tab_label(tab: zapfast_ui.model.MediaTab) -> str {
+    match tab {
+        .Media => TAB_MEDIA,
+        .Docs => TAB_DOCS,
+        .Links => TAB_LINKS,
+    }
+}
+
+/// How many rows a media tab's chip shows.
+pub fn media_count(listing: zapfast_ui.model.ChatMedia, tab: zapfast_ui.model.MediaTab) -> u64 {
+    match tab {
+        .Media => listing.media.len(),
+        .Docs => listing.docs.len(),
+        .Links => listing.links.len(),
+    }
+}
+
+/// Whether the open media tab's list was cut by the archive's limit.
+pub fn media_cut(listing: zapfast_ui.model.ChatMedia, tab: zapfast_ui.model.MediaTab) -> bool {
+    match tab {
+        .Media => listing.media_truncated,
+        .Docs => listing.docs_truncated,
+        .Links => listing.links_truncated,
+    }
+}
+
+/// What the media view draws below its tabs.
+pub enum MediaBody {
+    /// The listing for this chat.
+    Listing(zapfast_ui.model.ChatMedia),
+    /// The request failed.
+    Failed,
+    /// The request is still on its way.
+    Pending,
+    /// No listing was asked for.
+    Empty,
+}
+
+/// The media view's body for the open chat: a listing for another chat is
+/// not shown, and a failure or pending request stands in for the listing.
+pub fn media_body(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str,
+    pending: bool,
+    failed: bool
+) -> MediaBody {
+    if listing is .Some(media) {
+        if media.chat == chat {
+            return .Listing(media.clone())
+        }
+    }
+    if failed {
+        return .Failed
+    }
+    if pending {
+        return .Pending
+    }
+    .Empty
+}
+
+/// How many members of a group have no row in the overview, for View all.
+pub fn members_beyond(total: u64) -> u64 {
+    if total > MEMBERS_SHOWN {
+        total - MEMBERS_SHOWN
+    } else {
+        0
+    }
+}
+
+/// How many groups in common have no row in the overview, for View all.
+pub fn common_groups_beyond(total: u64) -> u64 {
+    if total > COMMON_GROUPS_SHOWN {
+        total - COMMON_GROUPS_SHOWN
+    } else {
+        0
+    }
+}
+
+/// The group in the info panel. Dropping its sorted rows also drops the
+/// search results that index them, even if the query stays the same.
+pub struct MemberSearch {
+    pub chat: str = ""
+    pub rows: Vec<(str, str)> = []
+    pub query: str = ""
+    /// None shows every row directly. An empty vector means no matches.
+    pub matches: Option<Vec<u64>> = .None
+}
+
+pub fn MemberSearch.new(chat: str, move rows: Vec<(str, str)>) -> MemberSearch {
+    MemberSearch {
+        chat: chat.clone(),
+        rows: rows,
+        query: "",
+        matches: .None,
+    }
+}
+
+/// The search field's rows for `query`: by the search key of the name, or
+/// the digits of the member's number. Clearing the query shows every row.
+pub fn MemberSearch.filter(mut s: MemberSearch, query: str) {
+    let typed = query.trim()
+    if s.query == typed {
+        return
+    }
+    s.query = typed.clone()
+    let needle = zapfast_ui.util.search_key(typed.clone())
+    if needle.is_empty() {
+        s.matches = .None
+        return
+    }
+    let digits: str = ""
+    for c in typed.chars() {
+        if c >= '0' && c <= '9' {
+            digits.push_scalar(c)
+        }
+    }
+    let found: Vec<u64> = []
+    let index: u64 = 0
+    for (id, name) in s.rows {
+        if member_matches(id.clone(), name.clone(), needle.clone(), digits.clone()) {
+            found.push(index)
+        }
+        index += 1
+    }
+    s.matches = .Some(found)
+}
+
+pub fn MemberSearch.shown(s: MemberSearch) -> u64 {
+    if s.matches is .Some(rows) {
+        rows.len()
+    } else {
+        s.rows.len()
+    }
+}
+
+pub fn MemberSearch.row(s: MemberSearch, position: u64) -> (str, str) {
+    let index = if s.matches is .Some(rows) {
+        rows[position]
+    } else {
+        position
+    }
+    s.rows[index].clone()
+}
+
+/// Whether the member `id` named `name` matches `needle`, the `search_key` of
+/// what was typed: by name, or by the digits of their number.
+pub fn member_matches(id: str, name: str, needle: str, digits: str) -> bool {
+    if zapfast_ui.util.search_matches(zapfast_ui.util.search_key(name), needle) {
+        return true
+    }
+    if digits.is_empty() {
+        return false
+    }
+    if zapfast_ui.model.phone_of(id) is .Some(phone) {
+        return phone.contains(digits)
+    }
+    false
+}
+
+/// The groups `person` shares with us, by name, as `(id, name)`: those whose
+/// member list includes them and any of our ids. Groups we left are not
+/// shared any more, and a locked group stays in the locked folder.
+pub fn groups_in_common(
+    chats: Vec<zapfast_ui.model.Chat>,
+    person: str,
+    ours: Vec<str>
+) -> Vec<(str, str)> {
+    let groups: Vec<(str, str)> = []
+    for chat in chats {
+        if !chat.is_group() || chat.left || chat.locked {
+            continue
+        }
+        let has_person = false
+        for member in chat.participants {
+            if member == person {
+                has_person = true
+                break
+            }
+        }
+        if !has_person || !chat.lists_any(ours.view_of()) {
+            continue
+        }
+        groups.push((chat.id.clone(), chat_title(chat.clone())))
+    }
+    groups.sort_by { a, b =>
+        std.text.ascii_lower_str(a.1.clone()).cmp(std.text.ascii_lower_str(b.1.clone()))
+    }
+    groups
+}
+
+/// The texture name a listed picture's preview is drawn under: the panel's
+/// own, so freeing it when the panel closes leaves the bubbles' alone.
+pub fn thumbnail_uri(chat: str, id: str) -> str {
+    let clean: str = ""
+    for c in chat.chars() {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            clean.push_scalar(c)
+        }
+    }
+    "bytes://info-${clean}-${id}"
+}
+
+/// The host an address opens, without a leading `www.`. It is parsed, not
+/// sliced, so userinfo such as `bank.example@` cannot pose as the site.
+pub fn domain(url: str) -> str {
+    let text = url.trim()
+    if text.is_empty() || has_space(text) {
+        return url.clone()
+    }
+    let start: u64 = 0
+    if scheme_colon(text) is .Some(colon) {
+        if colon + 2 >= text.len() {
+            return url.clone()
+        }
+        if text.byte(colon + 1) != '/' || text.byte(colon + 2) != '/' {
+            return url.clone()
+        }
+        start = colon + 3
+    }
+    let tail = text[start..text.len()]
+    let end: u64 = 0
+    while end < tail.len() {
+        let b = tail.byte(end)
+        if b == '/' || b == '?' || b == '#' || b == '\\' {
+            break
+        }
+        end += 1
+    }
+    let authority = tail[0..end].clone()
+    if authority.is_empty() {
+        return url.clone()
+    }
+    let host = host_of(authority)
+    if host.is_empty() {
+        return url.clone()
+    }
+    let lower = std.text.ascii_lower_str(host)
+    if lower.starts_with("www.") {
+        lower[4..lower.len()].clone()
+    } else {
+        lower
+    }
+}
+
+fn scheme_colon(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ':' {
+            if i == 0 {
+                return .None
+            }
+            return .Some(i)
+        }
+        if b == '/' || b == '?' || b == '#' {
+            return .None
+        }
+        if i == 0 {
+            if !is_alpha(b) {
+                return .None
+            }
+        } else if !(is_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+fn host_of(authority: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < authority.len() {
+        if authority.byte(i) == '@' {
+            start = i + 1
+        }
+        i += 1
+    }
+    let hostport = authority[start..authority.len()]
+    if hostport.starts_with("[") {
+        let close: Option<u64> = .None
+        let j: u64 = 0
+        while j < hostport.len() {
+            if hostport.byte(j) == ']' {
+                close = .Some(j)
+                break
+            }
+            j += 1
+        }
+        if close is .Some(at) {
+            return hostport[0..at + 1].clone()
+        }
+        return ""
+    }
+    let colon: Option<u64> = .None
+    let k: u64 = 0
+    while k < hostport.len() {
+        if hostport.byte(k) == ':' {
+            colon = .Some(k)
+            break
+        }
+        k += 1
+    }
+    if colon is .Some(at) {
+        return hostport[0..at].clone()
+    }
+    hostport.clone()
+}
+
+fn has_space(text: str) -> bool {
+    for c in text.chars() {
+        if c <= ' ' {
+            return true
+        }
+    }
+    false
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+test "thumbnail names keep only the chat's letters and digits" {
+    let uri = thumbnail_uri("34-556@g.us", "m1")
+    assert uri == "bytes://info-34556gus-m1"
+    assert thumbnail_uri("1@s.whatsapp.net", "abc") == "bytes://info-1swhatsappnet-abc"
+}
+
+test "a link's site drops the scheme, the www and the path" {
+    assert domain("https://spotifast.rocks/") == "spotifast.rocks"
+    assert domain("https://www.rust-lang.org/learn?x=1") == "rust-lang.org"
+    assert domain("engine.rocks#top") == "engine.rocks"
+}
+
+test "a link's site is the host, not its userinfo" {
+    assert domain("https://bank.example@attacker.example/path") == "attacker.example"
+    assert domain("https://user:pass@www.attacker.example:8080/") == "attacker.example"
+}
+
+test "a malformed link keeps what it was" {
+    assert domain("not a url") == "not a url"
+    assert domain("mailto:user@example.com") == "mailto:user@example.com"
+    assert domain("") == ""
+}
+
+test "the overview's title follows the chat kind" {
+    assert overview_title(true, true, false) == TITLE_COMMUNITY
+    assert overview_title(false, true, false) == TITLE_GROUP
+    assert overview_title(false, false, true) == TITLE_CHANNEL
+    assert overview_title(false, false, false) == TITLE_CONTACT
+}
+
+test "an unallowed view falls back to the overview" {
+    let locked_media = zapfast_ui.model.InfoPanel {
+        chat: "a",
+        view: .Media(.Docs),
+    }
+    assert resolved_view(locked_media, false, false, false, 0, false) is .Overview
+    assert resolved_view(locked_media, true, false, false, 0, false) is .Media
+    let permissions = zapfast_ui.model.InfoPanel { chat: "g", view: .Permissions }
+    assert resolved_view(permissions, true, true, false, 2, false) is .Overview
+    assert resolved_view(permissions, true, true, false, 2, true) is .Permissions
+    let members = zapfast_ui.model.InfoPanel { chat: "g", view: .Members }
+    assert resolved_view(members, true, false, false, 2, false) is .Overview
+    assert resolved_view(members, true, true, true, 2, false) is .Overview
+    assert resolved_view(members, true, true, false, 0, false) is .Overview
+    assert resolved_view(members, true, true, false, 2, false) is .Members
+}
+
+test "media tabs count and flag their own rows" {
+    let listing = zapfast_ui.model.ChatMedia {
+        chat: "a",
+        media: [
+            zapfast_ui.model.Message { id: "m1" },
+            zapfast_ui.model.Message { id: "m2" },
+        ],
+        docs: [zapfast_ui.model.Message { id: "d1" }],
+        links: [],
+        media_truncated: true,
+    }
+    assert tab_label(.Media) == TAB_MEDIA
+    assert tab_label(.Docs) == TAB_DOCS
+    assert tab_label(.Links) == TAB_LINKS
+    assert media_count(listing.clone(), .Media) == 2
+    assert media_count(listing.clone(), .Docs) == 1
+    assert media_count(listing.clone(), .Links) == 0
+    assert media_cut(listing.clone(), .Media)
+    assert !media_cut(listing.clone(), .Docs)
+    assert !media_cut(listing.clone(), .Links)
+    assert members_beyond(12) == 2
+    assert members_beyond(10) == 0
+    assert common_groups_beyond(7) == 2
+    assert common_groups_beyond(5) == 0
+}
+
+test "the media body refuses another chat's listing" {
+    let listing = zapfast_ui.model.ChatMedia { chat: "a" }
+    assert media_body(.Some(listing.clone()), "a", false, false) is .Listing
+    assert media_body(.Some(listing.clone()), "b", false, false) is .Empty
+    assert media_body(.Some(listing.clone()), "b", true, false) is .Pending
+    assert media_body(.Some(listing.clone()), "b", true, true) is .Failed
+    assert media_body(.None, "a", false, false) is .Empty
+    assert media_body(.None, "a", true, false) is .Pending
+}
+
+test "the overview snapshots a group's capabilities" {
+    let group = zapfast_ui.model.Chat.new("1@g.us", "Testers")
+    group.admin = true
+    group.participants = ["me@s.whatsapp.net", "1@s.whatsapp.net"]
+    group.group_description = .Some("  ")
+    group.ephemeral_expiration = .Some(86400)
+    let shown = Shown.of(group.clone(), ["me@s.whatsapp.net"], 100)
+    assert shown.id == "1@g.us"
+    assert shown.name == "Testers"
+    assert shown.group && !shown.channel
+    assert shown.members == 2
+    assert shown.can_manage
+    assert shown.can_add && shown.can_share_link && shown.can_edit_info
+    assert shown.can_leave
+    assert shown.description is .None
+    assert shown.timer_seconds is .Some(86400)
+
+    group.group_description = .Some("Hello")
+    let described = Shown.of(group.clone(), ["me@s.whatsapp.net"], 100)
+    assert described.description is .Some("Hello")
+
+    let empty = zapfast_ui.model.Chat.new("2@s.whatsapp.net", "")
+    let person = Shown.of(empty, [], 100)
+    assert person.name == "+2"
+    assert !person.group && !person.channel
+    assert person.phone is .Some("2")
+    assert !person.can_leave
+}
+
+test "member search matches names by key and numbers by digits" {
+    let list = MemberSearch.new(
+        "1@g.us",
+        [
+            ("11@s.whatsapp.net", "Ana"),
+            ("22@s.whatsapp.net", "Ben"),
+            ("33@s.whatsapp.net", "Dana"),
+        ],
+    )
+    assert MemberSearch.shown(list.clone()) == 3
+
+    let anas = list.clone()
+    anas.filter(" ana ")
+    assert MemberSearch.shown(anas.clone()) == 2
+    assert MemberSearch.row(anas.clone(), 0).1 == "Ana"
+    assert MemberSearch.row(anas.clone(), 1).1 == "Dana"
+
+    let zoes = list.clone()
+    zoes.filter("Zoe")
+    assert MemberSearch.shown(zoes) == 0
+
+    let numbers = list.clone()
+    numbers.filter("+2 2")
+    assert MemberSearch.shown(numbers.clone()) == 1
+    assert MemberSearch.row(numbers.clone(), 0).1 == "Ben"
+
+    let cleared = numbers.clone()
+    cleared.filter(" ")
+    assert MemberSearch.shown(cleared.clone()) == 3
+    assert MemberSearch.row(cleared, 2).1 == "Dana"
+}
+
+test "groups in common are shared groups we are still in, by name" {
+    let me = "15550001111@s.whatsapp.net"
+    let ada = "1@s.whatsapp.net"
+    let left = zapfast_ui.model.Chat.new("3@g.us", "Left")
+    left.participants = [ada.clone(), me.clone()]
+    left.left = true
+    let locked = zapfast_ui.model.Chat.new("4@g.us", "Locked")
+    locked.participants = [ada.clone(), me.clone()]
+    locked.locked = true
+    let zeta = zapfast_ui.model.Chat.new("1@g.us", "Zeta")
+    zeta.participants = [ada.clone(), "2@s.whatsapp.net", me.clone()]
+    let alpha = zapfast_ui.model.Chat.new("2@g.us", "alpha")
+    alpha.participants = [ada.clone(), me.clone()]
+    let other = zapfast_ui.model.Chat.new("5@g.us", "Without Ada")
+    other.participants = ["2@s.whatsapp.net", me.clone()]
+    let removed = zapfast_ui.model.Chat.new("6@g.us", "Removed")
+    removed.participants = [ada.clone()]
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        zeta,
+        alpha,
+        other,
+        removed,
+        left,
+        locked,
+        zapfast_ui.model.Chat.new(ada.clone(), "Ada"),
+    ]
+    let ours: Vec<str> = [me.clone()]
+    let names = groups_in_common(chats.clone(), ada.clone(), ours.clone())
+    assert names.len() == 2
+    assert names[0].1 == "alpha"
+    assert names[1].1 == "Zeta"
+    let one: Vec<zapfast_ui.model.Chat> = [zapfast_ui.model.Chat.new("1@g.us", "Zeta")]
+    let mine: Vec<str> = [me]
+    let none = groups_in_common(one, "9@s.whatsapp.net", mine)
+    assert none.len() == 0
+}

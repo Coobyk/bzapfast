@@ -1,0 +1,1082 @@
+//! Call-screen layout and status rules, ported from the pure logic of the
+//! Rust `src/ui/call.rs`.
+//!
+//! The call surface draws a live call, the prompt of one that rings and the
+//! strip a call keeps while the reader is elsewhere. Nothing here decides what
+//! a call is doing: the phase, the point the duration counts from and the
+//! outcome come from `zapfast_ui.call_state`. This module owns what the screen
+//! says about them, how the group tiles fill the room, where our own camera
+//! preview, the name plates, faces and badges sit, and which controls apply.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - `show`, `strip`, `live`, `ringing` and `group_live` drawing: the areas,
+//!   panels, scopes, painter calls, icon buttons, avatar painting, textures
+//!   (`call_texture`) and the `Action`s pushed for hang up, leave, full
+//!   screen, mute, camera, speaker and the answers;
+//! - `device_menu`'s popup: the corner arrow, popup menu, check marks and
+//!   device lists; the title, default label and current-device rule are here
+//!   as source strings and [`device_default`];
+//! - `controls`' colours, icons and hover tones; which controls exist and
+//!   when they are enabled are here in [`camera_available`],
+//!   [`control_count`] and [`controls_enabled`];
+//! - `status_color`, which maps a phase to a palette tone; the rule is
+//!   [`status_tone`];
+//! - resolving the locale and calling `gettext`, which the Blood view does
+//!   through `zapfast_ui.i18n`; the constants here are the source strings,
+//!   and the functions take the catalog and locale;
+//! - `Instant::elapsed` and `crate::util::call_duration`: the caller supplies
+//!   monotonic milliseconds, and [`elapsed_ms`] formats the difference.
+
+namespace zapfast_ui.ui_call
+
+/// Padding between the window edge and everything the surface draws.
+pub const PADDING: f32 = 24.0
+/// The round controls along the bottom.
+pub const CONTROL: f32 = 56.0
+/// The gap between them.
+pub const CONTROL_GAP: f32 = 16.0
+/// How much of the surface the corner preview of our own camera may take.
+pub const PREVIEW_SHARE: f32 = 0.24
+/// The diameter of the arrow on a control's corner that opens its device menu.
+pub const MENU_ARROW: f32 = 22.0
+/// The height of the corner button row along the top.
+pub const CORNER_HEIGHT: f32 = 40.0
+/// The gap between a ringing call's two answer buttons.
+pub const ANSWER_GAP: f32 = 72.0
+/// The height of a ringing call's answer row, its word under the control.
+pub const ANSWER_ROW: f32 = CONTROL + 26.0
+/// How many faces the ringing prompt shows before it counts the rest.
+pub const FACES: u64 = 5
+/// The size of one of them.
+pub const FACE: f32 = 36.0
+/// The most tiles a group call lays out; the rest are counted on the last.
+pub const MAX_TILES: u64 = 12
+/// The gap between tiles.
+pub const TILE_GAP: f32 = 10.0
+/// The narrowest and the widest a tile may be. A tile fills its cell between
+/// the two, and each picture covers its tile from its middle.
+pub const TILE_ASPECT_MIN: f32 = 3.0 / 4.0
+pub const TILE_ASPECT_MAX: f32 = 16.0 / 9.0
+/// The height of a group call's header over the tiles.
+pub const GROUP_HEADER: f32 = 52.0
+/// How far the header is inset past the corner buttons on either side.
+pub const GROUP_HEADER_INSET: f32 = 56.0
+/// Clearance between the controls row and the tiles above it.
+pub const GROUP_BOTTOM_GAP: f32 = 20.0
+/// Clearance between a raised note and the tiles.
+pub const GROUP_NOTE_GAP: f32 = 8.0
+/// The room one note line takes under a call.
+pub const NOTE_LINE: f32 = 22.0
+/// The smallest height the grid keeps below the header.
+pub const GROUP_GRID_MIN: f32 = 60.0
+/// The top corner where our own preview starts, under the buttons.
+pub const PREVIEW_TOP: f32 = 48.0
+/// The size of the muted-microphone badge on our own tile.
+pub const MUTED_BADGE: f32 = 30.0
+/// Room between the badge and the tile's corner.
+pub const MUTED_INSET: f32 = 10.0
+
+// Source strings. The view translates them through the active locale.
+pub const CONNECTING: str = "Connecting…"
+pub const CALLING: str = "Calling…"
+pub const RINGING: str = "Ringing…"
+pub const CALL_ENDED: str = "Call ended"
+pub const MISSED_CALL: str = "Missed call"
+pub const DECLINED: str = "Declined"
+pub const BUSY: str = "Busy"
+pub const COULD_NOT_CONNECT: str = "Could not connect"
+pub const NO_ANSWER: str = "No answer"
+pub const CONNECTION_LOST: str = "Connection lost"
+pub const ANSWERED_ELSEWHERE: str = "Answered on another device"
+pub const DECLINED_ELSEWHERE: str = "Declined on another device"
+pub const INCOMING_VOICE: str = "Incoming voice call"
+pub const INCOMING_VIDEO: str = "Incoming video call"
+pub const GROUP_VOICE_FROM: str = "Group voice call from {name}"
+pub const GROUP_VIDEO_FROM: str = "Group video call from {name}"
+pub const INCOMING_GROUP_VOICE: str = "Incoming group voice call"
+pub const INCOMING_GROUP_VIDEO: str = "Incoming group video call"
+pub const AUDIO_STALLED: str = "No audio is arriving from this call"
+pub const AUDIO_NO_DECODER: str = "This call's audio cannot be decoded"
+pub const AUDIO_SILENT: str = "The other side's audio is not getting through"
+pub const MICROPHONE_LOST: str =
+    "Microphone “{name}” is not available; using the system default"
+pub const SPEAKER_LOST: str =
+    "Speaker “{name}” is not available; using the system default"
+pub const CAMERA_LOST: str = "Camera “{name}” is not available"
+pub const WANTS_VIDEO: str =
+    "Wants to switch to video: turn on your camera to answer"
+pub const THEIR_CAMERA_OFF: str = "Their camera is off"
+pub const MICROPHONE_TITLE: str = "Microphone"
+pub const CAMERA_TITLE: str = "Camera"
+pub const SPEAKER_TITLE: str = "Speaker"
+pub const SYSTEM_DEFAULT: str = "System default"
+pub const FIRST_CAMERA: str = "First camera"
+pub const CHOOSE_MICROPHONE: str = "Choose a microphone"
+pub const CHOOSE_SPEAKER: str = "Choose a speaker"
+pub const CHOOSE_CAMERA: str = "Choose a camera"
+
+// ---------------------------------------------------------------------------
+// Geometry, as `egui::Vec2` and `egui::Rect`
+// ---------------------------------------------------------------------------
+
+/// A 2D vector in window points.
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.splat(value: f32) -> Vec2 {
+    Vec2 { x: value, y: value }
+}
+
+pub fn Vec2.scaled(v: Vec2, scale: f32) -> Vec2 {
+    Vec2.new(v.x * scale, v.y * scale)
+}
+
+/// A rectangle in window points.
+@derive(Copy)
+pub struct Rect {
+    pub min: Vec2 = Vec2 {}
+    pub max: Vec2 = Vec2 {}
+}
+
+pub fn Rect.from_min_max(min: Vec2, max: Vec2) -> Rect {
+    Rect { min: min, max: max }
+}
+
+pub fn Rect.from_min_size(min: Vec2, size: Vec2) -> Rect {
+    Rect { min: min, max: Vec2.new(min.x + size.x, min.y + size.y) }
+}
+
+pub fn Rect.from_center_size(center: Vec2, size: Vec2) -> Rect {
+    Rect {
+        min: Vec2.new(center.x - size.x / 2.0, center.y - size.y / 2.0),
+        max: Vec2.new(center.x + size.x / 2.0, center.y + size.y / 2.0),
+    }
+}
+
+pub fn Rect.width(r: Rect) -> f32 {
+    r.max.x - r.min.x
+}
+
+pub fn Rect.height(r: Rect) -> f32 {
+    r.max.y - r.min.y
+}
+
+pub fn Rect.left(r: Rect) -> f32 {
+    r.min.x
+}
+
+pub fn Rect.top(r: Rect) -> f32 {
+    r.min.y
+}
+
+pub fn Rect.right(r: Rect) -> f32 {
+    r.max.x
+}
+
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.max.y
+}
+
+pub fn Rect.center(r: Rect) -> Vec2 {
+    Vec2.new(
+        (r.min.x + r.max.x) / 2.0,
+        (r.min.y + r.max.y) / 2.0,
+    )
+}
+
+pub fn Rect.shrink(r: Rect, by: f32) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(r.min.x + by, r.min.y + by),
+        Vec2.new(r.max.x - by, r.max.y - by),
+    )
+}
+
+pub fn Rect.shrink2(r: Rect, x: f32, y: f32) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(r.min.x + x, r.min.y + y),
+        Vec2.new(r.max.x - x, r.max.y - y),
+    )
+}
+
+pub fn Rect.expand(r: Rect, by: f32) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(r.min.x - by, r.min.y - by),
+        Vec2.new(r.max.x + by, r.max.y + by),
+    )
+}
+
+pub fn Rect.contains_rect(r: Rect, other: Rect) -> bool {
+    other.min.x >= r.min.x
+        && other.min.y >= r.min.y
+        && other.max.x <= r.max.x
+        && other.max.y <= r.max.y
+}
+
+pub fn Rect.intersects(r: Rect, other: Rect) -> bool {
+    r.min.x < other.max.x
+        && other.min.x < r.max.x
+        && r.min.y < other.max.y
+        && other.min.y < r.max.y
+}
+
+pub fn Rect.area(r: Rect) -> f32 {
+    r.width() * r.height()
+}
+
+/// The texture coordinates of a picture shown whole.
+pub fn whole_picture() -> Rect {
+    Rect.from_min_max(Vec2.new(0.0, 0.0), Vec2.new(1.0, 1.0))
+}
+
+// ---------------------------------------------------------------------------
+// Layout rules
+// ---------------------------------------------------------------------------
+
+/// The largest rect with `size`'s shape that fits inside `area`, centred.
+pub fn fit_inside(area: Rect, size: Vec2) -> Rect {
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return area
+    }
+    let scale = std.f32.min(
+        area.width() / size.x,
+        area.height() / size.y,
+    )
+    Rect.from_center_size(
+        area.center(),
+        Vec2.new(size.x * scale, size.y * scale),
+    )
+}
+
+/// Lays out `count` tiles in `area`, as large as they fit: each fills its
+/// cell within `TILE_ASPECT_MIN` and `TILE_ASPECT_MAX`, the column count that
+/// leaves the biggest tile wins, the grid sits in the middle, and a short last
+/// row is centred under the others.
+pub fn tile_grid(count: u64, area: Rect, gap: f32) -> Vec<Rect> {
+    if count == 0 || area.width() <= 0.0 || area.height() <= 0.0 {
+        return []
+    }
+    let found = false
+    let best_columns: u64 = 0
+    let best_tile = Vec2 {}
+    let columns: u64 = 1
+    while columns <= count {
+        let rows = (count + columns - 1) / columns
+        let cell = Vec2.new(
+            (area.width() - gap * (columns - 1).to_f32()) / columns.to_f32(),
+            (area.height() - gap * (rows - 1).to_f32()) / rows.to_f32(),
+        )
+        if cell.x > 0.0 && cell.y > 0.0 {
+            let aspect = cell.x / cell.y
+            let tile = cell
+            if aspect > TILE_ASPECT_MAX {
+                tile = Vec2.new(cell.y * TILE_ASPECT_MAX, cell.y)
+            } else if aspect < TILE_ASPECT_MIN {
+                tile = Vec2.new(cell.x, cell.x / TILE_ASPECT_MIN)
+            }
+            if !found || tile.x * tile.y > best_tile.x * best_tile.y {
+                found = true
+                best_columns = columns
+                best_tile = tile
+            }
+        }
+        columns += 1
+    }
+    if !found {
+        return []
+    }
+    let rows = (count + best_columns - 1) / best_columns
+    let height = rows.to_f32() * best_tile.y + gap * (rows - 1).to_f32()
+    let top = area.center().y - height / 2.0
+    let out: Vec<Rect> = []
+    let index: u64 = 0
+    while index < count {
+        let row = index / best_columns
+        let column = index % best_columns
+        let in_row = if row == rows - 1 {
+            count - row * best_columns
+        } else {
+            best_columns
+        }
+        let width = in_row.to_f32() * best_tile.x + gap * (in_row - 1).to_f32()
+        let left = area.center().x - width / 2.0
+        out.push(Rect.from_min_size(
+            Vec2.new(
+                left + column.to_f32() * (best_tile.x + gap),
+                top + row.to_f32() * (best_tile.y + gap),
+            ),
+            best_tile,
+        ))
+        index += 1
+    }
+    out
+}
+
+/// `uv` with its left and right swapped: our own camera shows us as a mirror
+/// does. Only what we see turns; the video sent to the others is never
+/// mirrored.
+pub fn mirrored(uv: Rect) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(uv.right(), uv.top()),
+        Vec2.new(uv.left(), uv.bottom()),
+    )
+}
+
+/// The part of a picture of `image` size that covers a tile of `tile` size:
+/// the middle of it, cut down on whichever side is too long.
+pub fn cover_uv(image: Vec2, tile: Vec2) -> Rect {
+    if image.x <= 0.0 || image.y <= 0.0 || tile.x <= 0.0 || tile.y <= 0.0 {
+        return whole_picture()
+    }
+    let picture = image.x / image.y
+    let frame = tile.x / tile.y
+    if picture > frame {
+        let keep = frame / picture
+        Rect.from_min_max(
+            Vec2.new((1.0 - keep) / 2.0, 0.0),
+            Vec2.new((1.0 + keep) / 2.0, 1.0),
+        )
+    } else {
+        let keep = picture / frame
+        Rect.from_min_max(
+            Vec2.new(0.0, (1.0 - keep) / 2.0),
+            Vec2.new(1.0, (1.0 + keep) / 2.0),
+        )
+    }
+}
+
+/// Where our own camera preview sits: in the top corner at its own shape,
+/// sized so it fits the share of the surface it may take.
+pub fn own_preview_rect(area: Rect, image: Vec2) -> Rect {
+    let bounds = Vec2.scaled(
+        Vec2.new(area.width(), area.height()),
+        PREVIEW_SHARE,
+    )
+    let size = fit_inside(Rect.from_min_size(area.min, bounds), image)
+    Rect.from_min_size(
+        Vec2.new(area.right() - size.width(), area.top() + PREVIEW_TOP),
+        Vec2.new(size.width(), size.height()),
+    )
+}
+
+/// One round control row's width: the buttons and the gaps between them.
+pub fn control_row_width(buttons: u64) -> f32 {
+    if buttons == 0 {
+        return 0.0
+    }
+    buttons.to_f32() * CONTROL + (buttons - 1).to_f32() * CONTROL_GAP
+}
+
+/// How far the row is inset from the left so it sits centred in
+/// `available_width`.
+pub fn control_row_inset(available_width: f32, buttons: u64) -> f32 {
+    std.f32.max((available_width - control_row_width(buttons)) / 2.0, 0.0)
+}
+
+/// The rectangle of the controls row along the bottom of `area`.
+pub fn bottom_row(area: Rect, height: f32) -> Rect {
+    Rect.from_min_max(
+        Vec2.new(area.left(), area.bottom() - height),
+        area.max,
+    )
+}
+
+/// The avatar's diameter on a live call: a share of the room, clamped.
+pub fn live_avatar_size(room_height: f32) -> f32 {
+    std.f32.clamp(room_height * 0.26, 96.0, 168.0)
+}
+
+/// The avatar's diameter on a ringing prompt: a share of the room, clamped.
+pub fn ringing_avatar_size(room_height: f32) -> f32 {
+    std.f32.clamp(room_height * 0.24, 96.0, 160.0)
+}
+
+/// One person's tile: their face and the room their name takes under it.
+@derive(Copy)
+pub struct PersonTile {
+    pub face: Rect = Rect {}
+    pub label: Rect = Rect {}
+    pub size: f32 = 0.0
+}
+
+/// Where a person's face and name sit on their tile. Someone only asked to
+/// the call keeps a taller label for the "Invited" line, and their face waits
+/// behind a veil of `size / 2.0` radius.
+pub fn person_tile(rect: Rect, joined: bool) -> PersonTile {
+    let label_height = if joined { 22.0 } else { 40.0 }
+    let size = std.f32.clamp(
+        std.f32.min(rect.height() - label_height - 24.0, rect.width() * 0.5),
+        28.0,
+        120.0,
+    )
+    let block = size + 8.0 + label_height
+    let top = rect.center().y - block / 2.0
+    let face = Rect.from_center_size(
+        Vec2.new(rect.center().x, top + size / 2.0),
+        Vec2.splat(size),
+    )
+    let label = Rect.from_min_size(
+        Vec2.new(rect.left() + 10.0, face.bottom() + 8.0),
+        Vec2.new(rect.width() - 20.0, label_height),
+    )
+    PersonTile { face: face, label: label, size: size }
+}
+
+/// The plate under a video tile's name, as wide as the name fits.
+pub fn video_plate(tile: Rect, name_size: Vec2) -> Rect {
+    let width = std.f32.max(
+        std.f32.min(name_size.x, tile.width() - 36.0),
+        0.0,
+    )
+    Rect.from_min_size(
+        Vec2.new(
+            tile.left() + 10.0,
+            tile.bottom() - 10.0 - name_size.y - 8.0,
+        ),
+        Vec2.new(width + 16.0, name_size.y + 8.0),
+    )
+}
+
+/// The ringing prompt's row of overlapping faces: how many show, how many
+/// the "+N" counts, and how wide the row is.
+@derive(Eq)
+pub struct FacesLayout {
+    pub shown: u64 = 0
+    pub extra: u64 = 0
+    pub step: f32 = 0.0
+    pub width: f32 = 0.0
+}
+
+pub fn faces_layout(count: u64) -> FacesLayout {
+    let shown = std.num.min(count, FACES)
+    let extra = count - shown
+    let step = FACE * 0.72
+    let slots = shown + if extra > 0 { 1 } else { 0 }
+    let width = if slots > 0 {
+        FACE + step * (slots - 1).to_f32()
+    } else {
+        FACE
+    }
+    FacesLayout { shown: shown, extra: extra, step: step, width: width }
+}
+
+/// The room the notes under a call take, so a group call's tiles leave it.
+pub fn notes_height(lost_devices: u64, peer_audio: bool) -> f32 {
+    let lines = lost_devices + if peer_audio { 1 } else { 0 }
+    lines.to_f32() * NOTE_LINE
+}
+
+/// Where a group call's header, notes and tile grid sit in `area`.
+pub struct GroupLayout {
+    pub header: Rect = Rect {}
+    pub notes: Option<Rect> = .None
+    pub grid: Rect = Rect {}
+    pub bottom: f32 = 0.0
+}
+
+pub fn group_layout(area: Rect, notes: f32) -> GroupLayout {
+    let header = Rect.from_min_size(
+        area.min,
+        Vec2.new(area.width(), GROUP_HEADER),
+    ).shrink2(GROUP_HEADER_INSET, 0.0)
+    let bottom = bottom_row(area, CONTROL).top() - GROUP_BOTTOM_GAP
+    let notes_room: Option<Rect> = .None
+    if notes > 0.0 {
+        notes_room = .Some(Rect.from_min_max(
+            Vec2.new(area.left(), bottom - notes),
+            Vec2.new(area.right(), bottom),
+        ))
+        bottom -= notes + GROUP_NOTE_GAP
+    }
+    let grid = Rect.from_min_max(
+        Vec2.new(area.left(), header.bottom() + 12.0),
+        Vec2.new(
+            area.right(),
+            std.f32.max(bottom, header.bottom() + GROUP_GRID_MIN),
+        ),
+    )
+    GroupLayout { header: header, notes: notes_room, grid: grid, bottom: bottom }
+}
+
+// ---------------------------------------------------------------------------
+// Which tiles a group call lays out
+// ---------------------------------------------------------------------------
+
+/// One tile of a group call's grid.
+@derive(Eq)
+pub enum Tile {
+    /// Someone on the roster, in the call or only asked to it.
+    Person(zapfast_ui.call_state.Participant)
+    /// Our own camera's picture.
+    Me
+    /// Ourselves while our camera is off, or on a voice call.
+    MyPhoto(zapfast_ui.call_state.Participant)
+    /// How many more are on the call than the grid holds.
+    More(u64)
+}
+
+/// The tiles in the order the grid lays them out: those in the call first,
+/// then our own tile while we have one, then those only asked to it; past the
+/// most a grid holds, the last tile counts the rest.
+pub fn grid_tiles(
+    people: Vec<zapfast_ui.call_state.Participant>,
+    camera: bool,
+    me: Option<zapfast_ui.call_state.Participant>,
+) -> Vec<Tile> {
+    let all: Vec<Tile> = []
+    for person in people.clone() {
+        if person.joined {
+            all.push(Tile.Person(person.clone()))
+        }
+    }
+    if camera {
+        all.push(Tile.Me)
+    } else if me is .Some(person) {
+        all.push(Tile.MyPhoto(person.clone()))
+    }
+    for person in people {
+        if !person.joined {
+            all.push(Tile.Person(person.clone()))
+        }
+    }
+    if all.len() > MAX_TILES {
+        let rest = all.len() - (MAX_TILES - 1)
+        let out: Vec<Tile> = []
+        let index: u64 = 0
+        while index < MAX_TILES - 1 {
+            out.push(all[index].clone())
+            index += 1
+        }
+        out.push(Tile.More(rest))
+        return out
+    }
+    all
+}
+
+// ---------------------------------------------------------------------------
+// Status and source strings
+// ---------------------------------------------------------------------------
+
+/// How the status line reads, as a palette tone the view picks a colour for.
+@derive(Copy, Eq)
+pub enum StatusTone {
+    Danger,
+    Secondary,
+    Accent,
+}
+
+pub fn status_tone(phase: zapfast_ui.call_state.CallPhase) -> StatusTone {
+    match phase {
+        .Failed => .Danger,
+        .Ended => .Secondary,
+        _ => .Accent,
+    }
+}
+
+/// The line under the peer's name, from the backend's phase and nothing else.
+pub fn status(
+    call: zapfast_ui.call_state.CallUpdate,
+    now_ms: i64,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    match call.phase {
+        // The button was pressed and the offer is still on its way out.
+        .Placing => zapfast_ui.i18n.gettext(catalog, locale, CONNECTING),
+        // The offer is out; no device of the peer's has said it rings yet.
+        .Dialing => zapfast_ui.i18n.gettext(catalog, locale, CALLING),
+        // The peer's phone rings: its preaccept arrived.
+        .Ringing => zapfast_ui.i18n.gettext(catalog, locale, RINGING),
+        // Answered, and the media is still coming up.
+        .Connecting => zapfast_ui.i18n.gettext(catalog, locale, CONNECTING),
+        .Accepted => zapfast_ui.i18n.gettext(catalog, locale, CONNECTING),
+        // The length runs from when the media came up, not from the button.
+        .Active => if call.started is .Some(started) {
+            elapsed_ms(started, now_ms)
+        } else {
+            zapfast_ui.i18n.gettext(catalog, locale, CONNECTING)
+        },
+        .Ended => if call.outcome is .Some(outcome) {
+            outcome_text(outcome, call.phase, catalog, locale)
+        } else {
+            zapfast_ui.i18n.gettext(catalog, locale, CALL_ENDED)
+        },
+        .Failed => if call.outcome is .Some(outcome) {
+            outcome_text(outcome, call.phase, catalog, locale)
+        } else {
+            zapfast_ui.i18n.gettext(catalog, locale, CALL_ENDED)
+        },
+        .Incoming => incoming_text(call, .None, catalog, locale),
+    }
+}
+
+/// How a call that is over reads.
+pub fn outcome_text(
+    outcome: zapfast_ui.call_state.CallOutcome,
+    phase: zapfast_ui.call_state.CallPhase,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    match outcome {
+        .Answered => zapfast_ui.i18n.gettext(catalog, locale, CALL_ENDED),
+        .Missed => zapfast_ui.i18n.gettext(catalog, locale, MISSED_CALL),
+        .Declined => zapfast_ui.i18n.gettext(catalog, locale, DECLINED),
+        .Busy => zapfast_ui.i18n.gettext(catalog, locale, BUSY),
+        .Failed => zapfast_ui.i18n.gettext(catalog, locale, COULD_NOT_CONNECT),
+        .NoAnswer => zapfast_ui.i18n.gettext(catalog, locale, NO_ANSWER),
+        .ConnectionLost => if phase == .Ended {
+            zapfast_ui.i18n.gettext(catalog, locale, CONNECTION_LOST)
+        } else {
+            zapfast_ui.i18n.gettext(catalog, locale, COULD_NOT_CONNECT)
+        },
+        .AnsweredElsewhere => zapfast_ui.i18n.gettext(catalog, locale, ANSWERED_ELSEWHERE),
+        .DeclinedElsewhere => zapfast_ui.i18n.gettext(catalog, locale, DECLINED_ELSEWHERE),
+    }
+}
+
+/// What the engine says about the peer's audio, in the reader's language.
+pub fn peer_audio_text(
+    audio: zapfast_ui.call_state.PeerAudio,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    match audio {
+        .Stalled => zapfast_ui.i18n.gettext(catalog, locale, AUDIO_STALLED),
+        .Silent(reason) => match reason {
+            .NoDecoder => zapfast_ui.i18n.gettext(catalog, locale, AUDIO_NO_DECODER),
+            _ => zapfast_ui.i18n.gettext(catalog, locale, AUDIO_SILENT),
+        },
+    }
+}
+
+/// The note a device that went away leaves under the call.
+pub fn lost_device_text(
+    kind: zapfast_ui.settings.DeviceKind,
+    name: str,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let source = match kind {
+        .microphone => MICROPHONE_LOST,
+        .speaker => SPEAKER_LOST,
+        .camera => CAMERA_LOST,
+    }
+    zapfast_ui.i18n.gettext(catalog, locale, source).replace("{name}", name)
+}
+
+/// What a ringing call says it is: a one-to-one call its kind, a group call
+/// also who is calling, as WhatsApp's own prompt does.
+pub fn incoming_text(
+    call: zapfast_ui.call_state.CallUpdate,
+    caller: Option<str>,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+) -> str {
+    let group = call.group is .Some(_)
+    if !group {
+        if call.video {
+            return zapfast_ui.i18n.gettext(catalog, locale, INCOMING_VIDEO)
+        }
+        return zapfast_ui.i18n.gettext(catalog, locale, INCOMING_VOICE)
+    }
+    if caller is .Some(name) {
+        let source = if call.video { GROUP_VIDEO_FROM } else { GROUP_VOICE_FROM }
+        return zapfast_ui.i18n.gettext(catalog, locale, source).replace("{name}", name)
+    }
+    if call.video {
+        return zapfast_ui.i18n.gettext(catalog, locale, INCOMING_GROUP_VIDEO)
+    }
+    zapfast_ui.i18n.gettext(catalog, locale, INCOMING_GROUP_VOICE)
+}
+
+/// The elapsed length of a call from monotonic milliseconds.
+pub fn elapsed_ms(started_ms: i64, now_ms: i64) -> str {
+    let delta = if now_ms > started_ms { now_ms - started_ms } else { 0 }
+    zapfast_ui.util.call_duration((delta / 1000).to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------
+
+/// A group call takes video only when it began as a video call: the library
+/// refuses to turn a group's voice call into one, so no button offers it.
+pub fn camera_available(call: zapfast_ui.call_state.CallUpdate) -> bool {
+    if call.group is .None {
+        true
+    } else {
+        call.video
+    }
+}
+
+/// The controls the row holds: mute, camera (when it applies), speaker and
+/// hang up.
+pub fn control_count(call: zapfast_ui.call_state.CallUpdate) -> u64 {
+    if camera_available(call) { 4 } else { 3 }
+}
+
+/// Whether the mute, camera and speaker controls answer, and whether hanging
+/// up does.
+pub fn controls_enabled(
+    phase: zapfast_ui.call_state.CallPhase,
+) -> (bool, bool) {
+    (phase.is_connected(), phase.is_live())
+}
+
+/// The device a picker's menu marks when the call has not picked one: the
+/// system default, or the first camera.
+pub fn device_default(kind: zapfast_ui.settings.DeviceKind) -> str {
+    if kind == .camera {
+        FIRST_CAMERA
+    } else {
+        SYSTEM_DEFAULT
+    }
+}
+
+/// A device picker's title, tooltip and the call's current device.
+pub fn device_title(kind: zapfast_ui.settings.DeviceKind) -> str {
+    match kind {
+        .microphone => MICROPHONE_TITLE,
+        .speaker => SPEAKER_TITLE,
+        .camera => CAMERA_TITLE,
+    }
+}
+
+pub fn device_choose(kind: zapfast_ui.settings.DeviceKind) -> str {
+    match kind {
+        .microphone => CHOOSE_MICROPHONE,
+        .speaker => CHOOSE_SPEAKER,
+        .camera => CHOOSE_CAMERA,
+    }
+}
+
+/// The device a call's picker marks as chosen: the call's own, or the
+/// settings' camera while a voice call has none yet.
+pub fn device_current(
+    kind: zapfast_ui.settings.DeviceKind,
+    call_device: Option<str>,
+    settings_camera: Option<str>,
+) -> Option<str> {
+    if call_device is .Some(device) {
+        return .Some(device.clone())
+    }
+    if kind == .camera {
+        if settings_camera is .Some(camera) {
+            return .Some(camera.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn catalog() -> zapfast_ui.i18n.Catalog {
+    zapfast_ui.i18n.Catalog {}
+}
+
+fn locale() -> zapfast_ui.i18n.Locale {
+    zapfast_ui.i18n.Locale.English
+}
+
+fn area(width: f32, height: f32) -> Rect {
+    Rect.from_min_size(Vec2.new(0.0, 0.0), Vec2.new(width, height))
+}
+
+fn call(
+    video: bool,
+    phase: zapfast_ui.call_state.CallPhase,
+) -> zapfast_ui.call_state.CallUpdate {
+    zapfast_ui.call_state.CallUpdate {
+        chat: "ada",
+        video: video,
+        phase: phase,
+    }
+}
+
+test "tiles fill the room without overlapping" {
+    let room = area(1200.0, 600.0)
+    let count: u64 = 1
+    while count <= MAX_TILES {
+        let tiles = tile_grid(count, room, TILE_GAP)
+        assert tiles.len() == count
+        let index: u64 = 0
+        while index < tiles.len() {
+            let tile = tiles[index]
+            assert room.expand(0.5).contains_rect(tile)
+            let aspect = tile.width() / tile.height()
+            assert aspect >= TILE_ASPECT_MIN - 0.01
+            assert aspect <= TILE_ASPECT_MAX + 0.01
+            let other_index = index + 1
+            while other_index < tiles.len() {
+                assert !tile.shrink(0.5).intersects(tiles[other_index].shrink(0.5))
+                other_index += 1
+            }
+            index += 1
+        }
+        count += 1
+    }
+    // Two people on a wide window sit side by side, as large as fits.
+    let two = tile_grid(2, room, TILE_GAP)
+    assert std.f32.abs(two[0].center().y - two[1].center().y) < 0.5
+    // Five are three over two, the short row centred.
+    let five = tile_grid(5, room, TILE_GAP)
+    let middle = (five[3].left() + five[4].right()) / 2.0
+    assert std.f32.abs(middle - room.center().x) < 0.5
+    assert tile_grid(0, room, TILE_GAP).is_empty()
+}
+
+test "three tiles use most of the room" {
+    let room = area(800.0, 700.0)
+    let tiles = tile_grid(3, room, TILE_GAP)
+    let used: f32 = 0.0
+    for tile in tiles {
+        used += tile.area()
+    }
+    assert used > room.area() * 0.7
+}
+
+test "a member's picture covers their tile from its middle" {
+    // A wide picture in a 4:3 tile loses its sides.
+    let wide = cover_uv(Vec2.new(1600.0, 900.0), Vec2.new(400.0, 300.0))
+    assert std.f32.abs(wide.top()) < 1e-6
+    assert std.f32.abs(wide.bottom() - 1.0) < 1e-6
+    assert std.f32.abs(wide.center().x - 0.5) < 1e-6
+    assert std.f32.abs(wide.width() - (4.0 / 3.0) / (16.0 / 9.0)) < 1e-4
+    // A portrait one loses its top and bottom.
+    let tall = cover_uv(Vec2.new(720.0, 1280.0), Vec2.new(400.0, 300.0))
+    assert std.f32.abs(tall.width() - 1.0) < 1e-6
+    assert std.f32.abs(tall.center().y - 0.5) < 1e-6
+    assert tall.height() < 1.0
+}
+
+test "fit inside keeps the aspect ratio and centres the picture" {
+    let room = Rect.from_min_size(Vec2.new(100.0, 50.0), Vec2.new(400.0, 200.0))
+    let wide = fit_inside(room, Vec2.new(1920.0, 1080.0))
+    assert std.f32.abs(wide.width() - 355.5556) < 0.001
+    assert std.f32.abs(wide.height() - 200.0) < 0.001
+    assert std.f32.abs(wide.center().y - room.center().y) < 0.001
+    let flat = fit_inside(room, Vec2.new(0.0, 100.0))
+    assert flat.min.x == room.min.x && flat.max.y == room.max.y
+}
+
+test "our own preview sits in the top corner within its share" {
+    let room = area(1000.0, 600.0)
+    let preview = own_preview_rect(room, Vec2.new(1280.0, 720.0))
+    assert preview.right() == room.right()
+    assert preview.top() == room.top() + PREVIEW_TOP
+    assert preview.width() <= room.width() * PREVIEW_SHARE + 0.001
+    assert preview.height() <= room.height() * PREVIEW_SHARE + 0.001
+}
+
+test "mirroring swaps the texture's left and right" {
+    let uv = Rect.from_min_max(Vec2.new(0.1, 0.0), Vec2.new(0.9, 1.0))
+    let turned = mirrored(uv)
+    assert turned.left() == 0.9
+    assert turned.right() == 0.1
+    assert turned.top() == 0.0
+    assert turned.bottom() == 1.0
+}
+
+test "a ringing group's faces overlap and count the rest" {
+    let three = faces_layout(3)
+    assert three.shown == 3
+    assert three.extra == 0
+    assert three.step == FACE * 0.72
+    assert std.f32.abs(three.width - (FACE + 2.0 * three.step)) < 0.001
+    let many = faces_layout(8)
+    assert many.shown == FACES
+    assert many.extra == 3
+    assert std.f32.abs(many.width - (FACE + FACES.to_f32() * many.step)) < 0.001
+    let none = faces_layout(0)
+    assert none.shown == 0
+    assert none.width == FACE
+}
+
+test "a group call puts those in it first, then us, then those asked" {
+    let joined = zapfast_ui.call_state.Participant { id: "a", joined: true }
+    let asked = zapfast_ui.call_state.Participant { id: "b" }
+    let me = zapfast_ui.call_state.Participant { id: "me" }
+    let tiles = grid_tiles([asked.clone(), joined.clone()], false, .Some(me.clone()))
+    assert tiles.len() == 3
+    if tiles[0] is .Person(person) {
+        assert person.id == "a"
+    } else {
+        assert false
+    }
+    assert tiles[1] == .MyPhoto(me.clone())
+    if tiles[2] is .Person(person) {
+        assert person.id == "b"
+    } else {
+        assert false
+    }
+    let camera_tiles = grid_tiles([joined.clone()], true, .Some(me))
+    assert camera_tiles[1] is .Me
+    // Past the most a grid holds, the last tile counts the rest.
+    let many: Vec<zapfast_ui.call_state.Participant> = []
+    let i: u64 = 0
+    while i < MAX_TILES + 2 {
+        many.push(zapfast_ui.call_state.Participant {
+            id: "p${i}",
+            joined: true,
+        })
+        i += 1
+    }
+    let capped = grid_tiles(many, false, .None)
+    assert capped.len() == MAX_TILES
+    if capped[MAX_TILES - 1] is .More(rest) {
+        assert rest == 3
+    } else {
+        assert false
+    }
+}
+
+test "the status line follows the phase and the outcome" {
+    let cat = catalog()
+    let loc = locale()
+    assert status(call(false, .Placing), 0, cat, loc) == CONNECTING
+    assert status(call(false, .Dialing), 0, cat, loc) == CALLING
+    assert status(call(false, .Ringing), 0, cat, loc) == RINGING
+    assert status(call(false, .Accepted), 0, cat, loc) == CONNECTING
+    let active = call(true, .Active)
+    active.started = .Some(1000)
+    assert status(active.clone(), 66_000, cat, loc) == "1:05"
+    let ended = call(false, .Ended)
+    ended.outcome = .Some(.Missed)
+    assert status(ended.clone(), 0, cat, loc) == MISSED_CALL
+    let lost = call(false, .Ended)
+    lost.outcome = .Some(.ConnectionLost)
+    assert status(lost.clone(), 0, cat, loc) == CONNECTION_LOST
+    let failed = call(false, .Failed)
+    failed.outcome = .Some(.ConnectionLost)
+    assert status(failed.clone(), 0, cat, loc) == COULD_NOT_CONNECT
+    let gone = call(false, .Ended)
+    assert status(gone.clone(), 0, cat, loc) == CALL_ENDED
+}
+
+test "the outcome, peer audio and lost device words" {
+    let cat = catalog()
+    let loc = locale()
+    assert outcome_text(.Busy, .Ended, cat, loc) == BUSY
+    assert outcome_text(.NoAnswer, .Ended, cat, loc) == NO_ANSWER
+    assert outcome_text(.AnsweredElsewhere, .Ended, cat, loc) == ANSWERED_ELSEWHERE
+    assert outcome_text(.DeclinedElsewhere, .Ended, cat, loc) == DECLINED_ELSEWHERE
+    assert peer_audio_text(.Stalled, cat, loc) == AUDIO_STALLED
+    assert peer_audio_text(.Silent(.NoDecoder), cat, loc) == AUDIO_NO_DECODER
+    assert peer_audio_text(.Silent(.CodecFlapping), cat, loc) == AUDIO_SILENT
+    assert lost_device_text(.microphone, "Built-in", cat, loc)
+        == "Microphone “Built-in” is not available; using the system default"
+    assert lost_device_text(.speaker, "Desk", cat, loc)
+        == "Speaker “Desk” is not available; using the system default"
+    assert lost_device_text(.camera, "Webcam", cat, loc)
+        == "Camera “Webcam” is not available"
+}
+
+test "a ringing call says who and what it is" {
+    let cat = catalog()
+    let loc = locale()
+    let voice = call(false, .Incoming)
+    assert incoming_text(voice, .None, cat, loc) == INCOMING_VOICE
+    let video = call(true, .Incoming)
+    assert incoming_text(video, .None, cat, loc) == INCOMING_VIDEO
+    let group = call(false, .Incoming)
+    group.group = .Some(zapfast_ui.call_state.GroupCall {})
+    assert incoming_text(group.clone(), .None, cat, loc) == INCOMING_GROUP_VOICE
+    assert incoming_text(group.clone(), .Some("Ada"), cat, loc)
+        == "Group voice call from Ada"
+    let group_video = call(true, .Incoming)
+    group_video.group = .Some(zapfast_ui.call_state.GroupCall {})
+    assert incoming_text(group_video.clone(), .None, cat, loc) == INCOMING_GROUP_VIDEO
+    assert incoming_text(group_video, .Some("Ada"), cat, loc)
+        == "Group video call from Ada"
+}
+
+test "a group voice call offers no camera control" {
+    let voice = call(false, .Active)
+    assert camera_available(voice.clone())
+    assert control_count(voice.clone()) == 4
+    let group = call(false, .Active)
+    group.group = .Some(zapfast_ui.call_state.GroupCall {})
+    assert !camera_available(group.clone())
+    assert control_count(group) == 3
+    let group_video = call(true, .Active)
+    group_video.group = .Some(zapfast_ui.call_state.GroupCall {})
+    assert camera_available(group_video)
+}
+
+test "the controls apply only once connected and hang up while live" {
+    let connected = controls_enabled(.Active)
+    assert connected.0
+    assert connected.1
+    let ringing = controls_enabled(.Ringing)
+    assert !ringing.0
+    assert ringing.1
+    let ended = controls_enabled(.Ended)
+    assert !ended.0
+    assert !ended.1
+}
+
+test "a device picker marks the current device and names its default" {
+    assert device_default(.microphone) == SYSTEM_DEFAULT
+    assert device_default(.camera) == FIRST_CAMERA
+    assert device_title(.speaker) == SPEAKER_TITLE
+    assert device_choose(.camera) == CHOOSE_CAMERA
+    assert device_current(.camera, .Some("cam1"), .Some("cam2")) is .Some("cam1")
+    assert device_current(.camera, .None, .Some("cam2")) is .Some("cam2")
+    assert device_current(.microphone, .None, .Some("cam2")) is .None
+}
+
+test "the group grid leaves room for its header, notes and controls" {
+    let room = area(1000.0, 700.0)
+    let plain = group_layout(room, 0.0)
+    assert plain.header.left() == GROUP_HEADER_INSET
+    assert plain.header.right() == room.right() - GROUP_HEADER_INSET
+    assert plain.header.height() == GROUP_HEADER
+    assert plain.notes is .None
+    assert plain.grid.top() == plain.header.bottom() + 12.0
+    assert plain.bottom == room.bottom() - CONTROL - GROUP_BOTTOM_GAP
+    assert plain.grid.bottom() == plain.bottom
+
+    let lined = group_layout(room, 44.0)
+    assert lined.notes is .Some
+    if lined.notes is .Some(note_room) {
+        assert note_room.bottom() == room.bottom() - CONTROL - GROUP_BOTTOM_GAP
+        assert note_room.height() == 44.0
+    }
+    assert lined.bottom == plain.bottom - 44.0 - GROUP_NOTE_GAP
+    assert lined.grid.bottom() == lined.bottom
+    assert notes_height(2, true) == 66.0
+    assert notes_height(0, false) == 0.0
+    assert std.f32.abs(control_row_width(4) - 4.0 * CONTROL - 3.0 * CONTROL_GAP) < 0.001
+    assert control_row_inset(20.0, 4) == 0.0
+}
+
+test "a person's tile centres the face and puts the name under it" {
+    let tile = area(200.0, 200.0)
+    let joined = person_tile(tile, true)
+    assert joined.label.height() == 22.0
+    assert joined.label.left() == tile.left() + 10.0
+    assert joined.label.width() == tile.width() - 20.0
+    assert joined.label.top() == joined.face.bottom() + 8.0
+    assert joined.size >= 28.0
+    assert joined.size <= 120.0
+    let asked = person_tile(tile, false)
+    assert asked.label.height() == 40.0
+    assert asked.face.bottom() < joined.face.bottom()
+    let plate = video_plate(tile, Vec2.new(160.0, 16.0))
+    assert plate.width() == 176.0
+    assert plate.bottom() == tile.bottom() - 10.0
+    let badge = Rect.from_min_size(
+        Vec2.new(tile.right() - MUTED_BADGE - MUTED_INSET, tile.top() + MUTED_INSET),
+        Vec2.splat(MUTED_BADGE),
+    )
+    assert badge.right() == tile.right() - MUTED_INSET
+}
