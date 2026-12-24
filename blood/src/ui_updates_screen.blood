@@ -1,0 +1,876 @@
+//! The Updates page: poster cards, the open run's viewer with its seen
+//! progress, and the status composer, drawn with `pkg/ui` from the ported
+//! rules in `zapfast_ui.ui_updates` and `zapfast_ui.statuses`.
+//!
+//! The screen keeps its own small state (`State`) and message type (`Msg`),
+//! so the app can route a message into [`apply`] and receive the
+//! `zapfast_ui.model.Action` the worker understands. Drawing is read-only and
+//! never mutates the state, matching the shell/view split in `view.blood`.
+//!
+//! Skipped, since they need the archive, the protocol, media decoding or the
+//! platform:
+//!
+//! - downloading a status picture or video, decoding uploaded frames and
+//!   playing a clip (`video::Player`);
+//! - uploading a posted picture or text through `Client::status()` and
+//!   syncing the phone's audience/read-receipt settings;
+//! - resolving a poster's contact name through the account's contact list:
+//!   [`zapfast_ui.ui_updates.grouped`] uses the name carried on the post;
+//! - egui's repaint at the next expiry (`schedule_expiry`) and the
+//!   translation catalog: strings here are English source strings.
+
+namespace zapfast_ui.ui_updates_screen
+
+/// The backgrounds a text status can be posted on, as 0xAARRGGBB.
+pub const BACKGROUNDS: [u32; 6] = [
+    0xFF1E6E4F,
+    0xFF1F3A5F,
+    0xFF5B2A6E,
+    0xFF7A2E1D,
+    0xFF2E4A2E,
+    0xFF3A3A3A,
+]
+
+/// Source strings, translated by the caller.
+pub const NO_UPDATES: str = "No updates"
+pub const NO_UPDATES_BODY: str =
+    "Status updates from your contacts, and the ones you post, appear here for 24 hours."
+pub const LOADING: str = "Loading…"
+pub const LOADING_BODY: str = "Reading this account's status updates."
+pub const UPDATES_TITLE: str = "Updates"
+pub const UPDATES_HINT: str =
+    "Click a person to see their status. Updates disappear after 24 hours."
+pub const NEW_STATUS: str = "New status"
+pub const TYPE_A_STATUS: str = "Type a status"
+pub const CAPTION: str = "Caption"
+pub const POST: str = "Post"
+pub const ADD_PICTURE: str = "Add a picture"
+pub const REMOVE_PICTURE: str = "Remove the picture"
+pub const CLOSE: str = "Close"
+pub const PREVIOUS: str = "Previous"
+pub const NEXT: str = "Next"
+pub const SEEN: str = "Seen"
+pub const NOT_SEEN: str = "Not seen"
+pub const STATUS_ENDED: str = "This status has ended"
+pub const DOWNLOADING_PICTURE: str = "Downloading the picture…"
+pub const COULD_NOT_DOWNLOAD_PICTURE: str = "Could not download the picture"
+
+/// The list column's width when both panes sit side by side.
+pub const LIST_WIDTH: f32 = 320.0
+/// The room around a pane's contents.
+pub const PAD: f32 = 20.0
+/// The gap between a pane's parts.
+pub const GAP: f32 = 12.0
+/// A post card's corners.
+pub const CARD_RADIUS: f32 = 10.0
+/// The viewer's progress strip and each bar's thickness and spacing.
+pub const PROGRESS_HEIGHT: f32 = 3.0
+pub const PROGRESS_GAP: f32 = 4.0
+/// The height of the composer's row of controls.
+pub const CONTROLS_HEIGHT: f32 = 36.0
+/// The text field's height.
+pub const FIELD_HEIGHT: f32 = 36.0
+
+/// A status run's seen progress: how many posts this device has shown out of
+/// the run's total.
+@derive(Copy, Eq)
+pub struct SeenProgress {
+    pub seen: u64 = 0
+    pub total: u64 = 0,
+}
+
+pub fn SeenProgress.fraction(p: SeenProgress) -> f32 {
+    if p.total == 0 {
+        return 0.0
+    }
+    p.seen.to_f32() / p.total.to_f32()
+}
+
+pub fn SeenProgress.complete(p: SeenProgress) -> bool {
+    p.total > 0 && p.seen >= p.total
+}
+
+/// The first `seen` bars of a card's progress strip are filled.
+pub fn progress_bar_filled(position: u64, seen: u64) -> bool {
+    position < seen
+}
+
+/// The viewer fills every bar through the post on screen (position <= index),
+/// as the Rust viewer's progress strip does.
+pub fn viewer_bar_filled(position: u64, index: u64) -> bool {
+    position <= index
+}
+
+/// What a clicked control asks the screen to do.
+@derive(Eq)
+pub enum Msg {
+    OpenSender(str),
+    CloseViewer,
+    NextStatus,
+    PreviousStatus,
+    ComposeStatus,
+    TextChanged(str),
+    CaptionChanged(str),
+    BackgroundChanged(u32),
+    PickImage,
+    RemoveImage,
+    PostText,
+    PostImage,
+    MarkViewed {
+        id: str,
+        sender: str,
+    },
+}
+
+/// What the composer currently holds.
+pub struct Composer {
+    pub text: str = ""
+    pub caption: str = ""
+    pub background: u32 = 0xFF1E6E4F
+    pub image: Option<str> = .None
+    pub posting: bool = false,
+}
+
+/// The Updates screen's state.
+pub struct State {
+    pub statuses: Vec<zapfast_ui.model.StatusUpdate> = []
+    pub viewer: zapfast_ui.ui_updates.Viewer = zapfast_ui.ui_updates.Viewer {}
+    pub composer: Composer = Composer {}
+    pub loaded: bool = false
+    pub now: i64 = 0
+    pub twelve_hour: bool = false,
+}
+
+/// The live runs of this account, ours first and each oldest post first.
+pub fn State.groups(s: State) -> Vec<zapfast_ui.ui_updates.Group> {
+    zapfast_ui.ui_updates.grouped(s.statuses.clone(), s.now)
+}
+
+/// How many posts in `g` have been shown on this device.
+pub fn group_seen(g: zapfast_ui.ui_updates.Group) -> SeenProgress {
+    let total = g.statuses.len()
+    let unseen = g.unseen()
+    let seen = if unseen >= total { 0 } else { total - unseen }
+    SeenProgress { seen: seen, total: total }
+}
+
+/// Applies a screen message, returning the action the worker should receive
+/// when the message crosses out of the screen.
+pub fn apply(mut s: State, msg: Msg) -> Option<zapfast_ui.model.Action> {
+    match msg {
+        .OpenSender(sender) => {
+            s.viewer.open(sender)
+            .None
+        }
+        .CloseViewer => {
+            s.viewer.close()
+            .None
+        }
+        .NextStatus => {
+            if s.viewer.composing {
+                return .None
+            }
+            if s.viewer.sender is .Some(sender) {
+                for g in s.groups() {
+                    if g.sender == sender {
+                        s.viewer.next(g.statuses.len())
+                        break
+                    }
+                }
+            }
+            .None
+        }
+        .PreviousStatus => {
+            s.viewer.previous()
+            .None
+        }
+        .ComposeStatus => {
+            s.viewer.compose()
+            .None
+        }
+        .TextChanged(text) => {
+            s.composer.text = text.clone()
+            .None
+        }
+        .CaptionChanged(text) => {
+            s.composer.caption = text.clone()
+            .None
+        }
+        .BackgroundChanged(background) => {
+            s.composer.background = background
+            .None
+        }
+        .PickImage => .Some(zapfast_ui.model.Action.PickStatusImage),
+        .RemoveImage => {
+            s.composer.image = .None
+            .None
+        }
+        .PostText => {
+            let text = s.composer.text.trim()
+            if text.is_empty() || s.composer.posting {
+                return .None
+            }
+            .Some(zapfast_ui.model.Action.PostStatusText {
+                text: text.clone(),
+                background: s.composer.background,
+            })
+        }
+        .PostImage => {
+            if s.composer.image is .Some(path) {
+                let caption_text = s.composer.caption.trim()
+                let caption: Option<str> = if caption_text.is_empty() {
+                    .None
+                } else {
+                    .Some(caption_text.clone())
+                }
+                return .Some(zapfast_ui.model.Action.PostStatusImage {
+                    path: path.clone(),
+                    caption: caption,
+                })
+            }
+            .None
+        }
+        .MarkViewed { id, sender } => .Some(zapfast_ui.model.Action.MarkStatusViewed {
+            id: id.clone(),
+            sender: sender.clone(),
+        }),
+    }
+}
+
+/// The message that marks the post on screen seen, when the viewer is
+/// showing an unseen post. The caller applies it after drawing, as the Rust
+/// app does.
+pub fn pending_view(s: State) -> Option<Msg> {
+    let groups = s.groups()
+    if s.viewer.current(groups) is .Some(shown) {
+        let (group, index, status) = shown
+        if !status.viewed {
+            return .Some(Msg.MarkViewed {
+                id: status.id.clone(),
+                sender: group.sender.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// The colour behind a text status's background word.
+pub fn background_color(background: u32) -> zapfast_ui.theme.Color32 {
+    let alpha = ((background >> 24) & 0xff).to_u8()
+    let red = ((background >> 16) & 0xff).to_u8()
+    let green = ((background >> 8) & 0xff).to_u8()
+    let blue = (background & 0xff).to_u8()
+    zapfast_ui.theme.Color32.from_rgba_unmultiplied(red, green, blue, alpha)
+}
+
+/// The accessible name of a composer background.
+pub fn background_name(background: u32) -> str {
+    let i: u64 = 0
+    for known in BACKGROUNDS {
+        if known == background {
+            if i == 0 {
+                return "Green"
+            } else if i == 1 {
+                return "Blue"
+            } else if i == 2 {
+                return "Purple"
+            } else if i == 3 {
+                return "Red"
+            } else if i == 4 {
+                return "Olive"
+            } else if i == 5 {
+                return "Gray"
+            }
+        }
+        i += 1
+    }
+    "Color"
+}
+
+/// The words a post's card shows.
+pub fn post_text(status: zapfast_ui.model.StatusUpdate) -> str {
+    match status.content {
+        .Text { text, .. } => text.clone(),
+        .Image { caption, .. } => {
+            if caption is .Some(text) {
+                "Photo\n${text}"
+            } else {
+                "Photo"
+            }
+        }
+        .Video { caption, .. } => {
+            if caption is .Some(text) {
+                "Video\n${text}"
+            } else {
+                "Video"
+            }
+        }
+        other => other.summary(),
+    }
+}
+
+/// What the card says when its picture or video is not ready yet.
+pub fn post_missing(status: zapfast_ui.model.StatusUpdate) -> Option<str> {
+    if zapfast_ui.statuses.StatusMedia.of_content(status.content.clone()) is .Some(media) {
+        if media_path_missing(media) {
+            if status.download_failed {
+                return .Some(COULD_NOT_DOWNLOAD_PICTURE)
+            }
+            return .Some(DOWNLOADING_PICTURE)
+        }
+    }
+    .None
+}
+
+/// Whether the status's media has not been downloaded into the local cache.
+pub fn media_path_missing(media: zapfast_ui.statuses.StatusMedia) -> bool {
+    match media {
+        .Image(m) => m.path is .None,
+        .Video(m) => m.path is .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+fn srgb(c: zapfast_ui.theme.Color32) -> ui.Color {
+    ui.Color.srgb(c.r(), c.g(), c.b(), (c.a().to_f64() / 255.0).to_f32())
+}
+
+fn title_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.semibold(17.0),
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
+    })
+}
+
+fn body_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.text)),
+        font: zapfast_ui.theme.regular(14.0),
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 4.0 },
+    })
+}
+
+fn muted_style(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(srgb(p.secondary)),
+        font: zapfast_ui.theme.regular(13.0),
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 4.0 },
+    })
+}
+
+fn white_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        font: zapfast_ui.theme.semibold(22.0),
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
+    })
+}
+
+fn card_style(p: zapfast_ui.theme.Palette, selected: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if selected { p.surface_active } else { p.panel }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        hover_bg: .Some(srgb(p.surface_hover)),
+        color: .Some(srgb(p.text)),
+        radius: 8.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
+    })
+}
+
+fn post_card_style(
+    background: Option<u32>,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) -> ui.StyleId {
+    let fill = if background is .Some(bg) {
+        background_color(bg)
+    } else {
+        p.surface
+    }
+    let ink = if background is .Some(_) {
+        zapfast_ui.theme.Color32.from_rgb(255, 255, 255)
+    } else {
+        p.text
+    }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        color: .Some(srgb(ink)),
+        radius: CARD_RADIUS,
+        pad: ui.Insets { left: PAD, top: PAD, right: PAD, bottom: PAD },
+    })
+}
+
+fn bar_style(filled: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = if filled { p.accent } else { p.outline }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        radius: 1.5,
+    })
+}
+
+fn swatch_style(background: u32, selected: bool, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) -> ui.StyleId {
+    let fill = background_color(background)
+    let border = if selected { p.accent } else { p.outline }
+    v.style(ui.Style {
+        bg: .Some(srgb(fill)),
+        hover_bg: .Some(srgb(fill)),
+        color: .Some(srgb(zapfast_ui.theme.Color32.from_rgb(255, 255, 255))),
+        border: .Some(srgb(border)),
+        border_w: if selected { 2.0 } else { 0.0 },
+        radius: 16.0,
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+    })
+}
+
+fn list_header(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let button = card_style(p.clone(), false, mut v)
+    v.row("updates-list-header", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+        v.label_styled(UPDATES_TITLE, title)
+        v.button_styled("updates-compose", NEW_STATUS, button, Msg.ComposeStatus)
+    }
+}
+
+fn empty_list(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("updates-empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        if s.loaded {
+            v.label_styled(NO_UPDATES, title)
+            v.label_styled(NO_UPDATES_BODY, muted)
+        } else {
+            v.label_styled(LOADING, title)
+            v.label_styled(LOADING_BODY, muted)
+        }
+    }
+}
+
+fn seen_progress(progress: SeenProgress, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let total = if progress.total == 0 { 1 } else { progress.total }
+    v.row("updates-seen", ui.Box { w: .Fill, h: .Fixed { pt: PROGRESS_HEIGHT }, gap: PROGRESS_GAP }) { mut v =>
+        for i in 0..total {
+            let filled = progress_bar_filled(i, progress.seen)
+            let style = bar_style(filled, p.clone(), mut v)
+            v.rect("updates-seen-${i}", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: PROGRESS_HEIGHT },
+                style: style,
+            })
+        }
+    }
+}
+
+fn status_card(
+    g: zapfast_ui.ui_updates.Group,
+    selected: bool,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let card = card_style(p.clone(), selected, mut v)
+    let progress = group_seen(g.clone())
+    let summary = zapfast_ui.ui_updates.row_summary(g.clone())
+    let label = "${g.title()}\n${summary} · ${progress.seen}/${progress.total} ${SEEN}"
+    v.col("status-card-${g.sender}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.button_styled("status-open-${g.sender}", label, card, Msg.OpenSender(g.sender.clone()))
+        seen_progress(progress, p.clone(), mut v)
+    }
+}
+
+fn status_list(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let groups = s.groups()
+    if groups.len() == 0 {
+        empty_list(s, p, mut v)
+        return
+    }
+    let selected_sender: Option<str> = if s.viewer.composing {
+        .None
+    } else {
+        s.viewer.sender.clone()
+    }
+    v.scroll("updates-cards", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v =>
+        for g in groups {
+            let selected = false
+            if selected_sender is .Some(sender) {
+                selected = g.sender == sender
+            }
+            status_card(g, selected, p.clone(), mut v)
+        }
+    }
+}
+
+fn viewer_progress(count: u64, index: u64, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let total = if count == 0 { 1 } else { count }
+    v.row("viewer-progress", ui.Box { w: .Fill, h: .Fixed { pt: PROGRESS_HEIGHT }, gap: PROGRESS_GAP }) { mut v =>
+        for i in 0..total {
+            let filled = viewer_bar_filled(i, index)
+            let style = bar_style(filled, p.clone(), mut v)
+            v.rect("viewer-progress-${i}", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: PROGRESS_HEIGHT },
+                style: style,
+            })
+        }
+    }
+}
+
+fn post_card(status: zapfast_ui.model.StatusUpdate, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let is_text = status.content is .Text { .. }
+    let background: Option<u32> = if is_text {
+        .Some(status.background ?? BACKGROUNDS[0])
+    } else {
+        .None
+    }
+    let card = post_card_style(background, p.clone(), mut v)
+    let body = body_style(p.clone(), mut v)
+    let white = white_style(mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("post-card", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: card }) { mut v =>
+        if is_text {
+            v.label_styled(post_text(status.clone()), white)
+        } else {
+            v.label_styled(post_text(status.clone()), body)
+            if post_missing(status.clone()) is .Some(message) {
+                v.label_styled(message, muted)
+            }
+        }
+    }
+}
+
+fn header(
+    title: str,
+    subtitle: Option<str>,
+    close_key: str,
+    move close_msg: Msg,
+    p: zapfast_ui.theme.Palette,
+    mut v: ui.View<Msg>,
+) {
+    let title_style = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    let button = card_style(p.clone(), false, mut v)
+    v.row("${close_key}-header", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+        v.label_styled(title, title_style)
+        if subtitle is .Some(line) {
+            v.label_styled(line, muted)
+        }
+        v.button_styled(close_key, CLOSE, button, move close_msg)
+    }
+}
+
+fn viewer(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let groups = s.groups()
+    if s.viewer.current(groups) is .Some(shown) {
+        let (group, index, status) = shown
+        let stamp = zapfast_ui.state.time_label(status.timestamp, s.twelve_hour)
+        header(group.title(), .Some(stamp), "viewer-close", Msg.CloseViewer, p.clone(), mut v)
+        viewer_progress(group.statuses.len(), index, p.clone(), mut v)
+        let seen_label = if status.viewed { SEEN } else { NOT_SEEN }
+        v.label_styled(seen_label, muted_style(p.clone(), mut v))
+        post_card(status.clone(), p.clone(), mut v)
+        let button = card_style(p.clone(), false, mut v)
+        v.row("viewer-controls", ui.Box { w: .Fill, h: .Hug, gap: GAP }) { mut v =>
+            if zapfast_ui.ui_updates.has_previous(index) {
+                v.button_styled("viewer-previous", PREVIOUS, button, Msg.PreviousStatus)
+            }
+            if zapfast_ui.ui_updates.has_next(index, group.statuses.len()) {
+                v.button_styled("viewer-next", NEXT, button, Msg.NextStatus)
+            }
+        }
+    } else {
+        v.label_styled(STATUS_ENDED, muted_style(p.clone(), mut v))
+    }
+}
+
+fn composer(s: State, p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    header(NEW_STATUS, .None, "composer-close", Msg.ComposeStatus, p.clone(), mut v)
+    let has_image = s.composer.image is .Some(_)
+    let background: Option<u32> = if has_image {
+        .None
+    } else {
+        .Some(s.composer.background)
+    }
+    let card = post_card_style(background, p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("composer-card", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card }) { mut v =>
+        if s.composer.image is .Some(path) {
+            v.label_styled(path, muted)
+            v.field(
+                "status-caption",
+                CAPTION,
+                s.composer.caption,
+                ui.FieldSpec {
+                    w: .Fill,
+                    h: .Fixed { pt: FIELD_HEIGHT },
+                    font: .None,
+                    style: ui.StyleId.none(),
+                },
+                { move value => Msg.CaptionChanged(move value) },
+            )
+        } else {
+            v.field(
+                "status-text",
+                TYPE_A_STATUS,
+                s.composer.text,
+                ui.FieldSpec {
+                    w: .Fill,
+                    h: .Fixed { pt: FIELD_HEIGHT },
+                    font: .None,
+                    style: ui.StyleId.none(),
+                },
+                { move value => Msg.TextChanged(move value) },
+            )
+        }
+    }
+    let button = card_style(p.clone(), false, mut v)
+    v.row("composer-controls", ui.Box { w: .Fill, h: .Fixed { pt: CONTROLS_HEIGHT }, gap: GAP }) { mut v =>
+        if has_image {
+            v.button_styled("composer-remove", REMOVE_PICTURE, button, Msg.RemoveImage)
+            v.button_styled("composer-post-image", POST, button, Msg.PostImage)
+        } else {
+            for bg in BACKGROUNDS {
+                let selected = bg == s.composer.background
+                let style = swatch_style(bg.clone(), selected, p.clone(), mut v)
+                v.button_styled("composer-swatch-${bg}", background_name(bg), style, Msg.BackgroundChanged(bg))
+            }
+            v.button_styled("composer-picture", ADD_PICTURE, button, Msg.PickImage)
+            v.button_styled("composer-post-text", POST, button, Msg.PostText)
+        }
+    }
+}
+
+fn empty_detail(p: zapfast_ui.theme.Palette, mut v: ui.View<Msg>) {
+    let title = title_style(p.clone(), mut v)
+    let muted = muted_style(p.clone(), mut v)
+    v.col("updates-detail-empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.label_styled(UPDATES_TITLE, title)
+        v.label_styled(UPDATES_HINT, muted)
+    }
+}
+
+/// Draws the Updates page: the poster cards on the left, and the viewer,
+/// composer or hint on the right.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = zapfast_ui.theme.Palette.dark()
+    v.row("updates-page", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("updates-list-pane", ui.Box { w: .Fixed { pt: LIST_WIDTH }, h: .Fill, gap: GAP }) { mut v =>
+            list_header(s.clone(), p.clone(), mut v)
+            status_list(s.clone(), p.clone(), mut v)
+        }
+        v.col("updates-detail-pane", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v =>
+            if s.viewer.composing {
+                composer(s.clone(), p.clone(), mut v)
+            } else if s.viewer.sender is .Some(_) {
+                viewer(s.clone(), p.clone(), mut v)
+            } else {
+                empty_detail(p.clone(), mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn status(
+    id: str,
+    sender: str,
+    timestamp: i64,
+    viewed: bool,
+) -> zapfast_ui.model.StatusUpdate {
+    zapfast_ui.model.StatusUpdate {
+        id: id.clone(),
+        sender: sender.clone(),
+        sender_name: .None,
+        timestamp: timestamp,
+        from_me: sender == "me@s.whatsapp.net",
+        content: zapfast_ui.model.Content.text("post ${id}"),
+        viewed: viewed,
+    }
+}
+
+test "seen progress counts viewed posts and fills bars" {
+    let now: i64 = 10_000
+    let statuses: Vec<zapfast_ui.model.StatusUpdate> = [
+        status("a1", "ada@s.whatsapp.net", now - 20, true),
+        status("a2", "ada@s.whatsapp.net", now - 10, false),
+    ]
+    let groups = zapfast_ui.ui_updates.grouped(statuses, now)
+    assert groups.len() == 1
+    let progress = group_seen(groups[0].clone())
+    assert progress.seen == 1
+    assert progress.total == 2
+    assert std.f32.abs(progress.fraction() - 0.5) < 0.0001
+    assert !progress.complete()
+    assert progress_bar_filled(0, progress.seen)
+    assert !progress_bar_filled(1, progress.seen)
+    assert viewer_bar_filled(0, 1)
+    assert viewer_bar_filled(1, 1)
+    assert !viewer_bar_filled(2, 1)
+    let empty = SeenProgress {}
+    assert empty.fraction() == 0.0
+    assert !empty.complete()
+}
+
+test "backgrounds and post summaries follow the Rust rules" {
+    assert BACKGROUNDS.len() == 6
+    assert background_name(0xFF1E6E4F) == "Green"
+    assert background_name(0xFF1F3A5F) == "Blue"
+    assert background_name(0xFF5B2A6E) == "Purple"
+    assert background_name(0xFF7A2E1D) == "Red"
+    assert background_name(0xFF2E4A2E) == "Olive"
+    assert background_name(0xFF3A3A3A) == "Gray"
+    assert background_name(0xFF123456) == "Color"
+    let color = background_color(0xFF1E6E4F)
+    assert color.r() == 0x1e
+    assert color.g() == 0x6e
+    assert color.b() == 0x4f
+    assert color.a() == 0xff
+
+    let text = zapfast_ui.model.StatusUpdate {
+        content: zapfast_ui.model.Content.text("hello"),
+    }
+    assert post_text(text.clone()) == "hello"
+    assert post_missing(text.clone()) is .None
+
+    let picture = zapfast_ui.model.StatusUpdate {
+        download_failed: false,
+        content: zapfast_ui.model.Content.Image {
+            caption: .None,
+            media: zapfast_ui.model.Media { mime: "image/jpeg" },
+            motion: .None,
+        },
+    }
+    assert post_text(picture.clone()) == "Photo"
+    assert post_missing(picture) == .Some(DOWNLOADING_PICTURE)
+    assert media_path_missing(zapfast_ui.statuses.StatusMedia.of_content(
+        zapfast_ui.model.Content.Image {
+            caption: .None,
+            media: zapfast_ui.model.Media { path: .Some("/cache/status.jpg") },
+            motion: .None,
+        },
+    ) ?? .Image(zapfast_ui.model.Media {})) == false
+}
+
+test "screen messages drive the viewer, the composer and the worker actions" {
+    let now: i64 = 10_000
+    let s = State {
+        now: now,
+        statuses: [
+            status("a1", "ada@s.whatsapp.net", now - 20, true),
+            status("a2", "ada@s.whatsapp.net", now - 10, false),
+            status("m1", "me@s.whatsapp.net", now - 5, true),
+        ],
+    }
+    apply(mut s, Msg.OpenSender("ada@s.whatsapp.net".clone()))
+    assert s.viewer.sender is .Some("ada@s.whatsapp.net")
+    assert s.viewer.index == 0
+    assert pending_view(s.clone()) is .None
+    apply(mut s, Msg.NextStatus)
+    assert s.viewer.index == 1
+    assert pending_view(s.clone()) is .Some
+    let pending = pending_view(s.clone())
+    if pending is .Some(msg) {
+        match msg {
+            .MarkViewed { id, sender } => {
+                assert id == "a2"
+                assert sender == "ada@s.whatsapp.net"
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    apply(mut s, Msg.PreviousStatus)
+    assert s.viewer.index == 0
+
+    apply(mut s, Msg.ComposeStatus)
+    assert s.viewer.composing
+    assert s.viewer.sender is .None
+    apply(mut s, Msg.ComposeStatus)
+    assert !s.viewer.composing
+
+    apply(mut s, Msg.TextChanged("  hi  ".clone()))
+    let posted = apply(mut s, Msg.PostText)
+    assert posted is .Some
+    if posted is .Some(action) {
+        match action {
+            .PostStatusText { text, background } => {
+                assert text == "hi"
+                assert background == BACKGROUNDS[0]
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    apply(mut s, Msg.TextChanged("   ".clone()))
+    assert apply(mut s, Msg.PostText) is .None
+
+    apply(mut s, Msg.BackgroundChanged(BACKGROUNDS[1]))
+    assert s.composer.background == BACKGROUNDS[1]
+
+    assert apply(mut s, Msg.PickImage) is .Some(.PickStatusImage)
+    s.composer.image = .Some("/tmp/status.jpg".clone())
+    s.composer.caption = "  look ".clone()
+    let image_post = apply(mut s, Msg.PostImage)
+    if image_post is .Some(action) {
+        match action {
+            .PostStatusImage { path, caption } => {
+                assert path == "/tmp/status.jpg"
+                assert caption is .Some("look")
+            }
+            _ => assert false,
+        }
+    } else {
+        assert false
+    }
+    apply(mut s, Msg.RemoveImage)
+    assert s.composer.image is .None
+}
+
+test "draws the empty, filled and viewer states without trapping" {
+    let now: i64 = 10_000
+    let empty = ui.View.new<Msg>(64, 1000.0, 700.0)
+    draw(State { loaded: true, now: now }, mut empty)
+    assert empty.node_count() > 0
+
+    let loaded = State {
+        now: now,
+        loaded: true,
+        statuses: [
+            status("a1", "ada@s.whatsapp.net", now - 20, true),
+            status("a2", "ada@s.whatsapp.net", now - 10, false),
+            status("m1", "me@s.whatsapp.net", now - 5, true),
+        ],
+    }
+    let filled = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(loaded.clone(), mut filled)
+    assert filled.node_count() > 0
+
+    let viewing = State {
+        statuses: loaded.statuses.clone(),
+        now: now,
+        loaded: true,
+        viewer: zapfast_ui.ui_updates.Viewer { sender: .Some("ada@s.whatsapp.net".clone()) },
+    }
+    let viewer_view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(viewing, mut viewer_view)
+    assert viewer_view.node_count() > 0
+
+    let composing = State {
+        now: now,
+        loaded: true,
+        viewer: zapfast_ui.ui_updates.Viewer { composing: true },
+        composer: Composer {
+            text: "hello".clone(),
+            background: BACKGROUNDS[2],
+        },
+    }
+    let composer_view = ui.View.new<Msg>(128, 1000.0, 700.0)
+    draw(composing, mut composer_view)
+    assert composer_view.node_count() > 0
+}

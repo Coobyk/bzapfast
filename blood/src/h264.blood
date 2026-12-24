@@ -1,0 +1,1646 @@
+//! H.264 bitstream parsing in pure Blood.
+//!
+//! The pieces a decoder needs before it can hand a picture to a codec:
+//! Annex-B start-code scanning, NAL unit framing and classification, RBSP
+//! extraction (emulation-prevention bytes removed), fixed-width and
+//! Exp-Golomb reading, parameter-set parsing (SPS and PPS) and the core slice
+//! header. `Decoder` ties them together: it remembers the latest SPS and PPS
+//! by id and turns one access unit into a `Frame` summary that says whether
+//! the picture is a keyframe, which slice type it carries and what size it
+//! has.
+//!
+//! This is the orchestration skeleton, not a pixel decoder. The slice data
+//! after the header stays with the codec (openh264 today); scaling lists are
+//! consumed but not retained; VUI/HRD and SEI payloads are not parsed; and a
+//! picture made of several slices is summarised by its first VCL slice.
+//!
+//! The syntax follows ITU-T H.264 7.3.2 (parameter sets) and 7.3.3 (slice
+//! header). `src/call_diag.rs` carries the old Rust splitter this replaces.
+
+namespace zapfast_ui.h264
+
+/// NAL unit types from H.264 Table 7-1.
+pub const NAL_SLICE: u8 = 1
+pub const NAL_PARTITION_A: u8 = 2
+pub const NAL_PARTITION_B: u8 = 3
+pub const NAL_PARTITION_C: u8 = 4
+pub const NAL_IDR_SLICE: u8 = 5
+pub const NAL_SEI: u8 = 6
+pub const NAL_SPS: u8 = 7
+pub const NAL_PPS: u8 = 8
+pub const NAL_AUD: u8 = 9
+pub const NAL_END_SEQUENCE: u8 = 10
+pub const NAL_END_STREAM: u8 = 11
+pub const NAL_FILLER: u8 = 12
+pub const NAL_SPS_EXTENSION: u8 = 13
+pub const NAL_PREFIX: u8 = 14
+pub const NAL_SUBSET_SPS: u8 = 15
+pub const NAL_AUXILIARY_SLICE: u8 = 19
+pub const NAL_SLICE_EXTENSION: u8 = 20
+pub const NAL_SLICE_EXTENSION_DEPTH: u8 = 21
+
+/// The most leading zero bits an Exp-Golomb code may carry. Longer runs are
+/// rejected rather than shifted into nonsense.
+priv const MAX_LEADING_ZEROS: u64 = 32
+
+/// How a NAL unit is classified. Types that carry slice data are VCL.
+@derive(Copy, Eq)
+pub enum NalKind {
+    Slice,
+    PartitionA,
+    PartitionB,
+    PartitionC,
+    IdrSlice,
+    Sei,
+    Sps,
+    Pps,
+    Aud,
+    EndOfSequence,
+    EndOfStream,
+    Filler,
+    SpsExtension,
+    Prefix,
+    SubsetSps,
+    AuxiliarySlice,
+    SliceExtension,
+    SliceExtensionDepth,
+    Unknown,
+}
+
+pub fn nal_kind(nal_type: u8) -> NalKind {
+    match nal_type {
+        1 => .Slice,
+        2 => .PartitionA,
+        3 => .PartitionB,
+        4 => .PartitionC,
+        5 => .IdrSlice,
+        6 => .Sei,
+        7 => .Sps,
+        8 => .Pps,
+        9 => .Aud,
+        10 => .EndOfSequence,
+        11 => .EndOfStream,
+        12 => .Filler,
+        13 => .SpsExtension,
+        14 => .Prefix,
+        15 => .SubsetSps,
+        19 => .AuxiliarySlice,
+        20 => .SliceExtension,
+        21 => .SliceExtensionDepth,
+        _ => .Unknown,
+    }
+}
+
+/// Whether the NAL unit carries coded slice data (a VCL unit).
+pub fn is_vcl(kind: NalKind) -> bool {
+    kind is .Slice
+        || kind is .PartitionA
+        || kind is .PartitionB
+        || kind is .PartitionC
+        || kind is .IdrSlice
+        || kind is .AuxiliarySlice
+        || kind is .SliceExtension
+        || kind is .SliceExtensionDepth
+}
+
+/// Whether the NAL unit header's forbidden_zero_bit is clear.
+pub fn header_valid(header: u8) -> bool {
+    (header & 0x80) == 0
+}
+
+/// The `nal_ref_idc` field of a NAL unit header (0 means non-reference).
+pub fn nal_ref_idc(header: u8) -> u64 {
+    ((header >> 5) & 0x03).to_u64()
+}
+
+/// One NAL unit in an Annex-B stream. `start` is the NAL header byte and
+/// `end` is the exclusive end after trailing zero bytes are removed; neither
+/// includes the start code.
+@derive(Copy, Eq)
+pub struct NalUnit {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+/// Where the first Annex-B start code at or after `from` begins. A four-byte
+/// start code includes its leading zero, so `00 00 00 01` starts one byte
+/// before the `00 00 01` pattern.
+pub fn find_start_code(data: [u8], from: u64) -> Option<u64> {
+    if from >= data.len() {
+        return .None
+    }
+    let at = from
+    while at + 2 < data.len() {
+        if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1 {
+            if at > from && data[at - 1] == 0 {
+                return .Some(at - 1)
+            }
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Splits an Annex-B access unit into its NAL units. Empty units (a start
+/// code with no header, or only zero padding) are dropped.
+pub fn nal_units(data: [u8]) -> Vec<NalUnit> {
+    let out: Vec<NalUnit> = []
+    let search: u64 = 0
+    loop {
+        let found = find_start_code(data, search)
+        let .Some(code) = found else { break }
+        let body = if code + 4 <= data.len()
+            && data[code] == 0
+            && data[code + 1] == 0
+            && data[code + 2] == 0
+            && data[code + 3] == 1
+        {
+            code + 4
+        } else {
+            code + 3
+        }
+        let next = find_start_code(data, body)
+        let limit = if next is .Some(stop) { stop } else { data.len() }
+        let end = trim_end(data, body, limit)
+        if end > body {
+            out.push(NalUnit { start: body, end: end })
+        }
+        if next is .None {
+            break
+        }
+        let .Some(stop) = next else { break }
+        search = stop
+    }
+    out
+}
+
+priv fn trim_end(data: [u8], start: u64, end: u64) -> u64 {
+    let stop = end
+    while stop > start && data[stop - 1] == 0 {
+        stop -= 1
+    }
+    stop
+}
+
+pub fn NalUnit.header(u: NalUnit, data: [u8]) -> u8 {
+    if u.end > u.start && u.start < data.len() {
+        data[u.start]
+    } else {
+        0
+    }
+}
+
+pub fn NalUnit.nal_type(u: NalUnit, data: [u8]) -> u8 {
+    u.header(data) & 0x1f
+}
+
+pub fn NalUnit.kind(u: NalUnit, data: [u8]) -> NalKind {
+    nal_kind(u.nal_type(data))
+}
+
+/// The NAL unit's RBSP payload, with the header removed and emulation
+/// prevention undone.
+pub fn NalUnit.rbsp(u: NalUnit, data: [u8]) -> Vec<u8> {
+    if u.end <= u.start + 1 {
+        return []
+    }
+    zapfast_ui.h264.rbsp(data[u.start + 1 .. u.end])
+}
+
+/// Removes emulation-prevention bytes from a NAL unit's payload. The payload
+/// starts after the one-byte NAL header; whenever two zero bytes precede a
+/// byte in 0..=3, the encoder inserted a `0x03` that is dropped here.
+pub fn rbsp(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let zeros: u64 = 0
+    for byte in payload {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0
+            continue
+        }
+        out.push(byte)
+        if byte == 0 {
+            zeros += 1
+        } else {
+            zeros = 0
+        }
+    }
+    out
+}
+
+/// Reads an H.264 RBSP most-significant bit first.
+pub struct BitReader {
+    pub data: Vec<u8> = [],
+    pub bit: u64 = 0,
+}
+
+pub fn BitReader.new(bytes: [u8]) -> BitReader {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    BitReader { data: data, bit: 0 }
+}
+
+pub fn BitReader.remaining(r: BitReader) -> u64 {
+    r.data.len() * 8 - r.bit
+}
+
+pub fn BitReader.read_bit(mut r: BitReader) -> Option<u64> {
+    if r.bit >= r.data.len() * 8 {
+        return .None
+    }
+    let index = r.bit / 8
+    let shift = 7 - (r.bit % 8)
+    let value = (r.data[index].to_u64() >> shift) & 1
+    r.bit += 1
+    .Some(value)
+}
+
+pub fn BitReader.read_bits(mut r: BitReader, count: u64) -> Option<u64> {
+    if count > 32 || count > r.remaining() {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let .Some(bit) = r.read_bit() else { return .None }
+        value = (value << 1) | bit
+        i += 1
+    }
+    .Some(value)
+}
+
+/// Unsigned Exp-Golomb code (ue(v)).
+pub fn BitReader.read_ue(mut r: BitReader) -> Option<u64> {
+    let zeros: u64 = 0
+    loop {
+        let .Some(bit) = r.read_bit() else { return .None }
+        if bit == 1 {
+            break
+        }
+        zeros += 1
+        if zeros > MAX_LEADING_ZEROS {
+            return .None
+        }
+    }
+    if zeros == 0 {
+        return .Some(0)
+    }
+    let .Some(rest) = r.read_bits(zeros) else { return .None }
+    let value = (1 << zeros) - 1 + rest
+    .Some(value)
+}
+
+/// Signed Exp-Golomb code (se(v)).
+pub fn BitReader.read_se(mut r: BitReader) -> Option<i64> {
+    let .Some(code) = r.read_ue() else { return .None }
+    if code % 2 == 1 {
+        .Some((code.to_i64() + 1) / 2)
+    } else {
+        .Some(-(code.to_i64() / 2))
+    }
+}
+
+pub fn BitReader.skip_bits(mut r: BitReader, count: u64) -> bool {
+    if count > r.remaining() {
+        return false
+    }
+    r.bit += count
+    true
+}
+
+/// Whether any RBSP data remains before the rbsp_stop_one_bit (H.264 7.2).
+pub fn BitReader.more_rbsp_data(r: BitReader) -> bool {
+    let total = r.data.len() * 8
+    if r.bit >= total {
+        return false
+    }
+    let at = total
+    loop {
+        if at == 0 {
+            return false
+        }
+        at -= 1
+        let shift = 7 - (at % 8)
+        let mask = 1 << shift
+        if (r.data[at / 8].to_u64() & mask) != 0 {
+            return r.bit < at
+        }
+    }
+}
+
+/// Skips one scaling list, recording no values. A zero `nextScale` repeats
+/// the last value without consuming a code (H.264 7.3.2.1.1.1).
+priv fn skip_scaling_list(mut r: BitReader, size: u64) -> bool {
+    let last: i64 = 8
+    let next: i64 = 8
+    let i: u64 = 0
+    while i < size {
+        if next != 0 {
+            let .Some(delta) = r.read_se() else { return false }
+            let sum = last + delta
+            let modulo = sum % 256
+            next = if modulo < 0 { modulo + 256 } else { modulo }
+        }
+        last = if next == 0 { last } else { next }
+        i += 1
+    }
+    true
+}
+
+/// Skips an SPS scaling matrix when it is present.
+priv fn skip_scaling_matrix(mut r: BitReader, chroma_format_idc: u64) -> bool {
+    let lists = if chroma_format_idc == 3 { 12 } else { 8 }
+    let i: u64 = 0
+    while i < lists {
+        let .Some(present) = r.read_bit() else { return false }
+        if present != 0 {
+            let size = if i < 6 { 16 } else { 64 }
+            if !skip_scaling_list(mut r, size) {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// The H.264 profiles that carry the high-profile SPS extension fields.
+priv fn is_high_profile(profile: u8) -> bool {
+    profile == 100
+        || profile == 110
+        || profile == 122
+        || profile == 244
+        || profile == 44
+        || profile == 83
+        || profile == 86
+        || profile == 118
+        || profile == 128
+        || profile == 138
+        || profile == 139
+        || profile == 134
+        || profile == 135
+}
+
+/// A decoded sequence parameter set (H.264 7.3.2.1.1), reduced to the fields
+/// the framing and slice-header parsing need.
+@derive(Copy, Eq)
+pub struct Sps {
+    pub id: u64 = 0,
+    pub profile: u8 = 0,
+    pub constraints: u8 = 0,
+    pub level: u8 = 0,
+    pub chroma_format_idc: u64 = 1,
+    pub separate_colour_plane: bool = false,
+    pub bit_depth_luma: u64 = 8,
+    pub bit_depth_chroma: u64 = 8,
+    /// `log2_max_frame_num_minus4 + 4`, the bit width of `frame_num`.
+    pub log2_max_frame_num: u64 = 4,
+    pub pic_order_cnt_type: u64 = 0,
+    /// `log2_max_pic_order_cnt_lsb_minus4 + 4`, for `pic_order_cnt_type == 0`.
+    pub log2_max_pic_order_cnt_lsb: u64 = 4,
+    pub delta_pic_order_always_zero: bool = false,
+    pub max_num_ref_frames: u64 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub frame_mbs_only: bool = true,
+    pub mb_adaptive_frame_field: bool = false,
+    pub direct_8x8_inference: bool = false,
+    pub crop_left: u64 = 0,
+    pub crop_right: u64 = 0,
+    pub crop_top: u64 = 0,
+    pub crop_bottom: u64 = 0,
+    pub vui_present: bool = false,
+}
+
+/// Parses an SPS RBSP (the NAL header already removed).
+pub fn parse_sps(rbsp_bytes: [u8]) -> Option<Sps> {
+    let r = BitReader.new(rbsp_bytes)
+    let .Some(profile) = r.read_bits(8) else { return .None }
+    let .Some(constraints) = r.read_bits(8) else { return .None }
+    let .Some(level) = r.read_bits(8) else { return .None }
+    let .Some(id) = r.read_ue() else { return .None }
+
+    let chroma_format_idc: u64 = 1
+    let separate_colour_plane = false
+    let bit_depth_luma: u64 = 8
+    let bit_depth_chroma: u64 = 8
+    if is_high_profile(profile.to_u8()) {
+        let .Some(chroma) = r.read_ue() else { return .None }
+        if chroma > 3 {
+            return .None
+        }
+        chroma_format_idc = chroma
+        if chroma == 3 {
+            let .Some(sep) = r.read_bit() else { return .None }
+            separate_colour_plane = sep != 0
+        }
+        let .Some(luma_depth) = r.read_ue() else { return .None }
+        let .Some(chroma_depth) = r.read_ue() else { return .None }
+        bit_depth_luma = 8 + luma_depth
+        bit_depth_chroma = 8 + chroma_depth
+        if r.read_bit() is .None {
+            return .None
+        }
+        let .Some(has_scaling) = r.read_bit() else { return .None }
+        if has_scaling != 0 && !skip_scaling_matrix(mut r, chroma_format_idc) {
+            return .None
+        }
+    }
+
+    let .Some(log2_max_frame_num_minus4) = r.read_ue() else { return .None }
+    let .Some(pic_order_cnt_type) = r.read_ue() else { return .None }
+    let log2_max_pic_order_cnt_lsb_minus4: u64 = 0
+    let delta_pic_order_always_zero = false
+    if pic_order_cnt_type == 0 {
+        let .Some(v) = r.read_ue() else { return .None }
+        log2_max_pic_order_cnt_lsb_minus4 = v
+    } else if pic_order_cnt_type == 1 {
+        let .Some(always_zero) = r.read_bit() else { return .None }
+        delta_pic_order_always_zero = always_zero != 0
+        if r.read_se() is .None {
+            return .None
+        }
+        if r.read_se() is .None {
+            return .None
+        }
+        let .Some(cycle) = r.read_ue() else { return .None }
+        let i: u64 = 0
+        while i < cycle {
+            if r.read_se() is .None {
+                return .None
+            }
+            i += 1
+        }
+    } else if pic_order_cnt_type > 2 {
+        return .None
+    }
+
+    let .Some(max_num_ref_frames) = r.read_ue() else { return .None }
+    if r.read_bit() is .None {
+        return .None
+    }
+    let .Some(width_mbs_minus1) = r.read_ue() else { return .None }
+    let .Some(height_map_units_minus1) = r.read_ue() else { return .None }
+    let .Some(frame_mbs_only_bit) = r.read_bit() else { return .None }
+    let frame_mbs_only = frame_mbs_only_bit != 0
+    let mb_adaptive_frame_field = false
+    if !frame_mbs_only {
+        let .Some(v) = r.read_bit() else { return .None }
+        mb_adaptive_frame_field = v != 0
+    }
+    let .Some(direct_8x8_bit) = r.read_bit() else { return .None }
+    let .Some(crop_flag) = r.read_bit() else { return .None }
+    let crop_left: u64 = 0
+    let crop_right: u64 = 0
+    let crop_top: u64 = 0
+    let crop_bottom: u64 = 0
+    if crop_flag != 0 {
+        let .Some(v) = r.read_ue() else { return .None }
+        crop_left = v
+        let .Some(v) = r.read_ue() else { return .None }
+        crop_right = v
+        let .Some(v) = r.read_ue() else { return .None }
+        crop_top = v
+        let .Some(v) = r.read_ue() else { return .None }
+        crop_bottom = v
+    }
+    let .Some(vui_flag) = r.read_bit() else { return .None }
+
+    let frame_factor: u64 = if frame_mbs_only { 1 } else { 2 }
+    let crop_unit_x: u64 = 1
+    let crop_unit_y: u64 = frame_factor
+    if !separate_colour_plane {
+        if chroma_format_idc == 1 {
+            crop_unit_x = 2
+            crop_unit_y = 2 * frame_factor
+        } else if chroma_format_idc == 2 {
+            crop_unit_x = 2
+            crop_unit_y = frame_factor
+        }
+    }
+    let width_mbs = width_mbs_minus1 + 1
+    let height_mbs = frame_factor * (height_map_units_minus1 + 1)
+    let coded_width = width_mbs * 16
+    let coded_height = height_mbs * 16
+    let crop_x = crop_unit_x * (crop_left + crop_right)
+    let crop_y = crop_unit_y * (crop_top + crop_bottom)
+    if crop_x > coded_width || crop_y > coded_height {
+        return .None
+    }
+
+    .Some(Sps {
+        id: id,
+        profile: profile.to_u8(),
+        constraints: constraints.to_u8(),
+        level: level.to_u8(),
+        chroma_format_idc: chroma_format_idc,
+        separate_colour_plane: separate_colour_plane,
+        bit_depth_luma: bit_depth_luma,
+        bit_depth_chroma: bit_depth_chroma,
+        log2_max_frame_num: log2_max_frame_num_minus4 + 4,
+        pic_order_cnt_type: pic_order_cnt_type,
+        log2_max_pic_order_cnt_lsb: log2_max_pic_order_cnt_lsb_minus4 + 4,
+        delta_pic_order_always_zero: delta_pic_order_always_zero,
+        max_num_ref_frames: max_num_ref_frames,
+        width: coded_width - crop_x,
+        height: coded_height - crop_y,
+        frame_mbs_only: frame_mbs_only,
+        mb_adaptive_frame_field: mb_adaptive_frame_field,
+        direct_8x8_inference: direct_8x8_bit != 0,
+        crop_left: crop_left,
+        crop_right: crop_right,
+        crop_top: crop_top,
+        crop_bottom: crop_bottom,
+        vui_present: vui_flag != 0,
+    })
+}
+
+/// A decoded picture parameter set (H.264 7.3.2.2).
+@derive(Copy, Eq)
+pub struct Pps {
+    pub id: u64 = 0,
+    pub sps_id: u64 = 0,
+    pub entropy_coding_mode: bool = false,
+    pub bottom_field_pic_order_in_frame_present: bool = false,
+    pub num_slice_groups_minus1: u64 = 0,
+    pub num_ref_idx_l0_default_active_minus1: u64 = 0,
+    pub num_ref_idx_l1_default_active_minus1: u64 = 0,
+    pub weighted_pred: bool = false,
+    pub weighted_bipred_idc: u64 = 0,
+    pub pic_init_qp_minus26: i64 = 0,
+    pub pic_init_qs_minus26: i64 = 0,
+    pub chroma_qp_index_offset: i64 = 0,
+    pub deblocking_filter_control_present: bool = false,
+    pub constrained_intra_pred: bool = false,
+    pub redundant_pic_cnt_present: bool = false,
+    pub transform_8x8_mode: bool = false,
+    pub second_chroma_qp_index_offset: i64 = 0,
+}
+
+/// Parses a PPS RBSP, assuming 4:2:0 chroma when high-profile scaling lists
+/// are present. Use `parse_pps_for` when the referenced SPS is known.
+pub fn parse_pps(rbsp_bytes: [u8]) -> Option<Pps> {
+    parse_pps_for(rbsp_bytes, 1)
+}
+
+/// Parses a PPS RBSP with the referenced SPS's `chroma_format_idc`.
+pub fn parse_pps_for(rbsp_bytes: [u8], chroma_format_idc: u64) -> Option<Pps> {
+    let r = BitReader.new(rbsp_bytes)
+    let .Some(id) = r.read_ue() else { return .None }
+    let .Some(sps_id) = r.read_ue() else { return .None }
+    let .Some(entropy_bit) = r.read_bit() else { return .None }
+    let .Some(bottom_bit) = r.read_bit() else { return .None }
+    let .Some(num_slice_groups_minus1) = r.read_ue() else { return .None }
+    if num_slice_groups_minus1 > 0 {
+        if !skip_slice_group_map(mut r, num_slice_groups_minus1) {
+            return .None
+        }
+    }
+    let .Some(l0_default) = r.read_ue() else { return .None }
+    let .Some(l1_default) = r.read_ue() else { return .None }
+    let .Some(weighted_pred_bit) = r.read_bit() else { return .None }
+    let .Some(weighted_bipred_idc) = r.read_bits(2) else { return .None }
+    let .Some(pic_init_qp_minus26) = r.read_se() else { return .None }
+    let .Some(pic_init_qs_minus26) = r.read_se() else { return .None }
+    let .Some(chroma_qp_index_offset) = r.read_se() else { return .None }
+    let .Some(deblocking_bit) = r.read_bit() else { return .None }
+    let .Some(constrained_bit) = r.read_bit() else { return .None }
+    let .Some(redundant_bit) = r.read_bit() else { return .None }
+
+    let transform_8x8_mode = false
+    let second_chroma_qp_index_offset: i64 = 0
+    if r.more_rbsp_data() {
+        let .Some(t8) = r.read_bit() else { return .None }
+        transform_8x8_mode = t8 != 0
+        let .Some(has_scaling) = r.read_bit() else { return .None }
+        if has_scaling != 0 {
+            let lists = if chroma_format_idc == 3 { 12 } else { 8 }
+            let i: u64 = 0
+            while i < lists {
+                let .Some(present) = r.read_bit() else { return .None }
+                if present != 0 {
+                    let size = if i < 6 { 16 } else { 64 }
+                    if !skip_scaling_list(mut r, size) {
+                        return .None
+                    }
+                }
+                i += 1
+            }
+        }
+        let .Some(second) = r.read_se() else { return .None }
+        second_chroma_qp_index_offset = second
+    }
+
+    .Some(Pps {
+        id: id,
+        sps_id: sps_id,
+        entropy_coding_mode: entropy_bit != 0,
+        bottom_field_pic_order_in_frame_present: bottom_bit != 0,
+        num_slice_groups_minus1: num_slice_groups_minus1,
+        num_ref_idx_l0_default_active_minus1: l0_default,
+        num_ref_idx_l1_default_active_minus1: l1_default,
+        weighted_pred: weighted_pred_bit != 0,
+        weighted_bipred_idc: weighted_bipred_idc,
+        pic_init_qp_minus26: pic_init_qp_minus26,
+        pic_init_qs_minus26: pic_init_qs_minus26,
+        chroma_qp_index_offset: chroma_qp_index_offset,
+        deblocking_filter_control_present: deblocking_bit != 0,
+        constrained_intra_pred: constrained_bit != 0,
+        redundant_pic_cnt_present: redundant_bit != 0,
+        transform_8x8_mode: transform_8x8_mode,
+        second_chroma_qp_index_offset: second_chroma_qp_index_offset,
+    })
+}
+
+/// Skips the slice-group map of a PPS that has more than one slice group.
+priv fn skip_slice_group_map(mut r: BitReader, groups_minus1: u64) -> bool {
+    let .Some(map_type) = r.read_ue() else { return false }
+    if map_type == 0 {
+        let count = groups_minus1 + 1
+        let i: u64 = 0
+        while i < count {
+            if r.read_ue() is .None {
+                return false
+            }
+            i += 1
+        }
+    } else if map_type == 2 {
+        let i: u64 = 0
+        while i < groups_minus1 {
+            if r.read_ue() is .None {
+                return false
+            }
+            if r.read_ue() is .None {
+                return false
+            }
+            i += 1
+        }
+    } else if map_type >= 3 && map_type <= 5 {
+        if r.read_bit() is .None {
+            return false
+        }
+        if r.read_ue() is .None {
+            return false
+        }
+    } else if map_type == 6 {
+        let .Some(view_units_minus1) = r.read_ue() else { return false }
+        let bits = bits_for(groups_minus1 + 1)
+        let count = view_units_minus1 + 1
+        let i: u64 = 0
+        while i < count {
+            if r.read_bits(bits) is .None {
+                return false
+            }
+            i += 1
+        }
+    } else if map_type != 1 {
+        return false
+    }
+    true
+}
+
+priv fn bits_for(count: u64) -> u64 {
+    let bits: u64 = 0
+    let value = count - 1
+    while value > 0 {
+        value >>= 1
+        bits += 1
+    }
+    bits
+}
+
+/// The picture type a slice declares, after `slice_type % 5`.
+@derive(Copy, Eq)
+pub enum SliceType {
+    P,
+    B,
+    I,
+    Sp,
+    Si,
+}
+
+pub fn slice_type_from_code(code: u64) -> SliceType {
+    match code % 5 {
+        0 => .P,
+        1 => .B,
+        2 => .I,
+        3 => .Sp,
+        _ => .Si,
+    }
+}
+
+/// The slice header fields the decoder skeleton needs to frame a picture.
+@derive(Copy, Eq)
+pub struct SliceHeader {
+    pub first_mb_in_slice: u64 = 0,
+    pub slice_type_code: u64 = 0,
+    pub slice_type: SliceType = .P,
+    pub pps_id: u64 = 0,
+    pub colour_plane_id: u64 = 0,
+    pub frame_num: u64 = 0,
+    pub field_pic: bool = false,
+    pub bottom_field: bool = false,
+    pub idr_pic_id: u64 = 0,
+    pub pic_order_cnt_lsb: u64 = 0,
+    pub delta_pic_order_cnt_bottom: i64 = 0,
+    pub redundant_pic_cnt: u64 = 0,
+    pub direct_spatial_mv_pred: bool = false,
+    pub num_ref_idx_l0_active_minus1: u64 = 0,
+    pub num_ref_idx_l1_active_minus1: u64 = 0,
+    pub cabac_init_idc: u64 = 0,
+    pub slice_qp_delta: i64 = 0,
+    pub disable_deblocking_filter_idc: u64 = 0,
+    pub slice_alpha_c0_offset_div2: i64 = 0,
+    pub slice_beta_offset_div2: i64 = 0,
+}
+
+/// Reads the three leading fields that choose the active parameter sets.
+pub fn slice_pps_id(rbsp_bytes: [u8]) -> Option<u64> {
+    let r = BitReader.new(rbsp_bytes)
+    if r.read_ue() is .None {
+        return .None
+    }
+    if r.read_ue() is .None {
+        return .None
+    }
+    r.read_ue()
+}
+
+/// Parses the core slice header (H.264 7.3.3) using its SPS, PPS and the NAL
+/// unit header byte (which carries `nal_ref_idc` and tells IDR slices apart).
+pub fn parse_slice_header(rbsp_bytes: [u8], sps: Sps, pps: Pps, nal_header: u8) -> Option<SliceHeader> {
+    let r = BitReader.new(rbsp_bytes)
+    let is_idr = (nal_header & 0x1f) == NAL_IDR_SLICE
+    let ref_idc = nal_ref_idc(nal_header)
+
+    let .Some(first_mb_in_slice) = r.read_ue() else { return .None }
+    let .Some(slice_type_code) = r.read_ue() else { return .None }
+    let slice_type = slice_type_from_code(slice_type_code)
+    let .Some(pps_id) = r.read_ue() else { return .None }
+
+    let colour_plane_id: u64 = 0
+    if sps.separate_colour_plane {
+        let .Some(v) = r.read_bits(2) else { return .None }
+        colour_plane_id = v
+    }
+    let .Some(frame_num) = r.read_bits(sps.log2_max_frame_num) else { return .None }
+    let field_pic = false
+    let bottom_field = false
+    if !sps.frame_mbs_only {
+        let .Some(fp) = r.read_bit() else { return .None }
+        field_pic = fp != 0
+        if field_pic {
+            let .Some(bf) = r.read_bit() else { return .None }
+            bottom_field = bf != 0
+        }
+    }
+    let idr_pic_id: u64 = 0
+    if is_idr {
+        let .Some(v) = r.read_ue() else { return .None }
+        idr_pic_id = v
+    }
+    let pic_order_cnt_lsb: u64 = 0
+    let delta_pic_order_cnt_bottom: i64 = 0
+    if sps.pic_order_cnt_type == 0 {
+        let .Some(v) = r.read_bits(sps.log2_max_pic_order_cnt_lsb) else { return .None }
+        pic_order_cnt_lsb = v
+        if pps.bottom_field_pic_order_in_frame_present && !field_pic {
+            let .Some(d) = r.read_se() else { return .None }
+            delta_pic_order_cnt_bottom = d
+        }
+    } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
+        if r.read_se() is .None {
+            return .None
+        }
+        if pps.bottom_field_pic_order_in_frame_present && !field_pic {
+            if r.read_se() is .None {
+                return .None
+            }
+        }
+    }
+    let redundant_pic_cnt: u64 = 0
+    if pps.redundant_pic_cnt_present {
+        let .Some(v) = r.read_ue() else { return .None }
+        redundant_pic_cnt = v
+    }
+
+    let direct_spatial_mv_pred = false
+    if slice_type is .B {
+        let .Some(v) = r.read_bit() else { return .None }
+        direct_spatial_mv_pred = v != 0
+    }
+    let num_ref_idx_l0_active_minus1 = pps.num_ref_idx_l0_default_active_minus1
+    let num_ref_idx_l1_active_minus1 = pps.num_ref_idx_l1_default_active_minus1
+    if slice_type is .P || slice_type is .B || slice_type is .Sp {
+        let .Some(override_flag) = r.read_bit() else { return .None }
+        if override_flag != 0 {
+            let .Some(l0) = r.read_ue() else { return .None }
+            num_ref_idx_l0_active_minus1 = l0
+            if slice_type is .B {
+                let .Some(l1) = r.read_ue() else { return .None }
+                num_ref_idx_l1_active_minus1 = l1
+            }
+        }
+    }
+    if !(slice_type is .I || slice_type is .Si) {
+        if !skip_ref_pic_list_modification(mut r) {
+            return .None
+        }
+    }
+    if slice_type is .B {
+        if !skip_ref_pic_list_modification(mut r) {
+            return .None
+        }
+    }
+    if ref_idc != 0 {
+        if is_idr {
+            if !r.skip_bits(2) {
+                return .None
+            }
+        } else {
+            if !skip_adaptive_ref_pic_marking(mut r) {
+                return .None
+            }
+        }
+    }
+
+    let cabac_init_idc: u64 = 0
+    if pps.entropy_coding_mode && !(slice_type is .I || slice_type is .Si) {
+        let .Some(v) = r.read_ue() else { return .None }
+        cabac_init_idc = v
+    }
+    let .Some(slice_qp_delta) = r.read_se() else { return .None }
+    if slice_type is .Sp || slice_type is .Si {
+        if r.read_bit() is .None {
+            return .None
+        }
+        if r.read_se() is .None {
+            return .None
+        }
+    }
+
+    let disable_deblocking_filter_idc: u64 = 0
+    let slice_alpha_c0_offset_div2: i64 = 0
+    let slice_beta_offset_div2: i64 = 0
+    if pps.deblocking_filter_control_present {
+        let .Some(idc) = r.read_ue() else { return .None }
+        disable_deblocking_filter_idc = idc
+        if idc != 1 {
+            let .Some(alpha) = r.read_se() else { return .None }
+            let .Some(beta) = r.read_se() else { return .None }
+            slice_alpha_c0_offset_div2 = alpha
+            slice_beta_offset_div2 = beta
+        }
+    }
+
+    .Some(SliceHeader {
+        first_mb_in_slice: first_mb_in_slice,
+        slice_type_code: slice_type_code,
+        slice_type: slice_type,
+        pps_id: pps_id,
+        colour_plane_id: colour_plane_id,
+        frame_num: frame_num,
+        field_pic: field_pic,
+        bottom_field: bottom_field,
+        idr_pic_id: idr_pic_id,
+        pic_order_cnt_lsb: pic_order_cnt_lsb,
+        delta_pic_order_cnt_bottom: delta_pic_order_cnt_bottom,
+        redundant_pic_cnt: redundant_pic_cnt,
+        direct_spatial_mv_pred: direct_spatial_mv_pred,
+        num_ref_idx_l0_active_minus1: num_ref_idx_l0_active_minus1,
+        num_ref_idx_l1_active_minus1: num_ref_idx_l1_active_minus1,
+        cabac_init_idc: cabac_init_idc,
+        slice_qp_delta: slice_qp_delta,
+        disable_deblocking_filter_idc: disable_deblocking_filter_idc,
+        slice_alpha_c0_offset_div2: slice_alpha_c0_offset_div2,
+        slice_beta_offset_div2: slice_beta_offset_div2,
+    })
+}
+
+priv fn skip_ref_pic_list_modification(mut r: BitReader) -> bool {
+    let .Some(flag) = r.read_bit() else { return false }
+    if flag == 0 {
+        return true
+    }
+    loop {
+        let .Some(idc) = r.read_ue() else { return false }
+        if idc == 3 {
+            return true
+        }
+        if idc == 0 || idc == 1 || idc == 2 {
+            if r.read_ue() is .None {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+}
+
+priv fn skip_adaptive_ref_pic_marking(mut r: BitReader) -> bool {
+    let .Some(adaptive) = r.read_bit() else { return false }
+    if adaptive == 0 {
+        return true
+    }
+    loop {
+        let .Some(op) = r.read_ue() else { return false }
+        if op == 0 {
+            return true
+        }
+        if op > 6 {
+            return false
+        }
+        if op == 1 || op == 3 {
+            if r.read_ue() is .None {
+                return false
+            }
+        }
+        if op == 2 {
+            if r.read_ue() is .None {
+                return false
+            }
+        }
+        if op == 3 || op == 6 {
+            if r.read_ue() is .None {
+                return false
+            }
+        }
+        if op == 4 {
+            if r.read_ue() is .None {
+                return false
+            }
+        }
+    }
+}
+
+/// A picture's summary after one access unit is parsed. It carries what a
+/// decoder loop needs to route the frame; the slice payload itself is not
+/// decoded here.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub keyframe: bool = false,
+    pub idr: bool = false,
+    pub slice_type: SliceType = .P,
+    pub first_mb_in_slice: u64 = 0,
+    pub pps_id: u64 = 0,
+    pub frame_num: u64 = 0,
+    pub pic_order_cnt_lsb: u64 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub nal_count: u64 = 0,
+    pub slices: u64 = 0,
+    pub has_sps: bool = false,
+    pub has_pps: bool = false,
+}
+
+/// Accumulates parameter sets across access units and summarises each frame.
+pub struct Decoder {
+    pub sps: Vec<Sps> = [],
+    pub pps: Vec<Pps> = [],
+    pub frames: u64 = 0,
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {}
+}
+
+pub fn Decoder.sps_for(d: Decoder, id: u64) -> Option<Sps> {
+    for sps in d.sps {
+        if sps.id == id {
+            return .Some(sps)
+        }
+    }
+    .None
+}
+
+pub fn Decoder.pps_for(d: Decoder, id: u64) -> Option<Pps> {
+    for pps in d.pps {
+        if pps.id == id {
+            return .Some(pps)
+        }
+    }
+    .None
+}
+
+fn Decoder.store_sps(mut d: Decoder, sps: Sps) {
+    let i: u64 = 0
+    while i < d.sps.len() {
+        if d.sps[i].id == sps.id {
+            d.sps[i] = sps
+            return
+        }
+        i += 1
+    }
+    d.sps.push(sps)
+}
+
+fn Decoder.store_pps(mut d: Decoder, pps: Pps) {
+    let i: u64 = 0
+    while i < d.pps.len() {
+        if d.pps[i].id == pps.id {
+            d.pps[i] = pps
+            return
+        }
+        i += 1
+    }
+    d.pps.push(pps)
+}
+
+/// Feeds one Annex-B access unit through the decoder skeleton. SPS and PPS
+/// NAL units update the parameter-set tables; the first VCL slice is parsed
+/// with the parameter sets it selects and returned as a `Frame`.
+pub fn Decoder.push(mut d: Decoder, access_unit: [u8]) -> Option<Frame> {
+    let units = nal_units(access_unit)
+    let nal_count = units.len()
+    let slices: u64 = 0
+    let frame = Frame {}
+    let found_slice = false
+    let has_sps = false
+    let has_pps = false
+
+    for unit in units {
+        if unit.end <= unit.start {
+            continue
+        }
+        let header = unit.header(access_unit)
+        if !header_valid(header) {
+            continue
+        }
+        let kind = nal_kind(header & 0x1f)
+        if kind is .Sps || kind is .SubsetSps {
+            let payload = unit.rbsp(access_unit)
+            if parse_sps(payload) is .Some(sps) {
+                d.store_sps(sps)
+                has_sps = true
+            }
+        } else if kind is .Pps {
+            let payload = unit.rbsp(access_unit)
+            if parse_pps(payload) is .Some(parsed) {
+                let pps = parsed
+                if d.sps_for(parsed.sps_id) is .Some(sps) {
+                    if sps.chroma_format_idc != 1 {
+                        if parse_pps_for(payload, sps.chroma_format_idc) is .Some(exact) {
+                            pps = exact
+                        }
+                    }
+                }
+                d.store_pps(pps)
+                has_pps = true
+            }
+        } else if is_vcl(kind) {
+            slices += 1
+            if found_slice {
+                continue
+            }
+            let payload = unit.rbsp(access_unit)
+            if slice_pps_id(payload) is .Some(pps_id) {
+                if d.pps_for(pps_id) is .Some(pps) {
+                    if d.sps_for(pps.sps_id) is .Some(sps) {
+                        if parse_slice_header(payload, sps, pps, header) is .Some(head) {
+                            let idr = kind is .IdrSlice
+                            frame = Frame {
+                                keyframe: idr,
+                                idr: idr,
+                                slice_type: head.slice_type,
+                                first_mb_in_slice: head.first_mb_in_slice,
+                                pps_id: head.pps_id,
+                                frame_num: head.frame_num,
+                                pic_order_cnt_lsb: head.pic_order_cnt_lsb,
+                                width: sps.width,
+                                height: sps.height,
+                                nal_count: nal_count,
+                                slices: 0,
+                                has_sps: has_sps,
+                                has_pps: has_pps,
+                            }
+                            found_slice = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_slice {
+        return .None
+    }
+    frame.slices = slices
+    frame.has_sps = has_sps
+    frame.has_pps = has_pps
+    d.frames += 1
+    .Some(frame)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Builds RBSP bytes MSB-first in tests.
+priv struct BitSink {
+    data: Vec<u8> = [],
+    count: u64 = 0,
+}
+
+priv fn BitSink.put_bit(mut w: BitSink, value: bool) {
+    if w.count % 8 == 0 {
+        w.data.push(0)
+    }
+    if value {
+        let index = w.count / 8
+        let shift = 7 - (w.count % 8)
+        w.data[index] = w.data[index] | (1 << shift).to_u8()
+    }
+    w.count += 1
+}
+
+priv fn BitSink.put_bits(mut w: BitSink, value: u64, count: u64) {
+    let left = count
+    while left > 0 {
+        left -= 1
+        let bit = (value >> left) & 1
+        w.put_bit(bit != 0)
+    }
+}
+
+priv fn BitSink.put_ue(mut w: BitSink, value: u64) {
+    let code = value + 1
+    let leading: u64 = 0
+    let temp = code
+    while temp > 1 {
+        temp >>= 1
+        leading += 1
+    }
+    let i: u64 = 0
+    while i < leading {
+        w.put_bit(false)
+        i += 1
+    }
+    w.put_bits(code, leading + 1)
+}
+
+priv fn BitSink.put_se(mut w: BitSink, value: i64) {
+    if value <= 0 {
+        w.put_ue((0 - value).to_u64() * 2)
+    } else {
+        w.put_ue(value.to_u64() * 2 - 1)
+    }
+}
+
+priv fn BitSink.finish(mut w: BitSink) -> Vec<u8> {
+    w.put_bit(true)
+    while w.count % 8 != 0 {
+        w.put_bit(false)
+    }
+    w.data.clone()
+}
+
+/// The encoder-side emulation prevention (00 00 -> 00 00 03).
+priv fn escape(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let zeros: u64 = 0
+    for byte in payload {
+        if zeros >= 2 && byte <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(byte)
+        if byte == 0 {
+            zeros += 1
+        } else {
+            zeros = 0
+        }
+    }
+    out
+}
+
+priv fn nal(header: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(header)
+    let body = escape(payload)
+    out.push_bytes(body)
+    out
+}
+
+priv fn annex_b(nals: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in nals {
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        out.push(1)
+        out.push_bytes(item)
+    }
+    out
+}
+
+/// A 320x288 baseline SPS (profile 66, constraint flags 0xc0, level 31).
+priv fn baseline_sps_rbsp(crop_right: u64, crop_bottom: u64) -> Vec<u8> {
+    let w = BitSink {}
+    w.put_bits(66, 8)
+    w.put_bits(0xc0, 8)
+    w.put_bits(31, 8)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(1)
+    w.put_bit(false)
+    w.put_ue(19)
+    w.put_ue(17)
+    w.put_bit(true)
+    w.put_bit(true)
+    if crop_right > 0 || crop_bottom > 0 {
+        w.put_bit(true)
+        w.put_ue(0)
+        w.put_ue(crop_right)
+        w.put_ue(0)
+        w.put_ue(crop_bottom)
+    } else {
+        w.put_bit(false)
+    }
+    w.put_bit(false)
+    w.finish()
+}
+
+priv fn pps_rbsp() -> Vec<u8> {
+    let w = BitSink {}
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_bit(false)
+    w.put_bit(false)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_bit(false)
+    w.put_bits(0, 2)
+    w.put_se(0)
+    w.put_se(0)
+    w.put_se(0)
+    w.put_bit(true)
+    w.put_bit(false)
+    w.put_bit(false)
+    w.finish()
+}
+
+priv fn idr_slice_rbsp(frame_num: u64, poc_lsb: u64) -> Vec<u8> {
+    let w = BitSink {}
+    w.put_ue(0)
+    w.put_ue(7)
+    w.put_ue(0)
+    w.put_bits(frame_num, 4)
+    w.put_ue(0)
+    w.put_bits(poc_lsb, 4)
+    w.put_bits(0, 2)
+    w.put_se(0)
+    w.put_ue(0)
+    w.put_se(0)
+    w.put_se(0)
+    w.finish()
+}
+
+priv fn p_slice_rbsp(frame_num: u64, poc_lsb: u64) -> Vec<u8> {
+    let w = BitSink {}
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_bits(frame_num, 4)
+    w.put_bits(poc_lsb, 4)
+    w.put_bit(false)
+    w.put_bit(false)
+    w.put_bit(false)
+    w.put_se(2)
+    w.put_ue(0)
+    w.put_se(0)
+    w.put_se(0)
+    w.finish()
+}
+
+test "start codes split an Annex-B access unit" {
+    let au: Vec<u8> = [
+        0, 0, 0, 1, 0x09, 0xf0,
+        0, 0, 0, 1, 0x67, 66, 0xc0, 31, 0xaa,
+        0, 0, 1, 0x68, 0xce,
+        0, 0, 1, 0x65, 0x88, 0x84,
+    ]
+    let units = nal_units(au)
+    assert units.len() == 4
+    assert units[0].start == 4
+    assert units[0].end == 6
+    assert units[1].start == 10
+    assert units[1].end == 15
+    assert units[2].start == 18
+    assert units[3].start == 23
+
+    let kinds: Vec<NalKind> = []
+    for unit in units.clone() {
+        kinds.push(unit.kind(au))
+    }
+    assert kinds == [.Aud, .Sps, .Pps, .IdrSlice]
+
+    let first = find_start_code(au, 0)
+    assert first is .Some
+    let .Some(at) = first else { return }
+    assert at == 0
+    let second = find_start_code(au, 4)
+    let .Some(at2) = second else { return }
+    assert at2 == 6
+    assert au[at2] == 0 && au[at2 + 1] == 0 && au[at2 + 2] == 0 && au[at2 + 3] == 1
+    assert find_start_code(au, au.len()) is .None
+    assert nal_units([1, 2, 3]).len() == 0
+}
+
+test "a trailing zero byte is not part of the NAL unit" {
+    let au: Vec<u8> = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0, 0, 0, 1, 0x68, 0xce]
+    let units = nal_units(au)
+    assert units.len() == 2
+    assert units[0].end == 6
+    assert units[0].end - units[0].start == 2
+}
+
+test "marker NAL types classify" {
+    assert nal_kind(NAL_SLICE) is .Slice
+    assert nal_kind(NAL_IDR_SLICE) is .IdrSlice
+    assert nal_kind(NAL_SEI) is .Sei
+    assert nal_kind(NAL_SPS) is .Sps
+    assert nal_kind(NAL_PPS) is .Pps
+    assert nal_kind(NAL_AUD) is .Aud
+    assert nal_kind(20) is .SliceExtension
+    assert nal_kind(30) is .Unknown
+    assert is_vcl(.IdrSlice)
+    assert is_vcl(.Slice)
+    assert !is_vcl(.Sps)
+    assert !is_vcl(.Sei)
+    assert nal_ref_idc(0x67) == 3
+    assert nal_ref_idc(0x41) == 2
+    assert nal_ref_idc(0x01) == 0
+    assert header_valid(0x65)
+    assert !header_valid(0xe5)
+}
+
+test "emulation prevention is removed from RBSP" {
+    let decoded = rbsp([0, 0, 3, 1])
+    assert decoded == [0, 0, 1]
+    let zeros = rbsp([0, 0, 3, 0, 0, 3, 1])
+    assert zeros == [0, 0, 0, 0, 1]
+    let trailing = rbsp([0, 0, 3, 3])
+    assert trailing == [0, 0, 3]
+    let original: Vec<u8> = [0, 0, 0, 0, 1, 0, 0, 2, 7]
+    let escaped = escape(original)
+    assert escaped.len() > original.len()
+    assert rbsp(escaped) == original
+}
+
+test "Exp-Golomb and fixed-width bits round-trip" {
+    let w = BitSink {}
+    w.put_ue(0)
+    w.put_ue(1)
+    w.put_ue(2)
+    w.put_ue(5)
+    w.put_ue(255)
+    w.put_se(0)
+    w.put_se(-1)
+    w.put_se(1)
+    w.put_se(-2)
+    w.put_se(2)
+    w.put_se(-100)
+    w.put_se(100)
+    w.put_bits(0b10110, 5)
+    let bytes = w.finish()
+
+    let r = BitReader.new(bytes)
+    assert r.read_ue() == .Some(0)
+    assert r.read_ue() == .Some(1)
+    assert r.read_ue() == .Some(2)
+    assert r.read_ue() == .Some(5)
+    assert r.read_ue() == .Some(255)
+    assert r.read_se() == .Some(0)
+    assert r.read_se() == .Some(-1)
+    assert r.read_se() == .Some(1)
+    assert r.read_se() == .Some(-2)
+    assert r.read_se() == .Some(2)
+    assert r.read_se() == .Some(-100)
+    assert r.read_se() == .Some(100)
+    assert r.read_bits(5) == .Some(0b10110)
+
+    let empty = BitReader.new([])
+    assert empty.read_bit() is .None
+    assert empty.read_ue() is .None
+    assert empty.read_bits(4) is .None
+
+    let ones = BitReader.new([0x00])
+    assert ones.read_bit() == .Some(0)
+    assert !ones.more_rbsp_data()
+}
+
+test "more_rbsp_data stops at the trailing bits" {
+    let r = BitReader.new([0x80])
+    assert !r.more_rbsp_data()
+    let r = BitReader.new([0x88])
+    assert r.more_rbsp_data()
+    let r = BitReader.new([0x88])
+    assert r.skip_bits(5)
+    assert !r.more_rbsp_data()
+}
+
+test "a baseline SPS reports its size and timing fields" {
+    let sps = parse_sps(baseline_sps_rbsp(0, 0))
+    assert sps is .Some
+    let .Some(s) = sps else { return }
+    assert s.id == 0
+    assert s.profile == 66
+    assert s.constraints == 0xc0
+    assert s.level == 31
+    assert s.width == 320
+    assert s.height == 288
+    assert s.max_num_ref_frames == 1
+    assert s.frame_mbs_only
+    assert s.log2_max_frame_num == 4
+    assert s.pic_order_cnt_type == 0
+    assert s.log2_max_pic_order_cnt_lsb == 4
+    assert s.direct_8x8_inference
+    assert !s.vui_present
+
+    let cropped = parse_sps(baseline_sps_rbsp(2, 1))
+    let .Some(c) = cropped else { return }
+    assert c.crop_right == 2
+    assert c.crop_bottom == 1
+    assert c.width == 316
+    assert c.height == 286
+}
+
+test "a high-profile SPS with scaling lists parses" {
+    let w = BitSink {}
+    w.put_bits(100, 8)
+    w.put_bits(0, 8)
+    w.put_bits(40, 8)
+    w.put_ue(1)
+    w.put_ue(2)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_bit(false)
+    w.put_bit(true)
+    let i: u64 = 0
+    while i < 8 {
+        w.put_bit(i == 0)
+        if i == 0 {
+            let j: u64 = 0
+            while j < 16 {
+                w.put_se(0)
+                j += 1
+            }
+        }
+        i += 1
+    }
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_ue(0)
+    w.put_bit(false)
+    w.put_ue(19)
+    w.put_ue(17)
+    w.put_bit(true)
+    w.put_bit(true)
+    w.put_bit(false)
+    w.put_bit(false)
+    let sps = parse_sps(w.finish())
+    assert sps is .Some
+    let .Some(s) = sps else { return }
+    assert s.id == 1
+    assert s.profile == 100
+    assert s.level == 40
+    assert s.chroma_format_idc == 2
+    assert s.width == 320
+    assert s.height == 288
+    assert s.pic_order_cnt_type == 0
+}
+
+test "a PPS reports its defaults and deblocking flag" {
+    let pps = parse_pps(pps_rbsp())
+    assert pps is .Some
+    let .Some(p) = pps else { return }
+    assert p.id == 0
+    assert p.sps_id == 0
+    assert !p.entropy_coding_mode
+    assert p.num_slice_groups_minus1 == 0
+    assert !p.weighted_pred
+    assert p.weighted_bipred_idc == 0
+    assert p.pic_init_qp_minus26 == 0
+    assert p.deblocking_filter_control_present
+    assert !p.redundant_pic_cnt_present
+    assert !p.transform_8x8_mode
+}
+
+test "a PPS optional extension parses" {
+    let w = BitSink {}
+    w.put_ue(2)
+    w.put_ue(0)
+    w.put_bit(true)
+    w.put_bit(false)
+    w.put_ue(0)
+    w.put_ue(1)
+    w.put_ue(1)
+    w.put_bit(false)
+    w.put_bits(1, 2)
+    w.put_se(-2)
+    w.put_se(0)
+    w.put_se(3)
+    w.put_bit(false)
+    w.put_bit(false)
+    w.put_bit(true)
+    w.put_bit(true)
+    w.put_bit(false)
+    w.put_se(-4)
+    let pps = parse_pps(w.finish())
+    assert pps is .Some
+    let .Some(p) = pps else { return }
+    assert p.id == 2
+    assert p.entropy_coding_mode
+    assert p.num_ref_idx_l0_default_active_minus1 == 1
+    assert p.num_ref_idx_l1_default_active_minus1 == 1
+    assert p.weighted_bipred_idc == 1
+    assert p.pic_init_qp_minus26 == -2
+    assert p.chroma_qp_index_offset == 3
+    assert p.redundant_pic_cnt_present
+    assert p.transform_8x8_mode
+    assert p.second_chroma_qp_index_offset == -4
+}
+
+test "an IDR slice header parses" {
+    let .Some(sps) = parse_sps(baseline_sps_rbsp(0, 0)) else { return }
+    let .Some(pps) = parse_pps(pps_rbsp()) else { return }
+    let header = parse_slice_header(idr_slice_rbsp(0, 0), sps, pps, 0x65)
+    assert header is .Some
+    let .Some(h) = header else { return }
+    assert h.first_mb_in_slice == 0
+    assert h.slice_type_code == 7
+    assert h.slice_type is .I
+    assert h.pps_id == 0
+    assert h.frame_num == 0
+    assert h.idr_pic_id == 0
+    assert h.pic_order_cnt_lsb == 0
+    assert h.slice_qp_delta == 0
+    assert h.disable_deblocking_filter_idc == 0
+
+    let p = parse_slice_header(p_slice_rbsp(1, 2), sps, pps, 0x41)
+    assert p is .Some
+    let .Some(ph) = p else { return }
+    assert ph.slice_type is .P
+    assert ph.frame_num == 1
+    assert ph.pic_order_cnt_lsb == 2
+    assert ph.slice_qp_delta == 2
+}
+
+test "the decoder collects parameter sets and frames" {
+    let d = Decoder.new()
+    let key_nals: Vec<Vec<u8>> = [
+        nal(0x09, [0xf0]),
+        nal(0x67, baseline_sps_rbsp(0, 0)),
+        nal(0x68, pps_rbsp()),
+        nal(0x65, idr_slice_rbsp(0, 0)),
+    ]
+    let key_au = annex_b(key_nals)
+    let key = d.push(key_au)
+    assert key is .Some
+    let .Some(k) = key else { return }
+    assert k.keyframe
+    assert k.idr
+    assert k.slice_type is .I
+    assert k.width == 320
+    assert k.height == 288
+    assert k.nal_count == 4
+    assert k.slices == 1
+    assert k.has_sps && k.has_pps
+    assert d.frames == 1
+    assert d.sps_for(0) is .Some
+    assert d.pps_for(0) is .Some
+
+    let delta_au = annex_b([nal(0x41, p_slice_rbsp(1, 2))])
+    let delta = d.push(delta_au)
+    assert delta is .Some
+    let .Some(f) = delta else { return }
+    assert !f.keyframe
+    assert !f.idr
+    assert f.slice_type is .P
+    assert f.frame_num == 1
+    assert f.pic_order_cnt_lsb == 2
+    assert f.nal_count == 1
+    assert f.slices == 1
+    assert !f.has_sps && !f.has_pps
+    assert d.frames == 2
+
+    assert d.push(annex_b([nal(0x06, [0x80])])) is .None
+}
+
+test "emulation prevention survives the full decode path" {
+    let payload: Vec<u8> = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x00, 0x03]
+    let escaped = escape(payload)
+    assert escaped.len() == payload.len() + 2
+    assert rbsp(escaped) == payload
+
+    let au = annex_b([nal(0x67, baseline_sps_rbsp(0, 0))])
+    let d = Decoder.new()
+    let decoded = d.push(au)
+    assert decoded is .None
+    assert d.sps_for(0) is .Some
+}

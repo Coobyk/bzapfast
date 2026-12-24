@@ -1,0 +1,1419 @@
+//! MP4 demuxing in pure Blood.
+//!
+//! The format is a tree of boxes ("atoms"): a 32-bit size, a four-letter type,
+//! and a payload, with a 64-bit size when the 32-bit one is 1 and a file
+//! extending size when it is 0. Inside `moov`, every track's `trak` carries a
+//! media header (`mdhd`) with its timescale, a handler (`hdlr`) naming picture
+//! or sound, and sample tables under `minf/stbl`: time-to-sample (`stts`),
+//! sample-to-chunk (`stsc`), chunk offsets (`stco`/`co64`), sample sizes
+//! (`stsz`) and sync samples (`stss`), plus the sample description (`stsd`)
+//! holding H.264's `avcC` or AAC's `esds`.
+//!
+//! This module turns those tables into per-sample offsets, sizes, decode
+//! times and durations, and pulls an H.264 access unit or AAC frame out of the
+//! file. The codec parameters a decoder needs are read from `avcC` (profile,
+//! level, NAL length size, SPS/PPS) and `esds`'s AudioSpecificConfig (object
+//! type, frequency index, channel configuration, core profile for HE-AAC).
+//!
+//! Not handled: encrypted tracks (`sinf`/`saiz`/`saio`), fragment MP4
+//! (`moof`/`traf`), `stz2` compact sample sizes, edit lists (`elst`),
+//! composition-time offsets (`ctts`), and codecs other than H.264 and AAC
+//! besides their four-letter codec name.
+
+namespace zapfast_ui.mp4_demux
+
+/// The largest sample table accepted, so a corrupt header cannot ask for a
+/// billion samples.
+priv const MAX_SAMPLES: u64 = 1_000_000
+
+/// What a track carries.
+@derive(Copy, Eq)
+pub enum TrackKind {
+    Video,
+    Audio,
+    Other,
+}
+
+/// One MP4 box in the file.
+pub struct Box {
+    /// Its four-letter type, e.g. "moov".
+    pub kind: str = "",
+    /// Offset of the box's first header byte.
+    pub offset: u64 = 0,
+    /// The whole box size, header and payload.
+    pub size: u64 = 0,
+    /// Header length: 8 normally, 16 with a 64-bit size, 24 with a `uuid`.
+    pub header: u64 = 0,
+}
+
+/// Offset of the box's payload.
+pub fn Box.content_start(b: Box) -> u64 {
+    b.offset + b.header
+}
+
+/// Offset just past the box.
+pub fn Box.content_end(b: Box) -> u64 {
+    b.offset + b.size
+}
+
+/// Parses every box in a file or in a box's payload.
+pub fn parse_boxes(data: [u8]) -> Option<Vec<Box>> {
+    parse_boxes_in(data, 0, data.len())
+}
+
+/// Parses the boxes directly inside `parent`.
+pub fn children(data: [u8], parent: Box) -> Option<Vec<Box>> {
+    parse_boxes_in(data, parent.content_start(), parent.content_end())
+}
+
+/// The first box of the given type directly inside `parent`.
+pub fn find_child(data: [u8], parent: Box, kind: str) -> Option<Box> {
+    let list = children(data, parent)?
+    for b in list {
+        if b.kind == kind {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_boxes_in(data: [u8], from: u64, to: u64) -> Option<Vec<Box>> {
+    if from > to || to > data.len() {
+        return .None
+    }
+    let out: Vec<Box> = []
+    let pos = from
+    while pos < to {
+        if to - pos < 8 {
+            return .None
+        }
+        let size32 = std.bytes.load_u32_be(data, pos)
+        let kind_bytes = data[pos + 4..pos + 8]
+        let kind = std.text.from_utf8_lossy(kind_bytes)
+        let size: u64 = 0
+        let header: u64 = 8
+        if size32 == 1 {
+            if to - pos < 16 {
+                return .None
+            }
+            size = std.bytes.load_u64_be(data, pos + 8)
+            header = 16
+        } else if size32 == 0 {
+            size = to - pos
+        } else {
+            size = size32.to_u64()
+        }
+        if kind == "uuid" {
+            header += 16
+        }
+        if size < header || size > to - pos {
+            return .None
+        }
+        out.push(Box {
+            kind: kind.clone(),
+            offset: pos,
+            size: size,
+            header: header,
+        })
+        pos += size
+    }
+    .Some(out)
+}
+
+/// One `stts` entry: `count` samples each lasting `delta` timescale ticks.
+pub struct SttsEntry {
+    pub count: u32 = 0,
+    pub delta: u32 = 0,
+}
+
+/// One `stsc` entry: from `first_chunk` on, each chunk holds
+/// `samples_per_chunk` samples described by `description`.
+pub struct StscEntry {
+    pub first_chunk: u32 = 0,
+    pub samples_per_chunk: u32 = 0,
+    pub description: u32 = 0,
+}
+
+/// H.264 decoder configuration from an `avcC` box.
+pub struct AvcConfig {
+    pub profile: u8 = 0,
+    pub compatibility: u8 = 0,
+    pub level: u8 = 0,
+    /// Bytes holding each NAL unit's length in a sample: 1, 2 or 4.
+    pub length_size: u8 = 4,
+    pub sps: Vec<u8> = [],
+    pub pps: Vec<u8> = [],
+}
+
+/// AAC decoder configuration from an `esds` box's AudioSpecificConfig.
+pub struct AacConfig {
+    /// The first object type in the AudioSpecificConfig (5 or 29 for HE-AAC).
+    pub object_type: u8 = 0,
+    /// The object type a decoder should configure: the AAC-LC core (2) when
+    /// the config names SBR (5) or PS (29).
+    pub profile: u8 = 0,
+    pub freq_index: u8 = 0,
+    pub channel_config: u8 = 0,
+    pub sample_rate: u32 = 0,
+    pub channels: u32 = 0,
+    /// The sampling rate of HE-AAC's SBR extension, when present.
+    pub extension_rate: Option<u32> = .None,
+    /// The AudioSpecificConfig bytes, for a decoder's extra data.
+    pub specific: Vec<u8> = [],
+}
+
+/// One sample in a track.
+pub struct Sample {
+    /// Sample number, from 1.
+    pub index: u32 = 0,
+    /// File offset of the sample's bytes.
+    pub offset: u64 = 0,
+    pub size: u32 = 0,
+    /// Decode time in the track's timescale.
+    pub dts: u64 = 0,
+    pub duration: u64 = 0,
+    /// Chunk number, from 1.
+    pub chunk: u32 = 0,
+    /// Sample description entry, from 1.
+    pub description: u32 = 0,
+    /// Whether a decoder can start here: a keyframe for video.
+    pub sync: bool = false,
+}
+
+/// A track's metadata, sample tables and expanded samples.
+pub struct Track {
+    pub id: u32 = 0,
+    pub kind: TrackKind = .Other,
+    /// The sample entry's four-letter codec, e.g. "avc1" or "mp4a".
+    pub codec: str = "",
+    /// Ticks per second.
+    pub timescale: u32 = 0,
+    pub duration: u64 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub channels: u32 = 0,
+    pub sample_rate: u32 = 0,
+    pub sample_count: u32 = 0,
+    pub stts: Vec<SttsEntry> = [],
+    pub stsc: Vec<StscEntry> = [],
+    pub chunk_offsets: Vec<u64> = [],
+    pub sample_sizes: Vec<u32> = [],
+    /// Sample numbers (from 1) that decode on their own; empty means all do.
+    pub sync_samples: Vec<u32> = [],
+    pub avc: Option<AvcConfig> = .None,
+    pub aac: Option<AacConfig> = .None,
+    pub samples: Vec<Sample> = [],
+}
+
+/// A demuxed MP4 file.
+pub struct Mp4 {
+    pub tracks: Vec<Track> = [],
+    /// The `mdat` payload, when the file has one.
+    pub has_mdat: bool = false,
+    pub mdat_start: u64 = 0,
+    pub mdat_end: u64 = 0,
+}
+
+/// Parses an MP4 file's box tree and every track's sample tables.
+pub fn parse(data: [u8]) -> Option<Mp4> {
+    let top = parse_boxes(data)?
+    let moov: Option<Box> = .None
+    let mdat: Option<Box> = .None
+    for b in top {
+        if b.kind == "moov" && moov is .None {
+            moov = .Some(b.clone())
+        } else if b.kind == "mdat" && mdat is .None {
+            mdat = .Some(b.clone())
+        }
+    }
+    let .Some(moov_box) = moov else { return .None }
+    let tracks = parse_tracks(data, moov_box)?
+    let mp4 = Mp4 { tracks }
+    if mdat is .Some(box) {
+        mp4.has_mdat = true
+        mp4.mdat_start = box.content_start()
+        mp4.mdat_end = box.content_end()
+    }
+    .Some(mp4)
+}
+
+/// The first track of the given kind.
+pub fn Mp4.track(m: Mp4, kind: TrackKind) -> Option<Track> {
+    for t in m.tracks {
+        if t.kind == kind {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// The first video track.
+pub fn Mp4.video(m: Mp4) -> Option<Track> {
+    m.track(TrackKind.Video)
+}
+
+/// The first sound track.
+pub fn Mp4.audio(m: Mp4) -> Option<Track> {
+    m.track(TrackKind.Audio)
+}
+
+/// The sample with this 1-based number.
+pub fn Track.sample(t: Track, index: u32) -> Option<Sample> {
+    if index == 0 {
+        return .None
+    }
+    let at = (index - 1).to_u64()
+    if at >= t.samples.len() {
+        return .None
+    }
+    .Some(t.samples[at].clone())
+}
+
+/// Copies a sample's bytes out of the file.
+pub fn extract(data: [u8], sample: Sample) -> Option<Vec<u8>> {
+    let start = sample.offset
+    let size = sample.size.to_u64()
+    if start > data.len() || size > data.len() - start {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(data[start..start + size])
+    .Some(out)
+}
+
+/// Copies sample `index` (from 1) of `t` out of the file.
+pub fn Track.extract(t: Track, data: [u8], index: u32) -> Option<Vec<u8>> {
+    let .Some(sample) = Track.sample(t, index) else { return .None }
+    let start = sample.offset
+    let size = sample.size.to_u64()
+    if start > data.len() || size > data.len() - start {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(data[start..start + size])
+    .Some(out)
+}
+
+priv fn parse_tracks(data: [u8], moov: Box) -> Option<Vec<Track>> {
+    let kids = children(data, moov)?
+    let out: Vec<Track> = []
+    for b in kids {
+        if b.kind == "trak" {
+            out.push(parse_trak(data, b)?)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_trak(data: [u8], trak: Box) -> Option<Track> {
+    let track = Track {}
+    let kids = children(data, trak)?
+    let mdia: Option<Box> = .None
+    for b in kids {
+        if b.kind == "tkhd" {
+            track.id = parse_tkhd(data, b)?
+        } else if b.kind == "mdia" {
+            mdia = .Some(b.clone())
+        }
+    }
+    let .Some(mdia_box) = mdia else { return .None }
+    let mdia_kids = children(data, mdia_box)?
+    let hdlr: Option<Box> = .None
+    let minf: Option<Box> = .None
+    for b in mdia_kids {
+        if b.kind == "mdhd" {
+            let (timescale, duration) = parse_mdhd(data, b)?
+            track.timescale = timescale
+            track.duration = duration
+        } else if b.kind == "hdlr" {
+            hdlr = .Some(b.clone())
+        } else if b.kind == "minf" {
+            minf = .Some(b.clone())
+        }
+    }
+    if hdlr is .Some(h) {
+        track.kind = parse_hdlr(data, h)?
+    }
+    let .Some(minf_box) = minf else { return .None }
+    let .Some(stbl) = find_child(data, minf_box, "stbl") else { return .None }
+    parse_stbl(data, stbl, mut track)?
+    let .Some(samples) = build_samples(track) else { return .None }
+    track.samples = samples
+    track.sample_count = track.sample_sizes.len().to_u32()
+    .Some(track)
+}
+
+priv fn parse_tkhd(data: [u8], tkhd: Box) -> Option<u32> {
+    let at = tkhd.content_start()
+    let end = tkhd.content_end()
+    let version = u8_at(data, at)?
+    if version == 1 {
+        if end - at < 24 {
+            return .None
+        }
+        .Some(u32_at(data, at + 20)?)
+    } else {
+        if end - at < 16 {
+            return .None
+        }
+        .Some(u32_at(data, at + 12)?)
+    }
+}
+
+priv fn parse_mdhd(data: [u8], mdhd: Box) -> Option<(u32, u64)> {
+    let at = mdhd.content_start()
+    let end = mdhd.content_end()
+    let version = u8_at(data, at)?
+    if version == 1 {
+        if end - at < 32 {
+            return .None
+        }
+        .Some((u32_at(data, at + 20)?, u64_at(data, at + 24)?))
+    } else {
+        if end - at < 20 {
+            return .None
+        }
+        .Some((u32_at(data, at + 12)?, u32_at(data, at + 16)?.to_u64()))
+    }
+}
+
+priv fn parse_hdlr(data: [u8], hdlr: Box) -> Option<TrackKind> {
+    let at = hdlr.content_start()
+    let end = hdlr.content_end()
+    if end - at < 12 {
+        return .None
+    }
+    let handler = std.text.from_utf8_lossy(data[at + 8..at + 12])
+    if handler == "vide" {
+        .Some(TrackKind.Video)
+    } else if handler == "soun" {
+        .Some(TrackKind.Audio)
+    } else {
+        .Some(TrackKind.Other)
+    }
+}
+
+priv fn parse_stbl(data: [u8], stbl: Box, mut track: Track) -> Option<()> {
+    let kids = children(data, stbl)?
+    for b in kids {
+        if b.kind == "stsd" {
+            parse_stsd(data, b, mut track)?
+        } else if b.kind == "stts" {
+            track.stts = parse_stts(data, b)?
+        } else if b.kind == "stsc" {
+            track.stsc = parse_stsc(data, b)?
+        } else if b.kind == "stco" {
+            track.chunk_offsets = parse_chunk_offsets(data, b, 4)?
+        } else if b.kind == "co64" {
+            track.chunk_offsets = parse_chunk_offsets(data, b, 8)?
+        } else if b.kind == "stsz" {
+            track.sample_sizes = parse_stsz(data, b)?
+        } else if b.kind == "stss" {
+            track.sync_samples = parse_stss(data, b)?
+        }
+    }
+    .Some(())
+}
+
+priv fn parse_stsd(data: [u8], stsd: Box, mut track: Track) -> Option<()> {
+    let at = stsd.content_start()
+    let end = stsd.content_end()
+    if end - at < 8 {
+        return .None
+    }
+    let count = u32_at(data, at + 4)?.to_u64()
+    let entries = parse_boxes_in(data, at + 8, end)?
+    if entries.len() < count {
+        return .None
+    }
+    let first: Option<Box> = .None
+    for e in entries {
+        if first is .None {
+            first = .Some(e.clone())
+        }
+    }
+    let .Some(entry) = first else { return .Some(()) }
+    track.codec = entry.kind.clone()
+    let content = entry.content_start()
+    let entry_end = entry.content_end()
+    if track.kind == TrackKind.Video {
+        if entry_end - content < 78 {
+            return .None
+        }
+        track.width = u16_at(data, content + 24)?.to_u32()
+        track.height = u16_at(data, content + 26)?.to_u32()
+        if entry.kind == "avc1" || entry.kind == "avc3" {
+            if find_in(data, content + 78, entry_end, "avcC") is .Some(avcc) {
+                track.avc = .Some(parse_avcc(data, avcc)?)
+            }
+        }
+    } else if track.kind == TrackKind.Audio {
+        if entry_end - content < 28 {
+            return .None
+        }
+        let version = u16_at(data, content + 8)?
+        track.channels = u16_at(data, content + 16)?.to_u32()
+        track.sample_rate = u32_at(data, content + 24)? >> 16
+        let child_start = if version == 1 { content + 44 } else { content + 28 }
+        if child_start > entry_end {
+            return .None
+        }
+        if entry.kind == "mp4a" {
+            if find_in(data, child_start, entry_end, "esds") is .Some(esds) {
+                let aac = parse_esds(data, esds)?
+                if aac.sample_rate != 0 {
+                    track.sample_rate = aac.sample_rate
+                }
+                if aac.channels != 0 {
+                    track.channels = aac.channels
+                }
+                track.aac = .Some(aac)
+            }
+        }
+    }
+    .Some(())
+}
+
+priv fn parse_avcc(data: [u8], avcc: Box) -> Option<AvcConfig> {
+    let at = avcc.content_start()
+    let end = avcc.content_end()
+    if end - at < 7 {
+        return .None
+    }
+    let config = AvcConfig {}
+    config.profile = u8_at(data, at + 1)?
+    config.compatibility = u8_at(data, at + 2)?
+    config.level = u8_at(data, at + 3)?
+    config.length_size = (u8_at(data, at + 4)? & 0x03) + 1
+    let sps_count = (u8_at(data, at + 5)? & 0x1F).to_u64()
+    let pos = at + 6
+    let i: u64 = 0
+    while i < sps_count {
+        if end - pos < 2 {
+            return .None
+        }
+        let length = u16_at(data, pos)?.to_u64()
+        let start = pos + 2
+        if length > end - start {
+            return .None
+        }
+        if i == 0 {
+            let sps: Vec<u8> = []
+            sps.push_bytes(data[start..start + length])
+            config.sps = sps
+        }
+        pos = start + length
+        i += 1
+    }
+    if pos >= end {
+        return .None
+    }
+    let pps_count = u8_at(data, pos)?.to_u64()
+    pos += 1
+    let j: u64 = 0
+    while j < pps_count {
+        if end - pos < 2 {
+            return .None
+        }
+        let length = u16_at(data, pos)?.to_u64()
+        let start = pos + 2
+        if length > end - start {
+            return .None
+        }
+        if j == 0 {
+            let pps: Vec<u8> = []
+            pps.push_bytes(data[start..start + length])
+            config.pps = pps
+        }
+        pos = start + length
+        j += 1
+    }
+    .Some(config)
+}
+
+@derive(Copy, Eq)
+priv struct Descriptor {
+    tag: u8,
+    payload: u64,
+    end: u64,
+}
+
+priv fn read_descriptor(data: [u8], at: u64, limit: u64) -> Option<Descriptor> {
+    if at >= limit {
+        return .None
+    }
+    let tag = u8_at(data, at)?
+    let pos = at + 1
+    let size: u64 = 0
+    let bytes: u64 = 0
+    let done = false
+    while bytes < 4 && pos < limit {
+        let b = data[pos + bytes]
+        size = (size << 7) | (b & 0x7F).to_u64()
+        bytes += 1
+        if (b & 0x80) == 0 {
+            done = true
+            break
+        }
+    }
+    if !done {
+        return .None
+    }
+    let start = pos + bytes
+    if size > limit - start {
+        return .None
+    }
+    .Some(Descriptor { tag, payload: start, end: start + size })
+}
+
+priv fn find_descriptor(data: [u8], from: u64, to: u64, tag: u8) -> Option<Descriptor> {
+    let pos = from
+    while pos < to {
+        let d = read_descriptor(data, pos, to)?
+        if d.tag == tag {
+            return .Some(d)
+        }
+        if d.end <= pos {
+            return .None
+        }
+        pos = d.end
+    }
+    .None
+}
+
+priv fn parse_esds(data: [u8], esds: Box) -> Option<AacConfig> {
+    let at = esds.content_start()
+    let end = esds.content_end()
+    if end - at < 4 {
+        return .None
+    }
+    let es = read_descriptor(data, at + 4, end)?
+    if es.tag != 3 {
+        return .None
+    }
+    let start = es.payload
+    if es.end - start < 3 {
+        return .None
+    }
+    let flags = u8_at(data, start + 2)?
+    let pos = start + 3
+    if (flags & 0x80) != 0 {
+        if es.end - pos < 2 {
+            return .None
+        }
+        pos += 2
+    }
+    if (flags & 0x40) != 0 {
+        if pos >= es.end {
+            return .None
+        }
+        let length = u8_at(data, pos)?.to_u64()
+        pos += 1
+        if length > es.end - pos {
+            return .None
+        }
+        pos += length
+    }
+    if (flags & 0x20) != 0 {
+        if es.end - pos < 2 {
+            return .None
+        }
+        pos += 2
+    }
+    let dec = find_descriptor(data, pos, es.end, 4)?
+    if dec.end - dec.payload < 13 {
+        return .None
+    }
+    let dsi = find_descriptor(data, dec.payload + 13, dec.end, 5)?
+    let specific: Vec<u8> = []
+    specific.push_bytes(data[dsi.payload..dsi.end])
+    let config = parse_audio_specific(specific)?
+    .Some(config)
+}
+
+priv fn parse_audio_specific(specific: [u8]) -> Option<AacConfig> {
+    let start = 0
+    let end = specific.len()
+    let .Some(first) = take_bits(specific, start, end, 0, 5) else { return .None }
+    let object_type: u32 = 0
+    let next_bits: u64 = 0
+    if first.0 == 31 {
+        let .Some(esc) = take_bits(specific, start, end, first.1, 6) else { return .None }
+        object_type = 32 + esc.0
+        next_bits = esc.1
+    } else {
+        object_type = first.0
+        next_bits = first.1
+    }
+    let .Some(freq) = take_bits(specific, start, end, next_bits, 4) else { return .None }
+    let bits: u64 = freq.1
+    let freq_index = freq.0.to_u8()
+    let sample_rate: u32 = 0
+    if freq.0 == 15 {
+        let .Some(explicit) = take_bits(specific, start, end, bits, 24) else { return .None }
+        sample_rate = explicit.0
+        bits = explicit.1
+    } else {
+        if freq.0.to_u64() >= SAMPLE_RATES.len() {
+            return .None
+        }
+        sample_rate = SAMPLE_RATES[freq.0.to_u64()]
+    }
+    let .Some(chan) = take_bits(specific, start, end, bits, 4) else { return .None }
+    bits = chan.1
+    let channel_config = chan.0.to_u8()
+    let channels: u32 = if chan.0 == 7 {
+        8
+    } else if chan.0 <= 6 {
+        chan.0
+    } else {
+        0
+    }
+    let profile: u32 = object_type
+    let extension: Option<u32> = .None
+    if object_type == 5 || object_type == 29 {
+        let .Some(ext_freq) = take_bits(specific, start, end, bits, 4) else { return .None }
+        bits = ext_freq.1
+        let extension_rate: u32 = 0
+        if ext_freq.0 == 15 {
+            let .Some(explicit) = take_bits(specific, start, end, bits, 24) else { return .None }
+            extension_rate = explicit.0
+            bits = explicit.1
+        } else {
+            if ext_freq.0.to_u64() >= SAMPLE_RATES.len() {
+                return .None
+            }
+            extension_rate = SAMPLE_RATES[ext_freq.0.to_u64()]
+        }
+        extension = .Some(extension_rate)
+        let .Some(core) = take_bits(specific, start, end, bits, 5) else { return .None }
+        bits = core.1
+        if core.0 == 31 {
+            let .Some(esc) = take_bits(specific, start, end, bits, 6) else { return .None }
+            bits = esc.1
+            profile = 32 + esc.0
+        } else {
+            profile = core.0
+        }
+    }
+    let copy_specific: Vec<u8> = []
+    copy_specific.push_bytes(specific)
+    .Some(AacConfig {
+        object_type: object_type.to_u8(),
+        profile: profile.to_u8(),
+        freq_index: freq_index,
+        channel_config: channel_config,
+        sample_rate: sample_rate,
+        channels: channels,
+        extension_rate: extension,
+        specific: copy_specific,
+    })
+}
+
+/// The AAC sampling-frequency table (ISO 14496-3, Table 1.18).
+priv const SAMPLE_RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025,
+    8000, 7350,
+]
+
+/// Reads `count` bits from a bit offset, returning the value and the next
+/// bit offset.
+priv fn take_bits(data: [u8], start: u64, end: u64, bit: u64, count: u64) -> Option<(u32, u64)> {
+    let value: u32 = 0
+    let i: u64 = 0
+    while i < count {
+        let at = bit + i
+        let byte_index = start + at / 8
+        if byte_index >= end {
+            return .None
+        }
+        let shift = (7 - (at % 8)).to_u8()
+        let bit_value = ((data[byte_index] >> shift) & 1).to_u32()
+        value = (value << 1) | bit_value
+        i += 1
+    }
+    .Some((value, bit + count))
+}
+
+priv fn parse_stts(data: [u8], stts: Box) -> Option<Vec<SttsEntry>> {
+    let at = stts.content_start()
+    let end = stts.content_end()
+    if end - at < 8 {
+        return .None
+    }
+    let count = u32_at(data, at + 4)?.to_u64()
+    if count > (end - at - 8) / 8 {
+        return .None
+    }
+    let out: Vec<SttsEntry> = []
+    let i: u64 = 0
+    while i < count {
+        let pos = at + 8 + i * 8
+        out.push(SttsEntry {
+            count: u32_at(data, pos)?,
+            delta: u32_at(data, pos + 4)?,
+        })
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_stsc(data: [u8], stsc: Box) -> Option<Vec<StscEntry>> {
+    let at = stsc.content_start()
+    let end = stsc.content_end()
+    if end - at < 8 {
+        return .None
+    }
+    let count = u32_at(data, at + 4)?.to_u64()
+    if count > (end - at - 8) / 12 {
+        return .None
+    }
+    let out: Vec<StscEntry> = []
+    let i: u64 = 0
+    while i < count {
+        let pos = at + 8 + i * 12
+        out.push(StscEntry {
+            first_chunk: u32_at(data, pos)?,
+            samples_per_chunk: u32_at(data, pos + 4)?,
+            description: u32_at(data, pos + 8)?,
+        })
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_chunk_offsets(data: [u8], box: Box, width: u64) -> Option<Vec<u64>> {
+    let at = box.content_start()
+    let end = box.content_end()
+    if end - at < 8 {
+        return .None
+    }
+    let count = u32_at(data, at + 4)?.to_u64()
+    if count > (end - at - 8) / width {
+        return .None
+    }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < count {
+        let pos = at + 8 + i * width
+        if width == 8 {
+            out.push(u64_at(data, pos)?)
+        } else {
+            out.push(u32_at(data, pos)?.to_u64())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_stsz(data: [u8], stsz: Box) -> Option<Vec<u32>> {
+    let at = stsz.content_start()
+    let end = stsz.content_end()
+    if end - at < 12 {
+        return .None
+    }
+    let fixed = u32_at(data, at + 4)?
+    let count = u32_at(data, at + 8)?.to_u64()
+    if count > MAX_SAMPLES {
+        return .None
+    }
+    let out: Vec<u32> = []
+    if fixed != 0 {
+        let i: u64 = 0
+        while i < count {
+            out.push(fixed)
+            i += 1
+        }
+    } else {
+        if count > (end - at - 12) / 4 {
+            return .None
+        }
+        let i: u64 = 0
+        while i < count {
+            out.push(u32_at(data, at + 12 + i * 4)?)
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_stss(data: [u8], stss: Box) -> Option<Vec<u32>> {
+    let at = stss.content_start()
+    let end = stss.content_end()
+    if end - at < 8 {
+        return .None
+    }
+    let count = u32_at(data, at + 4)?.to_u64()
+    if count > (end - at - 8) / 4 {
+        return .None
+    }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(u32_at(data, at + 8 + i * 4)?)
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Expands the sample tables into per-sample offsets, sizes and decode times.
+priv fn build_samples(t: Track) -> Option<Vec<Sample>> {
+    let count = t.sample_sizes.len()
+    if count == 0 {
+        return .Some([])
+    }
+    if t.stsc.len() == 0 || t.chunk_offsets.len() == 0 {
+        return .None
+    }
+    if t.stsc[0].first_chunk > 1 {
+        return .None
+    }
+    let starts: Vec<u64> = []
+    let durations: Vec<u64> = []
+    let time: u64 = 0
+    for entry in t.stts {
+        let per_entry = entry.count.to_u64()
+        let the_delta = entry.delta.to_u64()
+        let i: u64 = 0
+        while i < per_entry && starts.len() < count {
+            starts.push(time)
+            durations.push(the_delta)
+            time += the_delta
+            i += 1
+        }
+    }
+    if starts.len() != count {
+        return .None
+    }
+    let sync_set: Map<u32, bool> = Map.new()
+    for number in t.sync_samples {
+        sync_set.insert(number, true)
+    }
+    let out: Vec<Sample> = []
+    let next_sample: u64 = 0
+    let entry_index: u64 = 0
+    let chunk_index: u64 = 0
+    while chunk_index < t.chunk_offsets.len() && next_sample < count {
+        let chunk_number = (chunk_index + 1).to_u32()
+        while entry_index + 1 < t.stsc.len()
+            && t.stsc[entry_index + 1].first_chunk <= chunk_number
+        {
+            entry_index += 1
+        }
+        let per_chunk = t.stsc[entry_index].samples_per_chunk.to_u64()
+        let description = t.stsc[entry_index].description
+        let offset = t.chunk_offsets[chunk_index]
+        let in_chunk: u64 = 0
+        while in_chunk < per_chunk && next_sample < count {
+            let size = t.sample_sizes[next_sample]
+            let number = (next_sample + 1).to_u32()
+            let is_sync = if t.sync_samples.len() == 0 {
+                true
+            } else {
+                sync_set.contains(number)
+            }
+            out.push(Sample {
+                index: number,
+                offset: offset,
+                size: size,
+                dts: starts[next_sample],
+                duration: durations[next_sample],
+                chunk: chunk_number,
+                description: description,
+                sync: is_sync,
+            })
+            offset += size.to_u64()
+            next_sample += 1
+            in_chunk += 1
+        }
+        chunk_index += 1
+    }
+    if next_sample != count {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn u8_at(data: [u8], at: u64) -> Option<u8> {
+    if at >= data.len() {
+        return .None
+    }
+    .Some(data[at])
+}
+
+priv fn u16_at(data: [u8], at: u64) -> Option<u16> {
+    if at > data.len() || data.len() - at < 2 {
+        return .None
+    }
+    .Some(std.bytes.load_u16_be(data, at))
+}
+
+priv fn u32_at(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    .Some(std.bytes.load_u32_be(data, at))
+}
+
+priv fn u64_at(data: [u8], at: u64) -> Option<u64> {
+    if at > data.len() || data.len() - at < 8 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_be(data, at))
+}
+
+priv fn find_in(data: [u8], from: u64, to: u64, kind: str) -> Option<Box> {
+    let list = parse_boxes_in(data, from, to)?
+    for b in list {
+        if b.kind == kind {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+// Test builders: a small MP4 with an H.264 picture track and an AAC sound
+// track, laid out with `ftyp`, then `mdat`, then `moov`.
+
+priv fn put_box(kind: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be((8 + payload.len()).to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn descriptor(tag: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(tag)
+    out.push_byte(payload.len().to_u8())
+    out.push_bytes(payload)
+    out
+}
+
+priv fn tkhd_box(id: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(id)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    put_box(b"tkhd", body)
+}
+
+priv fn mdhd_box(timescale: u32, duration: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(timescale)
+    body.push_u32_be(duration)
+    body.push_u16_be(0)
+    body.push_u16_be(0)
+    put_box(b"mdhd", body)
+}
+
+priv fn hdlr_box(handler: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_bytes(handler)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_byte(0)
+    put_box(b"hdlr", body)
+}
+
+priv fn avcc_box() -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_byte(1)
+    body.push_byte(0x64)
+    body.push_byte(0)
+    body.push_byte(0x1F)
+    body.push_byte(0xFF)
+    body.push_byte(0xE1)
+    body.push_u16_be(4)
+    body.push_bytes([0x67, 0x64, 0x00, 0x1F])
+    body.push_byte(1)
+    body.push_u16_be(4)
+    body.push_bytes([0x68, 0xEE, 0x3C, 0x80])
+    put_box(b"avcC", body)
+}
+
+priv fn visual_entry(width: u16, height: u16) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes([0, 0, 0, 0, 0, 0])
+    body.push_u16_be(1)
+    body.push_u16_be(0)
+    body.push_u16_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u16_be(width)
+    body.push_u16_be(height)
+    body.push_u32_be(0x0048_0000)
+    body.push_u32_be(0x0048_0000)
+    body.push_u32_be(0)
+    body.push_u16_be(1)
+    let i: u64 = 0
+    while i < 32 {
+        body.push_byte(0)
+        i += 1
+    }
+    body.push_u16_be(24)
+    body.push_u16_be(0xFFFF)
+    body.push_bytes(avcc_box())
+    put_box(b"avc1", body)
+}
+
+priv fn esds_box() -> Vec<u8> {
+    let dsi_payload: Vec<u8> = []
+    dsi_payload.push_byte(0x11)
+    dsi_payload.push_byte(0x90)
+    let dsi = descriptor(5, dsi_payload)
+    let dec_payload: Vec<u8> = []
+    dec_payload.push_byte(0x40)
+    dec_payload.push_byte(0x15)
+    dec_payload.push_u24_be(0)
+    dec_payload.push_u32_be(0)
+    dec_payload.push_u32_be(0)
+    dec_payload.push_bytes(dsi)
+    let dec = descriptor(4, dec_payload)
+    let es_payload: Vec<u8> = []
+    es_payload.push_u16_be(1)
+    es_payload.push_byte(0)
+    es_payload.push_bytes(dec)
+    let es = descriptor(3, es_payload)
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_bytes(es)
+    put_box(b"esds", body)
+}
+
+priv fn audio_entry() -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes([0, 0, 0, 0, 0, 0])
+    body.push_u16_be(1)
+    body.push_u16_be(0)
+    body.push_u16_be(0)
+    body.push_u32_be(0)
+    body.push_u16_be(2)
+    body.push_u16_be(16)
+    body.push_u16_be(0)
+    body.push_u16_be(0)
+    body.push_u32_be(48_000 << 16)
+    body.push_bytes(esds_box())
+    put_box(b"mp4a", body)
+}
+
+priv fn stsd_box(entry: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(1)
+    body.push_bytes(entry)
+    put_box(b"stsd", body)
+}
+
+priv fn stts_box(count: u32, delta: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(1)
+    body.push_u32_be(count)
+    body.push_u32_be(delta)
+    put_box(b"stts", body)
+}
+
+priv fn stsc_box(first_chunk: u32, per_chunk: u32, description: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(1)
+    body.push_u32_be(first_chunk)
+    body.push_u32_be(per_chunk)
+    body.push_u32_be(description)
+    put_box(b"stsc", body)
+}
+
+priv fn stco_box(offsets: Vec<u32>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(offsets.len().to_u32())
+    for offset in offsets {
+        body.push_u32_be(offset)
+    }
+    put_box(b"stco", body)
+}
+
+priv fn stsz_variable_box(sizes: Vec<u32>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(0)
+    body.push_u32_be(sizes.len().to_u32())
+    for size in sizes {
+        body.push_u32_be(size)
+    }
+    put_box(b"stsz", body)
+}
+
+priv fn stsz_fixed_box(size: u32, count: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(size)
+    body.push_u32_be(count)
+    put_box(b"stsz", body)
+}
+
+priv fn stss_box(samples: Vec<u32>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u32_be(0)
+    body.push_u32_be(samples.len().to_u32())
+    for sample in samples {
+        body.push_u32_be(sample)
+    }
+    put_box(b"stss", body)
+}
+
+priv fn trak_box(id: u32, timescale: u32, duration: u32, handler: [u8], stbl: Vec<u8>) -> Vec<u8> {
+    let minf_body: Vec<u8> = []
+    minf_body.push_bytes(stbl)
+    let mdia_body: Vec<u8> = []
+    mdia_body.push_bytes(mdhd_box(timescale, duration))
+    mdia_body.push_bytes(hdlr_box(handler))
+    mdia_body.push_bytes(put_box(b"minf", minf_body))
+    let body: Vec<u8> = []
+    body.push_bytes(tkhd_box(id))
+    body.push_bytes(put_box(b"mdia", mdia_body))
+    put_box(b"trak", body)
+}
+
+priv fn video_trak_box() -> Vec<u8> {
+    let stbl: Vec<u8> = []
+    stbl.push_bytes(stsd_box(visual_entry(320, 180)))
+    stbl.push_bytes(stts_box(3, 1000))
+    stbl.push_bytes(stsc_box(1, 2, 1))
+    stbl.push_bytes(stco_box([24, 54]))
+    stbl.push_bytes(stsz_variable_box([10, 20, 30]))
+    stbl.push_bytes(stss_box([1, 3]))
+    trak_box(1, 1000, 3000, b"vide", put_box(b"stbl", stbl))
+}
+
+priv fn audio_trak_box() -> Vec<u8> {
+    let stbl: Vec<u8> = []
+    stbl.push_bytes(stsd_box(audio_entry()))
+    stbl.push_bytes(stts_box(2, 1024))
+    stbl.push_bytes(stsc_box(1, 2, 1))
+    stbl.push_bytes(stco_box([84]))
+    stbl.push_bytes(stsz_fixed_box(100, 2))
+    trak_box(2, 48_000, 48_000, b"soun", put_box(b"stbl", stbl))
+}
+
+priv fn repeated_byte(value: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(value)
+        i += 1
+    }
+    out
+}
+
+priv fn synthetic_mdat() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(repeated_byte(0x11, 10))
+    out.push_bytes(repeated_byte(0x22, 20))
+    out.push_bytes(repeated_byte(0x33, 30))
+    out.push_bytes(repeated_byte(0x44, 100))
+    out.push_bytes(repeated_byte(0x55, 100))
+    out
+}
+
+priv fn synthetic_file() -> Vec<u8> {
+    let ftyp_body: Vec<u8> = []
+    ftyp_body.push_bytes(b"isom")
+    ftyp_body.push_u32_be(0)
+    let moov_body: Vec<u8> = []
+    moov_body.push_bytes(video_trak_box())
+    moov_body.push_bytes(audio_trak_box())
+    let file: Vec<u8> = []
+    file.push_bytes(put_box(b"ftyp", ftyp_body))
+    file.push_bytes(put_box(b"mdat", synthetic_mdat()))
+    file.push_bytes(put_box(b"moov", moov_body))
+    file
+}
+
+test "boxes read normal, large and to-the-end sizes" {
+    let file = synthetic_file()
+    let top = parse_boxes(file) ?? []
+    assert top.len() == 3
+    assert top[0].kind == "ftyp"
+    assert top[1].kind == "mdat"
+    assert top[2].kind == "moov"
+    assert top[0].size == 16
+    assert top[1].content_start() == 24
+    assert top[1].content_end() == 284
+    assert top[2].offset == 284
+    assert top[2].content_end() == file.len()
+
+    let data: Vec<u8> = []
+    data.push_u32_be(1)
+    data.push_bytes(b"free")
+    data.push_u64_be(20)
+    data.push_bytes([1, 2, 3, 4])
+    data.push_u32_be(0)
+    data.push_bytes(b"skip")
+    data.push_bytes([9, 9, 9])
+    let boxes = parse_boxes(data) ?? []
+    assert boxes.len() == 2
+    assert boxes[0].kind == "free"
+    assert boxes[0].header == 16
+    assert boxes[0].size == 20
+    assert boxes[0].content_start() == 16
+    assert boxes[1].kind == "skip"
+    assert boxes[1].size == 11
+    assert boxes[1].content_end() == data.len()
+}
+
+test "boxes reject truncated and undersized headers" {
+    let short: Vec<u8> = [0, 0, 0]
+    assert parse_boxes(short) is .None
+    let truncated: Vec<u8> = []
+    truncated.push_u32_be(100)
+    truncated.push_bytes(b"moov")
+    assert parse_boxes(truncated) is .None
+    let tiny: Vec<u8> = []
+    tiny.push_u32_be(4)
+    tiny.push_bytes(b"free")
+    assert parse_boxes(tiny) is .None
+}
+
+test "the video track's sample table and H.264 metadata are read" {
+    let file = synthetic_file()
+    let mp4 = parse(file) ?? Mp4 {}
+    assert mp4.tracks.len() == 2
+    assert mp4.has_mdat
+    assert mp4.mdat_start == 24
+    assert mp4.mdat_end == 284
+
+    let video = mp4.video() ?? Track {}
+    assert video.id == 1
+    assert video.kind == .Video
+    assert video.codec == "avc1"
+    assert video.timescale == 1000
+    assert video.duration == 3000
+    assert video.width == 320
+    assert video.height == 180
+    assert video.sample_count == 3
+    assert video.samples.len() == 3
+
+    let first = video.samples[0].clone()
+    assert first.index == 1
+    assert first.offset == 24
+    assert first.size == 10
+    assert first.dts == 0
+    assert first.duration == 1000
+    assert first.chunk == 1
+    assert first.description == 1
+    assert first.sync
+
+    let second = video.samples[1].clone()
+    assert second.index == 2
+    assert second.offset == 34
+    assert second.size == 20
+    assert second.dts == 1000
+    assert !second.sync
+
+    let third = video.samples[2].clone()
+    assert third.index == 3
+    assert third.offset == 54
+    assert third.size == 30
+    assert third.dts == 2000
+    assert third.chunk == 2
+    assert third.sync
+
+    let avc = video.avc ?? AvcConfig {}
+    assert avc.profile == 0x64
+    assert avc.compatibility == 0
+    assert avc.level == 0x1F
+    assert avc.length_size == 4
+    assert avc.sps == [0x67, 0x64, 0x00, 0x1F]
+    assert avc.pps == [0x68, 0xEE, 0x3C, 0x80]
+
+    let payload = extract(file, second) ?? []
+    assert payload.len() == 20
+    assert payload[0] == 0x22
+    assert payload[19] == 0x22
+    let third_payload = Track.extract(video, file, 3) ?? []
+    assert third_payload == repeated_byte(0x33, 30)
+    assert Track.extract(video, file, 0) is .None
+    assert Track.extract(video, file, 4) is .None
+}
+
+test "the sound track's fixed sizes and AAC config are read" {
+    let file = synthetic_file()
+    let mp4 = parse(file) ?? Mp4 {}
+    let audio = mp4.audio() ?? Track {}
+    assert audio.id == 2
+    assert audio.kind == .Audio
+    assert audio.codec == "mp4a"
+    assert audio.timescale == 48_000
+    assert audio.duration == 48_000
+    assert audio.channels == 2
+    assert audio.sample_rate == 48_000
+    assert audio.sample_count == 2
+    assert audio.samples.len() == 2
+    assert audio.sync_samples.len() == 0
+
+    let first = audio.samples[0].clone()
+    assert first.offset == 84
+    assert first.size == 100
+    assert first.dts == 0
+    assert first.duration == 1024
+    assert first.chunk == 1
+    assert first.sync
+
+    let second = audio.samples[1].clone()
+    assert second.index == 2
+    assert second.offset == 184
+    assert second.dts == 1024
+    assert second.sync
+
+    let aac = audio.aac ?? AacConfig {}
+    assert aac.object_type == 2
+    assert aac.profile == 2
+    assert aac.freq_index == 3
+    assert aac.channel_config == 2
+    assert aac.sample_rate == 48_000
+    assert aac.channels == 2
+    assert aac.extension_rate is .None
+    assert aac.specific == [0x11, 0x90]
+
+    let payload = Track.extract(audio, file, 1) ?? []
+    assert payload.len() == 100
+    assert payload[0] == 0x44
+    assert payload[99] == 0x44
+}
+
+test "HE-AAC names its AAC-LC core and extension rate" {
+    let specific: Vec<u8> = [0x2B, 0x11, 0x88]
+    let aac = parse_audio_specific(specific) ?? AacConfig {}
+    assert aac.object_type == 5
+    assert aac.profile == 2
+    assert aac.freq_index == 6
+    assert aac.sample_rate == 24_000
+    assert aac.extension_rate is .Some(48000)
+    assert aac.channels == 2
+    assert aac.specific == [0x2B, 0x11, 0x88]
+    assert parse_audio_specific([0x11]) is .None
+}
+
+test "a missing or inconsistent sample table is rejected" {
+    let file = synthetic_file()
+    let mp4 = parse(file) ?? Mp4 {}
+    let video = mp4.video() ?? Track {}
+    assert Track.sample(video, 1) is .Some(_)
+    assert Track.sample(video, 0) is .None
+    assert extract(file, Sample { offset: 10000, size: 10 }) is .None
+    assert parse([0, 1, 2, 3]) is .None
+}
+

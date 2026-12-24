@@ -1,0 +1,997 @@
+//! Opus packet and frame bookkeeping, ported from RFC 6716 and libopus's
+//! framing layer.
+//!
+//! Covers the TOC byte, mode/bandwidth tables, frame sizing, packet codes 0–3
+//! (including VBR lengths and padding), decoder state scaffolding for SILK and
+//! CELT, resampling between Opus's internal rates and 48 kHz, and PCM output.
+//!
+//! Skipped for now, because they need the entropy decoder and codec DSP:
+//! - the range decoder (`ec_dec`) and all bit-level header parsing that uses
+//!   it (SILK VAD/LBRR flags, stereo prediction weights, CELT silence and
+//!   postfilter flags);
+//! - SILK excitation, LPC/LTP synthesis and stereo mid/side processing;
+//! - CELT PVQ, band energy, MDCT and inverse transform, and pitch postfilter;
+//! - redundant frames, FEC, packet-loss concealment and the transition
+//!   crossfades between modes;
+//! - OGG framing and the native `opus` decoder calls.
+//!
+//! [`SilkState`] and [`CeltState`] carry the per-packet configuration the DSP
+//! will need, and [`decode_packet`] validates a packet and produces silent PCM
+//! of the right rate, channel shape and length until those pieces land.
+
+namespace zapfast_ui.opus
+
+/// The rate every decoded Opus stream is delivered at.
+pub const RATE: u32 = 48_000
+/// Opus frames last at most 120 ms.
+pub const MAX_FRAME_MS: u64 = 120
+/// 120 ms of mono samples at [`RATE`].
+pub const MAX_PACKET_SAMPLES: u64 = 5_760
+/// The longest single Opus frame: 60 ms at [`RATE`].
+pub const MAX_FRAME_SAMPLES: u64 = 2_880
+/// Largest encoded frame, as Opus's frame length parser allows.
+pub const MAX_FRAME_BYTES: u64 = 1_275
+/// Most frames a 120 ms packet can carry: 48 frames of 2.5 ms.
+pub const MAX_FRAMES: u64 = 48
+/// CELT's MDCT overlap, 2.5 ms at [`RATE`].
+pub const CELT_OVERLAP: u64 = 120
+
+/// Which coding layer an Opus configuration selects.
+@derive(Copy, Eq)
+pub enum Mode {
+    Silk,
+    Hybrid,
+    Celt,
+}
+
+/// The bandwidth an Opus configuration covers.
+@derive(Copy, Eq)
+pub enum Bandwidth {
+    Narrow,
+    Medium,
+    Wide,
+    SuperWide,
+    Full,
+}
+
+/// One encoded frame inside a packet: its byte range in the packet.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub offset: u64 = 0,
+    pub len: u64 = 0,
+}
+
+/// A validated Opus packet and how its frames are laid out.
+pub struct Packet {
+    pub toc: u8 = 0,
+    pub config: u8 = 0,
+    pub mode: Mode = .Silk,
+    pub bandwidth: Bandwidth = .Narrow,
+    pub stereo: bool = false,
+    pub code: u8 = 0,
+    /// Samples in one frame at [`RATE`].
+    pub frame_samples: u64 = 0,
+    /// Total samples per channel at [`RATE`].
+    pub samples: u64 = 0,
+    pub frames: Vec<Frame> = [],
+}
+
+/// The coding mode a configuration number selects.
+pub fn config_mode(config: u8) -> Mode {
+    if config > 31 {
+        return .Silk
+    }
+    if config >= 16 {
+        .Celt
+    } else if config >= 12 {
+        .Hybrid
+    } else {
+        .Silk
+    }
+}
+
+/// The bandwidth a configuration number covers.
+pub fn config_bandwidth(config: u8) -> Bandwidth {
+    if config > 31 {
+        return .Narrow
+    }
+    if config >= 16 {
+        let band = (config - 16) / 4
+        if band == 0 {
+            .Narrow
+        } else if band == 1 {
+            .Wide
+        } else if band == 2 {
+            .SuperWide
+        } else {
+            .Full
+        }
+    } else if config >= 12 {
+        if config >= 14 {
+            .Full
+        } else {
+            .SuperWide
+        }
+    } else {
+        let band = config / 4
+        if band == 0 {
+            .Narrow
+        } else if band == 1 {
+            .Medium
+        } else {
+            .Wide
+        }
+    }
+}
+
+/// Samples in one Opus frame at [`RATE`] for `config`.
+pub fn frame_samples(config: u8) -> u64 {
+    if config > 31 {
+        return 0
+    }
+    let index = (config & 3).to_u64()
+    if config >= 16 {
+        // CELT: 2.5, 5, 10 and 20 ms.
+        return (RATE.to_u64() << index) / 400
+    }
+    if config >= 12 {
+        // Hybrid: 10 or 20 ms; the configuration's low bit selects 20 ms.
+        if (config & 1) != 0 {
+            return 960
+        }
+        return 480
+    }
+    // SILK: 10, 20, 40 and 60 ms.
+    if index == 3 {
+        return MAX_FRAME_SAMPLES
+    }
+    (RATE.to_u64() << index) / 100
+}
+
+/// How many frames of `config` fit in Opus's 120 ms packet limit.
+pub fn max_frames(config: u8) -> u64 {
+    let per_frame = frame_samples(config)
+    if per_frame == 0 {
+        return 0
+    }
+    std.num.min(MAX_PACKET_SAMPLES / per_frame, MAX_FRAMES)
+}
+
+/// Channels in a packet's TOC byte: bit 2 selects stereo.
+pub fn packet_channels(toc: u8) -> u64 {
+    if (toc & 0x04) != 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// SILK's internal sample rate for a mode/bandwidth configuration.
+pub fn silk_internal_rate(config: u8) -> u32 {
+    if config_mode(config) == .Celt {
+        return 0
+    }
+    let bandwidth = config_bandwidth(config)
+    if bandwidth == .Narrow {
+        8_000
+    } else if bandwidth == .Medium {
+        12_000
+    } else {
+        16_000
+    }
+}
+
+/// Duration of one SILK subframe in milliseconds: always 10 or 20 ms.
+pub fn silk_frame_ms(config: u8) -> u64 {
+    if config_mode(config) == .Celt {
+        return 0
+    }
+    let total = frame_samples(config) * 1000 / RATE.to_u64()
+    if total >= 40 {
+        20
+    } else {
+        total
+    }
+}
+
+/// SILK frames carried by one Opus frame: 1 for 10/20 ms, 2 for 40 ms and
+/// 3 for 60 ms.
+pub fn silk_frames_per_packet(config: u8) -> u64 {
+    let total = frame_samples(config) * 1000 / RATE.to_u64()
+    let each = silk_frame_ms(config)
+    if each == 0 {
+        0
+    } else {
+        total / each
+    }
+}
+
+/// SILK subframes per SILK frame: two for 10 ms, four otherwise.
+pub fn silk_subframes(config: u8) -> u64 {
+    if silk_frame_ms(config) == 10 {
+        2
+    } else {
+        4
+    }
+}
+
+/// One packet's SILK decoder parameters, kept across its frames.
+pub struct SilkState {
+    pub channels: u64 = 1,
+    pub internal_rate: u32 = 16_000,
+    /// SILK frames in one Opus frame.
+    pub frames_per_packet: u64 = 1,
+    pub subframes: u64 = 4,
+    /// Samples in one SILK frame at [`SilkState.internal_rate`].
+    pub frame_length: u64 = 320,
+}
+
+/// Builds the SILK configuration a packet starts with.
+pub fn silk_state(config: u8, channels: u64) -> SilkState {
+    let rate = silk_internal_rate(config)
+    let frame_ms = silk_frame_ms(config)
+    SilkState {
+        channels: std.num.max(channels, 1),
+        internal_rate: rate,
+        frames_per_packet: silk_frames_per_packet(config),
+        subframes: silk_subframes(config),
+        frame_length: rate.to_u64() * frame_ms / 1000,
+    }
+}
+
+/// One packet's CELT decoder parameters.
+pub struct CeltState {
+    pub channels: u64 = 1,
+    /// First band CELT decodes; 17 when SILK fills the lower bands.
+    pub start_band: u64 = 0,
+    /// Last CELT band, from the packet bandwidth.
+    pub end_band: u64 = 21,
+    /// MDCT overlap in samples at [`RATE`].
+    pub overlap: u64 = CELT_OVERLAP,
+    /// Samples CELT decodes for one Opus frame, capped at 20 ms.
+    pub frame_size: u64 = 960,
+}
+
+/// Builds the CELT configuration a packet starts with.
+pub fn celt_state(mode: Mode, bandwidth: Bandwidth, channels: u64, samples: u64) -> CeltState {
+    let end_band = if bandwidth == .Narrow {
+        13
+    } else if bandwidth == .Medium || bandwidth == .Wide {
+        17
+    } else if bandwidth == .SuperWide {
+        19
+    } else {
+        21
+    }
+    CeltState {
+        channels: std.num.max(channels, 1),
+        start_band: if mode == .Celt { 0 } else { 17 },
+        end_band: end_band,
+        overlap: CELT_OVERLAP,
+        frame_size: std.num.min(samples, 960),
+    }
+}
+
+/// Reads one Opus frame length at `at`, returning the length and how many
+/// bytes the length itself used.
+priv fn parse_size(bytes: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    if at >= limit {
+        return .None
+    }
+    let first = bytes[at].to_u64()
+    if first < 252 {
+        return .Some((first, 1))
+    }
+    if at + 1 >= limit {
+        return .None
+    }
+    let second = bytes[at + 1].to_u64()
+    .Some((4 * second + first, 2))
+}
+
+/// Parses and validates an Opus packet. Returns `None` when the TOC, frame
+/// layout, sizes or duration are invalid.
+pub fn parse_packet(bytes: [u8]) -> Option<Packet> {
+    let total = bytes.len()
+    if total == 0 {
+        return .None
+    }
+    let toc = bytes[0]
+    let toc_value = toc.to_u64()
+    let config = ((toc_value >> 3) & 0x1f).to_u8()
+    let code = toc_value & 0x03
+    let stereo = ((toc_value >> 2) & 0x01) != 0
+    let per_frame = frame_samples(config)
+    if per_frame == 0 {
+        return .None
+    }
+    let mode = config_mode(config)
+    let bandwidth = config_bandwidth(config)
+    let frames: Vec<Frame> = []
+    if code == 0 {
+        let size = total - 1
+        if size > MAX_FRAME_BYTES {
+            return .None
+        }
+        frames.push(Frame { offset: 1, len: size })
+    } else if code == 1 {
+        let payload = total - 1
+        if payload % 2 != 0 {
+            return .None
+        }
+        let size = payload / 2
+        if size > MAX_FRAME_BYTES {
+            return .None
+        }
+        frames.push(Frame { offset: 1, len: size })
+        frames.push(Frame { offset: 1 + size, len: size })
+    } else if code == 2 {
+        if total < 2 {
+            return .None
+        }
+        let parsed = parse_size(bytes, 1, total)?
+        let first = parsed.0
+        let used = parsed.1
+        if first > MAX_FRAME_BYTES {
+            return .None
+        }
+        let data_start = 1 + used
+        let payload = total - data_start
+        if first > payload {
+            return .None
+        }
+        let second = payload - first
+        if second > MAX_FRAME_BYTES {
+            return .None
+        }
+        frames.push(Frame { offset: data_start, len: first })
+        frames.push(Frame { offset: data_start + first, len: second })
+    } else {
+        if total < 2 {
+            return .None
+        }
+        let header = bytes[1].to_u64()
+        let vbr = (header & 0x80) != 0
+        let has_padding = (header & 0x40) != 0
+        let count = header & 0x3f
+        if count == 0 || count > max_frames(config) {
+            return .None
+        }
+        let at: u64 = 2
+        let pad: u64 = 0
+        if has_padding {
+            let padding_done = false
+            while !padding_done {
+                if at >= total {
+                    return .None
+                }
+                let padding = bytes[at].to_u64()
+                at += 1
+                if padding == 255 {
+                    pad += 254
+                } else {
+                    pad += padding
+                    padding_done = true
+                }
+            }
+        }
+        if pad > total - at {
+            return .None
+        }
+        let data_end = total - pad
+        let span = data_end - at
+        if vbr {
+            let remaining = span
+            for _ in 0..(count - 1) {
+                let parsed = parse_size(bytes, at, data_end)?
+                let length = parsed.0
+                let used = parsed.1
+                if length > MAX_FRAME_BYTES {
+                    return .None
+                }
+                if used > remaining || length > remaining - used {
+                    return .None
+                }
+                at += used
+                remaining -= used + length
+                frames.push(Frame { offset: at, len: length })
+                at += length
+            }
+            if remaining > MAX_FRAME_BYTES {
+                return .None
+            }
+            frames.push(Frame { offset: at, len: remaining })
+        } else {
+            if span % count != 0 {
+                return .None
+            }
+            let size = span / count
+            if size > MAX_FRAME_BYTES {
+                return .None
+            }
+            for index in 0..count {
+                frames.push(Frame { offset: at + index * size, len: size })
+            }
+        }
+    }
+    let samples = per_frame * frames.len()
+    if samples > MAX_PACKET_SAMPLES {
+        return .None
+    }
+    .Some(Packet {
+        toc: toc,
+        config: config,
+        mode: mode,
+        bandwidth: bandwidth,
+        stereo: stereo,
+        code: code.to_u8(),
+        frame_samples: per_frame,
+        samples: samples,
+        frames: frames,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Decoder scaffolding
+// ---------------------------------------------------------------------------
+
+/// Interleaved float PCM at a known rate and channel count.
+pub struct Pcm {
+    pub rate: u32 = RATE,
+    pub channels: u64 = 1,
+    pub samples: Vec<f32> = [],
+}
+
+/// An empty PCM buffer for `channels` at [`RATE`].
+pub fn Pcm.new(channels: u64) -> Pcm {
+    Pcm {
+        rate: RATE,
+        channels: std.num.max(channels, 1),
+        samples: [],
+    }
+}
+
+/// Frames (sample groups across channels) in a PCM buffer.
+pub fn Pcm.frame_count(p: Pcm) -> u64 {
+    if p.channels == 0 {
+        return 0
+    }
+    p.samples.len() / p.channels
+}
+
+/// Length of a PCM buffer in whole milliseconds.
+pub fn Pcm.duration_ms(p: Pcm) -> u64 {
+    if p.rate == 0 {
+        return 0
+    }
+    p.frame_count() * 1000 / p.rate.to_u64()
+}
+
+/// Converts PCM to interleaved 16-bit samples, clamping to full scale.
+pub fn Pcm.to_i16(p: Pcm) -> Vec<i16> {
+    pcm_to_i16(p.samples)
+}
+
+/// The per-stream decoder state carried from packet to packet.
+pub struct Decoder {
+    pub channels: u64 = 1,
+    pub rate: u32 = RATE,
+    pub previous_mode: Option<Mode> = .None,
+    pub previous_redundancy: bool = false,
+    pub silk: SilkState = SilkState {},
+    pub celt: CeltState = CeltState {},
+}
+
+/// A decoder for mono or stereo output at [`RATE`].
+pub fn Decoder.new(channels: u64) -> Decoder {
+    Decoder {
+        channels: if channels >= 2 { 2 } else { 1 },
+        rate: RATE,
+        previous_mode: .None,
+        previous_redundancy: false,
+        silk: SilkState {},
+        celt: CeltState {},
+    }
+}
+
+/// Decodes one packet into interleaved PCM. The frame layout is validated;
+/// until the SILK/CELT synthesis is ported, each frame is rendered as silence
+/// of the correct shape.
+pub fn Decoder.decode_packet(mut d: Decoder, bytes: [u8]) -> Option<Pcm> {
+    let packet = parse_packet(bytes)?
+    let stream_channels = packet_channels(packet.toc)
+    let mode = packet.mode
+    let bandwidth = packet.bandwidth
+    let config = packet.config
+    let per_frame = packet.frame_samples
+    if mode != .Celt {
+        d.silk = silk_state(config, stream_channels)
+    }
+    if mode != .Silk {
+        d.celt = celt_state(mode, bandwidth, stream_channels, per_frame)
+    }
+    let samples: Vec<f32> = []
+    for index in 0..packet.frames.len() {
+        let frame = packet.frames[index]
+        let rendered = decode_frame(
+            mode,
+            d.silk.clone(),
+            d.celt.clone(),
+            stream_channels,
+            d.channels,
+            per_frame,
+            frame.len,
+        )
+        for sample in rendered {
+            samples.push(sample)
+        }
+    }
+    d.previous_mode = .Some(mode)
+    d.previous_redundancy = false
+    .Some(Pcm {
+        rate: d.rate,
+        channels: d.channels,
+        samples: samples,
+    })
+}
+
+/// Decodes one packet with a fresh mono or stereo decoder.
+pub fn decode_packet(bytes: [u8], channels: u64) -> Option<Pcm> {
+    let decoder = Decoder.new(channels)
+    decoder.decode_packet(bytes)
+}
+
+/// Routes one frame through the selected mode's scaffold, then resamples and
+/// remixes it to the decoder's output layout.
+priv fn decode_frame(
+    mode: Mode,
+    silk: SilkState,
+    celt: CeltState,
+    stream_channels: u64,
+    output_channels: u64,
+    samples: u64,
+    payload_len: u64,
+) -> Vec<f32> {
+    if mode == .Celt {
+        let decoded = celt_decode_frame(celt, payload_len)
+        return fit_channels(decoded, stream_channels, output_channels, samples)
+    }
+    let silk_pcm = silk_decode_frame(silk, payload_len)
+    let upsampled = resample_interleaved(
+        silk_pcm,
+        silk.channels,
+        silk.internal_rate,
+        RATE,
+    )
+    if mode == .Hybrid {
+        let high = celt_decode_frame(celt, payload_len)
+        let mixed = add_buffers(upsampled, high)
+        return fit_channels(mixed, stream_channels, output_channels, samples)
+    }
+    fit_channels(upsampled, stream_channels, output_channels, samples)
+}
+
+/// SILK synthesis scaffold: silence for every SILK frame at the internal rate.
+priv fn silk_decode_frame(silk: SilkState, payload_len: u64) -> Vec<f32> {
+    let total = silk.frame_length * silk.frames_per_packet * silk.channels
+    let out: Vec<f32> = []
+    for _ in 0..total {
+        out.push(0.0)
+    }
+    out
+}
+
+/// CELT synthesis scaffold: silence for the frame's 48 kHz span.
+priv fn celt_decode_frame(celt: CeltState, payload_len: u64) -> Vec<f32> {
+    let total = celt.frame_size * celt.channels
+    let out: Vec<f32> = []
+    for _ in 0..total {
+        out.push(0.0)
+    }
+    out
+}
+
+priv fn add_buffers(a: [f32], b: [f32]) -> Vec<f32> {
+    let count = std.num.max(a.len(), b.len())
+    let out: Vec<f32> = []
+    for index in 0..count {
+        let left = if index < a.len() { a[index] } else { 0.0 }
+        let right = if index < b.len() { b[index] } else { 0.0 }
+        out.push(left + right)
+    }
+    out
+}
+
+/// Remixes and trims one frame to exactly `samples` output frames.
+priv fn fit_channels(
+    interleaved: [f32],
+    from_channels: u64,
+    to_channels: u64,
+    samples: u64,
+) -> Vec<f32> {
+    let out = remix(interleaved, from_channels, to_channels)
+    let expected = samples * to_channels
+    while out.len() < expected {
+        out.push(0.0)
+    }
+    if out.len() > expected {
+        out = out.slice(0, expected)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Resampling and PCM output
+// ---------------------------------------------------------------------------
+
+/// Resamples mono float samples from `from` Hz to `to` Hz with linear
+/// interpolation.
+pub fn resample(input: [f32], from: u32, to: u32) -> Vec<f32> {
+    if input.len() == 0 || from == 0 || to == 0 {
+        return []
+    }
+    if from == to {
+        return input.to_vec()
+    }
+    let ratio = from.to_f64() / to.to_f64()
+    let out_len = std.f64.floor(input.len().to_f64() / ratio).to_u64()
+    let out: Vec<f32> = []
+    for index in 0..out_len {
+        let position = index.to_f64() * ratio
+        let left = std.f64.floor(position).to_u64()
+        let fraction = (position - left.to_f64()).to_f32()
+        let a = input[left]
+        let b = if left + 1 < input.len() {
+            input[left + 1]
+        } else {
+            a
+        }
+        out.push(a + (b - a) * fraction)
+    }
+    out
+}
+
+/// Resamples interleaved mono or stereo samples, keeping channel order.
+pub fn resample_interleaved(input: [f32], channels: u64, from: u32, to: u32) -> Vec<f32> {
+    if channels == 0 || input.len() == 0 {
+        return []
+    }
+    if from == to || (channels != 1 && channels != 2) {
+        return input.to_vec()
+    }
+    if channels == 1 {
+        return resample(input, from, to)
+    }
+    let count = input.len() / 2
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    for index in 0..count {
+        left.push(input[index * 2])
+        right.push(input[index * 2 + 1])
+    }
+    let left_out = resample(left, from, to)
+    let right_out = resample(right, from, to)
+    let frames = std.num.min(left_out.len(), right_out.len())
+    let out: Vec<f32> = []
+    for index in 0..frames {
+        out.push(left_out[index])
+        out.push(right_out[index])
+    }
+    out
+}
+
+/// Changes an interleaved buffer's channel count between mono and stereo.
+pub fn remix(interleaved: [f32], from_channels: u64, to_channels: u64) -> Vec<f32> {
+    if from_channels == to_channels || (from_channels != 1 && from_channels != 2)
+        || (to_channels != 1 && to_channels != 2)
+    {
+        return interleaved.to_vec()
+    }
+    if from_channels == 1 && to_channels == 2 {
+        let out: Vec<f32> = []
+        for sample in interleaved {
+            out.push(sample)
+            out.push(sample)
+        }
+        return out
+    }
+    let pairs = interleaved.len() / 2
+    let out: Vec<f32> = []
+    for index in 0..pairs {
+        out.push((interleaved[index * 2] + interleaved[index * 2 + 1]) * 0.5)
+    }
+    out
+}
+
+/// Clamps one float sample to Opus's full-scale range; NaN becomes silence.
+pub fn clamp_sample(sample: f32) -> f32 {
+    if !std.f32.is_finite(sample) {
+        return 0.0
+    }
+    std.f32.clamp(sample, -1.0, 1.0)
+}
+
+/// Converts interleaved float PCM to 16-bit samples.
+pub fn pcm_to_i16(samples: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for sample in samples {
+        out.push((clamp_sample(sample) * 32767.0).to_i16())
+    }
+    out
+}
+
+priv fn bytes_of(values: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        out.push(value)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "TOC picks mode bandwidth and frame size" {
+    assert config_mode(0) == .Silk
+    assert config_bandwidth(0) == .Narrow
+    assert frame_samples(0) == 480
+    assert config_mode(3) == .Silk
+    assert frame_samples(3) == 2_880
+
+    assert config_mode(4) == .Silk
+    assert config_bandwidth(4) == .Medium
+    assert config_bandwidth(8) == .Wide
+
+    assert config_mode(12) == .Hybrid
+    assert config_bandwidth(12) == .SuperWide
+    assert frame_samples(12) == 480
+    assert frame_samples(13) == 960
+    assert config_mode(14) == .Hybrid
+    assert config_bandwidth(14) == .Full
+    assert frame_samples(14) == 480
+    assert frame_samples(15) == 960
+
+    assert config_mode(16) == .Celt
+    assert config_bandwidth(16) == .Narrow
+    assert frame_samples(16) == 120
+    assert frame_samples(19) == 960
+    assert config_bandwidth(20) == .Wide
+    assert config_bandwidth(24) == .SuperWide
+    assert config_bandwidth(28) == .Full
+    assert config_mode(31) == .Celt
+    assert frame_samples(31) == 960
+    assert frame_samples(32) == 0
+
+    for config in 0..32 {
+        assert frame_samples(config.to_u8()) > 0
+        assert max_frames(config.to_u8()) >= 1
+    }
+}
+
+test "frame sizing fits the 120 ms and 1275 byte limits" {
+    assert max_frames(16) == 48
+    assert max_frames(17) == 24
+    assert max_frames(18) == 12
+    assert max_frames(19) == 6
+    assert max_frames(0) == 12
+    assert max_frames(2) == 3
+    assert max_frames(3) == 2
+    assert max_frames(12) == 12
+    assert max_frames(14) == 12
+    assert max_frames(15) == 6
+    assert max_frames(32) == 0
+
+    let silk = silk_state(0, 1)
+    assert silk.internal_rate == 8_000
+    assert silk.frames_per_packet == 1
+    assert silk.subframes == 2
+    assert silk.frame_length == 80
+    let wide = silk_state(7, 2)
+    assert wide.internal_rate == 12_000
+    assert wide.frames_per_packet == 3
+    assert wide.subframes == 4
+    assert wide.frame_length == 240
+    let celt = celt_state(.Hybrid, .Full, 2, 960)
+    assert celt.start_band == 17
+    assert celt.end_band == 21
+    assert celt.frame_size == 960
+}
+
+test "packet codes zero one and two lay out frames" {
+    let one = parse_packet(bytes_of([0x00, 0x11, 0x22, 0x33, 0x44]))
+    let .Some(one_packet) = one else {
+        assert false
+        return
+    }
+    assert one_packet.mode == .Silk
+    assert one_packet.bandwidth == .Narrow
+    assert !one_packet.stereo
+    assert one_packet.code == 0
+    assert one_packet.frames.len() == 1
+    assert one_packet.frames[0] == Frame { offset: 1, len: 4 }
+    assert one_packet.samples == 480
+
+    // Config 8: SILK wideband, stereo, 10 ms, two equal CBR frames.
+    let two = parse_packet(bytes_of([0x45, 0xaa, 0xbb, 0xcc, 0xdd]))
+    let .Some(two_packet) = two else {
+        assert false
+        return
+    }
+    assert two_packet.mode == .Silk
+    assert two_packet.bandwidth == .Wide
+    assert two_packet.stereo
+    assert two_packet.code == 1
+    assert two_packet.frames.len() == 2
+    assert two_packet.frames[0] == Frame { offset: 1, len: 2 }
+    assert two_packet.frames[1] == Frame { offset: 3, len: 2 }
+    assert two_packet.samples == 960
+
+    // Config 19: CELT narrowband 20 ms, two unequal VBR frames.
+    let varied = parse_packet(bytes_of([0x9a, 2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]))
+    let .Some(varied_packet) = varied else {
+        assert false
+        return
+    }
+    assert varied_packet.mode == .Celt
+    assert varied_packet.bandwidth == .Narrow
+    assert varied_packet.code == 2
+    assert varied_packet.frames.len() == 2
+    assert varied_packet.frames[0] == Frame { offset: 2, len: 2 }
+    assert varied_packet.frames[1] == Frame { offset: 4, len: 3 }
+    assert varied_packet.samples == 1_920
+}
+
+test "code three parses CBR VBR and padding" {
+    // Config 16 (CELT 2.5 ms) with four equal CBR frames.
+    let cbr = parse_packet(bytes_of([0x83, 0x04, 1, 1, 2, 2, 3, 3, 4, 4]))
+    let .Some(cbr_packet) = cbr else {
+        assert false
+        return
+    }
+    assert cbr_packet.code == 3
+    assert cbr_packet.frames.len() == 4
+    assert cbr_packet.frames[0] == Frame { offset: 2, len: 2 }
+    assert cbr_packet.frames[3] == Frame { offset: 8, len: 2 }
+    assert cbr_packet.samples == 480
+
+    // Config 31 (CELT fullband 20 ms) with three VBR frames of 1, 2 and 3 bytes.
+    let vbr = parse_packet(bytes_of([0xfb, 0x83, 1, 0xa1, 2, 0xb1, 0xb2, 0xc1, 0xc2, 0xc3]))
+    let .Some(vbr_packet) = vbr else {
+        assert false
+        return
+    }
+    assert vbr_packet.frames.len() == 3
+    assert vbr_packet.frames[0] == Frame { offset: 3, len: 1 }
+    assert vbr_packet.frames[1] == Frame { offset: 5, len: 2 }
+    assert vbr_packet.frames[2] == Frame { offset: 7, len: 3 }
+    assert vbr_packet.samples == 2_880
+
+    // One padded frame: the padding length byte follows the count byte and
+    // the padding itself sits at the end.
+    let padded = parse_packet(bytes_of([0x83, 0x41, 0x01, 0x11, 0x22, 0x00]))
+    let .Some(padded_packet) = padded else {
+        assert false
+        return
+    }
+    assert padded_packet.frames.len() == 1
+    assert padded_packet.frames[0] == Frame { offset: 3, len: 2 }
+    assert padded_packet.samples == 120
+}
+
+test "malformed packets are refused" {
+    assert parse_packet([]) is .None
+    assert parse_packet(bytes_of([0x01, 0xaa, 0xbb, 0xcc])) is .None
+    assert parse_packet(bytes_of([0x02, 10, 0xaa])) is .None
+    assert parse_packet(bytes_of([0x83, 0x00])) is .None
+    assert parse_packet(bytes_of([0x83, 0x04, 1, 2, 3])) is .None
+    assert parse_packet(bytes_of([0x1b, 0x03, 1, 2, 3])) is .None
+    assert parse_packet(bytes_of([0x83, 0x31])) is .None
+    assert parse_packet(bytes_of([0x83, 0x41, 0x05, 0x11])) is .None
+
+    let too_big: Vec<u8> = []
+    too_big.push(0x00)
+    for _ in 0..1276 {
+        too_big.push(0x11)
+    }
+    assert parse_packet(too_big) is .None
+
+    let edge: Vec<u8> = []
+    edge.push(0x00)
+    for _ in 0..1275 {
+        edge.push(0x11)
+    }
+    assert parse_packet(edge) is .Some
+}
+
+test "resampling and PCM output keep shape and full scale" {
+    let up = resample([0.0, 1.0], 8_000, 48_000)
+    assert up.len() == 12
+    assert up[0] == 0.0
+    assert (up[3] - 0.5).abs() < 1e-5
+    assert up[11] == 1.0
+
+    let same = resample([0.25, -0.25], 48_000, 48_000)
+    assert same.len() == 2
+    assert same[0] == 0.25
+    assert same[1] == -0.25
+
+    let stereo: Vec<f32> = []
+    stereo.push(0.0)
+    stereo.push(1.0)
+    stereo.push(0.0)
+    stereo.push(1.0)
+    let wide = resample_interleaved(stereo, 2, 8_000, 48_000)
+    assert wide.len() == 24
+    assert wide[1] == 1.0
+    assert wide[23] == 1.0
+
+    let doubled = remix([1.0, -1.0], 1, 2)
+    assert doubled.len() == 4
+    assert doubled[0] == 1.0
+    assert doubled[1] == 1.0
+    assert doubled[2] == -1.0
+    assert doubled[3] == -1.0
+    let mono = remix([1.0, 3.0, 2.0, 4.0], 2, 1)
+    assert mono.len() == 2
+    assert mono[0] == 2.0
+    assert mono[1] == 3.0
+
+    let ints = pcm_to_i16([-2.0, -1.0, 0.0, 1.0, 2.0])
+    assert ints.len() == 5
+    assert ints[0] == -32767
+    assert ints[1] == -32767
+    assert ints[2] == 0
+    assert ints[3] == 32767
+    assert ints[4] == 32767
+    assert pcm_to_i16([]).len() == 0
+}
+
+test "decoder scaffolding sizes each mode to its frame" {
+    // SILK narrowband 10 ms mono: 8 kHz internally, 480 samples at 48 kHz.
+    let silk = decode_packet(bytes_of([0x00, 0x11, 0x22, 0x33]), 1)
+    let .Some(silk_pcm) = silk else {
+        assert false
+        return
+    }
+    assert silk_pcm.rate == RATE
+    assert silk_pcm.channels == 1
+    assert silk_pcm.samples.len() == 480
+    assert silk_pcm.frame_count() == 480
+    assert silk_pcm.duration_ms() == 10
+    assert silk_pcm.to_i16().len() == 480
+
+    // Stereo SILK is remixed to mono when asked.
+    let stereo = decode_packet(bytes_of([0x04, 0x11, 0x22, 0x33]), 1)
+    let .Some(stereo_pcm) = stereo else {
+        assert false
+        return
+    }
+    assert stereo_pcm.samples.len() == 480
+
+    // CELT 2.5 ms mono and a mono stream upmixed to stereo.
+    let celt = decode_packet(bytes_of([0x80, 0x11]), 1)
+    let .Some(celt_pcm) = celt else {
+        assert false
+        return
+    }
+    assert celt_pcm.samples.len() == 120
+    let widened = decode_packet(bytes_of([0x80, 0x11]), 2)
+    let .Some(wide_pcm) = widened else {
+        assert false
+        return
+    }
+    assert wide_pcm.channels == 2
+    assert wide_pcm.samples.len() == 240
+    assert wide_pcm.frame_count() == 120
+
+    // Hybrid fullband 20 ms stereo: SILK and CELT both contribute 960 frames.
+    let hybrid = decode_packet(bytes_of([0x7c, 0x11, 0x22]), 2)
+    let .Some(hybrid_pcm) = hybrid else {
+        assert false
+        return
+    }
+    assert hybrid_pcm.channels == 2
+    assert hybrid_pcm.samples.len() == 1_920
+    assert hybrid_pcm.frame_count() == 960
+}

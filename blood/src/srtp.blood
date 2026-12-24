@@ -1,0 +1,969 @@
+//! SRTP and SRTCP packet protection (RFC 3711): key derivation, AES-CM
+//! encryption, HMAC-SHA1 authentication, replay windows, ROC tracking and
+//! SRTCP index bookkeeping.
+//!
+//! `std.crypto` provides HMAC-SHA1 and constant-time comparison, but no raw
+//! AES block cipher or AES-CM mode (only AES-GCM), so the AES-128/192/256
+//! block cipher needed by the AES-CM PRF and packet encryption is implemented
+//! here. Skipped from the RFC (kept to the caller or a later profile): key
+//! exchange and MKI, AES-f8, the NULL cipher, AES-GCM profiles, and the
+//! packet/key-lifetime counters.
+
+namespace zapfast_ui.srtp
+
+/// The default SRTP replay window (RFC 3711 requires at least 64 packets).
+pub const WINDOW_SIZE: u64 = 64
+
+/// Default AES-CM session encryption key length in bytes (128 bits).
+pub const KEY_LEN: u64 = 16
+
+/// Default session salting key length in bytes (112 bits).
+pub const SALT_LEN: u64 = 14
+
+/// Default HMAC-SHA1 session authentication key length in bytes (160 bits).
+pub const AUTH_KEY_LEN: u64 = 20
+
+/// Default HMAC-SHA1 authentication tag length in bytes (80 bits).
+pub const TAG_LEN: u64 = 10
+
+/// The 31-bit SRTCP index mask.
+pub const SRTCP_INDEX_MASK: u32 = 0x7fff_ffff
+
+/// Key derivation labels (RFC 3711 section 4.3).
+pub const LABEL_SRTP_ENC: u8 = 0x00
+pub const LABEL_SRTP_AUTH: u8 = 0x01
+pub const LABEL_SRTP_SALT: u8 = 0x02
+pub const LABEL_SRTCP_ENC: u8 = 0x03
+pub const LABEL_SRTCP_AUTH: u8 = 0x04
+pub const LABEL_SRTCP_SALT: u8 = 0x05
+
+const MAX_INDEX: u64 = 0xffff_ffff_ffff
+
+const S_BOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+/// A master key and master salt for one SRTP/SRTCP cryptographic context.
+pub struct MasterKey {
+    pub key: Vec<u8> = []
+    pub salt: Vec<u8> = []
+}
+
+/// Session keys derived for one packet or key-derivation interval.
+@derive(Copy, Eq)
+pub struct SessionKeys {
+    pub enc: [u8; 16] = [0; 16]
+    pub auth: [u8; 20] = [0; 20]
+    pub salt: [u8; 14] = [0; 14]
+}
+
+/// The header fields packet protection needs from an RTP packet.
+@derive(Copy, Eq)
+pub struct RtpHeader {
+    pub header_len: u64 = 0
+    pub ssrc: u32 = 0
+    pub seq: u16 = 0
+    pub padding: bool = false
+}
+
+/// A decrypted SRTCP packet and the index that was carried in it.
+pub struct SrtcpPacket {
+    pub packet: Vec<u8> = []
+    pub index: u32 = 0
+    pub encrypted: bool = false
+}
+
+/// Receiver state for RTP sequence-number estimation and the rollover counter.
+@derive(Copy, Eq)
+pub struct RocState {
+    pub roc: u32 = 0
+    pub s_l: u16 = 0
+    pub started: bool = false
+}
+
+/// A sliding replay window over 64 packet indices.
+@derive(Copy, Eq)
+pub struct ReplayWindow {
+    pub top: u64 = 0
+    pub seen: u64 = 0
+    pub started: bool = false
+}
+
+/// Sender bookkeeping for the 31-bit SRTCP index.
+pub struct SrtcpSender {
+    pub master: MasterKey = MasterKey {}
+    pub kdr: u64 = 0
+    pub next_index: u32 = 0
+}
+
+pub fn parse_rtp(packet: [u8]) -> Option<RtpHeader> {
+    if packet.len() < 12 {
+        return .None
+    }
+    let first = packet[0]
+    if (first >> 6) != 2 {
+        return .None
+    }
+    let csrc_count = (first & 0x0f).to_u64()
+    let header_len = 12 + 4 * csrc_count
+    if (first & 0x10) != 0 {
+        if header_len + 4 > packet.len() {
+            return .None
+        }
+        let words = std.bytes.load_u16_be(packet, header_len + 2).to_u64()
+        header_len = header_len + 4 + 4 * words
+        if header_len > packet.len() {
+            return .None
+        }
+    }
+    .Some(RtpHeader {
+        header_len: header_len,
+        ssrc: std.bytes.load_u32_be(packet, 8),
+        seq: std.bytes.load_u16_be(packet, 2),
+        padding: (first & 0x20) != 0,
+    })
+}
+
+pub fn derive_srtp(master: MasterKey, index: u64, kdr: u64) -> Option<SessionKeys> {
+    let enc = derive_raw(master.clone(), LABEL_SRTP_ENC, index, kdr, KEY_LEN)?
+    let auth = derive_raw(master.clone(), LABEL_SRTP_AUTH, index, kdr, AUTH_KEY_LEN)?
+    let salt = derive_raw(master, LABEL_SRTP_SALT, index, kdr, SALT_LEN)?
+    let enc_fixed: [u8; 16] = [0; 16]
+    let auth_fixed: [u8; 20] = [0; 20]
+    let salt_fixed: [u8; 14] = [0; 14]
+    let pos: u64 = 0
+    while pos < KEY_LEN {
+        enc_fixed[pos] = enc[pos]
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < AUTH_KEY_LEN {
+        auth_fixed[pos] = auth[pos]
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < SALT_LEN {
+        salt_fixed[pos] = salt[pos]
+        pos += 1
+    }
+    .Some(SessionKeys {
+        enc: enc_fixed,
+        auth: auth_fixed,
+        salt: salt_fixed,
+    })
+}
+
+pub fn derive_srtcp(master: MasterKey, index: u32, kdr: u64) -> Option<SessionKeys> {
+    if index > SRTCP_INDEX_MASK {
+        return .None
+    }
+    let packet_index = index.to_u64()
+    let enc = derive_raw(master.clone(), LABEL_SRTCP_ENC, packet_index, kdr, KEY_LEN)?
+    let auth = derive_raw(master.clone(), LABEL_SRTCP_AUTH, packet_index, kdr, AUTH_KEY_LEN)?
+    let salt = derive_raw(master, LABEL_SRTCP_SALT, packet_index, kdr, SALT_LEN)?
+    let enc_fixed: [u8; 16] = [0; 16]
+    let auth_fixed: [u8; 20] = [0; 20]
+    let salt_fixed: [u8; 14] = [0; 14]
+    let pos: u64 = 0
+    while pos < KEY_LEN {
+        enc_fixed[pos] = enc[pos]
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < AUTH_KEY_LEN {
+        auth_fixed[pos] = auth[pos]
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < SALT_LEN {
+        salt_fixed[pos] = salt[pos]
+        pos += 1
+    }
+    .Some(SessionKeys {
+        enc: enc_fixed,
+        auth: auth_fixed,
+        salt: salt_fixed,
+    })
+}
+
+priv fn valid_master(master: MasterKey) -> bool {
+    let key_len = master.key.len()
+    (key_len == 16 || key_len == 24 || key_len == 32) && master.salt.len() == SALT_LEN
+}
+
+priv fn derive_raw(
+    master: MasterKey,
+    label: u8,
+    index: u64,
+    kdr: u64,
+    len: u64,
+) -> Option<Vec<u8>> {
+    if !valid_master(master) {
+        return .None
+    }
+    let r = if kdr == 0 {
+        0
+    } else {
+        (index / kdr) & MAX_INDEX
+    }
+    let x: [u8; 14] = [0; 14]
+    let pos: u64 = 0
+    while pos < SALT_LEN {
+        x[pos] = master.salt[pos]
+        pos += 1
+    }
+    x[7] = x[7] ^ label
+    let shift_index: u64 = 0
+    while shift_index < 6 {
+        let shift = 8 * (5 - shift_index)
+        x[8 + shift_index] = x[8 + shift_index] ^ ((r >> shift) & 0xff).to_u8()
+        shift_index += 1
+    }
+    let iv: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    while pos < 14 {
+        iv[pos] = x[pos]
+        pos += 1
+    }
+    .Some(aes_cm(master.key, iv, len))
+}
+
+pub fn protect_srtp(rtp: [u8], keys: SessionKeys, index: u64) -> Option<Vec<u8>> {
+    if index > MAX_INDEX {
+        return .None
+    }
+    let header = parse_rtp(rtp)?
+    if (index & 0xffff) != header.seq.to_u64() {
+        return .None
+    }
+    let iv = packet_iv(keys.salt, header.ssrc, index)
+    let payload = rtp[header.header_len..]
+    let stream = aes_cm(keys.enc, iv, payload.len())
+    let encrypted = xor_bytes(payload, stream)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < header.header_len {
+        out.push(rtp[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < encrypted.len() {
+        out.push(encrypted[pos])
+        pos += 1
+    }
+    let roc = (index >> 16).to_u32()
+    let auth_data = out.clone()
+    auth_data.push(((roc >> 24) & 0xff).to_u8())
+    auth_data.push(((roc >> 16) & 0xff).to_u8())
+    auth_data.push(((roc >> 8) & 0xff).to_u8())
+    auth_data.push((roc & 0xff).to_u8())
+    let mac = std.crypto.hmac_sha1(keys.auth, auth_data)
+    let pos: u64 = 0
+    while pos < TAG_LEN {
+        out.push(mac[pos])
+        pos += 1
+    }
+    .Some(out)
+}
+
+pub fn unprotect_srtp(srtp: [u8], keys: SessionKeys, index: u64) -> Option<Vec<u8>> {
+    if srtp.len() < 12 + TAG_LEN {
+        return .None
+    }
+    let packet_len = srtp.len() - TAG_LEN
+    let packet = srtp[0..packet_len]
+    let header = parse_rtp(packet)?
+    if (index & 0xffff) != header.seq.to_u64() {
+        return .None
+    }
+    let roc = (index >> 16).to_u32()
+    let auth_data: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < packet_len {
+        auth_data.push(packet[pos])
+        pos += 1
+    }
+    auth_data.push(((roc >> 24) & 0xff).to_u8())
+    auth_data.push(((roc >> 16) & 0xff).to_u8())
+    auth_data.push(((roc >> 8) & 0xff).to_u8())
+    auth_data.push((roc & 0xff).to_u8())
+    let mac = std.crypto.hmac_sha1(keys.auth, auth_data)
+    if !std.crypto.ct_eq(srtp[packet_len..], mac[0..TAG_LEN]) {
+        return .None
+    }
+    let iv = packet_iv(keys.salt, header.ssrc, index)
+    let payload = packet[header.header_len..]
+    let stream = aes_cm(keys.enc, iv, payload.len())
+    let plain = xor_bytes(payload, stream)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < header.header_len {
+        out.push(packet[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < plain.len() {
+        out.push(plain[pos])
+        pos += 1
+    }
+    .Some(out)
+}
+
+pub fn protect_srtcp(
+    rtcp: [u8],
+    keys: SessionKeys,
+    index: u32,
+    encrypt: bool,
+) -> Option<Vec<u8>> {
+    if rtcp.len() < 8 || (rtcp.len() % 4) != 0 || index > SRTCP_INDEX_MASK {
+        return .None
+    }
+    let ssrc = std.bytes.load_u32_be(rtcp, 4)
+    let payload = rtcp[8..]
+    let body_payload: Vec<u8> = if encrypt {
+        let iv = packet_iv(keys.salt, ssrc, index.to_u64())
+        let stream = aes_cm(keys.enc, iv, payload.len())
+        xor_bytes(payload, stream)
+    } else {
+        let copy: Vec<u8> = []
+        let pos: u64 = 0
+        while pos < payload.len() {
+            copy.push(payload[pos])
+            pos += 1
+        }
+        copy
+    }
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < 8 {
+        out.push(rtcp[pos])
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < body_payload.len() {
+        out.push(body_payload[pos])
+        pos += 1
+    }
+    let flag: u32 = if encrypt { 0x8000_0000 } else { 0 }
+    let word = index | flag
+    out.push(((word >> 24) & 0xff).to_u8())
+    out.push(((word >> 16) & 0xff).to_u8())
+    out.push(((word >> 8) & 0xff).to_u8())
+    out.push((word & 0xff).to_u8())
+    let mac = std.crypto.hmac_sha1(keys.auth, out)
+    let pos: u64 = 0
+    while pos < TAG_LEN {
+        out.push(mac[pos])
+        pos += 1
+    }
+    .Some(out)
+}
+
+pub fn unprotect_srtcp(srtcp: [u8], master: MasterKey, kdr: u64) -> Option<SrtcpPacket> {
+    if srtcp.len() < 8 + 4 + TAG_LEN {
+        return .None
+    }
+    let rtcp_len = srtcp.len() - 4 - TAG_LEN
+    if (rtcp_len % 4) != 0 {
+        return .None
+    }
+    let word = std.bytes.load_u32_be(srtcp, rtcp_len)
+    let encrypted = (word & 0x8000_0000) != 0
+    let index = word & SRTCP_INDEX_MASK
+    let keys = derive_srtcp(master, index, kdr)?
+    let auth_data: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < rtcp_len + 4 {
+        auth_data.push(srtcp[pos])
+        pos += 1
+    }
+    let mac = std.crypto.hmac_sha1(keys.auth, auth_data)
+    let tag_pos = srtcp.len() - TAG_LEN
+    if !std.crypto.ct_eq(srtcp[tag_pos..], mac[0..TAG_LEN]) {
+        return .None
+    }
+    let body = srtcp[0..rtcp_len]
+    let out: Vec<u8> = []
+    if encrypted {
+        let ssrc = std.bytes.load_u32_be(body, 4)
+        let iv = packet_iv(keys.salt, ssrc, index.to_u64())
+        let payload = body[8..]
+        let stream = aes_cm(keys.enc, iv, payload.len())
+        let plain = xor_bytes(payload, stream)
+        let pos: u64 = 0
+        while pos < 8 {
+            out.push(body[pos])
+            pos += 1
+        }
+        let pos: u64 = 0
+        while pos < plain.len() {
+            out.push(plain[pos])
+            pos += 1
+        }
+    } else {
+        let pos: u64 = 0
+        while pos < rtcp_len {
+            out.push(body[pos])
+            pos += 1
+        }
+    }
+    .Some(SrtcpPacket {
+        packet: out,
+        index: index,
+        encrypted: encrypted,
+    })
+}
+
+pub fn RocState.new(roc: u32) -> RocState {
+    RocState { roc: roc, s_l: 0, started: false }
+}
+
+pub fn RocState.estimate(state: RocState, seq: u16) -> u64 {
+    if !state.started {
+        return (state.roc.to_u64() << 16) | seq.to_u64()
+    }
+    let v = roc_version(state, seq)
+    (v.to_u64() << 16) | seq.to_u64()
+}
+
+pub fn RocState.update(mut state: RocState, seq: u16) {
+    if !state.started {
+        state.started = true
+        state.s_l = seq
+        return
+    }
+    let v = roc_version(state, seq)
+    if v == state.roc.wrapping_sub(1) {
+        return
+    }
+    if v == state.roc.wrapping_add(1) {
+        state.s_l = seq
+        state.roc = v
+        return
+    }
+    if seq > state.s_l {
+        state.s_l = seq
+    }
+}
+
+priv fn roc_version(state: RocState, seq: u16) -> u32 {
+    let s_l = state.s_l.to_i64()
+    let seq_i = seq.to_i64()
+    if s_l < 32768 {
+        if seq_i - s_l > 32768 {
+            state.roc.wrapping_sub(1)
+        } else {
+            state.roc
+        }
+    } else {
+        if s_l - 32768 > seq_i {
+            state.roc.wrapping_add(1)
+        } else {
+            state.roc
+        }
+    }
+}
+
+pub fn ReplayWindow.check(window: ReplayWindow, index: u64) -> bool {
+    if !window.started {
+        return true
+    }
+    if index > window.top {
+        return true
+    }
+    let delta = window.top - index
+    if delta >= WINDOW_SIZE {
+        return false
+    }
+    ((window.seen >> delta) & 1) == 0
+}
+
+pub fn ReplayWindow.accept(mut window: ReplayWindow, index: u64) -> bool {
+    if !window.started {
+        window.started = true
+        window.top = index
+        window.seen = 1
+        return true
+    }
+    if index > window.top {
+        let shift = index - window.top
+        if shift >= WINDOW_SIZE {
+            window.seen = 1
+        } else {
+            window.seen = (window.seen << shift) | 1
+        }
+        window.top = index
+        return true
+    }
+    let delta = window.top - index
+    if delta >= WINDOW_SIZE {
+        return false
+    }
+    let bit = 1u64 << delta
+    if (window.seen & bit) != 0 {
+        return false
+    }
+    window.seen = window.seen | bit
+    true
+}
+
+pub fn SrtcpSender.new(master: MasterKey, kdr: u64) -> SrtcpSender {
+    SrtcpSender {
+        master: master.clone(),
+        kdr: kdr,
+        next_index: 0,
+    }
+}
+
+pub fn SrtcpSender.rekey(mut sender: SrtcpSender, master: MasterKey) {
+    sender.master = master.clone()
+}
+
+pub fn SrtcpSender.protect(
+    mut sender: SrtcpSender,
+    rtcp: [u8],
+    encrypt: bool,
+) -> Option<Vec<u8>> {
+    let index = sender.next_index & SRTCP_INDEX_MASK
+    let keys = derive_srtcp(sender.master.clone(), index, sender.kdr)?
+    let out = protect_srtcp(rtcp, keys, index, encrypt)?
+    sender.next_index = (index + 1) & SRTCP_INDEX_MASK
+    .Some(out)
+}
+
+priv fn packet_iv(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
+    let iv: [u8; 16] = [0; 16]
+    let pos: u64 = 0
+    while pos < SALT_LEN {
+        iv[pos] = salt[pos]
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < 4 {
+        let shift = 24 - 8 * pos
+        let byte_val = ((ssrc.to_u64() >> shift) & 0xff).to_u8()
+        iv[4 + pos] = iv[4 + pos] ^ byte_val
+        pos += 1
+    }
+    let pos: u64 = 0
+    while pos < 6 {
+        let shift = 8 * (5 - pos)
+        let byte_val = ((index >> shift) & 0xff).to_u8()
+        iv[8 + pos] = iv[8 + pos] ^ byte_val
+        pos += 1
+    }
+    iv
+}
+
+priv fn xor_bytes(data: [u8], stream: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count = std.num.min(data.len(), stream.len())
+    let pos: u64 = 0
+    while pos < count {
+        out.push(data[pos] ^ stream[pos])
+        pos += 1
+    }
+    out
+}
+
+priv fn aes_cm(key: [u8], iv: [u8; 16], len: u64) -> Vec<u8> {
+    let expanded = aes_expand(key)
+    let out: Vec<u8> = []
+    let counter = iv.clone()
+    let remaining = len
+    while remaining > 0 {
+        let block = aes_encrypt_block(expanded, counter)
+        let take = std.num.min(16, remaining)
+        let pos: u64 = 0
+        while pos < take {
+            out.push(block[pos])
+            pos += 1
+        }
+        increment_counter(mut counter)
+        remaining -= take
+    }
+    out
+}
+
+priv fn increment_counter(mut counter: [u8; 16]) {
+    let pos: i64 = 15
+    while pos >= 0 {
+        let at = pos.to_u64()
+        if counter[at] == 255 {
+            counter[at] = 0
+            pos -= 1
+        } else {
+            counter[at] = counter[at] + 1
+            return
+        }
+    }
+}
+
+priv struct AesKey {
+    round_keys: Vec<u8>,
+    rounds: u64,
+}
+
+priv fn aes_expand(key: [u8]) -> AesKey {
+    let key_len = key.len()
+    let nk = key_len / 4
+    let rounds = nk + 6
+    let total_words = 4 * (rounds + 1)
+    let words: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < key_len {
+        words.push(key[pos])
+        pos += 1
+    }
+    let rcon: u8 = 1
+    let word: u64 = nk
+    while word < total_words {
+        let prev = (word - 1) * 4
+        let t0 = words[prev]
+        let t1 = words[prev + 1]
+        let t2 = words[prev + 2]
+        let t3 = words[prev + 3]
+        let x0: u8 = 0
+        let x1: u8 = 0
+        let x2: u8 = 0
+        let x3: u8 = 0
+        if (word % nk) == 0 {
+            x0 = S_BOX[t1.to_u64()] ^ rcon
+            x1 = S_BOX[t2.to_u64()]
+            x2 = S_BOX[t3.to_u64()]
+            x3 = S_BOX[t0.to_u64()]
+            rcon = xtime(rcon)
+        } else if nk > 6 && (word % nk) == 4 {
+            x0 = S_BOX[t0.to_u64()]
+            x1 = S_BOX[t1.to_u64()]
+            x2 = S_BOX[t2.to_u64()]
+            x3 = S_BOX[t3.to_u64()]
+        } else {
+            x0 = t0
+            x1 = t1
+            x2 = t2
+            x3 = t3
+        }
+        let base = (word - nk) * 4
+        words.push(words[base] ^ x0)
+        words.push(words[base + 1] ^ x1)
+        words.push(words[base + 2] ^ x2)
+        words.push(words[base + 3] ^ x3)
+        word += 1
+    }
+    AesKey { round_keys: words, rounds: rounds }
+}
+
+priv fn aes_encrypt_block(expanded: AesKey, input: [u8; 16]) -> [u8; 16] {
+    let state: [u8; 16] = input
+    add_round_key(mut state, expanded.round_keys, 0)
+    let round: u64 = 1
+    while round < expanded.rounds {
+        sub_bytes(mut state)
+        shift_rows(mut state)
+        mix_columns(mut state)
+        add_round_key(mut state, expanded.round_keys, round)
+        round += 1
+    }
+    sub_bytes(mut state)
+    shift_rows(mut state)
+    add_round_key(mut state, expanded.round_keys, expanded.rounds)
+    state
+}
+
+priv fn add_round_key(mut state: [u8; 16], round_keys: Vec<u8>, round: u64) {
+    let base = round * 16
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = state[pos] ^ round_keys[base + pos]
+        pos += 1
+    }
+}
+
+priv fn sub_bytes(mut state: [u8; 16]) {
+    let pos: u64 = 0
+    while pos < 16 {
+        state[pos] = S_BOX[state[pos].to_u64()]
+        pos += 1
+    }
+}
+
+priv fn shift_rows(mut state: [u8; 16]) {
+    let a = state[1]
+    state[1] = state[5]
+    state[5] = state[9]
+    state[9] = state[13]
+    state[13] = a
+    let b = state[2]
+    let c = state[6]
+    state[2] = state[10]
+    state[6] = state[14]
+    state[10] = b
+    state[14] = c
+    let d = state[15]
+    state[15] = state[11]
+    state[11] = state[7]
+    state[7] = state[3]
+    state[3] = d
+}
+
+priv fn mix_columns(mut state: [u8; 16]) {
+    let col: u64 = 0
+    while col < 4 {
+        let at = col * 4
+        let a0 = state[at]
+        let a1 = state[at + 1]
+        let a2 = state[at + 2]
+        let a3 = state[at + 3]
+        let total = a0 ^ a1 ^ a2 ^ a3
+        state[at] = a0 ^ total ^ xtime(a0 ^ a1)
+        state[at + 1] = a1 ^ total ^ xtime(a1 ^ a2)
+        state[at + 2] = a2 ^ total ^ xtime(a2 ^ a3)
+        state[at + 3] = a3 ^ total ^ xtime(a3 ^ a0)
+        col += 1
+    }
+}
+
+priv fn xtime(value: u8) -> u8 {
+    let high = (value >> 7) != 0
+    let doubled = ((value.to_u16() << 1) & 0xff).to_u8()
+    if high {
+        doubled ^ 0x1b
+    } else {
+        doubled
+    }
+}
+
+priv fn same(actual: [u8], expected_hex: str) -> bool {
+    std.bytes.eq(actual, std.enc.hex_decode_vec(expected_hex) ?? [])
+}
+
+test "AES block cipher matches FIPS-197" {
+    let key128 = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f")?
+    let key192 = std.enc.hex_decode_vec(
+        "000102030405060708090a0b0c0d0e0f1011121314151617",
+    )?
+    let key256 = std.enc.hex_decode_vec(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    )?
+    let plain = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?
+    let input: [u8; 16] = [
+        plain[0], plain[1], plain[2], plain[3], plain[4], plain[5], plain[6], plain[7],
+        plain[8], plain[9], plain[10], plain[11], plain[12], plain[13], plain[14], plain[15],
+    ]
+    let out128 = aes_encrypt_block(aes_expand(key128), input)
+    let out192 = aes_encrypt_block(aes_expand(key192), input)
+    let out256 = aes_encrypt_block(aes_expand(key256), input)
+    assert same(out128, "69c4e0d86a7b0430d8cdb78070b4c55a")
+    assert same(out192, "dda97ca4864cdfe06eaf70a0ec0d7191")
+    assert same(out256, "8ea2b7ca516745bfeafc49904b496089")
+}
+
+test "AES-CM keystream matches RFC 3711 B.2" {
+    let key = std.enc.hex_decode_vec("2B7E151628AED2A6ABF7158809CF4F3C")?
+    let iv = std.enc.hex_decode_vec("F0F1F2F3F4F5F6F7F8F9FAFBFCFD0000")?
+    let iv16: [u8; 16] = [
+        iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7],
+        iv[8], iv[9], iv[10], iv[11], iv[12], iv[13], iv[14], iv[15],
+    ]
+    let stream = aes_cm(key, iv16, 48)
+    assert same(stream, "E03EAD0935C95E80E166B16DD92B4EB4D23513162B02D0F72A43A2FE4A5F97AB41E95B3BB0A2E8DD477901E4FCA894C0")
+    let near = std.enc.hex_decode_vec("F0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF")?
+    let near16: [u8; 16] = [
+        near[0], near[1], near[2], near[3], near[4], near[5], near[6], near[7],
+        near[8], near[9], near[10], near[11], near[12], near[13], near[14], near[15],
+    ]
+    let wrapped = aes_cm(key, near16, 48)
+    assert same(wrapped, "EC8CDF7398607CB0F2D21675EA9EA1E4362B7C3C6773516318A077D7FC5073AE6A2CC3787889374FBEB4C81B17BA6C44")
+}
+
+test "RFC 3711 B.3 key derivation" {
+    let master = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6") ?? [],
+    }
+    let keys = derive_srtp(master.clone(), 0, 0) ?? SessionKeys {}
+    assert same(keys.enc, "C61E7A93744F39EE10734AFE3FF7A087")
+    assert same(keys.auth, "CEBE321F6FF7716B6FD4AB49AF256A156D38BAA4")
+    assert same(keys.salt, "30CBBC08863D8C85D49DB34A9AE1")
+    let auth94 = derive_raw(master, LABEL_SRTP_AUTH, 0, 0, 94) ?? []
+    assert same(auth94, "CEBE321F6FF7716B6FD4AB49AF256A156D38BAA48F0A0ACF3C34E2359E6CDBCEE049646C43D9327AD175578EF72270986371C10C9A369AC2F94A8C5FBCDDDC256D6E919A48B610EF17C2041E474035766B68642C59BBFC2F34DB60DBDFB2")
+}
+
+test "key derivation honours the rate and SRTCP labels" {
+    let master = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6") ?? [],
+    }
+    let keys = derive_srtp(master.clone(), 0x0102030405, 256) ?? SessionKeys {}
+    assert same(keys.enc, "B75CB1128292BA796E864121A8BB87CC")
+    assert same(keys.auth, "1C9C2DF4AC20B15364A2B0F02A44B6493E9041CE")
+    assert same(keys.salt, "3E84879344DA431ACC0CC6BB1587")
+    let srtcp = derive_srtcp(master, 0x1234567, 0) ?? SessionKeys {}
+    assert same(srtcp.enc, "4C1AA45A81F73D61C800BBB00FBB1EAA")
+    assert same(srtcp.auth, "8D54534FEB49AE8E7993A6BD0B844FC323A93DFD")
+    assert same(srtcp.salt, "9581C7AD87B3E530BF3E4454A8B3")
+}
+
+test "SRTP packet protection round-trips and matches the tag" {
+    let master = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6") ?? [],
+    }
+    let rtp = std.enc.hex_decode_vec("806E5CBA50681DE55C62159970736575646F72616E646F6D6E65737320697320746865206E6578742062657374207468696E67")?
+    let index: u64 = (0xd462564a << 16) | 0x5cba
+    let keys = derive_srtp(master.clone(), index, 0) ?? SessionKeys {}
+    let protected = protect_srtp(rtp, keys, index) ?? []
+    assert same(protected, "806E5CBA50681DE55C621599E36700BE056B23C1088DC0E8939EC42D96CCC0D3B8F76DDC33F49F79C92838887F953470A2FDC58A2BFAAD30C1AF80CA29")
+    let opened = unprotect_srtp(protected, keys, index) ?? []
+    assert std.bytes.eq(opened, rtp)
+    let damaged = protected.clone()
+    damaged[damaged.len() - 1] = damaged[damaged.len() - 1] ^ 1
+    assert unprotect_srtp(damaged, keys, index) is .None
+}
+
+test "SRTCP packet protection encrypts, authenticates and clears" {
+    let master = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6") ?? [],
+    }
+    let rtcp = std.enc.hex_decode_vec("80C800065C621599000102030405060708090A0B0C0D0E0F10111213")?
+    let keys = derive_srtcp(master.clone(), 0x1234567, 0) ?? SessionKeys {}
+    let sealed_packet = protect_srtcp(rtcp, keys, 0x1234567, true) ?? []
+    assert same(sealed_packet, "80C800065C62159942431645E847C385054F85A54E5CA28245E2C14281234567C4D6176BE9672CF376D5")
+    let opened = unprotect_srtcp(sealed_packet, master.clone(), 0) ?? SrtcpPacket {}
+    assert opened.index == 0x1234567
+    assert opened.encrypted
+    assert std.bytes.eq(opened.packet, rtcp)
+    let clear_packet = protect_srtcp(rtcp, keys, 0x1234567, false) ?? []
+    assert same(clear_packet, "80C800065C621599000102030405060708090A0B0C0D0E0F101112130123456705BD311D7F686C9AC03C")
+    let clear_opened = unprotect_srtcp(clear_packet, master, 0) ?? SrtcpPacket {}
+    assert !clear_opened.encrypted
+    assert std.bytes.eq(clear_opened.packet, rtcp)
+}
+
+test "SRTCP sender index bookkeeping survives rekeys" {
+    let master = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6") ?? [],
+    }
+    let other = MasterKey {
+        key: std.enc.hex_decode_vec("2B7E151628AED2A6ABF7158809CF4F3C") ?? [],
+        salt: std.enc.hex_decode_vec("F0F1F2F3F4F5F6F7F8F9FAFBFCFD") ?? [],
+    }
+    let sender = SrtcpSender.new(master, 0)
+    let rtcp = std.enc.hex_decode_vec("80C800065C621599000102030405060708090A0B0C0D0E0F10111213")?
+    let first = sender.protect(rtcp.clone(), true) ?? []
+    assert sender.next_index == 1
+    sender.rekey(other)
+    assert sender.next_index == 1
+    let second = sender.protect(rtcp, true) ?? []
+    assert sender.next_index == 2
+    let first_opened = unprotect_srtcp(first, sender.master.clone(), 0) ?? SrtcpPacket {}
+    assert first_opened.index == 0
+    let second_opened = unprotect_srtcp(second, sender.master.clone(), 0) ?? SrtcpPacket {}
+    assert second_opened.index == 1
+    sender.next_index = SRTCP_INDEX_MASK
+    let wrapped = sender.protect(rtcp.clone(), true) ?? []
+    assert sender.next_index == 0
+    assert unprotect_srtcp(wrapped, sender.master.clone(), 0).is_some()
+}
+
+test "replay window rejects old and duplicate packets" {
+    let window = ReplayWindow {}
+    assert window.check(0)
+    assert window.accept(0)
+    assert !window.check(0)
+    assert !window.accept(0)
+    assert window.accept(5)
+    assert window.check(3)
+    assert window.accept(3)
+    assert !window.accept(3)
+    assert window.check(4)
+    assert window.check(6)
+    assert window.accept(70)
+    assert !window.check(5)
+    assert window.check(69)
+    assert window.check(7)
+    assert !window.check(6)
+    assert window.accept(134)
+    assert !window.check(70)
+    assert window.check(71)
+}
+
+test "ROC estimate and update handle wrap and reorder" {
+    let state = RocState.new(0)
+    assert state.estimate(10) == 10
+    let state = RocState.new(0)
+    state.update(10)
+    assert state.s_l == 10
+    assert state.estimate(11) == 11
+    let wrap = RocState.new(0)
+    wrap.update(65535)
+    let next = wrap.estimate(1)
+    assert next == 65537
+    wrap.update(1)
+    assert wrap.roc == 1
+    assert wrap.s_l == 1
+    let before = RocState.new(1)
+    before.update(10)
+    assert before.estimate(65530) == 65530
+    before.update(65530)
+    assert before.roc == 1
+    assert before.s_l == 10
+    let ahead = RocState.new(5)
+    ahead.update(40000)
+    assert ahead.estimate(100) == (6 << 16) + 100
+    ahead.update(100)
+    assert ahead.roc == 6
+    assert ahead.s_l == 100
+    let low = RocState.new(2)
+    low.update(40000)
+    assert low.estimate(39999) == (2 << 16) + 39999
+    low.update(39999)
+    assert low.roc == 2
+    assert low.s_l == 40000
+}
+
+test "RTP header parsing follows CSRC and extension lengths" {
+    let plain = std.enc.hex_decode_vec("800000010000000000000001")?
+    let header = parse_rtp(plain) ?? RtpHeader {}
+    assert header.header_len == 12
+    assert header.ssrc == 1
+    assert header.seq == 1
+    assert !header.padding
+    let extended = std.enc.hex_decode_vec("900000010000000000000001000000010000000200000003")?
+    let with_ext = parse_rtp(extended) ?? RtpHeader {}
+    assert with_ext.header_len == 20
+    assert parse_rtp(std.enc.hex_decode_vec("40000001")?) is .None
+    assert parse_rtp(std.enc.hex_decode_vec("9000000100000000000000010000")?) is .None
+}
+
+test "empty-validity rejections" {
+    let master = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEBB6960B3AABE6") ?? [],
+    }
+    assert derive_srtp(master.clone(), 0, 0) is .Some
+    let short = MasterKey {
+        key: std.enc.hex_decode_vec("E1F97A0D3E018BE0D64FA32C06DE4139") ?? [],
+        salt: std.enc.hex_decode_vec("0EC675AD498AFEEB") ?? [],
+    }
+    assert derive_srtp(short, 0, 0) is .None
+    assert derive_srtcp(master, 0x8000_0000, 0) is .None
+}
