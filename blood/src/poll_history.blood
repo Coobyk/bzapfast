@@ -1,0 +1,286 @@
+//! Serialise and back off automatic phone-history requests for poll results.
+//!
+//! Ported from `src/backend/worker/poll_history.rs`: the request queue, the
+//! one-request-at-a-time rule, the 30 second expiry, the exponential backoff
+//! after a failure, and the per-request status the worker asks for.
+//!
+//! Timers and the network stay in the Rust worker. The caller drives every
+//! transition: it passes the current time in seconds (`now`, and `requested`
+//! for the moment an in-flight request was started), polls `next`/
+//! `expire`/`reconnect` when its own timer fires, and calls `finish` or
+//! `failed` when the phone answers or the request errors.
+
+namespace zapfast_ui.poll_history
+
+/// Most requests kept waiting; new ones are dropped once the queue is full.
+pub const MAX_QUEUED: u64 = 64
+
+/// An in-flight request is considered lost after this many seconds.
+pub const EXPIRY_SECS: i64 = 30
+
+/// First retry delay after a failure; doubles per failure.
+pub const FIRST_BACKOFF_SECS: i64 = 30
+
+/// Longest retry delay, fifteen minutes.
+pub const MAX_BACKOFF_SECS: i64 = 900
+
+/// One poll's history request: the chat it belongs to and the poll message.
+@derive(Eq, Hash)
+pub struct Key {
+    pub chat: str = ""
+    pub poll: str = ""
+}
+
+/// A key waiting in the queue until `due`.
+pub struct Pending {
+    pub key: Key = Key {}
+    pub due: i64 = 0
+}
+
+/// The request on its way right now, and when it was started.
+pub struct Active {
+    pub key: Key = Key {}
+    pub started: i64 = 0
+}
+
+/// The queue, the in-flight request, and how often each key has failed.
+pub struct Requests {
+    pub queue: Vec<Pending> = []
+    pub active: Option<Active> = .None
+    pub tried: Map<Key, u64> = Map.new()
+}
+
+/// The key for a chat and poll.
+fn key(chat: str, poll: str) -> Key {
+    Key {
+        chat: chat.clone(),
+        poll: poll.clone(),
+    }
+}
+
+/// Pending, requested this session, and waiting after a failed attempt.
+pub fn state(r: Requests, chat: str, poll: str) -> (bool, bool, bool) {
+    let wanted = key(chat, poll)
+    let queued = r.queue.find_index { p => p.key == wanted } is .Some
+    let running = if r.active is .Some(a) {
+        a.key == wanted
+    } else {
+        false
+    }
+    let attempts = r.tried.lookup(wanted)
+    let known = attempts is .Some
+    let failed = false
+    if queued {
+        if attempts is .Some(count) {
+            failed = count > 0
+        }
+    }
+    (queued || running, known, failed)
+}
+
+/// Queues a request for `chat`/`poll` due now. Ignored if the poll is
+/// already queued or in flight, or the queue is full.
+pub fn request(mut r: Requests, chat: str, poll: str, now: i64) {
+    let wanted = key(chat, poll)
+    let pending = state(r, chat, poll).0
+    if pending || r.queue.len() >= MAX_QUEUED {
+        return
+    }
+    if r.tried.lookup(wanted) is .None {
+        r.tried.insert(wanted.clone(), 0)
+    }
+    r.queue.push(Pending {
+        key: wanted,
+        due: now,
+    })
+}
+
+/// Whether a phone-history request is on its way right now. The phone
+/// answers one at a time, so anything else that asks for history has to
+/// wait for this one, not only for the ones the reader asked for.
+pub fn in_flight(r: Requests) -> bool {
+    r.active is .Some
+}
+
+/// Starts the oldest queued request that is due, unless one is already in
+/// flight.
+pub fn next(mut r: Requests, now: i64) -> Option<Key> {
+    if r.active is .Some {
+        return .None
+    }
+    let index = r.queue.find_index { p => p.due <= now }
+    let .Some(at) = index else {
+        return .None
+    }
+    let item = r.queue.remove(at) ?? Pending {}
+    r.active = .Some(Active {
+        key: item.key.clone(),
+        started: now,
+    })
+    .Some(item.key)
+}
+
+/// The phone answered for this key: forget its queued entry, clear it as
+/// in flight, and reset its failure count.
+pub fn finish(mut r: Requests, chat: str, poll: str) {
+    let wanted = key(chat, poll)
+    let kept: Vec<Pending> = []
+    for item in r.queue {
+        if item.key != wanted {
+            kept.push(item.clone())
+        }
+    }
+    r.queue = kept
+    if r.active is .Some(a) {
+        if a.key == wanted {
+            r.active = .None
+        }
+    }
+    r.tried.insert(wanted, 0)
+}
+
+/// The phone refused the request started at `requested`. Ignored when a
+/// different request is now in flight.
+pub fn failed(mut r: Requests, chat: str, poll: str, requested: i64, now: i64) {
+    let wanted = key(chat, poll)
+    if r.active is .Some(a) {
+        if a.key == wanted && a.started == requested {
+            let _ = r.defer(now)
+        }
+    }
+}
+
+/// Takes the in-flight request back, counts a failure, and re-queues it
+/// after the backoff delay for that count.
+fn Requests.defer(mut r: Requests, now: i64) -> Option<Key> {
+    let .Some(active) = r.active.clone() else {
+        return .None
+    }
+    r.active = .None
+    let wanted = active.key.clone()
+    let count = r.tried.lookup(wanted) ?? 0
+    let failures = count + 1
+    r.tried.insert(wanted.clone(), failures)
+    let delay = backoff(failures)
+    r.queue.push(Pending {
+        key: wanted.clone(),
+        due: now + delay,
+    })
+    .Some(wanted)
+}
+
+/// Seconds to wait after `failures` consecutive failures: 30 s doubling
+/// per failure, capped at fifteen minutes.
+fn backoff(failures: u64) -> i64 {
+    let delay = FIRST_BACKOFF_SECS
+    let step = 1
+    while step < failures && delay < MAX_BACKOFF_SECS {
+        delay = delay * 2
+        step += 1
+    }
+    if delay > MAX_BACKOFF_SECS {
+        MAX_BACKOFF_SECS
+    } else {
+        delay
+    }
+}
+
+/// Fails an in-flight request that has had no answer for 30 seconds.
+pub fn expire(mut r: Requests, now: i64) -> Option<Key> {
+    if r.active is .Some(a) {
+        if now - a.started >= EXPIRY_SECS {
+            return r.defer(now)
+        }
+    }
+    .None
+}
+
+/// A reconnect makes every queued request due at once.
+pub fn reconnect(mut r: Requests, now: i64) {
+    for item in mut r.queue {
+        item.due = now
+    }
+}
+
+test "poll history retries automatically without spinning or parallel requests" {
+    let r = Requests {}
+    let now = 1_000
+    request(mut r, "chat", "one", now)
+    request(mut r, "chat", "one", now)
+    request(mut r, "chat", "two", now)
+    let first = next(mut r, now) ?? Key {}
+    assert first == Key { chat: "chat", poll: "one" }
+    assert next(mut r, now) is .None
+    assert expire(mut r, now + 29) is .None
+    let expired = expire(mut r, now + 30) ?? Key {}
+    assert expired == Key { chat: "chat", poll: "one" }
+    assert state(r, "chat", "one") == (true, true, true)
+    let second = next(mut r, now + 30) ?? Key {}
+    assert second == Key { chat: "chat", poll: "two" }
+    finish(mut r, "chat", "two")
+    assert next(mut r, now + 59) is .None
+    let retried = next(mut r, now + 60) ?? Key {}
+    assert retried == Key { chat: "chat", poll: "one" }
+    // An error from the expired attempt must not cancel its replacement.
+    failed(mut r, "chat", "one", now, now + 61)
+    assert state(r, "chat", "one") == (true, true, false)
+    failed(mut r, "chat", "one", now + 60, now + 61)
+    assert next(mut r, now + 120) is .None
+    let third = next(mut r, now + 121) ?? Key {}
+    assert third == Key { chat: "chat", poll: "one" }
+    finish(mut r, "chat", "one")
+    assert state(r, "chat", "one") == (false, true, false)
+    assert next(mut r, now + 1_000) is .None
+}
+
+test "request drops duplicates and caps the queue" {
+    let r = Requests {}
+    let now = 100
+    for i in 0..MAX_QUEUED + 5 {
+        request(mut r, "chat", "poll", now + i.to_i64())
+    }
+    assert r.queue.len() == 1
+    let r2 = Requests {}
+    for i in 0..MAX_QUEUED + 5 {
+        let name = "p${i}"
+        request(mut r2, "chat", name, now)
+    }
+    assert r2.queue.len() == MAX_QUEUED
+    assert in_flight(r2) == false
+}
+
+test "backoff doubles and caps at fifteen minutes" {
+    assert backoff(1) == 30
+    assert backoff(2) == 60
+    assert backoff(3) == 120
+    assert backoff(4) == 240
+    assert backoff(5) == 480
+    assert backoff(6) == 900
+    assert backoff(7) == 900
+}
+
+test "a reconnected queue is due at once" {
+    let r = Requests {}
+    request(mut r, "chat", "one", 100)
+    request(mut r, "chat", "two", 100)
+    let .Some(first) = next(mut r, 100) else {
+        assert false
+        return
+    }
+    assert first.poll == "one"
+    finish(mut r, "chat", "one")
+    let .Some(second) = next(mut r, 101) else {
+        assert false
+        return
+    }
+    assert second.poll == "two"
+    failed(mut r, "chat", "two", 101, 101)
+    // The failure pushes "two" thirty seconds back.
+    assert next(mut r, 130) is .None
+    reconnect(mut r, 140)
+    let .Some(again) = next(mut r, 140) else {
+        assert false
+        return
+    }
+    assert again.poll == "two"
+}

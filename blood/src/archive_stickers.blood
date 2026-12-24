@@ -1,0 +1,269 @@
+//! Sticker record bookkeeping and metadata rules.
+//!
+//! Ported from `src/archive/stickers.rs`: Recent removals keep the latest time
+//! per content hash, a newer use brings a sticker back, and a favorite keeps
+//! the CDN references the phone needs while waiting for its state to be
+//! delivered.
+//!
+//! The SQLite schema (`SCHEMA`), the `stickers` table's raw bytes, file path
+//! and weight, all connection/transaction/error plumbing, and the message join
+//! in `sticker_message_raws` stay in the Rust archive for now. `Stickers`
+//! holds the rows these rules read in memory, with `RecentSticker` standing in
+//! for the recent-use columns the removal rule checks.
+
+namespace zapfast_ui.archive_stickers
+
+/// One recent sticker use, standing in for the `stickers` table row.
+pub struct RecentSticker {
+    pub hash: str = ""
+    pub last_used: i64 = 0
+}
+
+/// One recorded removal from Recent, by content hash.
+pub struct RemovedRecentSticker {
+    pub hash: str = ""
+    /// Unix seconds of the latest removal.
+    pub removed_at: i64 = 0
+}
+
+/// One favorite sticker's sync state and CDN references.
+pub struct FavoriteSticker {
+    pub hash: str = ""
+    pub favorite: bool = false
+    /// When it last changed, in Unix milliseconds.
+    pub updated_at: i64 = 0
+    /// The encoded `StickerAction` with the sticker's CDN references.
+    pub action: Option<Vec<u8>> = .None
+    /// Whether the phone has this state.
+    pub pushed: bool = false
+}
+
+/// The sticker rows kept in memory.
+pub struct Stickers {
+    pub recent: Vec<RecentSticker> = []
+    pub removed_recent: Vec<RemovedRecentSticker> = []
+    pub favorites: Vec<FavoriteSticker> = []
+}
+
+/// Records a sticker use, keeping the latest time. Returns whether the row
+/// was added or advanced.
+pub fn record_recent_sticker(mut s: Stickers, hash: str, last_used: i64) -> bool {
+    for row in mut s.recent {
+        if row.hash == hash {
+            if last_used > row.last_used {
+                row.last_used = last_used
+                return true
+            }
+            return false
+        }
+    }
+    s.recent.push(RecentSticker {
+        hash: hash.clone(),
+        last_used: last_used,
+    })
+    true
+}
+
+/// Hides a sticker from Recent for every use up to `at` (Unix seconds) and
+/// remembers the latest removal. An older removal never moves the mark back.
+pub fn remove_recent_sticker(mut s: Stickers, hash: str, at: i64) {
+    let kept: Vec<RecentSticker> = []
+    for row in s.recent {
+        if row.hash != hash || row.last_used > at {
+            kept.push(row.clone())
+        }
+    }
+    s.recent = kept
+    for mark in mut s.removed_recent {
+        if mark.hash == hash {
+            if at > mark.removed_at {
+                mark.removed_at = at
+            }
+            return
+        }
+    }
+    s.removed_recent.push(RemovedRecentSticker {
+        hash: hash.clone(),
+        removed_at: at,
+    })
+}
+
+/// When each sticker was last removed from Recent, by content hash.
+pub fn removed_recent_stickers(s: Stickers) -> Vec<RemovedRecentSticker> {
+    let rows: Vec<RemovedRecentSticker> = s.removed_recent.clone()
+    rows.sort_by { a, b => a.hash.cmp(b.hash) }
+    rows
+}
+
+/// Whether a use at `used_at` (Unix seconds) is hidden by a recorded removal.
+/// A later send brings the sticker back.
+pub fn recent_sticker_hidden(s: Stickers, hash: str, used_at: i64) -> bool {
+    for mark in s.removed_recent {
+        if mark.hash == hash {
+            return mark.removed_at >= used_at
+        }
+    }
+    false
+}
+
+/// A sticker's favorite sync state, by content hash.
+pub fn favorite_sticker(s: Stickers, hash: str) -> Option<FavoriteSticker> {
+    for row in s.favorites {
+        if row.hash == hash {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+/// Records a favorite change. A missing `action` keeps the references already
+/// known, since removing a favorite does not carry them.
+pub fn set_favorite_sticker(
+    mut s: Stickers,
+    hash: str,
+    favorite: bool,
+    updated_at: i64,
+    action: Option<Vec<u8>>,
+    pushed: bool,
+) {
+    for row in mut s.favorites {
+        if row.hash == hash {
+            row.favorite = favorite
+            row.updated_at = updated_at
+            if action is .Some(raw) {
+                row.action = .Some(raw.clone())
+            }
+            row.pushed = pushed
+            return
+        }
+    }
+    s.favorites.push(FavoriteSticker {
+        hash: hash.clone(),
+        favorite: favorite,
+        updated_at: updated_at,
+        action: action.clone(),
+        pushed: pushed,
+    })
+}
+
+/// Favorite changes the phone has not been told about yet, oldest first.
+pub fn unpushed_favorite_stickers(s: Stickers) -> Vec<FavoriteSticker> {
+    let rows: Vec<FavoriteSticker> = []
+    for row in s.favorites {
+        if !row.pushed {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b => a.updated_at.cmp(b.updated_at) }
+    rows
+}
+
+/// Stickers that are favorites on the phone too, by content hash, oldest
+/// change first.
+pub fn favorite_stickers_from_phone(s: Stickers) -> Vec<str> {
+    let rows: Vec<FavoriteSticker> = []
+    for row in s.favorites {
+        if row.favorite && row.pushed {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b => a.updated_at.cmp(b.updated_at) }
+    let hashes: Vec<str> = []
+    for row in rows {
+        hashes.push(row.hash.clone())
+    }
+    hashes
+}
+
+/// Marks a change as delivered to the phone, unless a newer one replaced it
+/// meanwhile, and keeps the references it was sent with. Returns whether the
+/// stored state changed.
+pub fn favorite_sticker_pushed(
+    mut s: Stickers,
+    hash: str,
+    updated_at: i64,
+    action: Option<Vec<u8>>,
+) -> bool {
+    for row in mut s.favorites {
+        if row.hash == hash && row.updated_at == updated_at {
+            row.pushed = true
+            if action is .Some(raw) {
+                row.action = .Some(raw.clone())
+            }
+            return true
+        }
+    }
+    false
+}
+
+test "a removed recent sticker stays hidden until it is used again" {
+    let s = Stickers {}
+    assert record_recent_sticker(mut s, "aa", 100)
+    assert record_recent_sticker(mut s, "bb", 300)
+    // An older repeated use does not lower the last-used time.
+    assert !record_recent_sticker(mut s, "aa", 50)
+
+    remove_recent_sticker(mut s, "aa", 200)
+    // A removal older than the latest use leaves the phone's entry.
+    remove_recent_sticker(mut s, "bb", 200)
+    assert s.recent.len() == 1
+    assert s.recent[0].hash == "bb"
+    assert !recent_sticker_hidden(s, "bb", 300)
+
+    // An older removal does not move the mark back.
+    remove_recent_sticker(mut s, "aa", 150)
+    let removed = removed_recent_stickers(s)
+    let mark = removed.find_index { row => row.hash == "aa" } ?? 0
+    assert removed[mark].removed_at == 200
+    assert recent_sticker_hidden(s, "aa", 200)
+    assert !recent_sticker_hidden(s, "aa", 201)
+
+    // A later send brings the sticker back and keeps the removal in history.
+    assert record_recent_sticker(mut s, "aa", 250)
+    assert !recent_sticker_hidden(s, "aa", 250)
+    assert s.recent.len() == 2
+}
+
+test "a favorite keeps its references and waits for the phone" {
+    let s = Stickers {}
+    assert favorite_sticker(s, "aa") is .None
+
+    set_favorite_sticker(mut s, "aa", true, 10, .None, false)
+    assert favorite_sticker_pushed(mut s, "aa", 10, .Some([1, 2, 3]))
+    let stored = favorite_sticker(s, "aa") ?? FavoriteSticker {}
+    assert stored.favorite
+    assert stored.pushed
+    assert stored.action == .Some([1, 2, 3])
+
+    // Removing it keeps the references for the next time.
+    set_favorite_sticker(mut s, "aa", false, 20, .None, false)
+    // A push of the older change arriving late does not claim the newer.
+    assert !favorite_sticker_pushed(mut s, "aa", 10, .None)
+    let stored = favorite_sticker(s, "aa") ?? FavoriteSticker {}
+    assert !stored.favorite
+    assert !stored.pushed
+    assert stored.action == .Some([1, 2, 3])
+
+    let waiting = unpushed_favorite_stickers(s)
+    assert waiting.len() == 1
+    assert waiting[0].hash == "aa"
+
+    // Pushing without new references keeps what was already known.
+    assert favorite_sticker_pushed(mut s, "aa", 20, .None)
+    let stored = favorite_sticker(s, "aa") ?? FavoriteSticker {}
+    assert stored.pushed
+    assert stored.action == .Some([1, 2, 3])
+}
+
+test "phone favorites list only pushed favorites in change order" {
+    let s = Stickers {}
+    set_favorite_sticker(mut s, "late", true, 30, .None, true)
+    set_favorite_sticker(mut s, "waiting", true, 10, .None, false)
+    set_favorite_sticker(mut s, "removed", false, 5, .None, true)
+    set_favorite_sticker(mut s, "early", true, 20, .None, true)
+
+    assert favorite_stickers_from_phone(s) == ["early", "late"]
+    let waiting = unpushed_favorite_stickers(s)
+    assert waiting.len() == 1
+    assert waiting[0].hash == "waiting"
+}

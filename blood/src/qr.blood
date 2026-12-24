@@ -1,0 +1,709 @@
+//! Pairing QR encoding: the module matrix behind the login code.
+//!
+//! Ported from the Rust `src/qr.rs`: `Qr.encode` turns a linking string into
+//! a byte-mode QR matrix at error-correction level M, the same layout the
+//! Rust `qrcode` crate produces. Drawing the matrix (the egui painter and its
+//! quiet zone) stays in the Rust frontend.
+
+namespace zapfast_ui.qr
+
+/// QR quiet-zone width in modules.
+pub const QUIET: u64 = 4
+
+pub struct Qr {
+    pub width: u64,
+    pub dark: Vec<bool>,
+}
+
+pub fn Qr.encode(text: str) -> Option<Qr> {
+    let len = text.len()
+    let version: u64 = 0
+    let v: u64 = 1
+    while v <= 40 {
+        if len <= capacity_bytes(v) {
+            version = v
+            break
+        }
+        v += 1
+    }
+    if version == 0 {
+        return .None
+    }
+    let data = build_data(text, version)
+    let codewords = add_ecc_and_interleave(data, version)
+    let size = 17 + 4 * version
+    let canvas = Canvas {
+        size: size,
+        modules: blank(size * size),
+        function: blank(size * size),
+    }
+    draw_function_patterns(mut canvas, version)
+    draw_codewords(mut canvas, codewords)
+
+    let best_mask: u64 = 0
+    let best_score = std.u64.MAX
+    let mask: u64 = 0
+    while mask < 8 {
+        apply_mask(mut canvas, mask)
+        draw_format(mut canvas, mask)
+        let score = penalty(canvas)
+        if score < best_score {
+            best_score = score
+            best_mask = mask
+        }
+        apply_mask(mut canvas, mask)
+        mask += 1
+    }
+    apply_mask(mut canvas, best_mask)
+    draw_format(mut canvas, best_mask)
+    .Some(Qr { width: size, dark: canvas.modules })
+}
+
+/// Whether the module at `(x, y)` is dark.
+pub fn Qr.at(q: Qr, x: u64, y: u64) -> bool {
+    q.dark[y * q.width + x]
+}
+
+priv struct Canvas {
+    size: u64,
+    modules: Vec<bool>,
+    function: Vec<bool>,
+}
+
+priv fn blank(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..n {
+        out.push(false)
+    }
+    out
+}
+
+priv fn bit(value: u64, at: u64) -> bool {
+    ((value >> at) & 1) != 0
+}
+
+priv fn capacity_bytes(version: u64) -> u64 {
+    let data = TOTAL_CODWORDS[version] - ECC_PER_BLOCK[version] * BLOCKS[version]
+    let count = if version <= 9 { 8 } else { 16 }
+    (data * 8 - 4 - count) / 8
+}
+
+priv fn set_function(mut c: Canvas, x: u64, y: u64, dark: bool) {
+    let at = y * c.size + x
+    c.modules[at] = dark
+    c.function[at] = true
+}
+
+priv fn draw_finder(mut c: Canvas, cx: i64, cy: i64) {
+    let dy: i64 = -4
+    while dy <= 4 {
+        let dx: i64 = -4
+        while dx <= 4 {
+            let xx = cx + dx
+            let yy = cy + dy
+            if xx >= 0 && yy >= 0 && xx < c.size.to_i64() && yy < c.size.to_i64() {
+                let ax = if dx < 0 { -dx } else { dx }
+                let ay = if dy < 0 { -dy } else { dy }
+                let dist = if ax > ay { ax } else { ay }
+                set_function(mut c, xx.to_u64(), yy.to_u64(), dist != 2 && dist != 4)
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+priv fn draw_alignment(mut c: Canvas, cx: u64, cy: u64) {
+    let dy: i64 = -2
+    while dy <= 2 {
+        let dx: i64 = -2
+        while dx <= 2 {
+            let ax = if dx < 0 { -dx } else { dx }
+            let ay = if dy < 0 { -dy } else { dy }
+            let dist = if ax > ay { ax } else { ay }
+            set_function(
+                mut c,
+                (cx.to_i64() + dx).to_u64(),
+                (cy.to_i64() + dy).to_u64(),
+                dist != 1,
+            )
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+priv fn alignment_positions(version: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if version == 1 {
+        return out
+    }
+    let num_align = version / 7 + 2
+    let step = if version == 32 {
+        26
+    } else {
+        (version * 4 + num_align * 2 + 1) / (num_align * 2 - 2) * 2
+    }
+    out.push(6)
+    let i: u64 = 0
+    while i < num_align - 1 {
+        out.push(0)
+        i += 1
+    }
+    let pos = version * 4 + 10
+    let i = num_align - 1
+    while i >= 1 {
+        out[i] = pos
+        pos -= step
+        i -= 1
+    }
+    out
+}
+
+priv fn draw_format(mut c: Canvas, mask: u64) {
+    let bits = format_bits(mask)
+    let size = c.size
+    let i: u64 = 0
+    while i <= 5 {
+        set_function(mut c, 8, i, bit(bits, i))
+        i += 1
+    }
+    set_function(mut c, 8, 7, bit(bits, 6))
+    set_function(mut c, 8, 8, bit(bits, 7))
+    set_function(mut c, 7, 8, bit(bits, 8))
+    let i: u64 = 9
+    while i < 15 {
+        set_function(mut c, 14 - i, 8, bit(bits, i))
+        i += 1
+    }
+    let i: u64 = 0
+    while i < 8 {
+        set_function(mut c, size - 1 - i, 8, bit(bits, i))
+        i += 1
+    }
+    let i: u64 = 8
+    while i < 15 {
+        set_function(mut c, 8, size - 15 + i, bit(bits, i))
+        i += 1
+    }
+    set_function(mut c, 8, size - 8, true)
+}
+
+priv fn format_bits(mask: u64) -> u64 {
+    let rem = mask
+    let i: u64 = 0
+    while i < 10 {
+        if (rem >> 9) & 1 != 0 {
+            rem = (rem << 1) ^ 0x537
+        } else {
+            rem = rem << 1
+        }
+        i += 1
+    }
+    ((mask << 10) | (rem & 0x3FF)) ^ 0x5412
+}
+
+priv fn draw_version(mut c: Canvas, version: u64) {
+    if version < 7 {
+        return
+    }
+    let rem = version
+    let i: u64 = 0
+    while i < 12 {
+        if (rem >> 11) & 1 != 0 {
+            rem = (rem << 1) ^ 0x1F25
+        } else {
+            rem = rem << 1
+        }
+        i += 1
+    }
+    let bits = (version << 12) | (rem & 0xFFF)
+    let i: u64 = 0
+    while i < 18 {
+        let dark = bit(bits, i)
+        let a = c.size - 11 + (i % 3)
+        let b = i / 3
+        set_function(mut c, a, b, dark)
+        set_function(mut c, b, a, dark)
+        i += 1
+    }
+}
+
+priv fn draw_function_patterns(mut c: Canvas, version: u64) {
+    let size = c.size
+    let i: u64 = 0
+    while i < size {
+        set_function(mut c, 6, i, i % 2 == 0)
+        set_function(mut c, i, 6, i % 2 == 0)
+        i += 1
+    }
+    draw_finder(mut c, 3, 3)
+    draw_finder(mut c, size.to_i64() - 4, 3)
+    draw_finder(mut c, 3, size.to_i64() - 4)
+
+    let positions = alignment_positions(version)
+    let n = positions.len()
+    let a: u64 = 0
+    while a < n {
+        let b: u64 = 0
+        while b < n {
+            let corner = (a == 0 && b == 0)
+                || (a == 0 && b == n - 1)
+                || (a == n - 1 && b == 0)
+            if !corner {
+                draw_alignment(mut c, positions[a], positions[b])
+            }
+            b += 1
+        }
+        a += 1
+    }
+    draw_format(mut c, 0)
+    draw_version(mut c, version)
+}
+
+priv fn draw_codewords(mut c: Canvas, bytes: Vec<u8>) {
+    let size = c.size
+    let total_bits = bytes.len() * 8
+    let index: u64 = 0
+    let right = size - 1
+    while right >= 1 {
+        if right == 6 {
+            right = 5
+        }
+        let vert: u64 = 0
+        while vert < size {
+            let j: u64 = 0
+            while j < 2 {
+                let x = right - j
+                let upward = ((right + 1) & 2) == 0
+                let y = if upward { size - 1 - vert } else { vert }
+                let at = y * size + x
+                if !c.function[at] && index < total_bits {
+                    let byte = bytes[index / 8].to_u64()
+                    let shift = 7 - (index % 8)
+                    c.modules[at] = ((byte >> shift) & 1) != 0
+                    index += 1
+                }
+                j += 1
+            }
+            vert += 1
+        }
+        if right == 1 {
+            break
+        }
+        right -= 2
+    }
+}
+
+priv fn mask_bit(mask: u64, x: u64, y: u64) -> bool {
+    if mask == 0 {
+        (x + y) % 2 == 0
+    } else if mask == 1 {
+        y % 2 == 0
+    } else if mask == 2 {
+        x % 3 == 0
+    } else if mask == 3 {
+        (x + y) % 3 == 0
+    } else if mask == 4 {
+        (x / 3 + y / 2) % 2 == 0
+    } else if mask == 5 {
+        (x * y) % 2 + (x * y) % 3 == 0
+    } else if mask == 6 {
+        ((x * y) % 2 + (x * y) % 3) % 2 == 0
+    } else {
+        ((x + y) % 2 + (x * y) % 3) % 2 == 0
+    }
+}
+
+priv fn apply_mask(mut c: Canvas, mask: u64) {
+    let y: u64 = 0
+    while y < c.size {
+        let x: u64 = 0
+        while x < c.size {
+            let at = y * c.size + x
+            if !c.function[at] && mask_bit(mask, x, y) {
+                c.modules[at] = !c.modules[at]
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn matches_finder(c: Canvas, x: u64, y: u64, dx: u64, dy: u64) -> bool {
+    let i: u64 = 0
+    while i < 7 {
+        let at = (y + dy * i) * c.size + (x + dx * i)
+        let want = i != 1 && i != 5
+        if c.modules[at] != want {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn light_run(c: Canvas, x: u64, y: u64, dx: u64, dy: u64, n: u64) -> bool {
+    let i: u64 = 0
+    while i < n {
+        if c.modules[(y + dy * i) * c.size + (x + dx * i)] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn penalty(c: Canvas) -> u64 {
+    let size = c.size
+    let score: u64 = 0
+    let dark: u64 = 0
+    let y: u64 = 0
+    while y < size {
+        let x: u64 = 0
+        while x < size {
+            let at = y * size + x
+            if c.modules[at] {
+                dark += 1
+            }
+            if x + 1 < size && y + 1 < size {
+                let m = c.modules[at]
+                if m == c.modules[at + 1]
+                    && m == c.modules[at + size]
+                    && m == c.modules[at + size + 1]
+                {
+                    score += 3
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    let y: u64 = 0
+    while y < size {
+        let run_color = c.modules[y * size]
+        let run_len: u64 = 1
+        let x: u64 = 1
+        while x < size {
+            let m = c.modules[y * size + x]
+            if m == run_color {
+                run_len += 1
+            } else {
+                if run_len >= 5 {
+                    score += 3 + (run_len - 5)
+                }
+                run_color = m
+                run_len = 1
+            }
+            x += 1
+        }
+        if run_len >= 5 {
+            score += 3 + (run_len - 5)
+        }
+        y += 1
+    }
+
+    let x: u64 = 0
+    while x < size {
+        let run_color = c.modules[x]
+        let run_len: u64 = 1
+        let y: u64 = 1
+        while y < size {
+            let m = c.modules[y * size + x]
+            if m == run_color {
+                run_len += 1
+            } else {
+                if run_len >= 5 {
+                    score += 3 + (run_len - 5)
+                }
+                run_color = m
+                run_len = 1
+            }
+            y += 1
+        }
+        if run_len >= 5 {
+            score += 3 + (run_len - 5)
+        }
+        x += 1
+    }
+
+    let y: u64 = 0
+    while y < size {
+        let x: u64 = 0
+        while x + 7 <= size {
+            if matches_finder(c, x, y, 1, 0) {
+                let before = x >= 4 && light_run(c, x - 4, y, 1, 0, 4)
+                let after = x + 11 <= size && light_run(c, x + 7, y, 1, 0, 4)
+                if before || after {
+                    score += 40
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    let x: u64 = 0
+    while x < size {
+        let y: u64 = 0
+        while y + 7 <= size {
+            if matches_finder(c, x, y, 0, 1) {
+                let before = y >= 4 && light_run(c, x, y - 4, 0, 1, 4)
+                let after = y + 11 <= size && light_run(c, x, y + 7, 0, 1, 4)
+                if before || after {
+                    score += 40
+                }
+            }
+            y += 1
+        }
+        x += 1
+    }
+
+    let total = size * size
+    let doubled = dark * 20
+    let half = total * 10
+    let diff = if doubled >= half { doubled - half } else { half - doubled }
+    score += 10 * (diff / total)
+    score
+}
+
+priv fn push_bits(mut bits: Vec<bool>, value: u64, len: u64) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        bits.push(((value >> i) & 1) != 0)
+    }
+}
+
+priv fn build_data(text: str, version: u64) -> Vec<u8> {
+    let bits: Vec<bool> = []
+    push_bits(mut bits, 4, 4)
+    let count = if version <= 9 { 8 } else { 16 }
+    push_bits(mut bits, text.len(), count)
+    let i: u64 = 0
+    while i < text.len() {
+        push_bits(mut bits, text.byte(i).to_u64(), 8)
+        i += 1
+    }
+
+    let data_codewords = TOTAL_CODWORDS[version]
+        - ECC_PER_BLOCK[version] * BLOCKS[version]
+    let capacity_bits = data_codewords * 8
+    if bits.len() < capacity_bits {
+        let room = capacity_bits - bits.len()
+        let term = if room < 4 { room } else { 4 }
+        let t: u64 = 0
+        while t < term {
+            bits.push(false)
+            t += 1
+        }
+    }
+    while bits.len() % 8 != 0 {
+        bits.push(false)
+    }
+
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bits.len() {
+        let j: u64 = 0
+        let byte: u64 = 0
+        while j < 8 {
+            byte = byte << 1
+            if bits[i + j] {
+                byte |= 1
+            }
+            j += 1
+        }
+        out.push(byte.to_u8())
+        i += 8
+    }
+
+    let pad: u64 = 0
+    while out.len() < data_codewords {
+        if pad % 2 == 0 {
+            out.push(0xEC)
+        } else {
+            out.push(0x11)
+        }
+        pad += 1
+    }
+    out
+}
+
+priv fn block_start(b: u64, num_short: u64, short_data: u64, long_data: u64) -> u64 {
+    if b < num_short {
+        b * short_data
+    } else {
+        num_short * short_data + (b - num_short) * long_data
+    }
+}
+
+priv fn add_ecc_and_interleave(data: Vec<u8>, version: u64) -> Vec<u8> {
+    let blocks = BLOCKS[version]
+    let ecc = ECC_PER_BLOCK[version]
+    let total = TOTAL_CODWORDS[version]
+    let short_len = total / blocks
+    let num_long = total % blocks
+    let num_short = blocks - num_long
+    let short_data = short_len - ecc
+    let long_data = short_data + 1
+
+    let eccs: Vec<u8> = []
+    let b: u64 = 0
+    while b < blocks {
+        let start = block_start(b, num_short, short_data, long_data)
+        let len = if b < num_short { short_data } else { long_data }
+        let part = data.slice(start, start + len)
+        let check = reed_solomon(part, ecc)
+        for byte in check {
+            eccs.push(byte)
+        }
+        b += 1
+    }
+
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < long_data {
+        let b: u64 = 0
+        while b < blocks {
+            let len = if b < num_short { short_data } else { long_data }
+            if i < len {
+                let start = block_start(b, num_short, short_data, long_data)
+                out.push(data[start + i])
+            }
+            b += 1
+        }
+        i += 1
+    }
+    let i: u64 = 0
+    while i < ecc {
+        let b: u64 = 0
+        while b < blocks {
+            out.push(eccs[b * ecc + i])
+            b += 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn reed_solomon(data: [u8], degree: u64) -> Vec<u8> {
+    let divisor = rs_divisor(degree)
+    let result: Vec<u8> = []
+    let i: u64 = 0
+    while i < degree {
+        result.push(0)
+        i += 1
+    }
+    for byte in data {
+        let factor = byte ^ result[0]
+        let j: u64 = 0
+        while j + 1 < degree {
+            result[j] = result[j + 1]
+            j += 1
+        }
+        result[degree - 1] = 0
+        let k: u64 = 0
+        while k < degree {
+            result[k] = result[k] ^ gf_mul(divisor[k], factor)
+            k += 1
+        }
+    }
+    result
+}
+
+priv fn rs_divisor(degree: u64) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let i: u64 = 0
+    while i < degree {
+        result.push(0)
+        i += 1
+    }
+    result[degree - 1] = 1
+    let root: u8 = 1
+    let i: u64 = 0
+    while i < degree {
+        let j: u64 = 0
+        while j < degree {
+            result[j] = gf_mul(result[j], root)
+            if j + 1 < degree {
+                result[j] = result[j] ^ result[j + 1]
+            }
+            j += 1
+        }
+        root = gf_mul(root, 2)
+        i += 1
+    }
+    result
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let z: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        if (y & (1 << i)) != 0 {
+            z ^= x
+        }
+        let high = x & 0x80
+        x = (x << 1) & 0xFF
+        if high != 0 {
+            x ^= 0x11D
+        }
+        i += 1
+    }
+    z.to_u8()
+}
+
+const ECC_PER_BLOCK: [u64; 41] = [
+    0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28,
+    28, 28, 28, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+]
+
+const BLOCKS: [u64; 41] = [
+    0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 18, 20, 22, 24, 28,
+    30, 33, 35, 38, 40, 43, 45, 48, 51, 54, 57, 60, 63, 66,
+]
+
+const TOTAL_CODWORDS: [u64; 41] = [
+    0, 26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733, 815, 901, 991,
+    1085, 1156, 1258, 1364, 1474, 1588, 1706, 1828, 1921, 2051, 2185, 2323, 2465, 2611, 2761,
+    2876, 3034, 3196, 3362, 3532, 3706,
+]
+
+test "encodes a linking string" {
+    let code = Qr.encode("2@abcdefghijklmnopqrstuvwxyz,ABCDEFGHIJKLMNOPQRSTUVWXYZ,0123456789,=")
+    assert code is .Some
+    let .Some(qr) = code else {
+        return
+    }
+    assert qr.width >= 21
+    assert qr.dark.len() == qr.width * qr.width
+    assert qr.at(0, 0)
+}
+
+test "finder patterns sit in three corners" {
+    let code = Qr.encode("hello")
+    let .Some(qr) = code else {
+        return
+    }
+    let w = qr.width
+    assert qr.at(0, 0)
+    assert qr.at(w - 1, 0)
+    assert qr.at(0, w - 1)
+    assert qr.at(w - 4, 3)
+    assert qr.at(3, w - 4)
+    assert qr.at(3, 3)
+    assert qr.at(2, 2)
+    assert !qr.at(1, 1)
+}
+
+test "refuses a string past version 40" {
+    let big: str = ""
+    for _ in 0..2400 {
+        big.push("x")
+    }
+    assert Qr.encode(big).is_none()
+}

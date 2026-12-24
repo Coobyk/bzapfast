@@ -1,0 +1,1326 @@
+//! Colors, typography and icon data ported from the Rust `src/theme.rs`.
+//!
+//! Everything here is pure data and color math: the palettes (`Palette`),
+//! color roles, tint/spacing/sizing and text-size constants, the `Color32`
+//! type with egui's premultiplied-byte semantics, the HSL and WCAG contrast
+//! helpers, palette-file overrides and derivation, and the icon catalogue.
+//!
+//! Skipped (left in the native side because they need egui or the desktop):
+//! `install`, `apply`, `set_font`, text-rendering detection and following,
+//! `bubble_shadow`/`float_shadow`/`modal_shadow` (return `egui::epaint::Shadow`),
+//! `glass_edge` (returns a `Stroke`), every widget/painter helper (`icon`,
+//! `paint_icon`, `icon_button`, `circle_button`, `mark`, `logo`, `pill_button`,
+//! `soft_button`, `soft_button_width`, focus and spinner helpers, text/link
+//! labels), the window-chrome checks (`macos_chrome`, `traffic_light_inset`,
+//! `drawn_titlebar`, `chrome_in_headers`, `caption_footprint`, `titlebar_inset`)
+//! and `presets`/`DESKTOP_THEMES` (which read `fastframe-theme` and the
+//! packaged Omarchy templates). `Palette.sidebar`/`Palette.rail` take the
+//! window-material flag explicitly, since `crate::backdrop::active()` is a
+//! native check.
+
+namespace zapfast_ui.theme
+
+/// An sRGB color stored as premultiplied bytes, matching `egui::Color32`.
+///
+/// The Rust theme builds every opaque palette colour with `from_rgb` and its
+/// translucent shadows with `from_black_alpha`; the helpers here keep egui's
+/// arithmetic so `gamma_multiply`, `lerp_to_gamma` and `contrast` behave as
+/// they do in the native UI.
+@derive(Copy, Eq)
+pub struct Color32 {
+    red: u8 = 0
+    green: u8 = 0
+    blue: u8 = 0
+    alpha: u8 = 0
+}
+
+pub const WHITE: Color32 = Color32 { red: 255, green: 255, blue: 255, alpha: 255 }
+pub const BLACK: Color32 = Color32 { red: 0, green: 0, blue: 0, alpha: 255 }
+pub const TRANSPARENT: Color32 = Color32 { red: 0, green: 0, blue: 0, alpha: 0 }
+pub const RED: Color32 = Color32 { red: 255, green: 0, blue: 0, alpha: 255 }
+
+/// An opaque sRGB color, as `Color32::from_rgb`.
+pub fn Color32.from_rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32 { red: r, green: g, blue: b, alpha: 255 }
+}
+
+/// Straight-alpha sRGB bytes, premultiplied into `Color32`.
+pub fn Color32.from_rgba_unmultiplied(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    if a == 0 {
+        return TRANSPARENT
+    }
+    if a == 255 {
+        return Color32.from_rgb(r, g, b)
+    }
+    Color32 {
+        red: mul_frac_round(r, a),
+        green: mul_frac_round(g, a),
+        blue: mul_frac_round(b, a),
+        alpha: a,
+    }
+}
+
+/// Already-premultiplied sRGB bytes, stored as they are.
+pub fn Color32.from_rgba_premultiplied(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32 { red: r, green: g, blue: b, alpha: a }
+}
+
+/// Opaque black at `a` opacity, as `Color32::from_black_alpha`.
+pub fn Color32.from_black_alpha(a: u8) -> Color32 {
+    Color32 { red: 0, green: 0, blue: 0, alpha: a }
+}
+
+pub fn Color32.r(c: Color32) -> u8 {
+    c.red
+}
+
+pub fn Color32.g(c: Color32) -> u8 {
+    c.green
+}
+
+pub fn Color32.b(c: Color32) -> u8 {
+    c.blue
+}
+
+pub fn Color32.a(c: Color32) -> u8 {
+    c.alpha
+}
+
+/// The straight sRGB bytes of a color, as `to_srgba_unmultiplied`.
+pub fn Color32.to_srgba_unmultiplied(c: Color32) -> [u8; 4] {
+    if c.alpha == 0 || c.alpha == 255 {
+        return [c.red, c.green, c.blue, c.alpha]
+    }
+    let factor = 255.0 / c.alpha.to_f32()
+    [
+        fast_round(factor * c.red.to_f32()),
+        fast_round(factor * c.green.to_f32()),
+        fast_round(factor * c.blue.to_f32()),
+        c.alpha,
+    ]
+}
+
+/// Multiplies all four channels by `factor` in gamma space, up to opaque.
+pub fn Color32.gamma_multiply(c: Color32, factor: f32) -> Color32 {
+    Color32.from_rgba_premultiplied(
+        fast_round(c.red.to_f32() * factor),
+        fast_round(c.green.to_f32() * factor),
+        fast_round(c.blue.to_f32() * factor),
+        fast_round(c.alpha.to_f32() * factor),
+    )
+}
+
+/// Mixes in gamma space, `t = 1` returning `other`. egui lerps the
+/// premultiplied bytes directly.
+pub fn Color32.lerp_to_gamma(c: Color32, other: Color32, t: f32) -> Color32 {
+    Color32.from_rgba_premultiplied(
+        fast_round_lerp(c.red, other.red, t),
+        fast_round_lerp(c.green, other.green, t),
+        fast_round_lerp(c.blue, other.blue, t),
+        fast_round_lerp(c.alpha, other.alpha, t),
+    )
+}
+
+/// egui's `fast_round`: add half and truncate, saturating at 255.
+priv fn fast_round(value: f32) -> u8 {
+    let shifted = value + 0.5
+    if shifted <= 0.0 {
+        0
+    } else if shifted >= 255.0 {
+        255
+    } else {
+        shifted.to_u8()
+    }
+}
+
+/// One premultiplied channel of `Color32.lerp_to_gamma`.
+priv fn fast_round_lerp(x: u8, y: u8, t: f32) -> u8 {
+    fast_round(x.to_f32() + t * (y.to_f32() - x.to_f32()))
+}
+
+/// egui's fixed-point `val * (frac / 255)`, rounded to the nearest byte.
+priv fn mul_frac_round(value: u8, fraction: u8) -> u8 {
+    let p = value.to_u64() * fraction.to_u64() + 128
+    ((p + (p >> 8)) >> 8).to_u8()
+}
+
+/// Rounds and saturates a channel into `0..=255`.
+priv fn clamp_u8(value: f32) -> u8 {
+    let rounded = value.round()
+    if rounded <= 0.0 {
+        0
+    } else if rounded >= 255.0 {
+        255
+    } else {
+        rounded.to_u8()
+    }
+}
+
+/// One channel of a gamma-space blend.
+priv fn mix_channel(x: u8, y: u8, t: f32) -> u8 {
+    clamp_u8(x.to_f32() + (y.to_f32() - x.to_f32()) * t)
+}
+
+/// Mixes two colors; `t = 1` returns `b`. Ported from `theme::blend`.
+pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    Color32.from_rgba_unmultiplied(
+        mix_channel(a.r(), b.r(), t),
+        mix_channel(a.g(), b.g(), t),
+        mix_channel(a.b(), b.b(), t),
+        mix_channel(a.a(), b.a(), t),
+    )
+}
+
+/// WCAG relative luminance of a color.
+priv fn luminance(color: Color32) -> f32 {
+    0.2126 * linear_channel(color.r())
+        + 0.7152 * linear_channel(color.g())
+        + 0.0722 * linear_channel(color.b())
+}
+
+priv fn linear_channel(value: u8) -> f32 {
+    let v = value.to_f32() / 255.0
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        std.f32.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// WCAG contrast ratio between two opaque colours, from 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let la = luminance(a)
+    let lb = luminance(b)
+    let lighter = if la >= lb { la } else { lb }
+    let darker = if la >= lb { lb } else { la }
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// `color`, blended toward `toward` only as far as needed to reach `target`
+/// contrast on `background`.
+pub fn readable_on(background: Color32, color: Color32, toward: Color32, target: f32) -> Color32 {
+    let step: f32 = 0.0
+    let candidate = blend(color, toward, step)
+    let chosen = candidate
+    while step < 1.0 && contrast(chosen, background) < target {
+        step = std.num.min(step + 0.05, 1.0)
+        chosen = blend(color, toward, step)
+    }
+    chosen
+}
+
+/// Converts HSL to color bytes for non-egui drawing.
+pub fn hsl_rgb(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
+    let color = hsl(hue, saturation, lightness)
+    [color.r(), color.g(), color.b()]
+}
+
+pub fn hsl(hue: f32, saturation: f32, lightness: f32) -> Color32 {
+    let chroma = (1.0 - std.f32.abs(2.0 * lightness - 1.0)) * saturation
+    let sector = hue / 60.0
+    let x = chroma * (1.0 - std.f32.abs(sector % 2.0 - 1.0))
+    let (red, green, blue): (f32, f32, f32) = match sector.to_u32() {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    }
+    let m = lightness - chroma / 2.0
+    Color32.from_rgb(
+        clamp_u8((red + m) * 255.0),
+        clamp_u8((green + m) * 255.0),
+        clamp_u8((blue + m) * 255.0),
+    )
+}
+
+/// How strong the tint of a field over a vibrant window is, and of a row
+/// under the pointer and a selected one.
+pub const TINT_FIELD: f32 = 0.08
+pub const TINT_HOVER: f32 = 0.06
+pub const TINT_SELECTED: f32 = 0.12
+
+// Messages' balloon colours, as ChatKit's asset catalogue defines them and
+// `CKUITheme` resolves them for light and dark. Others' balloons are
+// `gray_balloonColors`, flat. Your own are iMessage blue, `blue_balloonColors`
+// (`CKBlueBalloonColor0` to `CKBlueBalloonColor1`).
+/// Messages' grey for others' balloons in the light appearance.
+pub const MESSAGES_GRAY_LIGHT: Color32 = Color32 { red: 0xe9, green: 0xe9, blue: 0xeb, alpha: 255 }
+/// Messages' grey for others' balloons in the dark appearance.
+pub const MESSAGES_GRAY_DARK: Color32 = Color32 { red: 0x3b, green: 0x3b, blue: 0x3d, alpha: 255 }
+/// iMessage blue, top and bottom, in the light appearance.
+pub const MESSAGES_BLUE_LIGHT: [Color32; 2] = [
+    Color32 { red: 0x5a, green: 0xc8, blue: 0xfa, alpha: 255 },
+    Color32 { red: 0x00, green: 0x88, blue: 0xff, alpha: 255 },
+]
+/// iMessage blue, top and bottom, in the dark appearance.
+pub const MESSAGES_BLUE_DARK: [Color32; 2] = [
+    Color32 { red: 0x40, green: 0x9c, blue: 0xff, alpha: 255 },
+    Color32 { red: 0x00, green: 0x91, blue: 0xff, alpha: 255 },
+]
+
+/// How opaque a vibrant theme's header is over the messages under it.
+pub const HEADER_TINT: f32 = 0.3
+/// The same in a light palette, where a veil over dark content reads as fog.
+pub const LIGHT_HEADER_TINT: f32 = 0.2
+/// How opaque the glass pills under a vibrant header's name and buttons are.
+pub const PILL_TINT: f32 = 0.72
+/// The same in a light palette.
+pub const LIGHT_PILL_TINT: f32 = 0.5
+/// How opaque a vibrant theme's conversation background is.
+pub const CHAT_TINT: f32 = 0.82
+/// How much of the panel colour tints a vibrant sidebar.
+pub const SIDEBAR_TINT: f32 = 0.35
+/// How much black the rail lays over the chat list's colour in a light
+/// palette.
+pub const RAIL_SHADE: f32 = 0.05
+/// The same in a dark palette, whose panel is already near black.
+pub const DARK_RAIL_SHADE: f32 = 0.22
+/// How much denser than the palette's shadow colour a bubble's shadow is.
+pub const SHADOW_DENSITY: f32 = 1.04
+/// How far a dark theme's raised edge moves from the surface toward the text.
+pub const DARK_EDGE_TINT: f32 = 0.128
+/// The light palette's shadow opacity, the most a raised surface casts.
+pub const LIGHT_SHADOW_ALPHA: u8 = 50
+/// How far a light theme's raised edge moves from the surface toward white.
+pub const LIGHT_EDGE_TINT: f32 = 0.48
+/// How thick the raised edge is, in points.
+pub const RAISED_EDGE: f32 = 1.0
+
+pub const RADIUS: u8 = 8
+pub const RADIUS_SMALL: u8 = 4
+pub const FOCUS_STROKE_WIDTH: f32 = 1.0
+pub const ROW_HEIGHT: f32 = 68.0
+pub const TOP_BAR_HEIGHT: f32 = 60.0
+/// The room an icon button keeps around its icon: one is this much wider
+/// than its icon.
+pub const ICON_BUTTON_PAD: f32 = 12.0
+/// The icon in a `soft_button` of the native UI.
+pub const SOFT_ICON: f32 = 15.0
+
+/// Text sizes the native `apply` gives egui's text styles, in points.
+pub const TEXT_SMALL: f32 = 11.5
+pub const TEXT_BODY: f32 = 14.0
+pub const TEXT_BUTTON: f32 = 14.0
+pub const TEXT_HEADING: f32 = 22.0
+pub const TEXT_MONO: f32 = 13.0
+
+/// The shape of message bubbles.
+@derive(Copy, Eq)
+pub enum BubbleStyle {
+    /// Softly rounded, lifted by a shadow, with a tail at the top of a run.
+    WhatsApp,
+    /// As macOS Messages draws them: rounder, flat, with a curled tail under
+    /// the last message of a run.
+    Messages,
+}
+
+pub struct Palette {
+    pub dark: bool = false
+    pub window: Color32 = Color32 {}
+    pub panel: Color32 = Color32 {}
+    pub surface: Color32 = Color32 {}
+    pub surface_hover: Color32 = Color32 {}
+    pub surface_active: Color32 = Color32 {}
+    pub outline: Color32 = Color32 {}
+    pub text: Color32 = Color32 {}
+    pub secondary: Color32 = Color32 {}
+    pub dim: Color32 = Color32 {}
+    pub accent: Color32 = Color32 {}
+    pub accent_hover: Color32 = Color32 {}
+    pub on_accent: Color32 = Color32 {}
+    pub danger: Color32 = Color32 {}
+    pub warning: Color32 = Color32 {}
+    pub overlay: Color32 = Color32 {}
+    pub shadow: Color32 = Color32 {}
+    /// Conversation background behind message bubbles.
+    pub chat: Color32 = Color32 {}
+    /// Incoming message bubble.
+    pub bubble_in: Color32 = Color32 {}
+    /// Outgoing message bubble.
+    pub bubble_out: Color32 = Color32 {}
+    pub link: Color32 = Color32 {}
+    /// Read-receipt blue.
+    pub read: Color32 = Color32 {}
+    /// How message bubbles are shaped. Neither palette files nor a cached
+    /// copy of a palette can set it, so custom themes keep WhatsApp's: only
+    /// the built-in Messages palettes choose another.
+    pub bubbles: BubbleStyle = .WhatsApp
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        dark: true,
+        window: Color32.from_rgb(0x0b, 0x14, 0x1a),
+        panel: Color32.from_rgb(0x11, 0x1b, 0x21),
+        surface: Color32.from_rgb(0x20, 0x2c, 0x33),
+        surface_hover: Color32.from_rgb(0x2a, 0x39, 0x42),
+        surface_active: Color32.from_rgb(0x35, 0x44, 0x4d),
+        outline: Color32.from_rgb(0x22, 0x2d, 0x34),
+        text: Color32.from_rgb(0xe9, 0xed, 0xef),
+        // Secondary and dim text reach WCAG AA (4.5:1) on the window,
+        // panel, surface, and menu colours.
+        secondary: Color32.from_rgb(0x97, 0xa5, 0xae),
+        dim: Color32.from_rgb(0x8a, 0x98, 0x9f),
+        accent: Color32.from_rgb(0x00, 0xa8, 0x84),
+        accent_hover: Color32.from_rgb(0x06, 0xcf, 0x9c),
+        on_accent: Color32.from_rgb(0x0b, 0x14, 0x1a),
+        danger: Color32.from_rgb(0xf1, 0x5c, 0x6d),
+        warning: Color32.from_rgb(0xff, 0xd2, 0x79),
+        overlay: Color32.from_rgb(0x23, 0x31, 0x38),
+        shadow: Color32.from_black_alpha(140),
+        chat: Color32.from_rgb(0x0b, 0x14, 0x1a),
+        bubble_in: Color32.from_rgb(0x20, 0x2c, 0x33),
+        bubble_out: Color32.from_rgb(0x00, 0x5c, 0x4b),
+        link: Color32.from_rgb(0x53, 0xbd, 0xeb),
+        read: Color32.from_rgb(0x53, 0xbd, 0xeb),
+        bubbles: .WhatsApp,
+    }
+}
+
+/// A dark theme in the neutral greys of macOS, with bubbles shaped and
+/// coloured as a default Mac's Messages draws them: others' in its grey,
+/// yours in iMessage blue with white text, shaded down the view. The accent
+/// is the system blue, as on the Mac.
+pub fn Palette.messages() -> Palette {
+    Palette {
+        dark: true,
+        window: Color32.from_rgb(0x1e, 0x1e, 0x1e),
+        panel: Color32.from_rgb(0x26, 0x26, 0x27),
+        surface: Color32.from_rgb(0x32, 0x32, 0x34),
+        surface_hover: Color32.from_rgb(0x3a, 0x3a, 0x3c),
+        surface_active: Color32.from_rgb(0x46, 0x46, 0x49),
+        outline: Color32.from_rgb(0x38, 0x38, 0x3a),
+        text: Color32.from_rgb(0xf5, 0xf5, 0xf7),
+        secondary: Color32.from_rgb(0xae, 0xae, 0xb2),
+        dim: Color32.from_rgb(0xa4, 0xa4, 0xa9),
+        // `NSColor.systemBlue` in Dark Aqua, lightening on hover to
+        // Messages' own lighter blue, white on it as on the Mac.
+        accent: Color32.from_rgb(0x00, 0x91, 0xff),
+        accent_hover: Color32.from_rgb(0x40, 0x9c, 0xff),
+        on_accent: WHITE,
+        danger: Color32.from_rgb(0xff, 0x45, 0x3a),
+        warning: Color32.from_rgb(0xff, 0xd6, 0x0a),
+        overlay: Color32.from_rgb(0x2c, 0x2c, 0x2e),
+        shadow: Color32.from_black_alpha(150),
+        chat: Color32.from_rgb(0x1e, 0x1e, 0x1e),
+        bubble_in: MESSAGES_GRAY_DARK,
+        bubble_out: MESSAGES_BLUE_DARK[0],
+        link: Color32.from_rgb(0x64, 0xd2, 0xff),
+        read: Color32.from_rgb(0x64, 0xd2, 0xff),
+        bubbles: .Messages,
+    }
+}
+
+/// The Messages theme in macOS's light greys, with Messages' light grey and
+/// its light iMessage blue, white text on it.
+pub fn Palette.messages_light() -> Palette {
+    Palette {
+        dark: false,
+        window: WHITE,
+        panel: Color32.from_rgb(0xf2, 0xf2, 0xf4),
+        surface: Color32.from_rgb(0xe8, 0xe8, 0xea),
+        surface_hover: Color32.from_rgb(0xde, 0xde, 0xe0),
+        surface_active: Color32.from_rgb(0xd1, 0xd1, 0xd6),
+        outline: Color32.from_rgb(0xd8, 0xd8, 0xdc),
+        text: Color32.from_rgb(0x1d, 0x1d, 0x1f),
+        secondary: Color32.from_rgb(0x5e, 0x5e, 0x63),
+        dim: Color32.from_rgb(0x64, 0x64, 0x69),
+        // `NSColor.systemBlue` in Aqua, deepening on hover to the Mac's own
+        // deeper blue, `NSColor.linkColor`.
+        accent: Color32.from_rgb(0x00, 0x88, 0xff),
+        accent_hover: Color32.from_rgb(0x00, 0x68, 0xda),
+        on_accent: WHITE,
+        danger: Color32.from_rgb(0xd7, 0x00, 0x15),
+        warning: Color32.from_rgb(0xa0, 0x5a, 0x00),
+        overlay: WHITE,
+        shadow: Color32.from_black_alpha(LIGHT_SHADOW_ALPHA),
+        chat: WHITE,
+        bubble_in: MESSAGES_GRAY_LIGHT,
+        bubble_out: MESSAGES_BLUE_LIGHT[0],
+        link: Color32.from_rgb(0x00, 0x66, 0xcc),
+        read: Color32.from_rgb(0x00, 0x66, 0xcc),
+        bubbles: .Messages,
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        dark: false,
+        window: Color32.from_rgb(0xf0, 0xf2, 0xf5),
+        panel: Color32.from_rgb(0xff, 0xff, 0xff),
+        surface: Color32.from_rgb(0xf0, 0xf2, 0xf5),
+        surface_hover: Color32.from_rgb(0xe6, 0xe9, 0xec),
+        surface_active: Color32.from_rgb(0xd9, 0xdd, 0xe1),
+        outline: Color32.from_rgb(0xe9, 0xed, 0xef),
+        text: Color32.from_rgb(0x11, 0x1b, 0x21),
+        // Secondary and dim text reach WCAG AA (4.5:1) on the window, panel,
+        // surface, chat, and menu colours. The accent is the green WhatsApp
+        // uses in its light theme, readable as text on white and under white
+        // button labels.
+        secondary: Color32.from_rgb(0x51, 0x5f, 0x67),
+        dim: Color32.from_rgb(0x63, 0x6b, 0x72),
+        accent: Color32.from_rgb(0x00, 0x80, 0x69),
+        accent_hover: Color32.from_rgb(0x00, 0x6e, 0x5a),
+        on_accent: WHITE,
+        danger: Color32.from_rgb(0xea, 0x00, 0x38),
+        warning: Color32.from_rgb(0xa0, 0x6b, 0x00),
+        overlay: Color32.from_rgb(0xff, 0xff, 0xff),
+        shadow: Color32.from_black_alpha(LIGHT_SHADOW_ALPHA),
+        chat: Color32.from_rgb(0xef, 0xea, 0xe2),
+        bubble_in: WHITE,
+        bubble_out: Color32.from_rgb(0xd9, 0xfd, 0xd3),
+        link: Color32.from_rgb(0x02, 0x7e, 0xb5),
+        // The lighter blue vanished on the green outgoing bubble.
+        read: Color32.from_rgb(0x02, 0x7e, 0xb5),
+        bubbles: .WhatsApp,
+    }
+}
+
+/// The two ends of the gradient your own bubbles run through in the Messages
+/// style, top of the view to bottom. `Palette.bubble_out` is the top, the
+/// lighter end, against which the text on the bubble is checked. `None`
+/// elsewhere.
+pub fn Palette.bubble_out_gradient(p: Palette) -> Option<(Color32, Color32)> {
+    if p.bubbles == BubbleStyle.Messages {
+        let bottom = if p.dark { MESSAGES_BLUE_DARK[1] } else { MESSAGES_BLUE_LIGHT[1] }
+        return .Some((p.bubble_out, bottom))
+    }
+    .None
+}
+
+/// Whether this is the Messages theme's glass: a frosted header, glass pills
+/// and tints, on every platform.
+pub fn Palette.vibrant(p: Palette) -> bool {
+    p.bubbles == BubbleStyle.Messages
+}
+
+/// The chat list's background. Over a window's material it only darkens it a
+/// little; without one, it is the panel's own colour. `over_material` stands
+/// in for the native shell's `crate::backdrop::active()`.
+pub fn Palette.sidebar_over(p: Palette, over_material: bool) -> Color32 {
+    if p.vibrant() && over_material {
+        p.panel.gamma_multiply(SIDEBAR_TINT)
+    } else {
+        p.panel
+    }
+}
+
+pub fn Palette.sidebar(p: Palette) -> Color32 {
+    p.sidebar_over(false)
+}
+
+/// The navigation rail's background: the chat list's, one shade darker, so
+/// the two read as separate columns without a line between them.
+pub fn Palette.rail_over(p: Palette, over_material: bool) -> Color32 {
+    let sidebar = p.sidebar_over(over_material)
+    let shade = if p.dark { DARK_RAIL_SHADE } else { RAIL_SHADE }
+    let keep = 1.0 - shade
+    Color32.from_rgba_premultiplied(
+        rail_channel(sidebar.r(), keep),
+        rail_channel(sidebar.g(), keep),
+        rail_channel(sidebar.b(), keep),
+        clamp_u8(sidebar.a().to_f32() + (255.0 - sidebar.a().to_f32()) * shade),
+    )
+}
+
+pub fn Palette.rail(p: Palette) -> Color32 {
+    p.rail_over(false)
+}
+
+priv fn rail_channel(value: u8, keep: f32) -> u8 {
+    clamp_u8(value.to_f32() * keep)
+}
+
+/// The conversation's background on a vibrant theme: mostly `color`, with a
+/// little of the material behind the window showing through.
+pub fn Palette.vibrant_chat(p: Palette, color: Color32) -> Color32 {
+    color.gamma_multiply(CHAT_TINT)
+}
+
+/// The veil of a vibrant header over the frosted messages under it.
+pub fn Palette.vibrant_header(p: Palette, color: Color32) -> Color32 {
+    // A light veil over dark content reads as fog where a dark one reads as
+    // shade, so the light palette's is thinner.
+    color.gamma_multiply(if p.dark { HEADER_TINT } else { LIGHT_HEADER_TINT })
+}
+
+/// A glass pill under a vibrant header's name or buttons: much more of
+/// `color` than the veil, so text on it reads over any picture.
+pub fn Palette.vibrant_pill(p: Palette, color: Color32) -> Color32 {
+    // White glass reads as an opaque box well before dark glass does.
+    color.gamma_multiply(if p.dark { PILL_TINT } else { LIGHT_PILL_TINT })
+}
+
+/// A see-through tint of the text colour, for surfaces over a vibrant
+/// window's material: white in a dark palette and black in a light one,
+/// `strength` of the way to opaque, so the blur shows through.
+pub fn Palette.tint(p: Palette, strength: f32) -> Color32 {
+    let rgba = p.text.to_srgba_unmultiplied()
+    Color32.from_rgba_unmultiplied(
+        rgba[0],
+        rgba[1],
+        rgba[2],
+        clamp_u8(strength * 255.0),
+    )
+}
+
+/// Glass: what floats over a vibrant conversation, such as the header's
+/// pills, the composer and the day chips.
+pub fn Palette.glass(p: Palette) -> Color32 {
+    p.vibrant_pill(p.chat)
+}
+
+/// The palette for a message bubble's contents. Secondary and dim text, and
+/// the read ticks, move toward the text colour just far enough to stay
+/// readable on the bubble: a grey that reads on the panel can vanish on the
+/// outgoing bubble. Works for custom themes as well.
+pub fn Palette.on_bubble(p: Palette, own: bool) -> Palette {
+    let fill = if own { p.bubble_out } else { p.bubble_in }
+    // Buttons and icons inside a bubble tint it with the accent, which in
+    // Messages is the bubble's own blue: draw them white on your own.
+    let own_messages = own && p.bubbles == BubbleStyle.Messages
+    // Light Messages draws your own bubble saturated, with white on it.
+    if own_messages && !p.dark {
+        let soft = WHITE.lerp_to_gamma(fill, 0.2)
+        return Palette {
+            text: WHITE,
+            secondary: readable_on(fill, soft, WHITE, 4.5),
+            dim: readable_on(fill, soft, WHITE, 4.5),
+            link: WHITE,
+            read: WHITE,
+            // Cards inside the bubble wash it with the window colour, and
+            // buttons tint it with the accent: darker blue and white keep
+            // both visible under white text.
+            window: fill.lerp_to_gamma(BLACK, 0.55),
+            accent: WHITE,
+            accent_hover: WHITE,
+            on_accent: fill,
+            ..p
+        }
+    }
+    let (accent, on_accent) = if own_messages {
+        (WHITE, fill)
+    } else {
+        (p.accent, p.on_accent)
+    }
+    Palette {
+        secondary: readable_on(fill, p.secondary, p.text, 4.5),
+        dim: readable_on(fill, p.dim, p.text, 4.5),
+        // Icons need 3:1 (WCAG 1.4.11).
+        read: readable_on(fill, p.read, p.text, 3.0),
+        accent: accent,
+        accent_hover: if own_messages { accent } else { p.accent_hover },
+        on_accent: on_accent,
+        // The palette's cyan all but vanishes on the blue; white, as in the
+        // light palette and in Messages, stands out.
+        link: if own_messages { WHITE } else { p.link },
+        ..p
+    }
+}
+
+/// The palette's shadow colour, no heavier than the light theme's.
+pub fn Palette.lift_shadow(p: Palette) -> Color32 {
+    let rgba = p.shadow.to_srgba_unmultiplied()
+    let alpha = if rgba[3] < LIGHT_SHADOW_ALPHA { rgba[3] } else { LIGHT_SHADOW_ALPHA }
+    Color32.from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], alpha)
+}
+
+/// The faint light along the top edge of a raised surface of colour `fill`.
+pub fn Palette.raised_edge(p: Palette, fill: Color32) -> Color32 {
+    if p.dark {
+        fill.lerp_to_gamma(p.text, DARK_EDGE_TINT)
+    } else {
+        fill.lerp_to_gamma(WHITE, LIGHT_EDGE_TINT)
+    }
+}
+
+/// Group-sender color derived from the avatar hue.
+pub fn Palette.sender(p: Palette, hue: f32) -> Color32 {
+    if p.dark {
+        hsl(hue, 0.6, 0.68)
+    } else {
+        hsl(hue, 0.65, 0.38)
+    }
+}
+
+/// Avatar background derived from the chat hue.
+pub fn Palette.avatar(p: Palette, hue: f32) -> Color32 {
+    let saturation = if p.dark { 0.38 } else { 0.45 }
+    let lightness = if p.dark { 0.42 } else { 0.62 }
+    hsl(hue, saturation, lightness)
+}
+
+/// Sets a named palette colour, as palette files do. Returns whether the name
+/// is one the palette knows.
+pub fn Palette.set(mut p: Palette, name: str, color: Color32) -> bool {
+    if name == "window" {
+        p.window = color
+    } else if name == "panel" {
+        p.panel = color
+    } else if name == "surface" {
+        p.surface = color
+    } else if name == "surface_hover" {
+        p.surface_hover = color
+    } else if name == "surface_active" {
+        p.surface_active = color
+    } else if name == "outline" {
+        p.outline = color
+    } else if name == "text" {
+        p.text = color
+    } else if name == "secondary" {
+        p.secondary = color
+    } else if name == "dim" {
+        p.dim = color
+    } else if name == "accent" {
+        p.accent = color
+    } else if name == "accent_hover" {
+        p.accent_hover = color
+    } else if name == "on_accent" {
+        p.on_accent = color
+    } else if name == "danger" {
+        p.danger = color
+    } else if name == "warning" {
+        p.warning = color
+    } else if name == "overlay" {
+        p.overlay = color
+    } else if name == "shadow" {
+        p.shadow = color
+    } else if name == "chat" {
+        p.chat = color
+    } else if name == "bubble_in" {
+        p.bubble_in = color
+    } else if name == "bubble_out" {
+        p.bubble_out = color
+    } else if name == "link" {
+        p.link = color
+    } else if name == "read" {
+        p.read = color
+    } else {
+        return false
+    }
+    true
+}
+
+/// Derives the chat-only colours when importing a palette that shares only
+/// the interface colours, while keeping explicit ZapFast overrides. `given`
+/// lists the colour names the imported palette set itself.
+pub fn Palette.derive_chat_colours(mut p: Palette, given: [str]) {
+    if given_has(given, "window") && !given_has(given, "chat") {
+        p.chat = p.window
+    }
+    // Bubbles stand a little further from the chat than the interface's
+    // surfaces do, keeping text on them at 4.5:1 in every shared palette.
+    if given_has(given, "surface") && !given_has(given, "bubble_in") {
+        p.bubble_in = p.surface.lerp_to_gamma(p.text, 0.05)
+    }
+    if given_has(given, "accent") {
+        if !given_has(given, "bubble_out") {
+            // Less of the accent where that much would leave the text under
+            // 4.5:1 (Catppuccin Frappe's mauve).
+            let tint: f32 = 0.24
+            p.bubble_out = p.surface.lerp_to_gamma(p.accent, tint)
+            while tint > 0.1 && contrast(p.text, p.bubble_out) < 4.5 {
+                tint -= 0.02
+                p.bubble_out = p.surface.lerp_to_gamma(p.accent, tint)
+            }
+        }
+        if !given_has(given, "link") {
+            p.link = p.accent
+        }
+        if !given_has(given, "read") {
+            p.read = p.accent
+        }
+    }
+    if given_has(given, "panel") && !given_has(given, "overlay") {
+        p.overlay = p.panel
+    }
+}
+
+priv fn given_has(given: [str], wanted: str) -> bool {
+    for name in given {
+        if name == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// `color` with its opacity scaled by `factor`, up to opaque.
+priv fn denser(color: Color32, factor: f32) -> Color32 {
+    let rgba = color.to_srgba_unmultiplied()
+    let alpha = clamp_u8(rgba[3].to_f32() * factor)
+    Color32.from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], alpha)
+}
+
+/// Inter's weight slots, as Blood's `ui` package names them. The Rust
+/// frontend returned an `egui::FontId`; these return the equivalent
+/// `ui.Font` with the same size and face.
+pub fn regular(size: f32) -> ui.Font {
+    ui.Font.sized(size, ui.FACE_REGULAR)
+}
+
+pub fn medium(size: f32) -> ui.Font {
+    ui.Font.sized(size, ui.FACE_MEDIUM)
+}
+
+pub fn semibold(size: f32) -> ui.Font {
+    ui.Font.sized(size, ui.FACE_SEMIBOLD)
+}
+
+pub fn bold(size: f32) -> ui.Font {
+    ui.Font.sized(size, ui.FACE_BOLD)
+}
+
+/// The face for counting timers (recording, playback positions), whose
+/// figures are all one width, so a timer does not shift as it counts. The
+/// native version takes a `fastframe_fonts::Weight`; the Blood UI exposes a
+/// single tabular face slot (`ui.FACE_TABULAR_MONO`).
+pub fn tabular(size: f32) -> ui.Font {
+    ui.Font.sized(size, ui.FACE_TABULAR_MONO)
+}
+
+/// Every icon the interface draws, in the order of `src/theme.rs`.
+///
+/// The Rust table is `fastframe_icons::icons!` with prefix `zapfast-icon-`
+/// and directory `../assets/icons/`: an entry without `lucide` is ZapFast's
+/// own SVG file under that name, and an entry with `lucide` comes from
+/// fastframe-icons' Lucide table. `Icon.name` is that file or Lucide name,
+/// and `Icon.lucide` says which table draws it.
+@derive(Copy, Eq)
+pub enum Icon {
+    Archive,
+    ArrowDown,
+    ArrowLeft,
+    Ban,
+    Bell,
+    BellOff,
+    Calendar,
+    Camera,
+    Check,
+    CheckCheck,
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    ChevronUp,
+    ListChecks,
+    CircleAlert,
+    CircleCheck,
+    CircleDashed,
+    CircleX,
+    Clock,
+    Contact,
+    Copy,
+    Download,
+    Timer,
+    Ellipsis,
+    Eraser,
+    ExternalLink,
+    Eye,
+    EyeOff,
+    FileText,
+    Forward,
+    Gif,
+    Heart,
+    Image,
+    Inbox,
+    Info,
+    Keyboard,
+    Link,
+    Lock,
+    LockOpen,
+    LogOut,
+    MapPin,
+    Maximize,
+    MessageCircle,
+    Mic,
+    MicOff,
+    Minimize,
+    Minus,
+    Monitor,
+    Moon,
+    Music,
+    PanelLeft,
+    Paperclip,
+    Pause,
+    Pencil,
+    Phone,
+    PhoneIncoming,
+    PhoneMissed,
+    PhoneOff,
+    PhoneOutgoing,
+    PhonePlus,
+    Pin,
+    PinOff,
+    Play,
+    Plus,
+    QrCode,
+    Refresh,
+    RotateLeft,
+    RotateRight,
+    Reply,
+    Search,
+    Send,
+    Settings,
+    Shield,
+    ShieldOff,
+    Smartphone,
+    Smile,
+    SquarePen,
+    Star,
+    StarFill,
+    StarOff,
+    Sticker,
+    Sun,
+    Tag,
+    Trash,
+    User,
+    UserMinus,
+    UserPlus,
+    Users,
+    Video,
+    VideoOff,
+    ViewOnce,
+    Volume2,
+    VolumeX,
+    WifiOff,
+    X,
+}
+
+/// The icon's file name (ZapFast's own SVG) or Lucide name.
+pub fn Icon.name(icon: Icon) -> str {
+    match icon {
+        .Archive => "archive",
+        .ArrowDown => "arrow-down",
+        .ArrowLeft => "arrow-left",
+        .Ban => "ban",
+        .Bell => "bell",
+        .BellOff => "bell-off",
+        .Calendar => "calendar",
+        .Camera => "camera",
+        .Check => "check",
+        .CheckCheck => "check-check",
+        .ChevronDown => "chevron-down",
+        .ChevronLeft => "chevron-left",
+        .ChevronRight => "chevron-right",
+        .ChevronUp => "chevron-up",
+        .ListChecks => "list-checks",
+        .CircleAlert => "circle-alert",
+        .CircleCheck => "circle-check",
+        .CircleDashed => "circle-dashed",
+        .CircleX => "circle-x",
+        .Clock => "clock",
+        .Contact => "contact",
+        .Copy => "copy",
+        .Download => "download",
+        .Timer => "timer",
+        .Ellipsis => "ellipsis",
+        .Eraser => "eraser",
+        .ExternalLink => "external-link",
+        .Eye => "eye",
+        .EyeOff => "eye-off",
+        .FileText => "file-text",
+        .Forward => "forward",
+        .Gif => "gif",
+        .Heart => "heart",
+        .Image => "image",
+        .Inbox => "inbox",
+        .Info => "info",
+        .Keyboard => "keyboard",
+        .Link => "link",
+        .Lock => "lock",
+        .LockOpen => "lock-open",
+        .LogOut => "log-out",
+        .MapPin => "map-pin",
+        .Maximize => "maximize-2",
+        .MessageCircle => "message-circle",
+        .Mic => "mic",
+        .MicOff => "mic-off",
+        .Minimize => "minimize-2",
+        .Minus => "minus",
+        .Monitor => "monitor",
+        .Moon => "moon",
+        .Music => "music",
+        .PanelLeft => "panel-left",
+        .Paperclip => "paperclip",
+        .Pause => "pause",
+        .Pencil => "pencil",
+        .Phone => "phone",
+        .PhoneIncoming => "phone-incoming",
+        .PhoneMissed => "phone-missed",
+        .PhoneOff => "phone-off",
+        .PhoneOutgoing => "phone-outgoing",
+        .PhonePlus => "phone-plus",
+        .Pin => "pin",
+        .PinOff => "pin-off",
+        .Play => "play",
+        .Plus => "plus",
+        .QrCode => "qr-code",
+        .Refresh => "refresh-cw",
+        .RotateLeft => "rotate-ccw",
+        .RotateRight => "rotate-cw",
+        .Reply => "reply",
+        .Search => "search",
+        .Send => "send",
+        .Settings => "settings",
+        .Shield => "shield",
+        .ShieldOff => "shield-off",
+        .Smartphone => "smartphone",
+        .Smile => "smile",
+        .SquarePen => "square-pen",
+        .Star => "star",
+        .StarFill => "star-fill",
+        .StarOff => "star-off",
+        .Sticker => "sticker",
+        .Sun => "sun",
+        .Tag => "tag",
+        .Trash => "trash-2",
+        .User => "user",
+        .UserMinus => "user-minus",
+        .UserPlus => "user-plus",
+        .Users => "users",
+        .Video => "video",
+        .VideoOff => "video-off",
+        .ViewOnce => "view-once",
+        .Volume2 => "volume-2",
+        .VolumeX => "volume-x",
+        .WifiOff => "wifi-off",
+        .X => "x",
+    }
+}
+
+/// Whether the icon comes from fastframe-icons' Lucide table (`lucide`) rather
+/// than ZapFast's own `assets/icons/` file.
+pub fn Icon.lucide(icon: Icon) -> bool {
+    match icon {
+        .ArrowLeft => true,
+        .Check => true,
+        .ChevronDown => true,
+        .ChevronLeft => true,
+        .ChevronRight => true,
+        .ChevronUp => true,
+        .CircleAlert => true,
+        .CircleCheck => true,
+        .CircleX => true,
+        .Clock => true,
+        .Copy => true,
+        .Ellipsis => true,
+        .ExternalLink => true,
+        .Eye => true,
+        .EyeOff => true,
+        .Info => true,
+        .Lock => true,
+        .LockOpen => true,
+        .LogOut => true,
+        .Maximize => true,
+        .Mic => true,
+        .MicOff => true,
+        .Minimize => true,
+        .Minus => true,
+        .Monitor => true,
+        .Moon => true,
+        .PanelLeft => true,
+        .Pin => true,
+        .PinOff => true,
+        .Play => true,
+        .Plus => true,
+        .Refresh => true,
+        .Search => true,
+        .Settings => true,
+        .Smartphone => true,
+        .Sun => true,
+        .Trash => true,
+        .User => true,
+        .UserMinus => true,
+        .UserPlus => true,
+        .Users => true,
+        .Volume2 => true,
+        .VolumeX => true,
+        .X => true,
+        _ => false,
+    }
+}
+
+test "built in palettes keep their colour roles" {
+    let dark = Palette.dark()
+    assert dark.dark
+    assert dark.window == Color32.from_rgb(0x0b, 0x14, 0x1a)
+    assert dark.accent == Color32.from_rgb(0x00, 0xa8, 0x84)
+    assert dark.on_accent == dark.window
+    assert dark.bubbles == BubbleStyle.WhatsApp
+    assert !dark.vibrant()
+    assert dark.bubble_out_gradient() is .None
+
+    let light = Palette.light()
+    assert !light.dark
+    assert light.window == Color32.from_rgb(0xf0, 0xf2, 0xf5)
+    assert light.on_accent == WHITE
+    assert light.chat == Color32.from_rgb(0xef, 0xea, 0xe2)
+
+    let messages = Palette.messages()
+    assert messages.dark
+    assert messages.vibrant()
+    assert messages.accent == Color32.from_rgb(0x00, 0x91, 0xff)
+    assert messages.on_accent == WHITE
+    assert messages.bubble_in == MESSAGES_GRAY_DARK
+    assert messages.bubble_out == MESSAGES_BLUE_DARK[0]
+    let gradient = messages.bubble_out_gradient()
+    assert gradient == .Some((
+        MESSAGES_BLUE_DARK[0],
+        MESSAGES_BLUE_DARK[1],
+    ))
+
+    let light_messages = Palette.messages_light()
+    assert !light_messages.dark
+    assert light_messages.vibrant()
+    assert light_messages.accent == Color32.from_rgb(0x00, 0x88, 0xff)
+    assert light_messages.on_accent == WHITE
+    assert light_messages.bubble_in == MESSAGES_GRAY_LIGHT
+    assert light_messages.bubble_out_gradient() == .Some((
+        MESSAGES_BLUE_LIGHT[0],
+        MESSAGES_BLUE_LIGHT[1],
+    ))
+
+    assert dark.shadow == Color32.from_black_alpha(140)
+    assert messages.shadow == Color32.from_black_alpha(150)
+    assert light.shadow == Color32.from_black_alpha(LIGHT_SHADOW_ALPHA)
+}
+
+test "own messages bubbles follow apple" {
+    for p in [Palette.messages(), Palette.messages_light()] {
+        let inside = p.on_bubble(true)
+        assert inside.link == WHITE
+        assert inside.accent == WHITE
+        assert inside.on_accent == p.bubble_out
+        // White, or near enough as the dark palette's text colour, is the
+        // most any colour reaches on iMessage blue.
+        assert contrast(inside.text, p.bubble_out) >= contrast(WHITE, p.bubble_out) * 0.9
+        assert contrast(inside.link, p.bubble_out) == contrast(WHITE, p.bubble_out)
+    }
+    let light = Palette.messages_light().on_bubble(true)
+    assert light.text == WHITE
+    assert light.window == MESSAGES_BLUE_LIGHT[0].lerp_to_gamma(BLACK, 0.55)
+}
+
+test "hsl hits the primaries" {
+    assert hsl(0.0, 1.0, 0.5) == Color32.from_rgb(255, 0, 0)
+    assert hsl(120.0, 1.0, 0.5) == Color32.from_rgb(0, 255, 0)
+    assert hsl(240.0, 1.0, 0.5) == Color32.from_rgb(0, 0, 255)
+    assert hsl_rgb(240.0, 1.0, 0.5) == [0, 0, 255]
+}
+
+test "sender and avatar hues follow the palette" {
+    let dark = Palette.dark()
+    let light = Palette.light()
+    let dark_sender = dark.sender(200.0)
+    let light_sender = light.sender(200.0)
+    assert dark_sender != light_sender
+    let dark_avatar = dark.avatar(200.0)
+    let light_avatar = light.avatar(200.0)
+    assert dark_avatar != dark_sender
+    assert dark_avatar != light_avatar
+    // Both are opaque.
+    assert dark_avatar.a() == 255
+    assert light_sender.a() == 255
+}
+
+test "blend and contrast compute in gamma space" {
+    let a = Color32.from_rgb(10, 20, 30)
+    let b = Color32.from_rgb(200, 100, 50)
+    assert blend(a, b, 0.0) == a
+    assert blend(a, b, 1.0) == b
+    assert blend(a, b, 0.5) == Color32.from_rgb(105, 60, 40)
+
+    assert contrast(RED, RED) == 1.0
+    let white_black = contrast(WHITE, BLACK)
+    assert (white_black - 21.0).abs() < 0.001
+    assert contrast(BLACK, WHITE) == white_black
+}
+
+test "premultiplied colour bytes round trip" {
+    let c = Color32.from_rgba_unmultiplied(200, 100, 50, 128)
+    assert c.a() == 128
+    let straight = c.to_srgba_unmultiplied()
+    assert straight[3] == 128
+    assert (straight[0].to_i64() - 200).abs() <= 1
+    assert (straight[1].to_i64() - 100).abs() <= 1
+    assert (straight[2].to_i64() - 50).abs() <= 1
+    assert Color32.from_rgba_unmultiplied(1, 2, 3, 0).to_srgba_unmultiplied() == [0, 0, 0, 0]
+    assert denser(Color32.from_black_alpha(140), 1.04).a() == 146
+    assert Palette.dark().lift_shadow().a() == LIGHT_SHADOW_ALPHA
+}
+
+test "readable_on leaves a readable colour alone" {
+    let light = Palette.light()
+    assert readable_on(light.bubble_in, light.secondary, light.text, 4.5) == light.secondary
+    // A grey that vanishes on a dark bubble is moved toward the text colour.
+    let dark = Palette.dark()
+    let fixed = readable_on(dark.bubble_out, dark.secondary, dark.text, 4.5)
+    assert contrast(fixed, dark.bubble_out) >= 4.5
+}
+
+test "built in text colours reach WCAG AA" {
+    let palettes = [
+        Palette.dark(),
+        Palette.light(),
+        Palette.messages(),
+        Palette.messages_light(),
+    ]
+    for p in palettes {
+        for surface in [p.window, p.panel, p.surface, p.overlay] {
+            assert contrast(p.secondary, surface) >= 4.5
+            assert contrast(p.dim, surface) >= 4.5
+        }
+        // Messages palettes take the Mac's system blue, as macOS draws its
+        // own controls; their text colours still reach AA.
+        if p.bubbles != BubbleStyle.Messages {
+            assert contrast(p.accent, p.panel) >= 4.5
+            assert contrast(p.on_accent, p.accent) >= 4.5
+        }
+    }
+    let light = Palette.light()
+    assert contrast(light.secondary, light.chat) >= 4.5
+    assert contrast(light.dim, light.chat) >= 4.5
+}
+
+test "bubble text is readable in every palette" {
+    let palettes = [
+        Palette.dark(),
+        Palette.light(),
+        Palette.messages(),
+        Palette.messages_light(),
+    ]
+    for p in palettes {
+        for own in [false, true] {
+            // Your own Messages bubbles are Apple's white on iMessage blue.
+            if !(own && p.bubbles == BubbleStyle.Messages) {
+                let fill = if own { p.bubble_out } else { p.bubble_in }
+                let bubble = p.on_bubble(own)
+                assert contrast(bubble.text, fill) >= 4.5
+                assert contrast(bubble.secondary, fill) >= 4.5
+                assert contrast(bubble.dim, fill) >= 4.5
+                assert contrast(bubble.read, fill) >= 3.0
+            }
+        }
+    }
+}
+
+test "links read on messages bubbles" {
+    for p in [Palette.messages(), Palette.messages_light()] {
+        let inside = p.on_bubble(false)
+        assert contrast(inside.link, p.bubble_in) >= 4.5
+        assert contrast(inside.secondary, p.bubble_in) >= 4.5
+    }
+}
+
+test "palette files set every colour and keep explicit chat colours" {
+    let p = Palette.light()
+    assert p.set("window", Color32.from_rgb(0x10, 0x10, 0x10))
+    assert p.set("accent", Color32.from_rgb(0x20, 0x30, 0x40))
+    assert p.set("chat", Color32.from_rgb(0x01, 0x02, 0x03))
+    assert p.set("bubble_out", Color32.from_rgb(0x04, 0x05, 0x06))
+    assert p.set("shadow", Color32.from_black_alpha(128))
+    p.derive_chat_colours(["window", "accent", "chat", "bubble_out", "shadow", "panel"])
+    assert p.chat == Color32.from_rgb(1, 2, 3)
+    assert p.bubble_out == Color32.from_rgb(4, 5, 6)
+    assert p.link == Color32.from_rgb(0x20, 0x30, 0x40)
+    assert p.read == Color32.from_rgb(0x20, 0x30, 0x40)
+    assert p.shadow == Color32.from_black_alpha(128)
+    assert p.panel == Palette.light().panel
+    assert p.overlay == p.panel
+    assert !p.set("typo", Color32.from_rgb(255, 255, 255))
+
+    let names = [
+        "window",
+        "panel",
+        "surface",
+        "surface_hover",
+        "surface_active",
+        "outline",
+        "text",
+        "secondary",
+        "dim",
+        "accent",
+        "accent_hover",
+        "on_accent",
+        "danger",
+        "warning",
+        "overlay",
+        "shadow",
+        "chat",
+        "bubble_in",
+        "bubble_out",
+        "link",
+        "read",
+    ]
+    for name in names {
+        let fresh = Palette.dark()
+        assert fresh.set(name, RED)
+    }
+}
+
+test "derived chat colours follow the imported palette" {
+    let p = Palette.dark()
+    p.derive_chat_colours(["window", "surface", "accent", "panel"])
+    assert p.chat == p.window
+    assert p.bubble_in == p.surface.lerp_to_gamma(p.text, 0.05)
+    assert p.bubble_in != p.bubble_out
+    assert p.link == p.accent
+    assert p.read == p.accent
+    assert p.overlay == p.panel
+    assert contrast(p.text, p.bubble_out) >= 4.5
+    assert contrast(p.bubble_in, p.chat) > contrast(p.surface, p.chat)
+}
+
+test "vibrant helpers tint and the rail darkens the chat list" {
+    let messages = Palette.messages()
+    assert messages.sidebar() == messages.panel
+    assert messages.sidebar_over(true) != messages.panel
+    assert messages.sidebar_over(true).a() == 89
+    assert messages.vibrant_chat(messages.chat) == messages.chat.gamma_multiply(CHAT_TINT)
+    assert messages.vibrant_header(messages.chat) == messages.chat.gamma_multiply(HEADER_TINT)
+    assert messages.glass() == messages.vibrant_pill(messages.chat)
+    assert messages.tint(0.5).a() == 128
+
+    let dark = Palette.dark()
+    assert dark.rail() == Color32.from_rgb(13, 21, 26)
+    let light = Palette.light()
+    assert light.rail() == Color32.from_rgb(242, 242, 242)
+    assert light.raised_edge(WHITE) == WHITE
+    assert contrast(dark.raised_edge(dark.bubble_in), BLACK)
+        > contrast(dark.bubble_in, BLACK)
+}
+
+test "sizing and typography constants keep their values" {
+    assert RADIUS == 8
+    assert RADIUS_SMALL == 4
+    assert ROW_HEIGHT == 68.0
+    assert TOP_BAR_HEIGHT == 60.0
+    assert RAISED_EDGE == 1.0
+    assert ICON_BUTTON_PAD == 12.0
+    assert TEXT_SMALL == 11.5
+    assert TEXT_BODY == 14.0
+    assert TEXT_HEADING == 22.0
+    assert TEXT_MONO == 13.0
+    let _body = regular(TEXT_BODY)
+    let _title = semibold(TEXT_HEADING)
+    let _timer = tabular(TEXT_BODY)
+}
+
+test "icons keep their names and library" {
+    assert Icon.name(.Archive) == "archive"
+    assert !Icon.lucide(.Archive)
+    assert Icon.name(.ArrowLeft) == "arrow-left"
+    assert Icon.lucide(.ArrowLeft)
+    assert Icon.name(.Maximize) == "maximize-2"
+    assert Icon.lucide(.Maximize)
+    assert Icon.name(.Refresh) == "refresh-cw"
+    assert Icon.lucide(.Refresh)
+    assert Icon.name(.Trash) == "trash-2"
+    assert Icon.lucide(.Trash)
+    assert Icon.name(.ViewOnce) == "view-once"
+    assert !Icon.lucide(.ViewOnce)
+    assert Icon.name(.X) == "x"
+    assert Icon.lucide(.X)
+}

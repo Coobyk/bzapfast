@@ -1,0 +1,458 @@
+//! Call entries: the calls of a chat as messages of their own kind, which is
+//! how WhatsApp files them too. They come from the phone's call-log messages
+//! in history and from the call records ZapFast files (the phone's call log
+//! and the calls it took part in, under ids that start with
+//! `CALL_ENTRY_PREFIX`).
+//!
+//! Ported from `src/archive/calls.rs` and the pure merge rules around it in
+//! `src/backend/worker/calls.rs`: the record shape, the `CALL_ENTRY_WINDOW`
+//! lookup that avoids filing a call twice, the group/notice settlement that
+//! keeps a group call out of its caller's chat, retiring ZapFast's own
+//! entries once the phone files its own message, the local-entry helpers,
+//! and the newest-first Calls page list.
+//!
+//! The SQLite queries (`messages`, `json_extract(content, '$.kind')`, the
+//! `rowid` ordering, `call_log`'s message lookup and the `unread_incoming`
+//! check that keeps local entries out of notifications), message deletion
+//! and event emission stay in the Rust archive and worker for now. This
+//! module holds only call entries, so the archive's kind filter is implicit.
+
+namespace zapfast_ui.call_history
+
+/// How many entries the Calls page lists.
+pub const CALL_LOG_LIMIT: u64 = 500
+
+/// The id prefix of the call entries ZapFast files from call records. They
+/// are local: never sent, never unread.
+pub const CALL_ENTRY_PREFIX: str = "zapfast-call-"
+
+/// The chat id the entries of calls joined through a call link are filed
+/// under. No chat has it: such a call shows on the Calls page alone.
+pub const CALL_LINK_CHAT: str = "zapfast-call-link"
+
+/// How far apart, in seconds, two entries for one call may be: the phone's
+/// call-log message and the call's record are stamped by different clocks.
+pub const CALL_ENTRY_WINDOW: i64 = 120
+
+/// What became of a call, matching `model::CallStatus`.
+@derive(Copy, Eq)
+pub enum CallStatus {
+    /// The two sides talked, so the call's length is real.
+    Answered,
+    /// Another of this account's devices took it.
+    AnsweredElsewhere,
+    /// An incoming call nobody picked up.
+    Missed,
+    /// Refused, by either side.
+    Declined,
+    /// Another of this account's devices refused it.
+    DeclinedElsewhere,
+    /// The other phone was on another call.
+    Busy,
+    /// It never came up, for no reason above.
+    Failed,
+    /// Outgoing, and nobody answered.
+    NoAnswer,
+    /// The line went while the call was up.
+    ConnectionLost,
+}
+
+/// Whether the call is one to notice: missed, refused, or never up.
+pub fn CallStatus.is_bad(s: CallStatus) -> bool {
+    s != .Answered && s != .AnsweredElsewhere
+}
+
+/// One call entry, the `Message` plus `Content::Call` shape the archive
+/// stores.
+@derive(Eq)
+pub struct CallEntry {
+    pub id: str = ""
+    pub chat: str = ""
+    pub from_me: bool = false
+    pub timestamp: i64 = 0
+    pub video: bool = false
+    pub status: CallStatus = .Missed
+    /// Seconds the call was up; zero when it never was.
+    pub duration: u64 = 0
+    /// A group call.
+    pub group: bool = false,
+    /// How many people were on a group call, this account included; `.None`
+    /// for a one-to-one call, and for an older or roster-less entry (the
+    /// field is absent in the stored JSON and simply reads back as `.None`).
+    pub participants: Option<u32> = .None,
+    /// Insertion order, standing in for the archive table's `rowid`.
+    pub rowid: u64 = 0,
+}
+
+/// The call entries kept in memory, with the next rowid for a new entry.
+pub struct CallHistory {
+    pub entries: Vec<CallEntry> = []
+    pub next_rowid: u64 = 1,
+}
+
+/// What filing one call record did: the entry filed (or `.None` when it was
+/// not), and the non-group notices a group entry settled.
+pub struct FileResult {
+    pub filed: Option<CallEntry> = .None,
+    /// `(chat, id)` of the entries a group call took back.
+    pub removed: Vec<(str, str)> = [],
+}
+
+/// The id ZapFast files a call record under.
+pub fn call_entry_id(call_id: str) -> str {
+    "${CALL_ENTRY_PREFIX}${call_id}"
+}
+
+/// Whether `id` names an entry ZapFast filed itself, rather than one the
+/// phone issued.
+pub fn is_local_call(id: str) -> bool {
+    id.starts_with(CALL_ENTRY_PREFIX)
+}
+
+/// Whether two timestamps are close enough to be the same call.
+pub fn within_call_window(timestamp: i64, other: i64) -> bool {
+    other >= timestamp - CALL_ENTRY_WINDOW && other <= timestamp + CALL_ENTRY_WINDOW
+}
+
+/// Whether the history already has an entry for a call placed by the same
+/// side around `timestamp`, other than `except`: the phone's own message for
+/// a call this side recorded, or the other way round.
+pub fn call_entry_near(
+    h: CallHistory,
+    chat: str,
+    timestamp: i64,
+    from_me: bool,
+    except: str,
+) -> bool {
+    for entry in h.entries {
+        if entry.chat == chat
+            && entry.from_me == from_me
+            && entry.id != except
+            && within_call_window(timestamp, entry.timestamp)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// ZapFast's own entries for a call the phone has now filed itself: the same
+/// side's local entries around `timestamp`.
+pub fn local_call_twins(
+    h: CallHistory,
+    chat: str,
+    timestamp: i64,
+    from_me: bool,
+) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in h.entries {
+        if entry.chat == chat
+            && entry.from_me == from_me
+            && is_local_call(entry.id)
+            && within_call_window(timestamp, entry.timestamp)
+        {
+            ids.push(entry.id.clone())
+        }
+    }
+    ids
+}
+
+/// The other chats that hold the call entry `id`, and whether each has it
+/// as a group call.
+pub fn call_entry_elsewhere(h: CallHistory, id: str, chat: str) -> Vec<(str, bool)> {
+    let found: Vec<(str, bool)> = []
+    for entry in h.entries {
+        if entry.id == id && entry.chat != chat {
+            found.push((entry.chat.clone(), entry.group))
+        }
+    }
+    found
+}
+
+/// The ids of ZapFast's own call entries in one chat.
+pub fn local_call_entries(h: CallHistory, chat: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in h.entries {
+        if entry.chat == chat && is_local_call(entry.id) {
+            ids.push(entry.id.clone())
+        }
+    }
+    ids
+}
+
+/// The account's call entries, newest first, at most `limit`, with the most
+/// recent insert breaking a tie on the same second.
+pub fn call_log(h: CallHistory, limit: u64) -> Vec<CallEntry> {
+    let rows: Vec<CallEntry> = h.entries.clone()
+    rows.sort_by { a, b =>
+        match b.timestamp.cmp(a.timestamp) {
+            .Equal => b.rowid.cmp(a.rowid),
+            other => other,
+        }
+    }
+    if rows.len() > limit {
+        rows.slice(0, limit)
+    } else {
+        rows
+    }
+}
+
+/// Files a call among its chat's entries, unless the chat already has an
+/// entry for it (the phone's own call-log message), the incoming call has
+/// no usable identity, or nobody calls themselves.
+///
+/// A non-group notice is dropped when another chat already has the group
+/// entry for the same call id; a group entry takes back the non-group
+/// notices the phone filed under its caller's chat instead. `own_chat` is
+/// this account's own chat id, empty when unknown.
+pub fn file_call_entry(
+    mut h: CallHistory,
+    entry: CallEntry,
+    own_chat: str,
+) -> FileResult {
+    if entry.chat.is_empty() || entry.id.is_empty() || entry.timestamp <= 0 {
+        return FileResult {}
+    }
+    if !entry.group && !own_chat.is_empty() && entry.chat == own_chat {
+        return FileResult {}
+    }
+    if !entry.group {
+        for (_, group) in call_entry_elsewhere(h, entry.id, entry.chat) {
+            if group {
+                return FileResult {}
+            }
+        }
+    }
+    let removed: Vec<(str, str)> = []
+    if entry.group {
+        for existing in h.entries {
+            if existing.id == entry.id && existing.chat != entry.chat && !existing.group {
+                removed.push((existing.chat.clone(), existing.id.clone()))
+            }
+        }
+        h.entries.retain { x =>
+            !(x.id == entry.id && x.chat != entry.chat && !x.group)
+        }
+    }
+    if call_entry_near(h, entry.chat, entry.timestamp, entry.from_me, entry.id) {
+        return FileResult { removed: removed }
+    }
+    let stored = CallEntry {
+        id: entry.id.clone(),
+        chat: entry.chat.clone(),
+        from_me: entry.from_me,
+        timestamp: entry.timestamp,
+        video: entry.video,
+        status: entry.status,
+        duration: entry.duration,
+        group: entry.group,
+        participants: entry.participants,
+        rowid: h.next_rowid,
+    }
+    h.next_rowid += 1
+    h.entries.push(stored.clone())
+    FileResult { filed: .Some(stored), removed: removed }
+}
+
+/// Removes ZapFast's own entries for a call once the phone's own message
+/// for it is filed, so the chat shows the call once. Returns the removed
+/// ids. A local id is already one of ours and is left alone.
+pub fn retire_local_call_twins(mut h: CallHistory, incoming: CallEntry) -> Vec<str> {
+    if is_local_call(incoming.id) {
+        return []
+    }
+    let twins = local_call_twins(h, incoming.chat, incoming.timestamp, incoming.from_me)
+    h.entries.retain { x =>
+        !(x.chat == incoming.chat
+            && x.from_me == incoming.from_me
+            && is_local_call(x.id)
+            && within_call_window(incoming.timestamp, x.timestamp))
+    }
+    twins
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn entry(chat: str, id: str, from_me: bool, timestamp: i64) -> CallEntry {
+    CallEntry {
+        id: id.clone(),
+        chat: chat.clone(),
+        from_me: from_me,
+        timestamp: timestamp,
+    }
+}
+
+test "a call recorded twice is found near its other entry" {
+    let h = CallHistory {}
+    let chat = "15550001111@s.whatsapp.net"
+    file_call_entry(mut h, entry(chat.clone(), "PHONE-CALL-LOG", false, 1_000), "")
+    let ours = call_entry_id("call-1")
+    assert call_entry_near(h, chat.clone(), 1_090, false, ours.clone())
+    assert !call_entry_near(h, chat.clone(), 1_090, true, ours.clone())
+    assert !call_entry_near(h, chat.clone(), 2_000, false, ours)
+    assert !call_entry_near(h, chat, 1_000, false, "PHONE-CALL-LOG")
+}
+
+test "the call log lists every chat's calls newest first" {
+    let h = CallHistory {}
+    let ada = "15550001111@s.whatsapp.net"
+    let grace = "15550002222@s.whatsapp.net"
+    file_call_entry(mut h, entry(ada.clone(), "zapfast-call-a", true, 100), "")
+    file_call_entry(mut h, entry(grace.clone(), "zapfast-call-b", false, 300), "")
+    let log = call_log(h, CALL_LOG_LIMIT)
+    assert log.len() == 2
+    assert log[0].id == "zapfast-call-b"
+    assert log[0].chat == grace
+    assert log[1].id == "zapfast-call-a"
+
+    // A tie on the same second is broken by the most recent insert.
+    file_call_entry(mut h, entry(ada, "zapfast-call-c", false, 300), "")
+    let tied = call_log(h, CALL_LOG_LIMIT)
+    assert tied[0].id == "zapfast-call-c"
+    assert tied[1].id == "zapfast-call-b"
+    assert call_log(h, 1).len() == 1
+}
+
+test "the phone's own entry finds ours for the same call" {
+    let h = CallHistory {}
+    let chat = "15550001111@s.whatsapp.net"
+    let ours = call_entry_id("call-1")
+    file_call_entry(mut h, entry(chat.clone(), ours.clone(), true, 1_000), "")
+    assert local_call_twins(h, chat.clone(), 1_030, true) == [ours]
+    assert local_call_twins(h, chat.clone(), 1_030, false).is_empty()
+    assert local_call_twins(h, chat, 5_000, true).is_empty()
+}
+
+test "an entry filed before the count reads back without one" {
+    let e = CallEntry {
+        id: "PHONE-CALL-LOG",
+        chat: "15550001111@s.whatsapp.net",
+        timestamp: 100,
+        video: true,
+        status: .Missed,
+        group: true,
+    }
+    assert e.participants is .None
+    assert e.group
+    assert e.video
+}
+
+test "our own entries are local and stay out of a receipt's reach" {
+    assert is_local_call(call_entry_id("1"))
+    assert is_local_call("zapfast-call-link-1")
+    assert !is_local_call("PHONE-CALL-LOG")
+    assert call_entry_id("call-1") == "zapfast-call-call-1"
+}
+
+test "filing guards empty identity, own chat and duplicates" {
+    let h = CallHistory {}
+    let chat = "15550001111@s.whatsapp.net"
+    let empty_chat = file_call_entry(mut h, entry("", "a", false, 1), "").filed
+    assert empty_chat is .None
+    let empty_id = file_call_entry(mut h, entry(chat.clone(), "", false, 1), "").filed
+    assert empty_id is .None
+    let no_time = file_call_entry(mut h, entry(chat.clone(), "a", false, 0), "").filed
+    assert no_time is .None
+    let self_call = file_call_entry(mut h, entry(chat.clone(), "a", false, 1), chat.clone()).filed
+    assert self_call is .None
+    // A group call is not "calling ourselves", so the guard does not apply.
+    let group = CallEntry {
+        id: "g",
+        chat: chat.clone(),
+        timestamp: 1,
+        group: true,
+    }
+    let kept_group = file_call_entry(mut h, group, chat.clone()).filed
+    assert kept_group is .Some
+
+    let first = file_call_entry(mut h, entry(chat.clone(), "a", false, 1_000), "").filed
+    assert first is .Some
+    let duplicate = file_call_entry(mut h, entry(chat.clone(), "b", false, 1_090), "").filed
+    assert duplicate is .None
+    let other_side = file_call_entry(mut h, entry(chat.clone(), "b", true, 1_090), "").filed
+    assert other_side is .Some
+}
+
+test "the group entry takes back its caller's notice" {
+    let h = CallHistory {}
+    let caller = "15550001111@s.whatsapp.net"
+    let group = "123-456@g.us"
+    let id = "CALL-1471"
+    let notice = entry(caller.clone(), id.clone(), false, 1_000)
+    let first = file_call_entry(mut h, notice, "").filed
+    assert first is .Some
+
+    let group_entry = CallEntry {
+        id: id.clone(),
+        chat: group.clone(),
+        from_me: false,
+        timestamp: 1_020,
+        group: true,
+        participants: .Some(3),
+    }
+    let result = file_call_entry(mut h, group_entry, "")
+    assert result.filed is .Some
+    assert result.removed == [(caller.clone(), id.clone())]
+    assert h.entries.len() == 1
+    assert h.entries[0].chat == group
+
+    // Once the group entry exists, a late notice for its caller is dropped.
+    let late_notice = entry(caller.clone(), id.clone(), false, 1_010)
+    let late = file_call_entry(mut h, late_notice, "")
+    assert late.filed is .None
+    assert h.entries.len() == 1
+}
+
+test "the phone's own entry retires ZapFast's local twin" {
+    let h = CallHistory {}
+    let chat = "15550001111@s.whatsapp.net"
+    let ours = call_entry_id("call-1")
+    let filed = file_call_entry(mut h, entry(chat.clone(), ours.clone(), true, 1_000), "").filed
+    assert filed is .Some
+    let phone = entry(chat.clone(), "PHONE-CALL-LOG", true, 1_030)
+    let removed = retire_local_call_twins(mut h, phone)
+    assert removed == [ours]
+    assert h.entries.len() == 0
+
+    // A local incoming message is already ours and retires nothing.
+    let second = file_call_entry(mut h, entry(chat.clone(), call_entry_id("call-2"), true, 2_000), "").filed
+    assert second is .Some
+    let incoming_local = entry(chat.clone(), call_entry_id("call-3"), true, 2_010)
+    let none_removed = retire_local_call_twins(mut h, incoming_local)
+    assert none_removed.is_empty()
+    assert h.entries.len() == 1
+}
+
+test "local entries can be listed by chat" {
+    let h = CallHistory {}
+    let chat = "15550001111@s.whatsapp.net"
+    let other_chat = "15550002222@s.whatsapp.net"
+    let first = file_call_entry(mut h, entry(chat.clone(), call_entry_id("1"), false, 100), "").filed
+    assert first is .Some
+    let phone = file_call_entry(mut h, entry(chat.clone(), "PHONE-CALL-LOG", false, 500), "").filed
+    assert phone is .Some
+    let other = file_call_entry(mut h, entry(other_chat.clone(), call_entry_id("2"), false, 300), "").filed
+    assert other is .Some
+    let ids = local_call_entries(h, chat.clone())
+    assert ids == [call_entry_id("1")]
+    let elsewhere = call_entry_elsewhere(h, call_entry_id("2"), chat)
+    assert elsewhere == [(other_chat, false)]
+}
+
+test "call link entries are filed under a chat no chat has" {
+    let h = CallHistory {}
+    let link = CallEntry {
+        id: call_entry_id("link-1"),
+        chat: CALL_LINK_CHAT,
+        timestamp: 500,
+        video: true,
+        group: true,
+    }
+    let filed = file_call_entry(mut h, link, "15550001111@s.whatsapp.net").filed
+    assert filed is .Some
+    let log = call_log(h, CALL_LOG_LIMIT)
+    assert log.len() == 1
+    assert log[0].chat == CALL_LINK_CHAT
+}

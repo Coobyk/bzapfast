@@ -1,0 +1,555 @@
+//! Small formatting helpers shared by the views.
+//!
+//! Ported from the pure parts of the Rust frontend's `src/util.rs`: phone
+//! input normalization, image loader URIs, clock-pattern and time-of-day
+//! formatting, contact-editor name splitting, search keys and matches, sizes,
+//! durations, call clocks, initials, the country grouping fallbacks and the
+//! avatar hue.
+//!
+//! Skipped, because they need crates or platform APIs the Blood frontend does
+//! not carry yet:
+//! - `phonenumber` metadata (`international_phone_with_default`, `home_region`,
+//!   `phone`, `phone_title_matches`, `prepare_phone_formats`);
+//! - `jiff` local time and zone handling (`today`, `clock`, `copy_stamp`,
+//!   `chat_stamp`, `moment_stamp`, `last_seen`, `day_label`, `day_key`,
+//!   `day_bounds`, `now`), plus the `clock_preference` platform readers;
+//! - the translation catalog (`disappearing_line`, `disappearing_value`,
+//!   `disappearing_change`, `call_length`, `weekday_name`, `month_name`,
+//!   `month_heading`, `weekday_headings`, `month_in_date`, `short_date`,
+//!   `long_date`);
+//! - platform and rendering helpers (`hostname`, `app_icon_rgba`,
+//!   `tray_template_rgba`, `tray_icons`, `tray_badge_level`,
+//!   `windows_taskbar_dark`).
+//!
+//! `search_key` also skips ICU normalization: accents are not stripped, so a
+//! non-ASCII key keeps its diacritics. ASCII, full lowercasing, final sigma,
+//! `ß` and dotless `ı` are handled as in Rust.
+
+namespace zapfast_ui.util
+
+/// Normalizes supported formatting without changing an international recipient.
+/// Accepts 7 to 15 ASCII digits, an optional leading plus, and balanced brackets.
+pub fn international_phone(input: str) -> Option<str> {
+    let .Some(pair) = phone_digits(input) else { return .None }
+    let (_, digits) = pair
+    if digits.len() >= 7 && digits.len() <= 15 && !digits.starts_with("0") {
+        .Some(digits)
+    } else {
+        .None
+    }
+}
+
+/// The digits of a typed or clicked number and whether it began with a plus.
+/// A plus, spaces, hyphens and one pair of brackets are formatting; anything
+/// else (an extension, a letter) would change the number, so it is refused.
+priv fn phone_digits(input: str) -> Option<(bool, str)> {
+    let trimmed = input.trim()
+    let plus = trimmed.starts_with("+")
+    let rest = if plus { trimmed[1..].clone() } else { trimmed.clone() }
+    let digits = std.text.with_capacity(rest.len())
+    let bracket = false
+    for character in rest.chars() {
+        if character >= '0' && character <= '9' {
+            digits.push_char(character)
+        } else if character == ' ' || character == '-' {
+            continue
+        } else if character == '(' && !bracket {
+            bracket = true
+        } else if character == ')' && bracket {
+            bracket = false
+        } else {
+            return .None
+        }
+    }
+    if bracket {
+        .None
+    } else {
+        .Some((plus, digits))
+    }
+}
+
+/// File-loader identifier for a native path. egui requires a slash after
+/// `file://` on Windows or it interprets a drive path as a UNC hostname.
+/// Keep native characters: egui's loader does not percent-decode URLs.
+pub fn image_uri(path: str) -> str {
+    image_uri_for_platform(path, std.os.target() is .Windows)
+}
+
+/// [`image_uri`] for an explicit platform, so tests need no host of their own.
+priv fn image_uri_for_platform(path: str, windows: bool) -> str {
+    if windows {
+        "file:///$path"
+    } else {
+        "file://$path"
+    }
+}
+
+/// Whether a time pattern uses a 12-hour hour field. Windows patterns spell
+/// it `h`, ICU patterns `h` or `K`, and C formats `%I`, `%l`, or `%r`.
+priv fn pattern_is_twelve_hour(pattern: str) -> bool {
+    if pattern.contains("%") {
+        if pattern.contains("%I")
+            || pattern.contains("%l")
+            || pattern.contains("%r")
+            || pattern.contains("%p")
+        {
+            return true
+        }
+        return false
+    }
+    // Skip quoted literals such as 'h' in "HH 'h' mm".
+    let quoted = false
+    for character in pattern.chars() {
+        if character == '\'' {
+            quoted = !quoted
+        } else if !quoted && (character == 'h' || character == 'K') {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats an hour and minute of day as 24-hour "14:05" or 12-hour "2:05 PM".
+pub fn time_of_day(hour: i64, minute: i64, twelve_hour: bool) -> str {
+    let out = std.text.with_capacity(8)
+    if twelve_hour {
+        let displayed = if hour == 0 {
+            12
+        } else if hour > 12 {
+            hour - 12
+        } else {
+            hour
+        }
+        let meridiem = if hour < 12 { "AM" } else { "PM" }
+        out.push_u64(displayed.to_u64())
+        out.push(":")
+        out.push_u64_pad_start(minute.to_u64(), 2, std.text.Char('0'))
+        out.push(" ")
+        out.push(meridiem)
+    } else {
+        out.push_u64_pad_start(hour.to_u64(), 2, std.text.Char('0'))
+        out.push(":")
+        out.push_u64_pad_start(minute.to_u64(), 2, std.text.Char('0'))
+    }
+    out
+}
+
+/// The first-name and last-name fields of the contact editor for a saved
+/// `name`, given the first name saved with it.
+///
+/// Both may hold several words, so the name is never cut at a space: the
+/// last name is what follows the saved first name. Without a first name to go
+/// by (a profile name, a contact synced before first names were kept, or a
+/// first name the full name does not start with) the whole name stays in the
+/// first field, so saving it unchanged keeps it whole.
+pub fn editor_names(name: str, first: Option<str>) -> (str, str) {
+    let cleaned = name.trim()
+    if first is .Some(raw_first) {
+        let wanted = raw_first.trim()
+        if !wanted.is_empty() && cleaned.starts_with(wanted) {
+            let rest = cleaned[wanted.len()..].clone()
+            if rest.is_empty() || std.text.trim_start(rest).len() < rest.len() {
+                return (wanted, rest.trim())
+            }
+        }
+    }
+    (cleaned, "")
+}
+
+/// Case- and accent-insensitive matching without changing displayed names.
+///
+/// Blood has no Unicode normalizer, so only the case folding is done here:
+/// ASCII lowercase, full lowercasing, final sigma, `ß` as `ss`, and dotless
+/// `ı` as `i`. Diacritics on non-ASCII letters are not removed.
+pub fn search_key(text: str) -> str {
+    if text.is_ascii() {
+        return std.text.ascii_lower_str(text)
+    }
+    let lowered = std.text.lower(text)
+    let out = std.text.with_capacity(lowered.len())
+    for character in lowered.chars() {
+        if character == std.text.Char(0x00DF) {
+            out.push("ss")
+        } else if character == std.text.Char(0x03C2) {
+            out.push_char(std.text.Char(0x03C3))
+        } else if character == std.text.Char(0x0131) {
+            out.push_char(std.text.Char('i'))
+        } else {
+            out.push_char(character)
+        }
+    }
+    out
+}
+
+/// Whether a contact search finds `name`. The whole `needle` may appear
+/// anywhere in it, or each of its words may start a word of `name`, in
+/// order: "will shak" finds "William Shakespeare", and "j d" finds
+/// "John Doe". Both are search keys.
+pub fn search_matches(name: str, needle: str) -> bool {
+    if name.contains(needle) {
+        return true
+    }
+    let parts = search_words(needle)
+    if parts.is_empty() {
+        return false
+    }
+    let words = search_words(name)
+    let next: u64 = 0
+    for part in parts {
+        let found = false
+        while next < words.len() {
+            let word = words[next].clone()
+            next += 1
+            if word.starts_with(part) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// The words of a name or query. Spaces and ASCII punctuation separate them,
+/// so "~John Doe" and "John-Doe" both have "john" and "doe".
+priv fn search_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let current = std.text.with_capacity(text.len())
+    for character in text.chars() {
+        if std.text.is_whitespace(character) || is_ascii_punctuation(character) {
+            if !current.is_empty() {
+                words.push(current.clone())
+                current = std.text.with_capacity(text.len())
+            }
+        } else {
+            current.push_char(character)
+        }
+    }
+    if !current.is_empty() {
+        words.push(current)
+    }
+    words
+}
+
+/// ASCII punctuation, matching Rust's `char::is_ascii_punctuation`.
+priv fn is_ascii_punctuation(character: std.text.Char) -> bool {
+    (character >= std.text.Char(0x21) && character <= std.text.Char(0x2F))
+        || (character >= std.text.Char(0x3A) && character <= std.text.Char(0x40))
+        || (character >= std.text.Char(0x5B) && character <= std.text.Char(0x60))
+        || (character >= std.text.Char(0x7B) && character <= std.text.Char(0x7E))
+}
+
+/// Duration such as "0:12".
+pub fn duration(seconds: u64) -> str {
+    let out = std.text.with_capacity(8)
+    out.push_u64(seconds / 60)
+    out.push(":")
+    out.push_u64_pad_start(seconds % 60, 2, std.text.Char('0'))
+    out
+}
+
+/// File size such as "1.2 MB".
+pub fn bytes(size: u64) -> str {
+    let units: [str; 4] = ["B", "KB", "MB", "GB"]
+    let value = size.to_f64()
+    let unit: u64 = 0
+    while value >= 1000.0 && unit < 3 {
+        value /= 1024.0
+        unit += 1
+    }
+    let out = std.text.with_capacity(16)
+    if unit == 0 {
+        out.push_u64(size)
+        out.push(" B")
+    } else {
+        out.push(std.text.fmt_f64_fixed_ties_even(value, 1))
+        out.push(" ")
+        out.push(units[unit])
+    }
+    out
+}
+
+/// Up to two initials for a fallback avatar.
+pub fn initials(name: str) -> str {
+    let words: Vec<str> = []
+    let current = std.text.with_capacity(name.len())
+    for character in name.chars() {
+        if std.text.is_whitespace(character) || character == '-' {
+            if contains_alphanumeric(current) {
+                words.push(current.clone())
+            }
+            current = std.text.with_capacity(name.len())
+        } else {
+            current.push_char(character)
+        }
+    }
+    if contains_alphanumeric(current) {
+        words.push(current)
+    }
+    let letters = std.text.with_capacity(8)
+    if words.len() > 0 {
+        push_first_letter(mut letters, words[0])
+        if words.len() > 1 {
+            push_first_letter(mut letters, words[words.len() - 1])
+        }
+    }
+    if letters.is_empty() {
+        letters.push_char(std.text.Char('#'))
+    }
+    letters
+}
+
+priv fn contains_alphanumeric(text: str) -> bool {
+    for character in text.chars() {
+        if std.text.is_alphanumeric(character) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_first_letter(mut out: str, word: str) {
+    for character in word.chars() {
+        if std.text.is_alphanumeric(character) {
+            out.push_char(std.text.upper_char(character))
+            return
+        }
+    }
+}
+
+/// A running call's clock, as the call screen counts it: `m:ss`, or
+/// `h:mm:ss` past an hour.
+pub fn call_duration(seconds: u64) -> str {
+    let hours = seconds / 3600
+    let minutes = (seconds % 3600) / 60
+    let secs = seconds % 60
+    let out = std.text.with_capacity(8)
+    if hours > 0 {
+        out.push_u64(hours)
+        out.push(":")
+        out.push_u64_pad_start(minutes, 2, std.text.Char('0'))
+        out.push(":")
+        out.push_u64_pad_start(secs, 2, std.text.Char('0'))
+    } else {
+        out.push_u64(minutes)
+        out.push(":")
+        out.push_u64_pad_start(secs, 2, std.text.Char('0'))
+    }
+    out
+}
+
+/// Fallback number grouping with a plus sign, used when libphonenumber has
+/// no format: country calling code first, then groups of three, the last
+/// group taking four digits when one would remain.
+priv fn grouped(digits: str) -> str {
+    let code_len = std.num.min(country_code_len(digits), digits.len())
+    let country = digits[0..code_len].clone()
+    let national = digits[code_len..digits.len()].clone()
+    let out = std.text.with_capacity(digits.len() + 4)
+    out.push("+")
+    out.push(country)
+    let start: u64 = 0
+    while start < national.len() {
+        let end = if national.len() - start == 4 {
+            national.len()
+        } else {
+            std.num.min(start + 3, national.len())
+        }
+        out.push(" ")
+        out.push(national[start..end])
+        start = end
+    }
+    out
+}
+
+/// Length of the ITU-T E.164 country calling code `digits` starts with.
+///
+/// The codes are prefix-free: only 1 and 7 have one digit, the two-digit
+/// codes are listed here, and every other code has three.
+priv fn country_code_len(digits: str) -> u64 {
+    let two_digits: [str; 44] = [
+        "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46",
+        "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63",
+        "64", "65", "66", "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
+    ]
+    if digits.starts_with("1") || digits.starts_with("7") {
+        return 1
+    }
+    for code in two_digits {
+        if digits.starts_with(code) {
+            return 2
+        }
+    }
+    3
+}
+
+/// Brazilian mobiles gained a leading 9 in 2012-2016, but WhatsApp still
+/// knows many older accounts by the eight-digit number, which libphonenumber
+/// rejects. Shows them as Brazil writes numbers, area code apart:
+/// `+55 41 9876-5432`, not `+55 419 876 5432`. Only behind an area code
+/// that could exist (11 to 99, no zero in it), so a number that is no
+/// Brazilian number at all is not dressed as one.
+priv fn brazilian_eight_digit(digits: str) -> Option<str> {
+    if !digits.starts_with("55") {
+        return .None
+    }
+    let national = digits[2..].clone()
+    if national.len() != 10 || national.byte(0) == '0' || national.byte(1) == '0' {
+        return .None
+    }
+    let area = national[0..2].clone()
+    let subscriber = national[2..10].clone()
+    let first = subscriber[0..4].clone()
+    let last = subscriber[4..8].clone()
+    .Some("+55 $area $first-$last")
+}
+
+/// Stable id-derived avatar hue.
+pub fn hue(seed: str) -> f32 {
+    let hash: u32 = 2_166_136_261
+    for i in 0..seed.len() {
+        hash ^= seed.byte(i).to_u32()
+        hash = hash.wrapping_mul(16_777_619)
+    }
+    (hash % 360).to_f32()
+}
+
+test "supported formatting never swallows extra recipient digits" {
+    for input in ["+1 (555) 123-4567", "15551234567", "  +55 11 99999-9999  "] {
+        assert international_phone(input) is .Some
+    }
+    for input in [
+        "+1 (555) 123-4567 ext. 89",
+        "05512345678",
+        "1234567890123456",
+        "123456",
+        "++15551234567",
+        "1+5551234567",
+        "+1 (555 1234567",
+        "١٥٥٥١٢٣٤٥٦٧",
+    ] {
+        assert international_phone(input) is .None
+    }
+    assert international_phone("+1 (555) 123-4567") == .Some("15551234567")
+    assert international_phone("+41 79 123 45 67") == .Some("41791234567")
+    assert international_phone("+55 (11) 99999-9999") == .Some("5511999999999")
+}
+
+test "the contact editor keeps names as they were saved" {
+    assert editor_names("first second", .Some("first second")) == ("first second", "")
+    assert editor_names("first second third", .Some("first second"))
+        == ("first second", "third")
+    assert editor_names("My Dih", .Some("My Dih")) == ("My Dih", "")
+    assert editor_names("Mary Ann", .Some("Mar")) == ("Mary Ann", "")
+    assert editor_names(" Mary Ann Evans ", .None) == ("Mary Ann Evans", "")
+    assert editor_names("Bob", .Some("  ")) == ("Bob", "")
+    assert editor_names("山田太郎", .None) == ("山田太郎", "")
+    assert editor_names("山田太郎", .Some("太郎")) == ("山田太郎", "")
+    assert editor_names("محمد علي", .Some("محمد")) == ("محمد", "علي")
+}
+
+test "search keys fold ASCII and the special case letters" {
+    assert search_key("William Shakespeare") == "william shakespeare"
+    assert search_key("ΟΣ") == search_key("Οσ")
+    assert search_key("ΟΣ") == "οσ"
+    assert search_key("ΜΑΙΟΣ") == "μαιοσ"
+    assert search_key("Weiß") == "weiss"
+    assert search_key("STRAẞE") == "strasse"
+    assert search_key("Aydın") == "aydin"
+}
+
+test "a contact search matches words in order" {
+    let name = search_key("William Shakespeare")
+    assert search_matches(name, "will shak")
+    assert search_matches(name, "w s")
+    assert search_matches(name, "shake")
+    assert search_matches(name, "liam")
+    assert search_matches(name, "")
+    assert !search_matches(name, "-")
+    assert !search_matches(name, "shak will")
+    assert !search_matches(name, "will x")
+    assert !search_matches(name, "w w")
+    let hyphenated = search_key("John-Doe")
+    assert search_matches(hyphenated, "j d")
+    assert search_matches(hyphenated, "-")
+    assert !search_matches(search_key("Ada Lovelace"), "-")
+    let tilde = search_key("~John Doe")
+    assert search_matches(tilde, "j d")
+    assert search_matches(tilde, "jo")
+    let apostrophe = search_key("O'Brien")
+    assert search_matches(apostrophe, "o b")
+}
+
+test "sizes and durations read naturally" {
+    assert bytes(512) == "512 B"
+    assert bytes(2_048) == "2.0 KB"
+    assert bytes(5 * 1024 * 1024) == "5.0 MB"
+    assert duration(75) == "1:15"
+    assert call_duration(0) == "0:00"
+    assert call_duration(65) == "1:05"
+    assert call_duration(3600 + 2 * 60 + 3) == "1:02:03"
+}
+
+test "clock patterns from every platform are recognized" {
+    for pattern in ["h:mm:ss tt", "h a", "K:mm a", "%r", "%I:%M:%S %p", "%l:%M %p"] {
+        assert pattern_is_twelve_hour(pattern)
+    }
+    for pattern in ["HH:mm:ss", "H:mm", "%T", "%H:%M:%S", "HH 'h' mm", "HH"] {
+        assert !pattern_is_twelve_hour(pattern)
+    }
+}
+
+test "time of day switches between 24 and 12 hour" {
+    assert time_of_day(0, 5, false) == "00:05"
+    assert time_of_day(14, 5, false) == "14:05"
+    assert time_of_day(0, 5, true) == "12:05 AM"
+    assert time_of_day(9, 5, true) == "9:05 AM"
+    assert time_of_day(12, 0, true) == "12:00 PM"
+    assert time_of_day(14, 5, true) == "2:05 PM"
+    assert time_of_day(23, 59, true) == "11:59 PM"
+}
+
+test "image paths keep the native path after loader conversion" {
+    for path in [
+        "C:\\Users\\Ada\\photo.jpg",
+        "C:\\Users\\A B\\100% #猫.png",
+        "\\\\server\\share\\photo.jpg",
+        "\\\\?\\C:\\cache\\photo.jpg",
+    ] {
+        let uri = image_uri_for_platform(path, true)
+        assert uri.ends_with(path)
+        assert uri.len() == "file:///".len() + path.len()
+    }
+    assert image_uri_for_platform("/home/ada/猫 #1.png", false)
+        == "file:///home/ada/猫 #1.png"
+    assert image_uri("/home/ada/猫 #1.png") == "file:///home/ada/猫 #1.png"
+}
+
+test "initials take first and last word" {
+    assert initials("Ada Lovelace") == "AL"
+    assert initials("ada") == "A"
+    assert initials("  ") == "#"
+    assert initials("🎉 Party Planning") == "PP"
+}
+
+test "phone digits group by country code" {
+    assert country_code_len("393331234567") == 2
+    assert country_code_len("12125551234") == 1
+    assert country_code_len("79161234567") == 1
+    assert country_code_len("2348031234567") == 3
+    assert grouped("393331234567") == "+39 333 123 4567"
+    assert grouped("12125551234") == "+1 212 555 1234"
+    assert grouped("584241234567") == "+58 424 123 4567"
+    assert brazilian_eight_digit("554198765432") == .Some("+55 41 9876-5432")
+    assert brazilian_eight_digit("550198765432") is .None
+    assert brazilian_eight_digit("551098765432") is .None
+}
+
+test "hue is stable and within the circle" {
+    let first = hue("alice")
+    assert first == hue("alice")
+    assert first >= 0.0 && first < 360.0
+    assert hue("bob") != first
+}

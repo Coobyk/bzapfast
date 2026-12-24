@@ -1,0 +1,627 @@
+//! Interface languages, locale negotiation, message lookups and plural rules.
+//!
+//! Ported from the Rust `src/i18n.rs` and the parts of `fastframe-i18n` it
+//! relies on: the supported `Locale` list with its native labels and BCP 47 /
+//! POSIX tag parsing, choosing the first supported system preference,
+//! building message lookup keys, and selecting a plural form by the catalog's
+//! gettext `Plural-Forms` rule.
+//!
+//! Skipped (not portable to Blood): compiling the `assets/i18n/*.po` catalogs
+//! at build time and reading the operating system's preferred languages.
+//! `Catalog` is an in-memory map the caller fills, and `detect` takes the
+//! preference list as an argument. English remains the source language and
+//! the fallback for any message a catalog has not translated.
+
+namespace zapfast_ui.i18n
+
+/// The interface languages ZapFast knows about.
+@derive(Copy, Eq, Hash)
+pub enum Locale {
+    English,
+    PortugueseBrazil,
+    PortuguesePortugal,
+    German,
+    Spanish,
+    Italian,
+    French,
+    Russian,
+    ChineseSimplified,
+    ChineseTraditional,
+    Turkish,
+    Indonesian,
+    Javanese,
+    Sundanese,
+    Dutch,
+    Polish,
+}
+
+/// Every locale shown in the language picker, in a stable order.
+pub const ALL: [Locale; 16] = [
+    Locale.English,
+    Locale.PortugueseBrazil,
+    Locale.PortuguesePortugal,
+    Locale.German,
+    Locale.Spanish,
+    Locale.Italian,
+    Locale.French,
+    Locale.Russian,
+    Locale.ChineseSimplified,
+    Locale.ChineseTraditional,
+    Locale.Turkish,
+    Locale.Indonesian,
+    Locale.Javanese,
+    Locale.Sundanese,
+    Locale.Dutch,
+    Locale.Polish,
+]
+
+/// The language's own name, for the picker.
+pub fn Locale.label(locale: Locale) -> str {
+    match locale {
+        Locale.English => "English",
+        Locale.PortugueseBrazil => "Português (Brasil)",
+        Locale.PortuguesePortugal => "Português (Portugal)",
+        Locale.German => "Deutsch",
+        Locale.Spanish => "Español",
+        Locale.Italian => "Italiano",
+        Locale.French => "Français",
+        Locale.Russian => "Русский",
+        Locale.ChineseSimplified => "简体中文",
+        Locale.ChineseTraditional => "繁體中文",
+        Locale.Turkish => "Türkçe",
+        Locale.Indonesian => "Bahasa Indonesia",
+        Locale.Javanese => "Basa Jawa",
+        Locale.Sundanese => "Basa Sunda",
+        Locale.Dutch => "Nederlands",
+        Locale.Polish => "Polski",
+    }
+}
+
+/// The tag stored in settings for this locale (the Rust serde `rename`).
+pub fn Locale.tag(locale: Locale) -> str {
+    match locale {
+        Locale.English => "en",
+        Locale.PortugueseBrazil => "pt-BR",
+        Locale.PortuguesePortugal => "pt-PT",
+        Locale.German => "de",
+        Locale.Spanish => "es",
+        Locale.Italian => "it",
+        Locale.French => "fr",
+        Locale.Russian => "ru",
+        Locale.ChineseSimplified => "zh-Hans",
+        Locale.ChineseTraditional => "zh-Hant",
+        Locale.Turkish => "tr",
+        Locale.Indonesian => "id",
+        Locale.Javanese => "jv",
+        Locale.Sundanese => "su",
+        Locale.Dutch => "nl",
+        Locale.Polish => "pl",
+    }
+}
+
+/// A language tag split into the parts that choose a catalog, matching
+/// `fastframe_i18n::LanguageTag`.
+///
+/// Reads BCP 47 (`pt-BR`, `zh-Hant-TW`, `es-419`) and POSIX locale names
+/// (`es_UY.UTF-8`, `sr_RS.UTF-8@latin`, Windows' legacy `zh-CHT`). Every part
+/// is lowercase.
+pub struct LanguageTag {
+    /// The language subtag: `pt` in `pt-BR`.
+    pub language: str = ""
+    /// The first four-letter script subtag: `hant` in `zh-Hant-TW`.
+    pub script: Option<str> = .None
+    /// The first region subtag: two letters (`br`), three digits (`419`), or
+    /// Windows' three-letter Chinese scripts (`cht`, `chs`).
+    pub region_code: Option<str> = .None
+}
+
+/// Splits `tag`, or returns `.None` when it names no language (empty, or
+/// only separators). `C` and `POSIX` parse; no locale has a catalog for them.
+pub fn LanguageTag.parse(tag: str) -> Option<LanguageTag> {
+    let lower = std.text.ascii_lower_str(tag)
+    let core = cut_encoding(lower)
+    let parts = split_subtags(core)
+    if parts.len() == 0 {
+        return .None
+    }
+    let language = parts[0].clone()
+    let script: Option<str> = .None
+    let region_code: Option<str> = .None
+    let index: u64 = 1
+    while index < parts.len() {
+        let subtag = parts[index].clone()
+        if subtag.len() == 4 {
+            if script is .None {
+                script = .Some(subtag)
+            }
+        } else if subtag.len() == 2 || subtag.len() == 3 {
+            if region_code is .None {
+                region_code = .Some(subtag)
+            }
+        }
+        index += 1
+    }
+    .Some(LanguageTag {
+        language: language,
+        script: script,
+        region_code: region_code,
+    })
+}
+
+/// Cuts a POSIX name at its encoding (`.`) or modifier (`@`).
+priv fn cut_encoding(tag: str) -> str {
+    let end: u64 = 0
+    while end < tag.len() {
+        let byte = tag.byte(end)
+        if byte == '.' || byte == '@' {
+            break
+        }
+        end += 1
+    }
+    tag[0..end].clone()
+}
+
+/// Splits on `-` and `_`, skipping empty parts.
+priv fn split_subtags(core: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let index: u64 = 0
+    while index <= core.len() {
+        if index == core.len() || core.byte(index) == '-' || core.byte(index) == '_' {
+            if index > start {
+                parts.push(core[start..index].clone())
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    parts
+}
+
+/// Maps a system language tag (BCP 47 or POSIX) to a supported locale by
+/// its language subtag. Portuguese and Chinese are the exceptions. For
+/// Portuguese the region decides: Brazil gets Brazilian Portuguese, and
+/// every other tag, a bare `pt` included, European Portuguese. For Chinese
+/// the script decides first, so a reader who asked for Traditional does not
+/// get Simplified characters and the other way round.
+pub fn Locale.from_system(identifier: str) -> Option<Locale> {
+    if LanguageTag.parse(identifier) is .Some(tag) {
+        return from_tag(tag)
+    }
+    .None
+}
+
+/// Maps a parsed language tag to a supported locale, or `.None` when the
+/// language has no catalog. For Chinese, the script subtag decides first
+/// and the region only for tags that name no script.
+pub fn from_tag(tag: LanguageTag) -> Option<Locale> {
+    let language = tag.language
+    if language == "en" {
+        return .Some(Locale.English)
+    }
+    if language == "pt" {
+        if tag.region_code is .Some(region_code) {
+            if region_code == "br" {
+                return .Some(Locale.PortugueseBrazil)
+            }
+        }
+        return .Some(Locale.PortuguesePortugal)
+    }
+    if language == "de" {
+        return .Some(Locale.German)
+    }
+    if language == "es" {
+        return .Some(Locale.Spanish)
+    }
+    if language == "it" {
+        return .Some(Locale.Italian)
+    }
+    if language == "fr" {
+        return .Some(Locale.French)
+    }
+    if language == "ru" {
+        return .Some(Locale.Russian)
+    }
+    if language == "tr" {
+        return .Some(Locale.Turkish)
+    }
+    if language == "id" {
+        return .Some(Locale.Indonesian)
+    }
+    if language == "jv" {
+        return .Some(Locale.Javanese)
+    }
+    if language == "su" {
+        return .Some(Locale.Sundanese)
+    }
+    if language == "nl" {
+        return .Some(Locale.Dutch)
+    }
+    if language == "pl" {
+        return .Some(Locale.Polish)
+    }
+    if language == "zh" {
+        // An explicit script decides on its own: a tag that asks for
+        // Simplified and names a region where Traditional is the default,
+        // such as `zh-Hans-HK`, is still Simplified. The region only speaks
+        // for the tags that name no script.
+        if tag.script is .Some(script) {
+            if script == "hans" {
+                return .Some(Locale.ChineseSimplified)
+            }
+            if script == "hant" {
+                return .Some(Locale.ChineseTraditional)
+            }
+        }
+        if tag.region_code is .Some(region_code) {
+            // Windows writes the legacy `zh-CHT` region, macOS and Linux
+            // the region subtag.
+            if region_code == "tw" || region_code == "hk" || region_code == "mo" || region_code == "cht" {
+                return .Some(Locale.ChineseTraditional)
+            }
+        }
+        return .Some(Locale.ChineseSimplified)
+    }
+    .None
+}
+
+/// The first supported language in `identifiers`, in order.
+pub fn first_supported(identifiers: [str]) -> Option<Locale> {
+    for identifier in identifiers {
+        if LanguageTag.parse(identifier) is .Some(tag) {
+            if from_tag(tag) is .Some(locale) {
+                return .Some(locale)
+            }
+        }
+    }
+    .None
+}
+
+/// The first supported language the operating system prefers, falling back
+/// to English. The Rust version reads the OS list; here the caller passes it.
+pub fn detect(preferred: [str]) -> Locale {
+    first_supported(preferred) ?? Locale.English
+}
+
+/// Resolves a stored preference: an explicit choice wins, otherwise detect.
+pub fn resolve(interface_language: Option<Locale>, preferred: [str]) -> Locale {
+    if interface_language is .Some(locale) {
+        return locale
+    }
+    detect(preferred)
+}
+
+/// The key under which a catalog stores a plain message.
+pub fn message_key(source: str) -> str {
+    source.clone()
+}
+
+/// The key under which a catalog stores a message with a gettext context:
+/// the context and the message separated by EOT (U+0004), the convention
+/// gettext uses for `msgctxt\u0004msgid`.
+pub fn contextual_key(context: str, source: str) -> str {
+    let key = std.text.with_capacity(context.len() + 1 + source.len())
+    key.push(context)
+    key.push_scalar(4)
+    key.push(source)
+    key
+}
+
+/// The key under which a catalog stores a plural message. Compiled catalogs
+/// keep the plural forms under the singular source message, beside any
+/// context.
+pub fn plural_key(context: Option<str>, singular: str) -> str {
+    if context is .Some(c) {
+        return contextual_key(c, singular)
+    }
+    message_key(singular)
+}
+
+/// An in-memory message catalog, keyed by [`message_key`],
+/// [`contextual_key`] or [`plural_key`]. A plain message holds one form; a
+/// plural message holds `plural_forms(locale)` forms in rule order.
+pub struct Catalog {
+    pub entries: Map<str, Vec<str>> = Map.new()
+}
+
+/// Translates `source`, or returns it unchanged when the catalog has no
+/// entry for it or the locale is the English source language.
+pub fn gettext(catalog: Catalog, locale: Locale, source: str) -> str {
+    if locale == Locale.English {
+        return source.clone()
+    }
+    if catalog.entries.lookup(message_key(source)) is .Some(forms) {
+        if forms.len() > 0 {
+            return forms[0].clone()
+        }
+    }
+    source.clone()
+}
+
+/// Translates a phrase whose meaning depends on where it appears, such as a
+/// verb and a noun spelled alike. Falls back to `source`.
+pub fn pgettext(catalog: Catalog, locale: Locale, context: str, source: str) -> str {
+    if locale == Locale.English {
+        return source.clone()
+    }
+    if catalog.entries.lookup(contextual_key(context, source)) is .Some(forms) {
+        if forms.len() > 0 {
+            return forms[0].clone()
+        }
+    }
+    source.clone()
+}
+
+/// Chooses a whole translated phrase for `count` by the locale's plural
+/// rules. Without a catalog entry, English rules apply: `singular` for one,
+/// `plural` otherwise (zero included).
+pub fn ngettext(catalog: Catalog, locale: Locale, singular: str, plural: str, count: u64) -> str {
+    if locale != Locale.English {
+        let index = plural_index(locale, count)
+        if catalog.entries.lookup(message_key(singular)) is .Some(forms) {
+            if forms.len() > 0 {
+                let last = forms.len() - 1
+                let at = if index < last { index } else { last }
+                return forms[at].clone()
+            }
+        }
+    }
+    if count == 1 {
+        singular.clone()
+    } else {
+        plural.clone()
+    }
+}
+
+/// The number of plural forms a locale's catalog uses, from the catalogs'
+/// gettext `Plural-Forms` headers. English has no catalog and uses two.
+pub fn plural_forms(locale: Locale) -> u64 {
+    if locale == Locale.Russian || locale == Locale.Polish {
+        return 3
+    }
+    if locale == Locale.ChineseSimplified || locale == Locale.ChineseTraditional {
+        return 1
+    }
+    2
+}
+
+/// The plural form index for `count`, matching each catalog's gettext
+/// `Plural-Forms` rule:
+///
+/// - Chinese (Simplified and Traditional): one form.
+/// - Brazilian Portuguese, French and Turkish: `n > 1`.
+/// - Russian and Polish: three forms (one, few, many).
+/// - Everything else, English included: `n != 1`.
+pub fn plural_index(locale: Locale, count: u64) -> u64 {
+    if locale == Locale.ChineseSimplified || locale == Locale.ChineseTraditional {
+        return 0
+    }
+    if locale == Locale.PortugueseBrazil || locale == Locale.French || locale == Locale.Turkish {
+        if count > 1 {
+            return 1
+        }
+        return 0
+    }
+    if locale == Locale.Russian {
+        let units = count % 10
+        let tens = count % 100
+        if units == 1 && tens != 11 {
+            return 0
+        }
+        if units >= 2 && units <= 4 && (tens < 10 || tens >= 20) {
+            return 1
+        }
+        return 2
+    }
+    if locale == Locale.Polish {
+        if count == 1 {
+            return 0
+        }
+        let units = count % 10
+        let tens = count % 100
+        if units >= 2 && units <= 4 && (tens < 10 || tens >= 20) {
+            return 1
+        }
+        return 2
+    }
+    if count != 1 {
+        return 1
+    }
+    0
+}
+
+test "dutch and polish are detected and labelled" {
+    for identifier in ["nl", "nl-NL", "nl-BE", "nl_NL.UTF-8", "nl_BE.UTF-8"] {
+        assert Locale.from_system(identifier) is .Some(Locale.Dutch)
+    }
+    assert Locale.Dutch.label() == "Nederlands"
+    assert Locale.Dutch.tag() == "nl"
+    for identifier in ["pl", "pl-PL", "pl_PL.UTF-8"] {
+        assert Locale.from_system(identifier) is .Some(Locale.Polish)
+    }
+    assert Locale.Polish.label() == "Polski"
+    assert Locale.Polish.tag() == "pl"
+    let has_dutch = false
+    let has_polish = false
+    for locale in ALL {
+        if locale == Locale.Dutch {
+            has_dutch = true
+        }
+        if locale == Locale.Polish {
+            has_polish = true
+        }
+    }
+    assert has_dutch
+    assert has_polish
+}
+
+test "system locales map to the right language" {
+    assert Locale.from_system("pt-BR") is .Some(Locale.PortugueseBrazil)
+    assert Locale.from_system("pt_BR.UTF-8") is .Some(Locale.PortugueseBrazil)
+    for identifier in [
+        "pt",
+        "pt-PT",
+        "pt_PT",
+        "pt_PT.UTF-8",
+        "pt-AO",
+        "pt-MZ",
+        "pt-CV",
+        "pt-GW",
+        "pt-ST",
+        "pt-TL",
+        "pt-MO",
+    ] {
+        assert Locale.from_system(identifier) is .Some(Locale.PortuguesePortugal)
+    }
+    assert Locale.from_system("de-DE") is .Some(Locale.German)
+    assert Locale.from_system("es") is .Some(Locale.Spanish)
+    assert Locale.from_system("it-IT") is .Some(Locale.Italian)
+    assert Locale.from_system("fr-FR") is .Some(Locale.French)
+    assert Locale.from_system("ru-RU") is .Some(Locale.Russian)
+    assert Locale.from_system("tr-TR") is .Some(Locale.Turkish)
+    assert Locale.from_system("tr") is .Some(Locale.Turkish)
+    assert Locale.from_system("id-ID") is .Some(Locale.Indonesian)
+    assert Locale.from_system("id") is .Some(Locale.Indonesian)
+    assert Locale.from_system("jv-ID") is .Some(Locale.Javanese)
+    assert Locale.from_system("jv") is .Some(Locale.Javanese)
+    assert Locale.from_system("su-ID") is .Some(Locale.Sundanese)
+    assert Locale.from_system("su") is .Some(Locale.Sundanese)
+    assert Locale.from_system("nl-NL") is .Some(Locale.Dutch)
+    assert Locale.from_system("pl-PL") is .Some(Locale.Polish)
+    assert Locale.from_system("en-US") is .Some(Locale.English)
+    assert Locale.from_system("ja-JP") is .None
+    assert Locale.from_system("") is .None
+    assert Locale.from_system("--_") is .None
+}
+
+test "chinese script beats region, region decides without one" {
+    assert Locale.from_system("zh-Hans") is .Some(Locale.ChineseSimplified)
+    assert Locale.from_system("zh") is .Some(Locale.ChineseSimplified)
+    assert Locale.from_system("zh_CN.GB2312") is .Some(Locale.ChineseSimplified)
+    assert Locale.from_system("zh-Hans-TW") is .Some(Locale.ChineseSimplified)
+    assert Locale.from_system("zh-Hans-HK") is .Some(Locale.ChineseSimplified)
+    assert Locale.from_system("zh-Hans-CN") is .Some(Locale.ChineseSimplified)
+    assert Locale.from_system("zh-Hant-CN") is .Some(Locale.ChineseTraditional)
+    assert Locale.from_system("zh-TW") is .Some(Locale.ChineseTraditional)
+    assert Locale.from_system("zh-Hant") is .Some(Locale.ChineseTraditional)
+    assert Locale.from_system("zh-HK") is .Some(Locale.ChineseTraditional)
+    assert Locale.from_system("zh-MO") is .Some(Locale.ChineseTraditional)
+    assert Locale.from_system("zh-CHT") is .Some(Locale.ChineseTraditional)
+    assert Locale.from_system("zh_TW.UTF-8") is .Some(Locale.ChineseTraditional)
+}
+
+test "the first supported preferred language wins" {
+    assert first_supported(["nb-NO", "de-DE", "fr-FR"]) is .Some(Locale.German)
+    assert first_supported(["ja-JP", "ko-KR"]) is .None
+    assert first_supported([]) is .None
+    assert detect(["nb-NO", "pt-BR"]) == Locale.PortugueseBrazil
+    assert detect(["ja-JP"]) == Locale.English
+    assert resolve(.Some(Locale.Polish), ["de-DE"]) == Locale.Polish
+    assert resolve(.None, ["de-DE"]) == Locale.German
+    assert resolve(.None, []) == Locale.English
+}
+
+test "lookup keys keep contexts separate" {
+    assert message_key("Chats") == "Chats"
+    let key = contextual_key("profile", "About")
+    let expected = std.text.with_capacity(key.len())
+    expected.push("profile")
+    expected.push_scalar(4)
+    expected.push("About")
+    assert key == expected
+    assert contextual_key("verb", "Chats") != message_key("Chats")
+    assert plural_key(.None, "{} chat") == "{} chat"
+    assert plural_key(.Some("mention"), "all") == contextual_key("mention", "all")
+}
+
+test "catalog lookups and plural forms" {
+    let entries: Map<str, Vec<str>> = Map.new()
+    let chats: Vec<str> = ["Conversas"]
+    entries.insert(message_key("Chats"), chats)
+    let about: Vec<str> = ["Info"]
+    entries.insert(contextual_key("profile", "About"), about)
+    let members: Vec<str> = ["{} membro", "{} membros"]
+    entries.insert(message_key("{} member"), members)
+
+    let catalog = Catalog { entries: entries }
+    assert gettext(catalog, Locale.PortugueseBrazil, "Chats") == "Conversas"
+    assert gettext(catalog, Locale.English, "Chats") == "Chats"
+    assert gettext(catalog, Locale.German, "Missing") == "Missing"
+    assert pgettext(catalog, Locale.PortugueseBrazil, "profile", "About") == "Info"
+    assert pgettext(catalog, Locale.PortugueseBrazil, "verb", "Chats") == "Chats"
+    assert ngettext(catalog, Locale.PortugueseBrazil, "{} member", "{} members", 0) == "{} membro"
+    assert ngettext(catalog, Locale.PortugueseBrazil, "{} member", "{} members", 1) == "{} membro"
+    assert ngettext(catalog, Locale.PortugueseBrazil, "{} member", "{} members", 2) == "{} membros"
+    assert ngettext(catalog, Locale.German, "{} member", "{} members", 0) == "{} membros"
+    assert ngettext(catalog, Locale.English, "{} member", "{} members", 1) == "{} member"
+    assert ngettext(catalog, Locale.English, "{} member", "{} members", 2) == "{} members"
+}
+
+test "russian and polish choose three plural forms" {
+    let entries: Map<str, Vec<str>> = Map.new()
+    let russian: Vec<str> = ["{} участник", "{} участника", "{} участников"]
+    entries.insert(plural_key(.None, "{} participant"), russian)
+    let polish: Vec<str> = ["{} czat", "{} czaty", "{} czatów"]
+    entries.insert(plural_key(.None, "{} chat"), polish)
+    let catalog = Catalog { entries: entries }
+
+    let russian_cases: [(u64, str); 6] = [
+        (1, "{} участник"),
+        (3, "{} участника"),
+        (5, "{} участников"),
+        (21, "{} участник"),
+        (11, "{} участников"),
+        (22, "{} участника"),
+    ]
+    for (count, expected) in russian_cases {
+        assert ngettext(catalog, Locale.Russian, "{} participant", "{} participants", count) == expected
+    }
+    let polish_cases: [(u64, str); 6] = [
+        (1, "{} czat"),
+        (2, "{} czaty"),
+        (4, "{} czaty"),
+        (5, "{} czatów"),
+        (12, "{} czatów"),
+        (112, "{} czatów"),
+    ]
+    for (count, expected) in polish_cases {
+        assert ngettext(catalog, Locale.Polish, "{} chat", "{} chats", count) == expected
+    }
+}
+
+test "plural rules follow each catalog's header" {
+    assert plural_forms(Locale.English) == 2
+    assert plural_forms(Locale.ChineseSimplified) == 1
+    assert plural_forms(Locale.ChineseTraditional) == 1
+    assert plural_forms(Locale.Russian) == 3
+    assert plural_forms(Locale.Polish) == 3
+    assert plural_forms(Locale.German) == 2
+
+    assert plural_index(Locale.ChineseSimplified, 2) == 0
+    assert plural_index(Locale.ChineseTraditional, 0) == 0
+    assert plural_index(Locale.PortugueseBrazil, 0) == 0
+    assert plural_index(Locale.PortugueseBrazil, 1) == 0
+    assert plural_index(Locale.PortugueseBrazil, 2) == 1
+    assert plural_index(Locale.PortuguesePortugal, 0) == 1
+    assert plural_index(Locale.PortuguesePortugal, 1) == 0
+    assert plural_index(Locale.French, 0) == 0
+    assert plural_index(Locale.French, 2) == 1
+    assert plural_index(Locale.Turkish, 1) == 0
+    assert plural_index(Locale.Turkish, 2) == 1
+    assert plural_index(Locale.German, 0) == 1
+    assert plural_index(Locale.German, 1) == 0
+    assert plural_index(Locale.English, 1) == 0
+    assert plural_index(Locale.English, 2) == 1
+    assert plural_index(Locale.Russian, 1) == 0
+    assert plural_index(Locale.Russian, 2) == 1
+    assert plural_index(Locale.Russian, 5) == 2
+    assert plural_index(Locale.Russian, 11) == 2
+    assert plural_index(Locale.Russian, 21) == 0
+    assert plural_index(Locale.Russian, 22) == 1
+    assert plural_index(Locale.Polish, 1) == 0
+    assert plural_index(Locale.Polish, 2) == 1
+    assert plural_index(Locale.Polish, 5) == 2
+    assert plural_index(Locale.Polish, 12) == 2
+    assert plural_index(Locale.Polish, 22) == 1
+    assert plural_index(Locale.Polish, 112) == 2
+}

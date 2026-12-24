@@ -1,0 +1,717 @@
+//! Messages a contact sent to one of their broadcast lists.
+//!
+//! Ported from `src/archive/broadcast_lists.rs`: the records kept for the
+//! list a received message came through, which list chats are candidates for
+//! adoption, which of their messages move into the sender's chat, and the
+//! order of both the unread window and the moved messages.
+//!
+//! WhatsApp delivers such a message addressed to the list
+//! (`<id>@broadcast`) with the contact as its participant, and shows it in
+//! the chat with that contact. Earlier versions filed it in the list chat;
+//! adopting it moves it to the sender's chat and sends WhatsApp nothing.
+//!
+//! The SQLite side stays in the Rust archive: the schema and its
+//! `messages_by_broadcast_list` index, `set_broadcast_list`,
+//! `broadcast_list` and `broadcast_list_chat`, the transaction, the row
+//! copies between tables (polls, votes, stars, motion clips), the duplicate
+//! merge, the list chat's purge and its unread and activity update, and the
+//! `Adopted` result `adopt_broadcast_list` returns. This module owns the
+//! pure rules: which chats and messages take part, and in what order.
+//!
+//! The worker's rule (`Worker::adopt_broadcast_lists`) for who has a chat to
+//! move to is `is_person_chat`: only a person, and never our own account.
+
+namespace zapfast_ui.broadcast_lists
+
+/// What moving one broadcast-list chat did.
+pub struct Adopted {
+    /// Messages now in their senders' chats.
+    pub moved: u64 = 0
+    /// Messages left in the list chat: their sender has no chat to go to,
+    /// or that chat removed them.
+    pub left: u64 = 0
+}
+
+/// A broadcast-list chat that holds only received messages, each with the
+/// senders of its messages in order.
+pub struct ReceivedList {
+    pub list: str = ""
+    pub senders: Vec<str> = []
+}
+
+/// A chat row from the archive, as far as the list scan tests it.
+pub struct ChatRecord {
+    pub id: str = ""
+    pub locked: bool = false
+}
+
+/// One message stored in a broadcast-list chat.
+pub struct ListMessage {
+    /// The list chat holding it.
+    pub chat: str = ""
+    pub id: str = ""
+    /// The sender as stored.
+    pub sender: str = ""
+    pub from_me: bool = false
+    /// Unix seconds.
+    pub timestamp: i64 = 0
+    /// `history_order`, where `.None` sorts after every real order, as the
+    /// SQL's `COALESCE(history_order, i64::MAX)` does.
+    pub history_order: Option<i64> = .None
+    /// Insertion order, standing in for the archive table's `rowid`.
+    pub rowid: u64 = 0
+}
+
+/// Whether `chat` is a broadcast-list chat: a `@broadcast` chat other than
+/// the status feed.
+pub fn is_list_chat(chat: str) -> bool {
+    chat.ends_with("@broadcast") && chat != "status@broadcast"
+}
+
+/// Whether a canonical chat id is a person, addressed by a phone number or a
+/// privacy id. Only a person's messages have a chat to move into; a group, a
+/// channel or the list itself has none.
+pub fn is_person_chat(chat: str) -> bool {
+    chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid")
+}
+
+/// The broadcast-list chats that hold only received messages, each with the
+/// senders of its messages, in order: the list chats sorted, then each
+/// list's senders sorted and unique. A list chat with a message of ours in
+/// it is ours, and is left out, as is a locked one: its messages must not
+/// move into a chat that is not. A list with no received messages does not
+/// appear.
+pub fn received_lists(chats: Vec<ChatRecord>, messages: Vec<ListMessage>) -> Vec<ReceivedList> {
+    let lists: Vec<ReceivedList> = []
+    for chat in chats {
+        if !is_list_chat(chat.id) || chat.locked {
+            continue
+        }
+        let ours = false
+        let senders: Vec<str> = []
+        for message in messages.clone() {
+            if message.chat != chat.id {
+                continue
+            }
+            if message.from_me {
+                ours = true
+                break
+            }
+            if !senders.contains(message.sender) {
+                senders.push(message.sender.clone())
+            }
+        }
+        if ours || senders.len() == 0 {
+            continue
+        }
+        senders.sort_by { a, b => a.cmp(b) }
+        lists.push(ReceivedList { list: chat.id.clone(), senders: senders })
+    }
+    lists.sort_by { a, b => a.list.cmp(b.list) }
+    lists
+}
+
+fn history_key(order: Option<i64>) -> i64 {
+    if order is .Some(value) {
+        value
+    } else {
+        9223372036854775807
+    }
+}
+
+/// The ids of a list chat's newest messages, newest first, as many as its
+/// unread count. The list's unread messages are its newest ones, whoever
+/// sent them.
+pub fn unread_ids(list: str, messages: Vec<ListMessage>, unread: u64) -> Vec<str> {
+    let rows: Vec<ListMessage> = [message.clone() for message in messages if message.chat == list]
+    rows.sort_by { a, b =>
+        match b.timestamp.cmp(a.timestamp) {
+            .Equal => match history_key(b.history_order).cmp(history_key(a.history_order)) {
+                .Equal => b.rowid.cmp(a.rowid),
+                other => other,
+            },
+            other => other,
+        }
+    }
+    let ids: Vec<str> = []
+    let count: u64 = 0
+    for row in rows {
+        if count >= unread {
+            break
+        }
+        ids.push(row.id.clone())
+        count += 1
+    }
+    ids
+}
+
+/// What a chat removed: its removal point (`chat_removals.through`) and the
+/// ids it deleted or still has a deletion waiting for.
+pub struct Removal {
+    pub through: Option<i64> = .None
+    pub ids: Vec<str> = []
+}
+
+/// A sender's chat that a list's messages can move into.
+pub struct MoveTarget {
+    /// The sender as the list stores it; messages are matched on this.
+    pub sender: str = ""
+    /// The chat the messages go to, canonical when the sender came under a
+    /// privacy id.
+    pub chat: str = ""
+    /// The name to give that chat if it does not exist yet.
+    pub name: str = ""
+    /// What the sender's chat removed: its point, its deleted messages and
+    /// those with a deletion waiting. A message it removed stays put.
+    pub removed: Removal = Removal {}
+    /// Ids the sender's chat already holds; those copies are not new there.
+    pub held: Vec<str> = []
+    /// The chat's read point (`read_through`): a message arriving now stays
+    /// unread only when it is no older than what was read there.
+    pub read_through: Option<i64> = .None
+}
+
+/// One message that moves, as the adoption sorts it.
+pub struct Candidate {
+    pub id: str = ""
+    pub timestamp: i64 = 0
+    /// Whether the sender's chat already holds this message.
+    pub held: bool = false
+}
+
+/// The messages from `target.sender` in the list that may move into the
+/// sender's chat, in `(timestamp, rowid)` order.
+///
+/// What the sender's chat removed stays removed: its removal point and its
+/// deleted messages are kept out. So is what the list chat removed, and a
+/// message with a deletion still waiting under the list: moving it would
+/// leave that deletion naming no message.
+pub fn move_candidates(
+    list_chat: str,
+    list: Removal,
+    messages: Vec<ListMessage>,
+    target: MoveTarget,
+) -> Vec<Candidate> {
+    let rows: Vec<ListMessage> = []
+    for message in messages {
+        if message.chat != list_chat || message.sender != target.sender {
+            continue
+        }
+        if message.from_me {
+            continue
+        }
+        if list.through is .Some(through) && message.timestamp <= through {
+            continue
+        }
+        if target.removed.through is .Some(through) && message.timestamp <= through {
+            continue
+        }
+        if list.ids.contains(message.id) || target.removed.ids.contains(message.id) {
+            continue
+        }
+        rows.push(message.clone())
+    }
+    rows.sort_by { a, b =>
+        match a.timestamp.cmp(b.timestamp) {
+            .Equal => a.rowid.cmp(b.rowid),
+            other => other,
+        }
+    }
+    let out: Vec<Candidate> = []
+    for row in rows {
+        out.push(Candidate {
+            id: row.id.clone(),
+            timestamp: row.timestamp,
+            held: target.held.contains(row.id),
+        })
+    }
+    out
+}
+
+/// One list chat as the adoption sees it.
+pub struct ListState {
+    pub chat: str = ""
+    /// The chat's unread count; its newest messages are the unread ones.
+    pub unread: u64 = 0
+    /// What the list chat removed: its point, its deleted messages and those
+    /// with a deletion waiting.
+    pub removed: Removal = Removal {}
+}
+
+/// One sender's messages that move.
+pub struct Moved {
+    pub sender: str = ""
+    pub chat: str = ""
+    /// The ids that move, in `(timestamp, rowid)` order.
+    pub ids: Vec<str> = []
+    /// How many of them become unread in the sender's chat.
+    pub fresh: u64 = 0
+}
+
+/// What moving a list's messages does, before any row is written.
+pub struct MovePlan {
+    pub moved: u64 = 0
+    /// Messages left in the list chat.
+    pub left: u64 = 0
+    pub moves: Vec<Moved> = []
+    /// Whether the list chat is empty after the moves and goes.
+    pub retires_list: bool = false
+    /// The unread count the list keeps when it stays.
+    pub list_unread_left: u64 = 0
+}
+
+/// The result `adopt_broadcast_list` reports for a plan.
+pub fn adopted(plan: MovePlan) -> Adopted {
+    Adopted { moved: plan.moved, left: plan.left }
+}
+
+/// Plans moving a list chat's messages into their senders' chats.
+///
+/// A list chat with no messages, or with a message of ours, is left as it
+/// is (the plan does nothing and keeps the list). Each sender target takes
+/// the messages the two chats still keep (`move_candidates`); a target whose
+/// messages all stay takes nothing. The unread messages that move become
+/// unread in the sender's chat when the chat does not already hold the
+/// message and the message is no older than its read point. The rest of the
+/// list's unread count stays with the list, and the list chat goes once it
+/// is empty; a list chat that keeps messages is dated and counted by what it
+/// kept.
+pub fn plan_adoption(
+    list: ListState,
+    messages: Vec<ListMessage>,
+    targets: Vec<MoveTarget>,
+) -> MovePlan {
+    let plan = MovePlan {}
+    if messages.len() == 0 {
+        return plan
+    }
+    for message in messages.clone() {
+        if message.chat == list.chat && message.from_me {
+            return plan
+        }
+    }
+    let unread = unread_ids(list.chat, messages.clone(), list.unread)
+    let unread_left: u64 = list.unread
+    let moved: u64 = 0
+    for target in targets {
+        let candidates = move_candidates(
+            list.chat.clone(),
+            list.removed.clone(),
+            messages.clone(),
+            target.clone(),
+        )
+        if candidates.len() == 0 {
+            continue
+        }
+        let ids: Vec<str> = []
+        let fresh: u64 = 0
+        for candidate in candidates {
+            ids.push(candidate.id.clone())
+            if unread.contains(candidate.id) {
+                if unread_left > 0 {
+                    unread_left -= 1
+                }
+                if !candidate.held {
+                    let counts = if target.read_through is .Some(through) {
+                        candidate.timestamp >= through
+                    } else {
+                        true
+                    }
+                    if counts {
+                        fresh += 1
+                    }
+                }
+            }
+        }
+        moved += ids.len()
+        plan.moves.push(Moved {
+            sender: target.sender.clone(),
+            chat: target.chat.clone(),
+            ids: ids,
+            fresh: fresh,
+        })
+    }
+    plan.moved = moved
+    plan.left = messages.len() - moved
+    plan.retires_list = plan.left == 0
+    plan.list_unread_left = unread_left
+    plan
+}
+
+test "only a @broadcast chat other than status is a list" {
+    assert is_list_chat("1234567890@broadcast")
+    assert !is_list_chat("status@broadcast")
+    assert !is_list_chat("1234567890@s.whatsapp.net")
+    assert !is_list_chat("1234567890@g.us")
+    assert is_person_chat("4917663430455@s.whatsapp.net")
+    assert is_person_chat("167650256810092@lid")
+    assert !is_person_chat("1234567890@broadcast")
+    assert !is_person_chat("1-2@g.us")
+}
+
+fn state(chat: str, unread: u64) -> ListState {
+    ListState { chat: chat.clone(), unread: unread }
+}
+
+fn peer_target(peer: str) -> MoveTarget {
+    MoveTarget { sender: peer.clone(), chat: peer.clone(), name: "Peer" }
+}
+
+fn received(chat: str, id: str, sender: str, timestamp: i64) -> ListMessage {
+    ListMessage {
+        chat: chat.clone(),
+        id: id.clone(),
+        sender: sender.clone(),
+        timestamp: timestamp,
+        rowid: 0,
+    }
+}
+
+test "received lists keep their senders sorted and unique" {
+    let list = "1234567890@broadcast"
+    let other = "222@broadcast"
+    let chats: Vec<ChatRecord> = [
+        ChatRecord { id: list.clone() },
+        ChatRecord { id: other.clone() },
+        ChatRecord { id: "status@broadcast" },
+        ChatRecord { id: "1234567890@s.whatsapp.net" },
+        ChatRecord { id: "333@broadcast", locked: true },
+        ChatRecord { id: "444@broadcast" },
+    ]
+    let messages: Vec<ListMessage> = [
+        received(list, "a", "peer@s.whatsapp.net", 100),
+        received(list, "b", "another@s.whatsapp.net", 110),
+        received(list, "c", "peer@s.whatsapp.net", 120),
+        received(other, "d", "peer@s.whatsapp.net", 130),
+        received(other, "e", "peer@s.whatsapp.net", 140),
+        received("status@broadcast", "f", "peer@s.whatsapp.net", 150),
+        received("333@broadcast", "g", "peer@s.whatsapp.net", 160),
+        received("1234567890@s.whatsapp.net", "h", "peer@s.whatsapp.net", 170),
+        // Ours in a list keeps the whole list out.
+        ListMessage {
+            chat: "444@broadcast",
+            id: "ours",
+            sender: "me@s.whatsapp.net",
+            from_me: true,
+            timestamp: 180,
+        },
+        received("444@broadcast", "theirs", "peer@s.whatsapp.net", 190),
+    ]
+    let lists = received_lists(chats, messages)
+    assert lists.len() == 2
+    assert lists[0].list == list
+    assert lists[0].senders.len() == 2
+    assert lists[0].senders[0] == "another@s.whatsapp.net"
+    assert lists[0].senders[1] == "peer@s.whatsapp.net"
+    assert lists[1].list == other
+    assert lists[1].senders.len() == 1
+}
+
+test "unread ids take the newest messages, whoever sent them" {
+    let list = "1234567890@broadcast"
+    let messages: Vec<ListMessage> = [
+        received(list, "old", "peer", 100),
+        received(list, "time", "peer", 200),
+        ListMessage {
+            chat: list.clone(),
+            id: "ordered",
+            sender: "peer",
+            timestamp: 200,
+            history_order: .Some(5),
+            rowid: 1,
+        },
+        ListMessage {
+            chat: list.clone(),
+            id: "unordered",
+            sender: "peer",
+            timestamp: 200,
+            history_order: .None,
+            rowid: 2,
+        },
+        ListMessage {
+            chat: list.clone(),
+            id: "newer-insert",
+            sender: "me",
+            from_me: true,
+            timestamp: 200,
+            rowid: 9,
+        },
+        ListMessage {
+            chat: "222@broadcast",
+            id: "other-chat",
+            sender: "peer",
+            timestamp: 900,
+        },
+    ]
+    let ids = unread_ids(list, messages.clone(), 3)
+    assert ids.len() == 3
+    assert ids[0] == "newer-insert"
+    assert ids[1] == "unordered"
+    assert ids[2] == "time"
+    let ids = unread_ids(list, messages.clone(), 1)
+    assert ids.len() == 1
+    assert ids[0] == "newer-insert"
+    assert unread_ids(list, messages, 0).len() == 0
+}
+
+test "what either chat removed stays out and the rest moves in order" {
+    let list = "1234567890@broadcast"
+    let peer = "4917663430455@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "cleared", peer, 100),
+        received(list, "deleted", peer, 200),
+        received(list, "kept", peer, 300),
+        ListMessage {
+            chat: list.clone(),
+            id: "same-time-first",
+            sender: peer.clone(),
+            timestamp: 400,
+            rowid: 1,
+        },
+        ListMessage {
+            chat: list.clone(),
+            id: "same-time-second",
+            sender: peer.clone(),
+            timestamp: 400,
+            rowid: 2,
+        },
+        received(list, "list-deleted", peer, 500),
+        received(list, "waiting", peer, 600),
+        received(list, "other-sender", "stranger@g.us", 700),
+        received("222@broadcast", "other-list", peer, 800),
+    ]
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        name: "Peer",
+        removed: Removal {
+            through: .Some(150),
+            ids: ["deleted"],
+        },
+    }
+    let list_removed = Removal {
+        through: .None,
+        ids: ["list-deleted", "waiting"],
+    }
+    let found = move_candidates(list, list_removed, messages, target)
+    assert found.len() == 3
+    assert found[0].id == "kept"
+    assert found[0].timestamp == 300
+    assert !found[0].held
+    assert found[1].id == "same-time-first"
+    assert found[2].id == "same-time-second"
+}
+
+test "removal points equal to a message keep it out" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "m1", peer, 100),
+        received(list, "m2", peer, 200),
+    ]
+    let list_removed = Removal { through: .Some(100) }
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        removed: Removal { through: .Some(100) },
+    }
+    let found = move_candidates(list, list_removed, messages, target)
+    assert found.len() == 1
+    assert found[0].id == "m2"
+}
+
+test "what the senders chat removed stays and keeps the list unread" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "cleared", peer, 100),
+        received(list, "deleted", peer, 200),
+        received(list, "kept", peer, 300),
+    ]
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        removed: Removal {
+            through: .Some(150),
+            ids: ["deleted"],
+        },
+    }
+    let plan = plan_adoption(
+        state(list, 3),
+        messages,
+        [target],
+    )
+    assert plan.moved == 1
+    assert plan.left == 2
+    assert !plan.retires_list
+    assert plan.list_unread_left == 2
+    assert plan.moves.len() == 1
+    assert plan.moves[0].ids == ["kept"]
+    assert plan.moves[0].fresh == 1
+    let result = adopted(plan)
+    assert result.moved == 1
+    assert result.left == 2
+}
+
+test "a chat removed past every message is not made again" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [received(list, "m", peer, 100)]
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        removed: Removal { through: .Some(500) },
+    }
+    let plan = plan_adoption(state(list, 1), messages, [target])
+    assert plan.moved == 0
+    assert plan.left == 1
+    assert plan.moves.len() == 0
+    assert !plan.retires_list
+    assert plan.list_unread_left == 1
+}
+
+test "all messages moving retires the list and counts fresh unread" {
+    let list = "1234567890@broadcast"
+    let peer = "4917663430455@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "a", peer, 100),
+        received(list, "b", peer, 200),
+        received(list, "c", peer, 300),
+    ]
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        name: "Peer",
+        held: ["a"],
+        read_through: .Some(200),
+    }
+    let plan = plan_adoption(state(list, 3), messages, [target])
+    assert plan.moved == 3
+    assert plan.left == 0
+    assert plan.retires_list
+    assert plan.list_unread_left == 0
+    assert plan.moves[0].sender == peer
+    assert plan.moves[0].chat == peer
+    assert plan.moves[0].ids.len() == 3
+    // `a` is held, `b` is at the read point (unread), `c` is newer.
+    assert plan.moves[0].fresh == 2
+}
+
+test "a message older than the read point moves but stays read" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "old", peer, 100),
+        received(list, "new", peer, 300),
+    ]
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        read_through: .Some(200),
+    }
+    let plan = plan_adoption(state(list, 2), messages, [target])
+    assert plan.moved == 2
+    assert plan.retires_list
+    assert plan.moves[0].fresh == 1
+}
+
+test "the unread window decides which moving messages count" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "old", peer, 100),
+        received(list, "new", peer, 200),
+    ]
+    let target = peer_target(peer)
+    let plan = plan_adoption(state(list, 1), messages, [target])
+    assert plan.moved == 2
+    assert plan.retires_list
+    // Only `new` was in the list's unread window.
+    assert plan.moves[0].fresh == 1
+    assert plan.list_unread_left == 0
+}
+
+test "a list with a message of ours or no messages is left alone" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let empty = plan_adoption(state(list, 0), [], [peer_target(peer)])
+    assert empty.moved == 0
+    assert empty.left == 0
+    assert !empty.retires_list
+
+    let ours = ListMessage {
+        chat: list.clone(),
+        id: "ours",
+        sender: "me@s.whatsapp.net",
+        from_me: true,
+        timestamp: 100,
+    }
+    let messages: Vec<ListMessage> = [ours, received(list, "theirs", peer, 110)]
+    let plan = plan_adoption(state(list, 2), messages, [peer_target(peer)])
+    assert plan.moved == 0
+    assert plan.left == 0
+    assert plan.moves.len() == 0
+    assert !plan.retires_list
+}
+
+test "strangers and later senders in one list" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let unmapped = "99999@lid"
+    let messages: Vec<ListMessage> = [
+        received(list, "pn", peer, 100),
+        received(list, "stranger", "1-2@g.us", 150),
+        received(list, "unmapped", unmapped, 200),
+        received(list, "itself", list, 250),
+    ]
+    let targets: Vec<MoveTarget> = [
+        peer_target(peer),
+        MoveTarget { sender: unmapped.clone(), chat: unmapped.clone(), name: "Lid" },
+    ]
+    let plan = plan_adoption(state(list, 4), messages, targets)
+    assert plan.moved == 2
+    assert plan.left == 2
+    assert !plan.retires_list
+    assert plan.list_unread_left == 2
+    assert plan.moves.len() == 2
+    assert plan.moves[0].ids == ["pn"]
+    assert plan.moves[1].ids == ["unmapped"]
+    // The unmapped privacy id is its own chat and gains one unread.
+    assert plan.moves[1].fresh == 1
+}
+
+test "a second run moves nothing and changes nothing" {
+    let list = "1234567890@broadcast"
+    let peer = "peer@s.whatsapp.net"
+    let messages: Vec<ListMessage> = [
+        received(list, "stranger", "fixture@g.us", 50),
+        received(list, "a", peer, 100),
+        received(list, "b", peer, 200),
+    ]
+    let first = plan_adoption(state(list, 3), messages.clone(), [peer_target(peer)])
+    assert first.moved == 2
+    assert first.left == 1
+    assert first.list_unread_left == 1
+    // The sender's chat removed the two it took; the stranger stays.
+    let target = MoveTarget {
+        sender: peer.clone(),
+        chat: peer.clone(),
+        removed: Removal {
+            through: .Some(200),
+            ids: ["a", "b"],
+        },
+    }
+    let second = plan_adoption(
+        ListState {
+            chat: list.clone(),
+            unread: first.list_unread_left,
+            removed: Removal { through: .Some(200) },
+        },
+        messages,
+        [target],
+    )
+    assert second.moved == 0
+    assert second.left == 3
+    assert second.moves.len() == 0
+    assert second.list_unread_left == 1
+}

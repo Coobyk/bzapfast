@@ -1,0 +1,543 @@
+//! Lottie sticker detection and metadata, ported from the pure logic of the
+//! Rust `src/lottie.rs`.
+//!
+//! WhatsApp transports Lottie stickers as ZIP-based `.was` archives holding
+//! Lottie JSON. This module reads just the animation JSON (size caps bound
+//! decompression, metadata and trust tokens are ignored) and validates the
+//! animation's canvas, frame rate and duration, then plans the frames and
+//! delays a player would show.
+//!
+//! Skipped: rasterizing frames (`rasterlottie`), building egui `ColorImage`s,
+//! and the `decode` entry point that ties rendering to the animation cache.
+
+namespace zapfast_ui.lottie
+
+/// Largest `.was` archive accepted.
+pub const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024
+/// Largest animation JSON accepted, both declared and decompressed.
+pub const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024
+/// Largest canvas side accepted.
+pub const MAX_CANVAS_SIDE: u32 = 1024
+/// Longest animation playtime accepted.
+pub const MAX_DURATION: f32 = 15.0
+/// Slowest playback rate used for frame timing.
+pub const MAX_FPS: f32 = 24.0
+/// Most frames ever planned for one sticker.
+pub const MAX_FRAMES: u64 = 72
+/// Longest output side before scaling down.
+pub const MAX_OUTPUT_SIDE: f32 = 320.0
+
+/// The Lottie fields ZapFast reads.
+pub struct Animation {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub frame_rate: f32 = 0.0
+    pub in_point: f32 = 0.0
+    pub out_point: f32 = 0.0
+}
+
+/// A resolved entry from the archive's central directory.
+priv struct ZipEntry {
+    name: str = ""
+    method: u16 = 0
+    compressed: u64 = 0
+    size: u64 = 0
+    offset: u64 = 0
+}
+
+/// The raw numeric fields before range checks.
+priv struct RawAnimation {
+    width: f64 = 0.0
+    height: f64 = 0.0
+    frame_rate: f64 = 0.0
+    in_point: f64 = 0.0
+    out_point: f64 = 0.0
+}
+
+/// How a player would draw the animation's frames.
+pub struct FramePlan {
+    pub scale: f32 = 0.0
+    pub fps: f32 = 0.0
+    pub count: u64 = 0
+    pub delay_ms: u64 = 0
+    pub times: Vec<f32> = []
+}
+
+pub fn Animation.duration_frames(a: Animation) -> f32 {
+    a.out_point - a.in_point
+}
+
+pub fn Animation.duration_seconds(a: Animation) -> f32 {
+    if a.frame_rate <= 0.0 {
+        return 0.0
+    }
+    a.duration_frames() / a.frame_rate
+}
+
+/// Whether the animation's fields fit what the player can draw.
+pub fn valid(a: Animation) -> bool {
+    if a.width == 0 || a.height == 0 || a.width > MAX_CANVAS_SIDE || a.height > MAX_CANVAS_SIDE {
+        return false
+    }
+    if !std.f32.is_finite(a.frame_rate)
+        || a.frame_rate <= 0.0
+        || !std.f32.is_finite(a.in_point)
+        || !std.f32.is_finite(a.out_point)
+    {
+        return false
+    }
+    let seconds = a.duration_seconds()
+    std.f32.is_finite(seconds) && seconds > 0.0 && seconds <= MAX_DURATION
+}
+
+/// The animation JSON in a `.was` archive. `animation.json` (or one nested
+/// under a folder) wins; otherwise the first other `.json` that is neither
+/// metadata nor a trust token. Archive members are never extracted to disk.
+pub fn animation_json(archive: [u8]) -> Option<str> {
+    let entries = zip_entries(archive)?
+    let preferred: Option<ZipEntry> = .None
+    let fallback: Option<ZipEntry> = .None
+    for entry in entries {
+        let is_animation = entry.name == "animation.json" || entry.name.ends_with("/animation.json")
+        if is_animation {
+            preferred = .Some(ZipEntry {
+                name: entry.name.clone(),
+                method: entry.method,
+                compressed: entry.compressed,
+                size: entry.size,
+                offset: entry.offset,
+            })
+            break
+        }
+        if entry.name.ends_with(".json")
+            && !entry.name.contains("metadata")
+            && !entry.name.contains("trust_token")
+        {
+            if fallback is .None {
+                fallback = .Some(ZipEntry {
+                    name: entry.name.clone(),
+                    method: entry.method,
+                    compressed: entry.compressed,
+                    size: entry.size,
+                    offset: entry.offset,
+                })
+            }
+        }
+    }
+    if preferred is .Some(found) {
+        return entry_json(archive, found)
+    }
+    if fallback is .Some(found) {
+        return entry_json(archive, found)
+    }
+    .None
+}
+
+/// Reads and validates the Lottie animation in `json`.
+pub fn parse_animation(json: str) -> Option<Animation> {
+    let raw: Option<RawAnimation> = try {
+        Option.Some(decode_raw(json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let .Some(value) = raw else { return .None }
+    if !std.f64.is_finite(value.width)
+        || !std.f64.is_finite(value.height)
+        || !std.f64.is_finite(value.frame_rate)
+        || !std.f64.is_finite(value.in_point)
+        || !std.f64.is_finite(value.out_point)
+    {
+        return .None
+    }
+    if value.width <= 0.0
+        || value.height <= 0.0
+        || value.width > MAX_CANVAS_SIDE.to_f64()
+        || value.height > MAX_CANVAS_SIDE.to_f64()
+    {
+        return .None
+    }
+    if value.width != std.f64.floor(value.width) || value.height != std.f64.floor(value.height) {
+        return .None
+    }
+    let animation = Animation {
+        width: value.width.to_u32(),
+        height: value.height.to_u32(),
+        frame_rate: value.frame_rate.to_f32(),
+        in_point: value.in_point.to_f32(),
+        out_point: value.out_point.to_f32(),
+    }
+    if valid(animation) {
+        .Some(animation)
+    } else {
+        .None
+    }
+}
+
+/// Reads a `.was` archive's Lottie animation metadata, or `None` when the
+/// archive has no usable animation JSON.
+pub fn read(archive: [u8]) -> Option<Animation> {
+    let json = animation_json(archive)?
+    parse_animation(json)
+}
+
+/// Plans the frames to render for `requested` frames. One requested frame is
+/// the poster; the animation cache asks for the rest during playback.
+pub fn frame_plan(animation: Animation, requested: u64) -> Option<FramePlan> {
+    if requested == 0 || !valid(animation) {
+        return .None
+    }
+    let seconds = animation.duration_seconds()
+    let longest = if animation.width > animation.height {
+        animation.width
+    } else {
+        animation.height
+    }
+    let scale = std.f32.min(MAX_OUTPUT_SIDE / longest.to_f32(), 1.0)
+    let fps = std.f32.min(animation.frame_rate, MAX_FPS)
+    let count = std.f32.ceil(seconds * fps).to_u64()
+    if count < 1 {
+        count = 1
+    }
+    if count > requested {
+        count = requested
+    }
+    if count > MAX_FRAMES {
+        count = MAX_FRAMES
+    }
+    let delay_ms = std.f32.round(seconds / count.to_f32() * 1000.0).to_u64()
+    if delay_ms < 20 {
+        delay_ms = 20
+    }
+    let times: Vec<f32> = []
+    let frames = animation.duration_frames()
+    let index: u64 = 0
+    while index < count {
+        times.push(animation.in_point + index.to_f32() * frames / count.to_f32())
+        index += 1
+    }
+    .Some(FramePlan {
+        scale: scale,
+        fps: fps,
+        count: count,
+        delay_ms: delay_ms,
+        times: times,
+    })
+}
+
+priv fn decode_raw(json: str) -> RawAnimation fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    RawAnimation {
+        width: root.field("w")?.as_f64()?,
+        height: root.field("h")?.as_f64()?,
+        frame_rate: root.field("fr")?.as_f64()?,
+        in_point: root.field("ip")?.as_f64()?,
+        out_point: root.field("op")?.as_f64()?,
+    }
+}
+
+/// Lists the archive's central-directory entries in order.
+priv fn zip_entries(archive: [u8]) -> Option<Vec<ZipEntry>> {
+    if archive.len() > MAX_ARCHIVE_BYTES || archive.len() < 22 {
+        return .None
+    }
+    let eocd_size: u64 = 22
+    let earliest = if archive.len() > 65_557 { archive.len() - 65_557 } else { 0 }
+    let at = archive.len() - eocd_size
+    let found = false
+    loop {
+        if std.bytes.load_u32_le(archive, at) == 0x06054b50 {
+            found = true
+            break
+        }
+        if at == earliest {
+            break
+        }
+        at -= 1
+    }
+    if !found {
+        return .None
+    }
+    let entries_on_disk = std.bytes.load_u16_le(archive, at + 8)
+    let total_entries = std.bytes.load_u16_le(archive, at + 10)
+    let cd_size = std.bytes.load_u32_le(archive, at + 12).to_u64()
+    let cd_offset = std.bytes.load_u32_le(archive, at + 16).to_u64()
+    if entries_on_disk != total_entries || total_entries == 0xffff || cd_offset == 0xffff_ffff {
+        return .None
+    }
+    if cd_offset > archive.len() || cd_size > archive.len() - cd_offset {
+        return .None
+    }
+    let entries: Vec<ZipEntry> = []
+    let pos = cd_offset
+    let count: u64 = 0
+    while count < total_entries.to_u64() {
+        if pos > archive.len() || archive.len() - pos < 46 {
+            return .None
+        }
+        if std.bytes.load_u32_le(archive, pos) != 0x02014b50 {
+            return .None
+        }
+        let flags = std.bytes.load_u16_le(archive, pos + 8)
+        let method = std.bytes.load_u16_le(archive, pos + 10)
+        let compressed = std.bytes.load_u32_le(archive, pos + 20).to_u64()
+        let size = std.bytes.load_u32_le(archive, pos + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(archive, pos + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(archive, pos + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(archive, pos + 32).to_u64()
+        let offset = std.bytes.load_u32_le(archive, pos + 42).to_u64()
+        let end = pos + 46 + name_len + extra_len + comment_len
+        if end > archive.len() {
+            return .None
+        }
+        let name_bytes = archive[pos + 46..pos + 46 + name_len]
+        let name: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(name_bytes)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if name is .Some(text) {
+            // Encrypted entries cannot be read here.
+            if (flags & 1) == 0 {
+                entries.push(ZipEntry {
+                    name: text,
+                    method: method,
+                    compressed: compressed,
+                    size: size,
+                    offset: offset,
+                })
+            }
+        }
+        pos = end
+        count += 1
+    }
+    .Some(entries)
+}
+
+/// Reads and inflates one entry's bytes as capped UTF-8 JSON.
+priv fn entry_json(archive: [u8], entry: ZipEntry) -> Option<str> {
+    if entry.size > MAX_JSON_BYTES {
+        return .None
+    }
+    if entry.method != 0 && entry.method != 8 {
+        return .None
+    }
+    if entry.offset > archive.len() || archive.len() - entry.offset < 30 {
+        return .None
+    }
+    if std.bytes.load_u32_le(archive, entry.offset) != 0x04034b50 {
+        return .None
+    }
+    let flags = std.bytes.load_u16_le(archive, entry.offset + 6)
+    if (flags & 1) != 0 {
+        return .None
+    }
+    let name_len = std.bytes.load_u16_le(archive, entry.offset + 26).to_u64()
+    let extra_len = std.bytes.load_u16_le(archive, entry.offset + 28).to_u64()
+    let start = entry.offset + 30 + name_len + extra_len
+    if start > archive.len() || entry.compressed > archive.len() - start {
+        return .None
+    }
+    let payload = archive[start..start + entry.compressed]
+    let data: Option<Vec<u8>> = if entry.method == 0 {
+        if entry.compressed != entry.size {
+            .None
+        } else {
+            let copied: Vec<u8> = []
+            copied.push_bytes(payload)
+            .Some(copied)
+        }
+    } else {
+        try {
+            Option.Some(std.compress.deflate.inflate_raw(payload, MAX_JSON_BYTES + 1)?)
+        } catch {
+            _ => Option.None
+        }
+    }
+    let .Some(bytes) = data else { return .None }
+    if bytes.len() > MAX_JSON_BYTES || bytes.len() != entry.size {
+        return .None
+    }
+    try {
+        Option.Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+/// One entry for the test archive builder.
+priv struct ZipInput {
+    name: str = ""
+    data: Vec<u8> = []
+    deflate: bool = false
+}
+
+/// Builds a minimal ZIP archive for the tests.
+priv fn zip_archive(entries: Vec<ZipInput>) -> Vec<u8> {
+    let local: Vec<u8> = []
+    let central: Vec<u8> = []
+    let count: u16 = 0
+    for entry in entries {
+        let offset = local.len().to_u32()
+        let payload: Vec<u8> = if entry.deflate {
+            std.compress.deflate.deflate(entry.data)
+        } else {
+            entry.data.clone()
+        }
+        let method: u16 = if entry.deflate { 8 } else { 0 }
+        local.push_u32_le(0x04034b50)
+        local.push_u16_le(20)
+        local.push_u16_le(0)
+        local.push_u16_le(method)
+        local.push_u16_le(0)
+        local.push_u16_le(0)
+        local.push_u32_le(0)
+        local.push_u32_le(payload.len().to_u32())
+        local.push_u32_le(entry.data.len().to_u32())
+        local.push_u16_le(entry.name.len().to_u16())
+        local.push_u16_le(0)
+        local.push_str(entry.name)
+        local.push_bytes(payload)
+
+        central.push_u32_le(0x02014b50)
+        central.push_u16_le(20)
+        central.push_u16_le(20)
+        central.push_u16_le(0)
+        central.push_u16_le(method)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(0)
+        central.push_u32_le(payload.len().to_u32())
+        central.push_u32_le(entry.data.len().to_u32())
+        central.push_u16_le(entry.name.len().to_u16())
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(0)
+        central.push_u32_le(offset)
+        central.push_str(entry.name)
+        count += 1
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(local)
+    let cd_offset = out.len().to_u32()
+    out.push_bytes(central)
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(central.len().to_u32())
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0)
+    out
+}
+
+const JSON: str = "{\"v\":\"5.7.6\",\"fr\":30,\"ip\":0,\"op\":30,\"w\":64,\"h\":64,\"layers\":[]}"
+
+test "reads was metadata and plans the poster and playback frames" {
+    let archive = zip_archive([ZipInput {
+        name: "animation.json",
+        data: std.bytes.of_str(JSON),
+    }])
+    let animation = read(archive) ?? Animation {}
+    assert animation.width == 64
+    assert animation.height == 64
+    assert animation.frame_rate == 30.0
+    assert animation.duration_seconds() == 1.0
+
+    let poster = frame_plan(animation, 1) ?? FramePlan {}
+    assert poster.count == 1
+    assert poster.delay_ms == 1000
+    assert poster.scale == 1.0
+
+    let playing = frame_plan(animation, 150) ?? FramePlan {}
+    assert playing.count == 24
+    assert playing.fps == 24.0
+    assert playing.delay_ms >= 20
+    assert playing.times.len() == 24
+    assert playing.times[0] == 0.0
+    assert playing.times[12] == 15.0
+    assert frame_plan(animation, 0) is .None
+}
+
+test "prefers animation.json and skips metadata and trust tokens" {
+    let nested = zip_archive([
+        ZipInput {
+            name: "metadata.json",
+            data: std.bytes.of_str("{\"w\":1}"),
+        },
+        ZipInput {
+            name: "trust_token.json",
+            data: std.bytes.of_str("{\"w\":2}"),
+        },
+        ZipInput {
+            name: "sticker/animation.json",
+            data: std.bytes.of_str(JSON),
+        },
+    ])
+    assert animation_json(nested) is .Some
+    assert (animation_json(nested) ?? "") == JSON
+
+    let fallback = zip_archive([
+        ZipInput {
+            name: "metadata.json",
+            data: std.bytes.of_str("{\"w\":1}"),
+        },
+        ZipInput {
+            name: "other.json",
+            data: std.bytes.of_str(JSON),
+            deflate: true,
+        },
+    ])
+    assert (animation_json(fallback) ?? "") == JSON
+    let animation = read(fallback) ?? Animation {}
+    assert animation.width == 64
+}
+
+test "rejects invalid JSON canvas and large archives" {
+    let bad = zip_archive([ZipInput {
+        name: "animation.json",
+        data: std.bytes.of_str("{not valid JSON"),
+    }])
+    assert read(bad) is .None
+
+    let huge = zip_archive([ZipInput {
+        name: "animation.json",
+        data: std.bytes.of_str(JSON.replace("\"w\":64", "\"w\":5000")),
+    }])
+    assert read(huge) is .None
+
+    let oversized: Vec<u8> = []
+    while oversized.len() <= MAX_ARCHIVE_BYTES {
+        oversized.push(0)
+    }
+    assert read(oversized) is .None
+
+    let no_animation = zip_archive([ZipInput {
+        name: "metadata.json",
+        data: std.bytes.of_str(JSON),
+    }])
+    assert read(no_animation) is .None
+    assert read(b"not a zip") is .None
+}
+
+test "rejects animations with bad timing" {
+    let zero_fps = zip_archive([ZipInput {
+        name: "animation.json",
+        data: std.bytes.of_str(JSON.replace("\"fr\":30", "\"fr\":0")),
+    }])
+    assert read(zero_fps) is .None
+
+    let too_long = zip_archive([ZipInput {
+        name: "animation.json",
+        data: std.bytes.of_str(JSON.replace("\"op\":30", "\"op\":1000")),
+    }])
+    assert read(too_long) is .None
+
+    let fractional = zip_archive([ZipInput {
+        name: "animation.json",
+        data: std.bytes.of_str(JSON.replace("\"w\":64", "\"w\":64.5")),
+    }])
+    assert read(fractional) is .None
+}

@@ -1,0 +1,501 @@
+//! Text shaping for one chat's export transcript.
+//!
+//! Ported from `src/archive/chat_export.rs`: the header, per-message lines,
+//! UTC timestamps, sender names, readable content and attachment slots.
+//! Reading the archive, writing files, building the ZIP, cancellation and
+//! progress reporting stay in the Rust worker.
+
+namespace zapfast_ui.chat_export
+
+/// How many messages and attachment slots an export has handled so far.
+pub struct Counts {
+    pub messages: u64 = 0,
+    pub files: u64 = 0,
+    pub missing: u64 = 0,
+}
+
+/// Keeps transcript headers on one line while leaving message bodies untouched.
+pub fn one_line(text: str) -> str {
+    text.replace("\r", " ").replace("\n", " ")
+}
+
+/// The three banner lines (the last one empty) at the top of a transcript.
+pub fn header(chat_name: str) -> Vec<str> {
+    [
+        "ZapFast chat export: ${one_line(chat_name)}",
+        "Times are UTC. Only locally saved messages are included.",
+        "No history or attachments were downloaded for this export.",
+        "",
+    ]
+}
+
+/// One exported message line: `dd/mm/yyyy, HH:MM:SS - sender: body`.
+pub fn message_line(
+    at: i64,
+    sender: str,
+    content: zapfast_ui.model.Content,
+    edited: bool,
+) -> str {
+    let mark = if edited { " [edited]" } else { "" }
+    "${utc_stamp(at)} - ${one_line(sender)}: ${readable(content)}${mark}"
+}
+
+/// The sender shown in the transcript: "You" for our own messages, otherwise
+/// the saved name or the phone part of the sender id.
+pub fn sender_label(own: bool, sender: str, name: Option<str>) -> str {
+    if own {
+        return "You"
+    }
+    if name is .Some(saved) {
+        if !saved.is_empty() {
+            return saved.clone()
+        }
+    }
+    let at: Option<u64> = try {
+        .Some(sender.find("@")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if at is .Some(cut) {
+        sender[0..cut].clone()
+    } else {
+        sender.clone()
+    }
+}
+
+/// Formats a Unix timestamp in UTC as `%d/%m/%Y, %H:%M:%S`.
+pub fn utc_stamp(seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let remaining = seconds - days * 86400
+    let hour = remaining / 3600
+    let minute = remaining % 3600 / 60
+    let second = remaining % 60
+    let (year, month, day) = civil_from_days(days)
+    let year_text = if year < 0 {
+        "-${zero_pad((0 - year).to_u64(), 4)}"
+    } else {
+        zero_pad(year.to_u64(), 4)
+    }
+    "${zero_pad(day, 2)}/${zero_pad(month, 2)}/${year_text}, ${zero_pad(hour.to_u64(), 2)}:${zero_pad(minute.to_u64(), 2)}:${zero_pad(second.to_u64(), 2)}"
+}
+
+/// Division rounding toward negative infinity, matching UTC day boundaries
+/// for timestamps before 1970.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// Gregorian year, month and day for days since 1970-01-01.
+priv fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let year = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let shifted = if month <= 2 { year + 1 } else { year }
+    (shifted, month.to_u64(), day.to_u64())
+}
+
+priv fn zero_pad(value: u64, width: u64) -> str {
+    let text = "${value}"
+    let out: str = ""
+    let count: u64 = 0
+    let padding = if text.len() < width { width - text.len() } else { 0 }
+    while count < padding {
+        out.push("0")
+        count += 1
+    }
+    out.push(text)
+    out
+}
+
+/// Builds a bounded filename component without separators, control characters
+/// or dot-only names.
+pub fn safe_name(name: str) -> str {
+    let raw: str = ""
+    let taken: u64 = 0
+    for c in name.chars() {
+        if taken >= 100 {
+            break
+        }
+        if is_control(c) || is_forbidden(c) {
+            raw.push_scalar('_')
+        } else {
+            raw.push_scalar(c)
+        }
+        taken += 1
+    }
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw.byte(start) == '.' || raw.byte(start) == ' ') {
+        start += 1
+    }
+    while end > start && (raw.byte(end - 1) == '.' || raw.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    let trimmed = raw[start..end].clone()
+    if trimmed.is_empty() {
+        "attachment"
+    } else {
+        trimmed
+    }
+}
+
+priv fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+priv fn is_forbidden(c: u32) -> bool {
+    c == 60 || c == 62 || c == 58 || c == 34 || c == 47
+        || c == 92 || c == 124 || c == 63 || c == 42
+}
+
+/// The ZIP entry name for the `index`-th attached file, counting from one.
+pub fn file_entry(index: u64, name: str) -> str {
+    "media/${zero_pad(index, 6)}-${safe_name(name)}"
+}
+
+/// Formats saved message content as readable text without exposing raw
+/// protocol fields.
+pub fn readable(content: zapfast_ui.model.Content) -> str {
+    match content {
+        .Document { file_name, caption, .. } => {
+            with_caption("Document: ${file_name}", caption)
+        }
+        .StickerPack { name, caption, .. } => {
+            with_caption("Sticker pack: ${name}", caption)
+        }
+        .Contact { display_name, vcard } => "Contact: ${display_name}\n${vcard}",
+        .Poll { question, options, .. } => {
+            let out = "Poll: ${question}"
+            for option in options {
+                out.push("\n  - ${option}")
+            }
+            out
+        }
+        .Location { latitude, longitude, name, address } => {
+            let place = if name is .Some(found) { found.clone() } else { "" }
+            let where_text = if address is .Some(found) { found.clone() } else { "" }
+            "Location: ${place}\n${where_text}\nhttps://maps.google.com/?q=${number(latitude)},${number(longitude)}"
+        }
+        .LiveLocation { latitude, longitude, .. } => {
+            "Live location (last saved position): https://maps.google.com/?q=${number(latitude)},${number(longitude)}"
+        }
+        other => zapfast_ui.model.Content.full_summary(other),
+    }
+}
+
+priv fn with_caption(label: str, caption: Option<str>) -> str {
+    if caption is .Some(text) {
+        "${label}\n${text}"
+    } else {
+        label.clone()
+    }
+}
+
+priv fn number(x: f64) -> str {
+    let out: str = ""
+    out.push_f64_shortest(x)
+    if out.ends_with(".0") {
+        out[0..out.len() - 2].clone()
+    } else {
+        out
+    }
+}
+
+/// Lists saved attachment slots and display names, including motion clips,
+/// audio stickers' sounds and carousel images.
+pub fn attachments(content: zapfast_ui.model.Content) -> Vec<(Option<str>, str)> {
+    let files: Vec<(Option<str>, str)> = []
+    if zapfast_ui.model.Content.media(content.clone()) is .Some(media) {
+        let name = match content.clone() {
+            .Document { file_name, .. } => file_name.clone(),
+            _ => {
+                if media.path is .Some(path) {
+                    if base_name(path) is .Some(found) {
+                        found
+                    } else {
+                        "attachment"
+                    }
+                } else {
+                    "attachment"
+                }
+            }
+        }
+        files.push((media.path.clone(), name))
+    }
+    match content {
+        .Image { motion: .Some(motion), .. } => {
+            files.push((motion.path.clone(), "motion.mp4"))
+        }
+        .Sticker { audio: .Some(audio), .. } => {
+            let extension = if audio.path is .Some(path) {
+                if extension_of(path) is .Some(found) {
+                    found
+                } else {
+                    "ogg"
+                }
+            } else {
+                "ogg"
+            }
+            files.push((audio.path.clone(), "sound.${extension}"))
+        }
+        .Interactive { card: .Some(card), .. } => {
+            let index: u64 = 1
+            for item in card.carousel {
+                if item.image is .Some(image) {
+                    files.push((image.path.clone(), "card-${index}.jpg"))
+                }
+                index += 1
+            }
+        }
+        _ => {}
+    }
+    files
+}
+
+/// The last path component, ignoring trailing separators.
+priv fn base_name(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        if path.byte(at) == '/' || path.byte(at) == '\\' {
+            start = at + 1
+        }
+        at += 1
+    }
+    if start >= end {
+        .None
+    } else {
+        .Some(path[start..end].clone())
+    }
+}
+
+/// The extension of a path's file name without the dot, if it has one.
+priv fn extension_of(path: str) -> Option<str> {
+    if base_name(path) is .None {
+        return .None
+    }
+    let name = base_name(path) ?? ""
+    let dot: Option<u64> = try {
+        .Some(name.rfind(".")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if dot is .Some(at) {
+        if at > 0 {
+            return .Some(name[at + 1..name.len()].clone())
+        }
+    }
+    .None
+}
+
+/// The transcript notes for a message's attachment slots. In file mode,
+/// missing paths are counted, and attached files take the next ZIP index.
+/// Filesystem checks and copying happen in the Rust worker.
+pub fn attachment_notes(
+    content: zapfast_ui.model.Content,
+    counts: Counts,
+    with_files: bool,
+) -> (Vec<str>, Counts) {
+    let notes: Vec<str> = []
+    let totals = Counts {
+        messages: counts.messages,
+        files: counts.files,
+        missing: counts.missing,
+    }
+    for (path, name) in attachments(content) {
+        if with_files {
+            if path is .Some(_) {
+                totals.files += 1
+                notes.push("  ${file_entry(totals.files, name.clone())} (file attached)")
+            } else {
+                totals.missing += 1
+                notes.push("  ${name} (attachment unavailable)")
+            }
+        } else {
+            notes.push("  ${name} (attachment omitted)")
+        }
+    }
+    (notes, totals)
+}
+
+test "one line keeps headers flat" {
+    assert one_line("Ada\r\nLovelace\n") == "Ada  Lovelace "
+    assert one_line("plain") == "plain"
+    assert header("Ada\nLovelace")[0] == "ZapFast chat export: Ada Lovelace"
+    assert header("Ada").len() == 4
+    assert header("Ada")[3] == ""
+}
+
+test "UTC stamps format known seconds, including before 1970" {
+    assert utc_stamp(0) == "01/01/1970, 00:00:00"
+    assert utc_stamp(1765000000) == "06/12/2025, 05:46:40"
+    assert utc_stamp(-1) == "31/12/1969, 23:59:59"
+    assert utc_stamp(1_709_164_800) == "29/02/2024, 00:00:00"
+}
+
+test "message lines carry the stamp, sender and edit mark" {
+    let content = zapfast_ui.model.Content.text("first\nsecond")
+    assert message_line(0, "Ada", content.clone(), false)
+        == "01/01/1970, 00:00:00 - Ada: first\nsecond"
+    assert message_line(0, "Ada", content, true)
+        == "01/01/1970, 00:00:00 - Ada: first\nsecond [edited]"
+}
+
+test "sender labels prefer our own marker and the saved name" {
+    assert sender_label(true, "123@s.whatsapp.net", .Some("Ada")) == "You"
+    assert sender_label(false, "123@s.whatsapp.net", .Some("Ada")) == "Ada"
+    assert sender_label(false, "123@s.whatsapp.net", .Some("")) == "123"
+    assert sender_label(false, "123", .None) == "123"
+}
+
+test "safe names replace separators, trim dots and cap length" {
+    assert safe_name("../../CON|fixture.pdf") == "_.._CON_fixture.pdf"
+    assert safe_name("  .hidden.  ") == "hidden"
+    assert safe_name("...") == "attachment"
+    assert safe_name("") == "attachment"
+    let long = "a".repeat(150)
+    assert safe_name(long).len() == 100
+    assert file_entry(1, "notes.pdf") == "media/000001-notes.pdf"
+    assert file_entry(42, "a/b") == "media/000042-a_b"
+}
+
+test "readable content keeps captions, poll options and map links" {
+    let media = zapfast_ui.model.Media {}
+    let document = zapfast_ui.model.Content.Document {
+        media: media.clone(),
+        file_name: "notes.pdf",
+        caption: .Some("Full document\ncaption"),
+        pages: .None,
+    }
+    assert readable(document) == "Document: notes.pdf\nFull document\ncaption"
+
+    let poll = zapfast_ui.model.Content.Poll {
+        question: "Lunch?",
+        options: ["Pizza", "Sushi"],
+        state: zapfast_ui.model.PollState {},
+    }
+    assert readable(poll) == "Poll: Lunch?\n  - Pizza\n  - Sushi"
+
+    let place = zapfast_ui.model.Content.Location {
+        latitude: 52.52,
+        longitude: 13.405,
+        name: .Some("Berlin"),
+        address: .None,
+    }
+    assert readable(place)
+        == "Location: Berlin\n\nhttps://maps.google.com/?q=52.52,13.405"
+
+    let live = zapfast_ui.model.Content.LiveLocation {
+        latitude: 1.0,
+        longitude: -2.5,
+        accuracy_m: .None,
+        speed_mps: .None,
+        heading_deg: .None,
+        sequence: 0,
+        ended: false,
+        updated: 0,
+        newer_on_phone: false,
+    }
+    assert readable(live)
+        == "Live location (last saved position): https://maps.google.com/?q=1,-2.5"
+
+    let photo = zapfast_ui.model.Content.Image {
+        caption: .Some("look"),
+        media: media,
+        motion: .None,
+    }
+    assert readable(photo) == "Photo: look"
+}
+
+test "attachments list media, motion clips, sticker sound and carousel cards" {
+    let sticker = zapfast_ui.model.Content.Sticker {
+        media: zapfast_ui.model.Media { path: .Some("/cache/sticker.webp") },
+        animated: false,
+        audio: .Some(zapfast_ui.model.Motion {
+            path: .Some("/cache/sticker-audio.ogg"),
+        }),
+    }
+    assert attachments(sticker)
+        == [
+            (.Some("/cache/sticker.webp"), "sticker.webp"),
+            (.Some("/cache/sticker-audio.ogg"), "sound.ogg"),
+        ]
+
+    let motion = zapfast_ui.model.Content.Image {
+        caption: .None,
+        media: zapfast_ui.model.Media { path: .None },
+        motion: .Some(zapfast_ui.model.Motion { path: .Some("/tmp/m.mp4") }),
+    }
+    assert attachments(motion)
+        == [
+            (.None, "attachment"),
+            (.Some("/tmp/m.mp4"), "motion.mp4"),
+        ]
+
+    let card = zapfast_ui.model.InteractiveCard {
+        carousel: [
+            zapfast_ui.model.InteractiveCard {
+                image: .Some(zapfast_ui.model.Media { path: .Some("/c/one") }),
+            },
+            zapfast_ui.model.InteractiveCard { image: .None },
+            zapfast_ui.model.InteractiveCard {
+                image: .Some(zapfast_ui.model.Media { path: .Some("/c/three") }),
+            },
+        ],
+    }
+    let interactive = zapfast_ui.model.Content.Interactive {
+        text: "pick",
+        card: .Some(card),
+    }
+    assert attachments(interactive)
+        == [
+            (.Some("/c/one"), "card-1.jpg"),
+            (.Some("/c/three"), "card-3.jpg"),
+        ]
+}
+
+test "attachment notes count files and missing paths" {
+    let document = zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media { path: .Some("/cache/f.pdf") },
+        file_name: "../../CON|fixture.pdf",
+        caption: .None,
+        pages: .None,
+    }
+    let missing = zapfast_ui.model.Content.Document {
+        media: zapfast_ui.model.Media { path: .None },
+        file_name: "unavailable.pdf",
+        caption: .None,
+        pages: .None,
+    }
+    let counters = Counts { messages: 2 }
+    let (notes, counted) = attachment_notes(document.clone(), counters.clone(), true)
+    assert notes
+        == ["  media/000001-_.._CON_fixture.pdf (file attached)"]
+    assert counted.files == 1
+    assert counted.missing == 0
+    let (notes, counted) = attachment_notes(missing, counted, true)
+    assert notes == ["  unavailable.pdf (attachment unavailable)"]
+    assert counted.missing == 1
+    assert counted.messages == 2
+    let (notes, counted) = attachment_notes(document, counted, false)
+    assert notes == ["  ../../CON|fixture.pdf (attachment omitted)"]
+    assert counted.files == 1
+}

@@ -1,0 +1,3885 @@
+//! UI models for chats, messages, contacts, and views.
+//!
+//! Ported from the Rust frontend's `src/model.rs`. This module keeps the pure
+//! data shapes and the helper rules that do not touch egui, the protocol or
+//! the network. Localized summaries (`summary_in`, `localized_summary`,
+//! `unsupported_kind`) stay in Rust until the translation catalog is ported;
+//! the English summaries here match the archive and worker.
+//!
+//! Closures and file checks that Rust passes as `impl Fn` take plain values
+//! here, and filesystem paths are strings.
+
+namespace zapfast_ui.model
+
+/// The id prefix of call entries ZapFast files from call records.
+pub const CALL_ENTRY_PREFIX: str = "zapfast-call-"
+/// The chat id call-link entries are filed under.
+pub const CALL_LINK_CHAT: str = "zapfast-call-link"
+/// The id prefix of disappearing-timer notices ZapFast files itself.
+pub const TIMER_NOTICE_PREFIX: str = "zapfast-timer-"
+/// How far apart, in seconds, two entries for one call may be.
+pub const CALL_ENTRY_WINDOW: i64 = 120
+/// How many pictures, documents, and links the info panel lists for a chat.
+pub const MEDIA_LIST_LIMIT: u64 = 500
+/// WhatsApp's longest live location share, in seconds.
+pub const LIVE_LOCATION_LIMIT: i64 = 8 * 60 * 60
+/// The longest group name WhatsApp accepts, in characters.
+pub const GROUP_NAME_LIMIT: u64 = 100
+/// The longest group description WhatsApp takes.
+pub const GROUP_DESCRIPTION_LIMIT: u64 = 2048
+/// How long a status update stays in the feed, in seconds.
+pub const STATUS_LIFE_SECS: i64 = 24 * 60 * 60
+/// The smallest crop side, so a drag cannot close the region to nothing.
+pub const CROP_MIN_SIDE: u32 = 16
+/// Maximum size of an attachment downloaded without the reader asking.
+pub const ATTACHMENT_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024
+/// How many chats a message may be forwarded to at once.
+pub const FORWARD_LIMIT: u64 = 5
+
+// A chat id is a string: `<phone>@s.whatsapp.net`, `<id>@g.us`, or `<id>@lid`.
+
+/// Live activity another participant is performing in a chat.
+@derive(Copy, Eq)
+pub enum ChatActivity {
+    Typing,
+    RecordingAudio,
+}
+
+/// Stable folder name for a linked WhatsApp account on this computer.
+@derive(Eq)
+pub struct AccountId {
+    pub value: str = ""
+}
+
+/// Whether `value` is a safe account folder name: digits, no leading zero.
+pub fn is_safe_account_id(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let first = value.byte(0)
+    if first < '0' || first > '9' || first == '0' {
+        return false
+    }
+    let i: u64 = 1
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn AccountId.as_str(a: AccountId) -> str {
+    a.value.clone()
+}
+
+pub fn AccountId.first() -> AccountId {
+    AccountId { value: "1" }
+}
+
+pub fn AccountId.is_safe(a: AccountId) -> bool {
+    is_safe_account_id(a.value)
+}
+
+pub fn AccountId.parse(value: str) -> Option<AccountId> {
+    if is_safe_account_id(value) {
+        .Some(AccountId { value: value.clone() })
+    } else {
+        .None
+    }
+}
+
+/// A composer quote, optionally from a different chat (a private group reply).
+@derive(Eq)
+pub struct ReplyTarget {
+    pub id: str = ""
+    pub chat: Option<str> = .None
+}
+
+    /// Returns the explicit group source, or the destination for an ordinary
+    /// same-chat reply.
+    pub fn ReplyTarget.source_chat(r: ReplyTarget, destination: str) -> str {
+        if r.chat is .Some(chat) {
+            chat.clone()
+        } else {
+            destination.clone()
+        }
+    }
+
+@derive(Copy, Eq)
+pub enum ChatKind {
+    Direct,
+    Group,
+    /// Read-only newsletter or broadcast list.
+    Broadcast,
+}
+
+pub fn ChatKind.from_id(id: str) -> ChatKind {
+    let parts = id.split("@")
+    if parts.len() > 1 {
+        let server = parts[parts.len() - 1]
+        if server == "g.us" {
+            return .Group
+        }
+        if server == "newsletter" || server == "broadcast" {
+            return .Broadcast
+        }
+    }
+    .Direct
+}
+
+/// A local chat label: a name, a colour, and nothing that leaves this computer.
+@derive(Eq)
+pub struct Label {
+    pub id: str = ""
+    pub name: str = ""
+    /// `#rrggbb`, lower case.
+    pub color_hex: str = ""
+    pub created_at: i64 = 0
+}
+
+/// A subgroup linked to a WhatsApp Community.
+@derive(Eq)
+pub struct CommunitySubgroup {
+    pub id: str = ""
+    pub name: str = ""
+    pub participant_count: Option<u32> = .None
+    pub is_default_sub_group: bool = false
+    pub is_general_chat: bool = false
+    pub is_hidden_group: bool = false
+}
+
+/// A WhatsApp Community parent group and its linked subgroups.
+@derive(Eq)
+pub struct CommunityInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: Option<str> = .None
+    pub participant_count: Option<u32> = .None
+    pub subgroups: Vec<CommunitySubgroup> = []
+}
+
+    /// Returns the community's default Announcements subgroup, when present.
+    pub fn CommunityInfo.announcements(info: CommunityInfo) -> Option<CommunitySubgroup> {
+        for subgroup in info.subgroups {
+            if subgroup.is_default_sub_group {
+                return .Some(subgroup.clone())
+            }
+        }
+        .None
+    }
+
+/// Chat-list filter chosen from the chips under the search field.
+@derive(Copy, Eq)
+pub enum ChatFilter {
+    All,
+    Unread,
+    /// One-to-one chats: neither groups nor broadcasts.
+    Private,
+    /// Chats marked as a favorite, here or on the phone.
+    Favorites,
+    Groups,
+    /// Followed channels (newsletters), kept out of the other filters.
+    Channels,
+}
+
+pub const ChatFilter.EVERY: [ChatFilter; 6] = [
+    .All,
+    .Unread,
+    .Private,
+    .Favorites,
+    .Groups,
+    .Channels,
+]
+
+/// The chat list's filter as settings keep it: a chip or a label. `None` is
+/// the All chip.
+@derive(Eq)
+pub enum ListFilter {
+    Chip(ChatFilter),
+    Label(str),
+}
+
+pub fn ListFilter.key(chip: ChatFilter, label: Option<str>) -> Option<str> {
+    if label is .Some(name) {
+        return .Some("label:${name}")
+    }
+    match chip {
+        .All => .None,
+        .Unread => .Some("unread"),
+        .Private => .Some("private"),
+        .Favorites => .Some("favorites"),
+        .Groups => .Some("groups"),
+        .Channels => .Some("channels"),
+    }
+}
+
+pub fn ListFilter.parse(key: str) -> Option<ListFilter> {
+    if key.starts_with("label:") {
+        let label = key[6..key.len()]
+        if !label.is_empty() {
+            return .Some(.Label(label.clone()))
+        }
+        return .None
+    }
+    if key == "unread" {
+        return .Some(.Chip(.Unread))
+    }
+    if key == "private" {
+        return .Some(.Chip(.Private))
+    }
+    if key == "favorites" {
+        return .Some(.Chip(.Favorites))
+    }
+    if key == "groups" {
+        return .Some(.Chip(.Groups))
+    }
+    if key == "channels" {
+        return .Some(.Chip(.Channels))
+    }
+    .None
+}
+
+/// Call-history filter chosen from the chips under the Calls page's search.
+@derive(Copy, Eq)
+pub enum CallFilter {
+    All,
+    /// Calls to us that nobody took, group calls included.
+    Missed,
+}
+
+pub const CallFilter.EVERY: [CallFilter; 2] = [.All, .Missed]
+
+pub fn CallFilter.key(f: CallFilter) -> Option<str> {
+    match f {
+        .All => .None,
+        .Missed => .Some("missed"),
+    }
+}
+
+pub fn CallFilter.parse(key: Option<str>) -> CallFilter {
+    if key is .Some(k) {
+        if k == "missed" {
+            return .Missed
+        }
+    }
+    .All
+}
+
+pub fn ChatFilter.matches(f: ChatFilter, chat: Chat) -> bool {
+    match f {
+        .All => !chat.is_channel(),
+        .Unread => chat.looks_unread() && !chat.is_channel(),
+        .Private => chat.kind == .Direct,
+        .Favorites => chat.favorite && !chat.is_channel(),
+        .Groups => chat.kind == .Group,
+        .Channels => chat.is_channel(),
+    }
+}
+
+/// Outgoing-message delivery state, in the archive's rank order.
+@derive(Copy, Eq, Ord)
+pub enum Delivery {
+    None,
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Played,
+    Failed,
+}
+
+/// Attachment download state.
+@derive(Eq)
+pub enum MediaState {
+    Idle,
+    Downloading,
+    Failed(str),
+}
+
+/// Attachment metadata, download state, and optional local file.
+@derive(Eq)
+pub struct Media {
+    pub mime: str = ""
+    pub size: u64 = 0
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    /// Parent message id when WhatsApp sent this as an album.
+    pub album: Option<str> = .None
+    /// Decrypted downloaded file.
+    pub path: Option<str> = .None
+    /// Non-persisted download state.
+    pub state: MediaState = .Idle
+}
+
+    /// Whether the attachment's declared size may download automatically.
+    pub fn Media.is_within_download_limit(m: Media) -> bool {
+        m.size <= ATTACHMENT_DOWNLOAD_LIMIT
+    }
+
+/// A second file a message plays on request: a motion photo's clip or an
+/// audio sticker's sound.
+@derive(Eq)
+pub struct Motion {
+    pub path: Option<str> = .None,
+    pub state: MediaState = .Idle,
+}
+
+@derive(Eq)
+pub struct InteractiveOption {
+    pub section: str = ""
+    pub title: str = ""
+    pub description: str = ""
+}
+
+@derive(Eq)
+pub enum InteractiveAction {
+    Unavailable,
+    Reply,
+    Copy(str),
+    Select(Vec<InteractiveOption>),
+}
+
+@derive(Eq)
+pub struct InteractiveButton {
+    pub label: str = "",
+    pub url: Option<str> = .None,
+    pub action: InteractiveAction = .Unavailable,
+}
+
+@derive(Eq)
+pub struct InteractiveCard {
+    /// Message text without the action labels.
+    pub body: str = ""
+    pub buttons: Vec<InteractiveButton> = []
+    pub image: Option<Media> = .None
+    pub needs_phone: bool = false
+    /// Independent carousel cards, in wire order.
+    pub carousel: Vec<InteractiveCard> = []
+    pub thumbnail: Option<Vec<u8>> = .None
+}
+
+/// Latest decrypted vote, never stored in content JSON.
+@derive(Eq)
+pub struct PollVoter {
+    pub id: str = ""
+    pub name: str = ""
+    pub from_me: bool = false
+    pub timestamp: i64 = 0
+    pub choices: Vec<u64> = []
+}
+
+/// Poll information safe to send to the interface; keys stay in the worker.
+@derive(Eq)
+pub struct PollState {
+    pub selectable: u64 = 0
+    pub counts: Vec<u64> = []
+    pub selected: Vec<u64> = []
+    pub voters: u64 = 0
+    pub can_vote: bool = false
+    pub history_complete: bool = false
+    pub refresh_needed: bool = false
+    pub refreshing: bool = false
+    pub refresh_failed: bool = false
+    pub votes: Vec<PollVoter> = []
+    pub hide_voter_names: bool = false
+}
+
+@derive(Eq)
+pub struct PollDraft {
+    pub question: str = ""
+    pub options: Vec<str> = []
+    pub multiple: bool = true,
+}
+
+    /// Rust's `Default`: two empty answers and multiple choice.
+    pub fn PollDraft.new() -> PollDraft {
+        PollDraft {
+            question: "",
+            options: ["", ""],
+            multiple: true,
+        }
+    }
+
+    /// Why a poll draft is not ready to be sent.
+    pub fn PollDraft.validated(d: PollDraft) -> Result<PollDraft, PollRefusal> {
+        let question = d.question.trim()
+        let options: Vec<str> = []
+        for option in d.options {
+            if option.trim().is_empty() {
+                options.push("")
+            } else {
+                options.push(option.trim().clone())
+            }
+        }
+        if question.is_empty() || question.char_count() > 255 {
+            return .Err(.Question)
+        }
+        if options.len() < 2 || options.len() > 12 {
+            return .Err(.Answers)
+        }
+        for option in options {
+            if option.is_empty() || option.char_count() > 100 {
+                return .Err(.Answers)
+            }
+        }
+        let seen = Set.new<str>()
+        for option in options {
+            if seen.contains(option) {
+                return .Err(.SameAnswers)
+            }
+            seen.insert(option.clone())
+        }
+        .Ok(PollDraft {
+            question: question.clone(),
+            options: options,
+            multiple: d.multiple,
+        })
+    }
+
+    pub fn PollDraft.selectable(d: PollDraft) -> u64 {
+        if d.multiple {
+            d.options.len()
+        } else {
+            1
+        }
+    }
+
+/// Why a poll draft is not ready to be sent.
+@derive(Copy, Eq)
+pub enum PollRefusal {
+    /// The question is empty or too long.
+    Question,
+    /// Not enough answers, or one is empty or too long.
+    Answers,
+    /// Two answers are the same.
+    SameAnswers,
+}
+
+pub fn PollRefusal.written(r: PollRefusal) -> str {
+    match r {
+        .Question => "Enter a question of up to 255 characters.",
+        .Answers => "Add 2–12 answers, each with 1–100 characters.",
+        .SameAnswers => "Each answer must be different.",
+    }
+}
+
+pub fn PollRefusal.of_written(written: str) -> Option<PollRefusal> {
+    if PollRefusal.written(.Question) == written {
+        return .Some(.Question)
+    }
+    if PollRefusal.written(.Answers) == written {
+        return .Some(.Answers)
+    }
+    if PollRefusal.written(.SameAnswers) == written {
+        return .Some(.SameAnswers)
+    }
+    .None
+}
+
+/// What became of a call.
+@derive(Copy, Eq)
+pub enum CallStatus {
+    Answered,
+    AnsweredElsewhere,
+    Missed,
+    Declined,
+    DeclinedElsewhere,
+    Busy,
+    Failed,
+    NoAnswer,
+    ConnectionLost,
+}
+
+pub fn CallStatus.is_bad(s: CallStatus) -> bool {
+    if s == .Answered || s == .AnsweredElsewhere {
+        false
+    } else {
+        true
+    }
+}
+
+/// The kind of media a view-once message holds.
+@derive(Copy, Eq)
+pub enum OnceMedia {
+    Photo,
+    Video,
+    Voice,
+    Audio,
+}
+
+/// Link metadata attached by WhatsApp.
+@derive(Eq)
+pub struct LinkPreview {
+    pub url: str = ""
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+/// A link preview made here for an outgoing message, with its picture as JPEG.
+@derive(Eq)
+pub struct ComposedPreview {
+    pub preview: LinkPreview = LinkPreview {},
+    pub thumbnail: Option<Vec<u8>> = .None,
+}
+
+/// Raw WhatsApp mention token and its canonical id.
+@derive(Eq)
+pub struct MentionRef {
+    pub user: str = ""
+    pub id: str = ""
+}
+
+@derive(Eq)
+pub struct Reaction {
+    pub sender: str = ""
+    pub from_me: bool = false
+    pub emoji: str = "",
+}
+
+/// The content of one message.
+pub enum Content {
+    Text {
+        text: str,
+        preview: Option<LinkPreview> = .None,
+    }
+    Interactive {
+        text: str,
+        card: Option<InteractiveCard> = .None,
+    }
+    Image {
+        caption: Option<str>,
+        media: Media,
+        motion: Option<Motion>,
+    }
+    Video {
+        caption: Option<str>,
+        media: Media,
+        seconds: Option<u32>,
+        gif: bool,
+        note: bool,
+    }
+    Audio {
+        media: Media,
+        seconds: Option<u32>,
+        voice_note: bool,
+        waveform: Vec<u8>,
+    }
+    Document {
+        media: Media,
+        file_name: str,
+        caption: Option<str>,
+        pages: Option<u32>,
+    }
+    Sticker {
+        media: Media,
+        animated: bool,
+        audio: Option<Motion> = .None,
+    }
+    StickerPack {
+        name: str,
+        publisher: str,
+        count: u32,
+        caption: Option<str>,
+    }
+    Location {
+        latitude: f64,
+        longitude: f64,
+        name: Option<str>,
+        address: Option<str>,
+    }
+    LiveLocation {
+        latitude: f64,
+        longitude: f64,
+        accuracy_m: Option<u32> = .None,
+        speed_mps: Option<f32> = .None,
+        heading_deg: Option<u32> = .None,
+        sequence: i64 = 0,
+        ended: bool = false,
+        updated: i64 = 0,
+        newer_on_phone: bool = false,
+    }
+    Contact {
+        display_name: str,
+        vcard: str,
+    }
+    Poll {
+        question: str,
+        options: Vec<str>,
+        state: PollState,
+    }
+    /// "This message was deleted."
+    Revoked
+    /// A disappearing-message timer change, drawn as a centred system row.
+    DisappearingTimer {
+        seconds: u32,
+    }
+    Unsupported {
+        what: str,
+    }
+    PhoneOnly {
+        view_once: bool,
+        live_location: bool = false,
+        once: Option<OnceMedia> = .None,
+    }
+    Call {
+        video: bool,
+        status: CallStatus,
+        duration: u64 = 0,
+        group: bool = false,
+        participants: Option<u32> = .None,
+    }
+}
+
+/// Whether `id` is one ZapFast made up for a row of its own.
+pub fn local_message_id(id: str) -> bool {
+    id.starts_with(CALL_ENTRY_PREFIX) || timer_notice_id(id)
+}
+
+/// Whether `id` names a disappearing-timer notice.
+pub fn timer_notice_id(id: str) -> bool {
+    id.starts_with(TIMER_NOTICE_PREFIX)
+}
+
+/// Duration such as "0:12".
+pub fn short_duration(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let secs = seconds % 60
+    if secs < 10 {
+        "${minutes}:0${secs}"
+    } else {
+        "${minutes}:${secs}"
+    }
+}
+
+/// A finished call's length in words, as WhatsApp's call info gives it.
+pub fn call_length_english(seconds: u64) -> str {
+    let hours = seconds / 3600
+    let minutes = seconds % 3600 / 60
+    let secs = seconds % 60
+    if hours == 0 && minutes == 0 {
+        "${secs} s"
+    } else if hours == 0 && secs == 0 {
+        "${minutes} min"
+    } else if hours == 0 {
+        "${minutes} min ${secs} s"
+    } else if minutes == 0 {
+        "${hours} h"
+    } else {
+        "${hours} h ${minutes} min"
+    }
+}
+
+/// The English value of a disappearing-message timer.
+pub fn disappearing_value(seconds: u64) -> str {
+    if seconds == 0 {
+        "Off"
+    } else if seconds == 86400 {
+        "24 hours"
+    } else if seconds == 604800 {
+        "7 days"
+    } else if seconds == 7776000 {
+        "90 days"
+    } else {
+        "${seconds}s"
+    }
+}
+
+pub fn Content.text(text: str) -> Content {
+    .Text { text: text.clone(), preview: .None }
+}
+
+/// What a video is called in previews.
+priv fn video_label(gif: bool, note: bool) -> str {
+    if gif {
+        "GIF"
+    } else if note {
+        "Video message"
+    } else {
+        "Video"
+    }
+}
+
+/// `label: caption` with the caption's first line, for a chat row.
+pub fn with_caption(label: str, caption: Option<str>) -> str {
+    if caption is .Some(text) {
+        let lines = text.lines()
+        if lines.len() > 0 && !lines[0].is_empty() {
+            return "${label}: ${lines[0]}"
+        }
+    }
+    label.clone()
+}
+
+    /// Whether a live location sent at `sent` has stopped by `now`.
+    pub fn Content.live_location_over(c: Content, sent: i64, now: i64) -> bool {
+        match c {
+            .LiveLocation { ended, .. } => ended || now - sent > LIVE_LOCATION_LIMIT,
+            _ => false,
+        }
+    }
+
+    /// Whether this stands in for a message this device could not open.
+    pub fn Content.is_placeholder(c: Content) -> bool {
+        match c {
+            .Unsupported { .. } | .PhoneOnly { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether [`summary`] starts with a content label rather than message text.
+    pub fn Content.labelled(c: Content) -> bool {
+        match c {
+            .Text { .. } | .Interactive { .. } => false,
+            _ => true,
+        }
+    }
+
+    /// The whole message as [`summary`] would label it.
+    pub fn Content.full_summary(c: Content) -> str {
+        match c {
+            .Text { text, .. } | .Interactive { text, .. } => text.clone(),
+            .Image { caption, .. } => with_caption("Photo", caption),
+            .Video { caption, gif, note, .. } => with_caption(video_label(gif, note), caption),
+            other => Content.summary(other),
+        }
+    }
+
+    /// The first line of what WhatsApp would show in a chat row.
+    pub fn Content.summary(c: Content) -> str {
+        match c {
+            .Text { text, .. } | .Interactive { text, .. } => {
+                let lines = text.lines()
+                if lines.len() > 0 {
+                    lines[0].clone()
+                } else {
+                    ""
+                }
+            }
+            .Image { caption, .. } => with_caption("Photo", caption),
+            .Video { caption, gif, note, .. } => with_caption(video_label(gif, note), caption),
+            .Audio { voice_note, seconds, .. } => {
+                let label = if voice_note {
+                    "Voice message"
+                } else {
+                    "Audio"
+                }
+                if seconds is .Some(secs) {
+                    "${label} (${short_duration(secs.to_u64())})"
+                } else {
+                    label
+                }
+            }
+            .Document { file_name, .. } => "Document: ${file_name}",
+            .Sticker { .. } => "Sticker",
+            .StickerPack { name, .. } => "Sticker pack: ${name}",
+            .Location { name, .. } => {
+                if name is .Some(place) {
+                    "Location: ${place}"
+                } else {
+                    "Location"
+                }
+            }
+            .LiveLocation { ended, .. } => {
+                if ended {
+                    "Live location ended"
+                } else {
+                    "Live location"
+                }
+            }
+            .Contact { display_name, .. } => "Contact: ${display_name}",
+            .Poll { question, .. } => "Poll: ${question}",
+            .DisappearingTimer { seconds } => {
+                "Disappearing messages: ${disappearing_value(seconds.to_u64())}"
+            }
+            .Revoked => "This message was deleted",
+            .Unsupported { what } => "Unsupported message (${what})",
+            .PhoneOnly { live_location, once, view_once } => {
+                if live_location {
+                    "Live location"
+                } else if once is .Some(kind) {
+                    match kind {
+                        .Photo => "View once photo",
+                        .Video => "View once video",
+                        .Voice => "View once voice message",
+                        .Audio => "View once audio",
+                    }
+                } else if view_once {
+                    "View once message"
+                } else {
+                    "Message on your phone"
+                }
+            }
+            .Call { video, status, duration, .. } => {
+                let label = if status == .Missed {
+                    if video {
+                        "Missed video call"
+                    } else {
+                        "Missed voice call"
+                    }
+                } else if video {
+                    "Video call"
+                } else {
+                    "Voice call"
+                }
+                if status == .Answered && duration > 0 {
+                    "${label} (${call_length_english(duration)})"
+                } else {
+                    label
+                }
+            }
+        }
+    }
+
+    /// Whether the info panel lists this message.
+    pub fn Content.listable(c: Content) -> bool {
+        match c {
+            .Image { .. } | .Video { .. } | .Document { .. } => true,
+            .Text { .. } => Content.web_links(c).len() > 0,
+            _ => false,
+        }
+    }
+
+    /// The web addresses in a text message: the preview's, with its title,
+    /// then the others written in the text, each once.
+    pub fn Content.web_links(c: Content) -> Vec<(str, Option<str>)> {
+        match c {
+            .Text { text, preview } => {
+                let links: Vec<(str, Option<str>)> = []
+                if preview is .Some(found) {
+                    let url = normalize_url(found.url)
+                    let title: Option<str> = if found.title is .Some(t) {
+                        if t.trim().is_empty() {
+                            .None
+                        } else {
+                            .Some(t.clone())
+                        }
+                    } else {
+                        .None
+                    }
+                    links.push((url, title))
+                }
+                for raw in zapfast_ui.markup.links(text) {
+                    let url = normalize_url(raw)
+                    let seen = false
+                    for (known, _) in links {
+                        if known == url {
+                            seen = true
+                        }
+                    }
+                    if !seen {
+                        links.push((url, .None))
+                    }
+                }
+                links
+            }
+            _ => [],
+        }
+    }
+
+    /// Whether this message belongs in the viewer album, and as what.
+    pub fn Content.gallery_kind(c: Content) -> Option<GalleryKind> {
+        match c {
+            .Image { .. } => .Some(.Photo),
+            .Video { gif: false, .. } => .Some(.Video),
+            _ => .None,
+        }
+    }
+
+    pub fn Content.media(c: Content) -> Option<Media> {
+        match c {
+            .Image { media, .. }
+            | .Video { media, .. }
+            | .Audio { media, .. }
+            | .Document { media, .. }
+            | .Sticker { media, .. } => .Some(media.clone()),
+            .Interactive { card: .Some(card), .. } => {
+                if card.image is .Some(image) {
+                    .Some(image.clone())
+                } else {
+                    .None
+                }
+            }
+            _ => .None,
+        }
+    }
+
+    /// An audio sticker's sound, when this is one.
+    pub fn Content.sticker_audio(c: Content) -> Option<Motion> {
+        match c {
+            .Sticker { audio, .. } => audio.clone(),
+            _ => .None,
+        }
+    }
+
+    /// Where this message keeps `path`: `.Some(.None)` for its own
+    /// attachment, `.Some(.Some(index))` for a carousel card's picture.
+    pub fn Content.place_of_file(c: Content, path: str) -> Option<Option<u64>> {
+        if Content.media(c.clone()) is .Some(media) {
+            if media.path is .Some(found) && found == path {
+                return .Some(.None)
+            }
+        }
+        match c {
+            .Interactive { card: .Some(card), .. } => {
+                let index: u64 = 0
+                for item in card.carousel {
+                    if item.image is .Some(image) {
+                        if image.path is .Some(found) && found == path {
+                            return .Some(.Some(index))
+                        }
+                    }
+                    index += 1
+                }
+                .None
+            }
+            _ => .None,
+        }
+    }
+
+    /// Applies an edit of an attachment's caption, returning whether it was
+    /// a caption edit of the same kind of attachment.
+    pub fn Content.apply_caption_edit(mut c: Content, edited: Content) -> bool {
+        match c.clone() {
+            .Document { media, file_name, pages, caption: _ } => {
+                match edited {
+                    .Document { caption, .. } => {
+                        c = .Document {
+                            media: media.clone(),
+                            file_name: file_name.clone(),
+                            caption: caption.clone(),
+                            pages: pages,
+                        }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            .Image { media, motion, caption: _ } => {
+                match edited {
+                    .Image { caption, .. } => {
+                        c = .Image {
+                            caption: caption.clone(),
+                            media: media.clone(),
+                            motion: motion.clone(),
+                        }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            .Video { media, seconds, gif, note, caption: _ } => {
+                match edited {
+                    .Video { caption, .. } => {
+                        c = .Video {
+                            caption: caption.clone(),
+                            media: media.clone(),
+                            seconds: seconds,
+                            gif: gif,
+                            note: note,
+                        }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Carries downloaded file paths over from `old` when rederiving content.
+    pub fn Content.keep_local_paths(mut c: Content, old: Content) -> Content {
+        let old_media = Content.media(old.clone())
+        if Content.media(c.clone()) is .Some(cur) {
+            if old_media is .Some(prev) {
+                let updated = Media {
+                    path: prev.path.clone(),
+                    mime: cur.mime.clone(),
+                    size: cur.size,
+                    width: cur.width,
+                    height: cur.height,
+                    album: cur.album.clone(),
+                    state: cur.state.clone(),
+                }
+                match c.clone() {
+                    .Image { caption, motion, .. } => {
+                        c = .Image { caption: caption.clone(), media: updated.clone(), motion: motion.clone() }
+                    }
+                    .Video { caption, media: _, seconds, gif, note } => {
+                        c = .Video {
+                            caption: caption.clone(),
+                            media: updated.clone(),
+                            seconds: seconds,
+                            gif: gif,
+                            note: note,
+                        }
+                    }
+                    .Audio { media: _, seconds, voice_note, waveform } => {
+                        c = .Audio {
+                            media: updated.clone(),
+                            seconds: seconds,
+                            voice_note: voice_note,
+                            waveform: waveform.clone(),
+                        }
+                    }
+                    .Document { file_name, caption, pages, media: _ } => {
+                        c = .Document {
+                            media: updated.clone(),
+                            file_name: file_name.clone(),
+                            caption: caption.clone(),
+                            pages: pages,
+                        }
+                    }
+                    .Sticker { animated, audio, media: _ } => {
+                        c = .Sticker { media: updated.clone(), animated: animated, audio: audio.clone() }
+                    }
+                    .Interactive { text, card } => {
+                        let new_card: Option<InteractiveCard> = .None
+                        if card is .Some(found) {
+                            let next = found.clone()
+                            next.image = .Some(updated.clone())
+                            new_card = .Some(next)
+                        }
+                        c = .Interactive { text: text.clone(), card: new_card }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if old.sticker_audio() is .Some(sound) {
+            match c.clone() {
+                .Sticker { media, animated, audio } => {
+                    if audio is .None {
+                        c = .Sticker {
+                            media: media.clone(),
+                            animated: animated,
+                            audio: .Some(sound.clone()),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match c.clone() {
+            .Image { caption, media, motion } => {
+                if old.clone() is .Image { motion: .Some(old_motion), .. } {
+                    c = .Image {
+                        caption: caption.clone(),
+                        media: media.clone(),
+                        motion: .Some(old_motion.clone()),
+                    }
+                }
+            }
+            .Interactive { text, card: .Some(card) } => {
+                if old.clone() is .Interactive { card: .Some(old_card), .. } {
+                    let cards: Vec<InteractiveCard> = []
+                    let index: u64 = 0
+                    for item in mut card.carousel {
+                        if index < old_card.carousel.len() {
+                            let prev = old_card.carousel[index].clone()
+                            if item.image is .Some(image) {
+                                let path = if prev.image is .Some(prev_image) {
+                                    prev_image.path.clone()
+                                } else {
+                                    image.path.clone()
+                                }
+                                let current = image.clone()
+                                item.image = .Some(Media { path: path, ..current })
+                            }
+                        }
+                        cards.push(item.clone())
+                        index += 1
+                    }
+                    let next = card.clone()
+                    c = .Interactive { text: text.clone(), card: .Some(InteractiveCard { carousel: cards, ..next }) }
+                }
+            }
+            _ => {}
+        }
+        c.clone()
+    }
+
+    /// Fills in what a caption edit leaves out from `old`, the message it edits.
+    pub fn Content.keep_attachment_details(mut c: Content, old: Content) -> Content {
+        match c.clone() {
+            .Document { media, file_name, caption, pages } => {
+                let name = file_name.clone()
+                let page_count = pages
+                if old.clone() is .Document { file_name: old_name, pages: old_pages, .. } {
+                    if name == "Document" {
+                        name = old_name.clone()
+                        if page_count is .None {
+                            page_count = old_pages
+                        }
+                    }
+                }
+                let updated = if old.clone() is .Document { media: old_media, .. } {
+                    fill_media(media.clone(), old_media)
+                } else {
+                    media.clone()
+                }
+                c = .Document {
+                    media: updated,
+                    file_name: name.clone(),
+                    caption: caption.clone(),
+                    pages: page_count,
+                }
+            }
+            .Video { media, caption, seconds, gif, note } => {
+                let len = seconds
+                let overall_gif = gif
+                let overall_note = note
+                if old.clone() is .Video { seconds: old_seconds, gif: old_gif, note: old_note, .. } {
+                    if len is .None {
+                        len = old_seconds
+                    }
+                    overall_gif = overall_gif || old_gif
+                    overall_note = overall_note || old_note
+                }
+                let updated = if old.clone() is .Video { media: old_media, .. } {
+                    fill_media(media.clone(), old_media)
+                } else {
+                    media.clone()
+                }
+                c = .Video {
+                    media: updated,
+                    caption: caption.clone(),
+                    seconds: len,
+                    gif: overall_gif,
+                    note: overall_note,
+                }
+            }
+            other => {
+                if Content.media(other.clone()) is .Some(media) {
+                    if Content.media(old.clone()) is .Some(old_media) {
+                        let updated = fill_media(media, old_media)
+                        c = replace_media(other.clone(), updated)
+                    } else {
+                        c = other.clone()
+                    }
+                }
+            }
+        }
+        c.clone()
+    }
+
+    /// Takes the files that `other`, another copy of the same message,
+    /// downloaded where this copy has none.
+    pub fn Content.fill_local_paths(mut c: Content, other: Content) -> Content {
+        if other.sticker_audio() is .Some(sound) {
+            match c.clone() {
+                .Sticker { media, animated, audio } => {
+                    if audio is .None {
+                        c = .Sticker {
+                            media: media.clone(),
+                            animated: animated,
+                            audio: .Some(sound.clone()),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if Content.media(c.clone()) is .Some(media) {
+            if Content.media(other.clone()) is .Some(other_media) {
+                if media.path is .None {
+                    let path = other_media.path.clone()
+                    media.path = path
+                    c = replace_media(c.clone(), media.clone())
+                }
+            }
+        }
+        match c.clone() {
+            .Image { caption, media, motion } => {
+                if other.clone() is .Image { motion: .Some(other_motion), .. } {
+                    if motion is .None {
+                        c = .Image {
+                            caption: caption.clone(),
+                            media: media.clone(),
+                            motion: .Some(other_motion.clone()),
+                        }
+                    } else if motion is .Some(current) {
+                        if current.path is .None && other_motion.path is .Some(_) {
+                            c = .Image {
+                                caption: caption.clone(),
+                                media: media.clone(),
+                                motion: .Some(other_motion.clone()),
+                            }
+                        }
+                    }
+                }
+            }
+            .Interactive { text, card: .Some(card) } => {
+                if other.clone() is .Interactive { card: .Some(other_card), .. } {
+                    let cards: Vec<InteractiveCard> = []
+                    let index: u64 = 0
+                    for item in mut card.carousel {
+                        if index < other_card.carousel.len() {
+                            let prev = other_card.carousel[index].clone()
+                            if item.image is .Some(image) {
+                                let path = image.path.clone()
+                                if path is .None && prev.image is .Some(prev_image) {
+                                    path = prev_image.path.clone()
+                                }
+                                let current = image.clone()
+                                item.image = .Some(Media { path: path, ..current })
+                            }
+                        }
+                        cards.push(item.clone())
+                        index += 1
+                    }
+                    let next = card.clone()
+                    c = .Interactive { text: text.clone(), card: .Some(InteractiveCard { carousel: cards, ..next }) }
+                }
+            }
+            _ => {}
+        }
+        c.clone()
+    }
+
+    /// Forgets every downloaded file kept under `dir`, so it downloads again.
+    pub fn Content.forget_files_in(mut c: Content, dir: str) -> Content {
+        if Content.media(c.clone()) is .Some(media) {
+            let updated = forget_media(mut media, dir)
+            c = replace_media(c.clone(), updated)
+        }
+        match c.clone() {
+            .Image { caption, media, motion: .Some(motion) } => {
+                c = .Image {
+                    caption: caption.clone(),
+                    media: media.clone(),
+                    motion: .Some(forget_media_motion(mut motion.clone(), dir)),
+                }
+            }
+            .Sticker { media, animated, audio: .Some(sound) } => {
+                c = .Sticker {
+                    media: media.clone(),
+                    animated: animated,
+                    audio: .Some(forget_media_motion(mut sound.clone(), dir)),
+                }
+            }
+            .Interactive { text, card: .Some(card) } => {
+                let cards: Vec<InteractiveCard> = []
+                for item in card.carousel {
+                    let next = item.clone()
+                    if next.image is .Some(image) {
+                        next.image = .Some(forget_media(mut image.clone(), dir))
+                    }
+                    cards.push(next)
+                }
+                let next_card = card.clone()
+                c = .Interactive {
+                    text: text.clone(),
+                    card: .Some(InteractiveCard { carousel: cards, ..next_card }),
+                }
+            }
+            _ => {}
+        }
+        c.clone()
+    }
+
+priv fn normalize_url(url: str) -> str {
+    if zapfast_ui.safety.preview_url(url) is .Some(normalized) {
+        normalized
+    } else {
+        url.clone()
+    }
+}
+
+/// The viewer kind of a file on disk, from its name alone.
+pub fn gallery_kind_for_path(path: str) -> Option<GalleryKind> {
+    gallery_file(file_name_of(path))
+}
+
+/// The viewer kind of a file, from its name.
+pub fn gallery_file(file_name: str) -> Option<GalleryKind> {
+    let ext = ascii_lower(file_extension(file_name))
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" {
+        return .Some(.Photo)
+    }
+    if ext == "mp4" || ext == "m4v" || ext == "mov" || ext == "webm"
+        || ext == "mkv" || ext == "3gp" || ext == "3gpp" {
+        return .Some(.Video)
+    }
+    .None
+}
+
+/// A photo or a playable video, as the in-app viewer album counts them.
+@derive(Copy, Eq)
+pub enum GalleryKind {
+    Photo,
+    Video,
+}
+
+/// One photo or playable clip of a chat.
+pub struct MediaItem {
+    pub id: str = ""
+    /// Carousel card index, `None` for the message's own attachment.
+    pub card: Option<u64> = .None,
+    pub timestamp: i64 = 0,
+    pub video: bool = false,
+    /// `None` until the attachment is downloaded.
+    pub path: Option<str> = .None,
+    pub thumbnail: Option<Vec<u8>> = .None,
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+}
+
+    /// The album items one message holds, in the order it shows them.
+    pub fn MediaItem.of_content(
+        id: str,
+        timestamp: i64,
+        content: Content,
+        thumbnail: Option<Vec<u8>>,
+        exists: str -> bool,
+        sender: str,
+        sender_name: Option<str>,
+    ) -> Vec<MediaItem> {
+        let items: Vec<MediaItem> = []
+        if Content.gallery_kind(content.clone()) is .Some(kind) {
+            let path: Option<str> = .None
+            if Content.media(content.clone()) is .Some(media) {
+                if media.path is .Some(candidate) {
+                    if exists(candidate) {
+                        path = .Some(candidate)
+                    }
+                }
+            }
+            if path is .Some(file) {
+                if gallery_kind_for_path(file) is .None {
+                    return items
+                }
+            }
+            items.push(MediaItem {
+                id: id.clone(),
+                card: .None,
+                timestamp: timestamp,
+                video: kind == .Video,
+                path: path,
+                thumbnail: thumbnail.clone(),
+                sender: sender.clone(),
+                sender_name: sender_name.clone(),
+            })
+            return items
+        }
+        match content {
+            .Interactive { card: .Some(card), .. } => {
+                let carousel_index: u64 = 0
+                let header = true
+                let entries: Vec<InteractiveCard> = []
+                entries.push(card.clone())
+                for entry in card.carousel {
+                    entries.push(entry.clone())
+                }
+                for raw in entries {
+                    let entry = raw.clone()
+                    let card_index: Option<u64> = if header { .None } else { .Some(carousel_index) }
+                    if header {
+                        header = false
+                    } else {
+                        carousel_index += 1
+                    }
+                    if entry.image is .Some(image) {
+                        if image.path is .Some(p) {
+                            if gallery_kind_for_path(p) is .Some(.Photo) && exists(p) {
+                                let preview: Option<Vec<u8>> = if entry.thumbnail is .Some(bytes) {
+                                    .Some(bytes.clone())
+                                } else if card_index is .None {
+                                    thumbnail.clone()
+                                } else {
+                                    .None
+                                }
+                                items.push(MediaItem {
+                                    id: id.clone(),
+                                    card: card_index,
+                                    timestamp: timestamp,
+                                    video: false,
+                                    path: .Some(p.clone()),
+                                    thumbnail: preview,
+                                    sender: sender.clone(),
+                                    sender_name: sender_name.clone(),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        items
+    }
+
+    /// The album items of a message already in memory, checking its files.
+    pub fn MediaItem.of_content_no_fs(
+        id: str,
+        timestamp: i64,
+        content: Content,
+        thumbnail: Option<Vec<u8>>,
+        sender: str,
+        sender_name: Option<str>,
+    ) -> Vec<MediaItem> {
+        MediaItem.of_content(
+            id,
+            timestamp,
+            content,
+            thumbnail,
+            { path => !path.is_empty() },
+            sender,
+            sender_name,
+        )
+    }
+
+/// Counts and sizes of the files in an account's media cache.
+@derive(Copy, Eq)
+pub struct StorageStats {
+    pub images: u64 = 0
+    pub image_bytes: u64 = 0
+    pub videos: u64 = 0
+    pub video_bytes: u64 = 0
+    pub stickers: u64 = 0
+    pub sticker_bytes: u64 = 0
+    pub other: u64 = 0
+    pub other_bytes: u64 = 0
+}
+
+    /// Counts one cached file of `bytes` under the kind its name says.
+    pub fn StorageStats.add(mut s: StorageStats, path: str, bytes: u64) -> StorageStats {
+        let extension = ascii_lower(file_extension(path))
+        if extension == "jpg" || extension == "jpeg" || extension == "png"
+            || extension == "heic" || extension == "heif" || extension == "bmp"
+            || extension == "tif" || extension == "tiff" {
+            s.images += 1
+            s.image_bytes = s.image_bytes.saturating_add(bytes)
+        } else if extension == "mp4" || extension == "m4v" || extension == "mov"
+            || extension == "3gp" || extension == "3gpp" || extension == "webm"
+            || extension == "mkv" || extension == "gif" {
+            s.videos += 1
+            s.video_bytes = s.video_bytes.saturating_add(bytes)
+        } else if extension == "webp" {
+            s.stickers += 1
+            s.sticker_bytes = s.sticker_bytes.saturating_add(bytes)
+        } else {
+            s.other += 1
+            s.other_bytes = s.other_bytes.saturating_add(bytes)
+        }
+        s
+    }
+
+    /// Every cached byte counted.
+    pub fn StorageStats.bytes_total(s: StorageStats) -> u64 {
+        s.image_bytes
+            .saturating_add(s.video_bytes)
+            .saturating_add(s.sticker_bytes)
+            .saturating_add(s.other_bytes)
+    }
+
+    /// Every cached file counted.
+    pub fn StorageStats.files_total(s: StorageStats) -> u64 {
+        s.images + s.videos + s.stickers + s.other
+    }
+
+    /// Filled width for `bytes` out of `total` on a track of `track` pixels.
+    pub fn StorageStats.bar_width(bytes: u64, total: u64, track: f64) -> f64 {
+        if total == 0 || track <= 0.0 {
+            0.0
+        } else {
+            track * (bytes.to_f64() / total.to_f64())
+        }
+    }
+
+/// A file going out, for the strip above its chat's composer.
+pub struct Upload {
+    pub id: u64 = 0
+    pub chat: str = ""
+    pub name: str = ""
+    pub percent: u8 = 0
+    pub seconds_left: Option<u32> = .None,
+}
+
+/// Decoded straight-alpha RGBA image bytes ready for the clipboard.
+@derive(Eq)
+pub struct DecodedImage {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub bytes: Vec<u8> = [],
+}
+
+/// Contact names from app-state sync and message push names.
+@derive(Eq)
+pub struct Contact {
+    pub id: str = ""
+    pub full_name: Option<str> = .None,
+    pub first_name: Option<str> = .None,
+    pub push_name: Option<str> = .None,
+    /// Whether the phone's address book has this person saved.
+    pub saved: bool = false,
+}
+
+    pub fn Contact.display_name(c: Contact) -> Option<str> {
+        if c.full_name is .Some(name) {
+            if !name.is_empty() {
+                return .Some(name.clone())
+            }
+        }
+        if c.push_name is .Some(name) {
+            if !name.is_empty() {
+                return .Some(name.clone())
+            }
+        }
+        .None
+    }
+
+    /// The saved first name, when the address-book entry has one.
+    pub fn Contact.first_name(c: Contact) -> Option<str> {
+        if c.full_name is .Some(name) {
+            if name.is_empty() {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        if c.first_name is .Some(name) {
+            let trimmed = name.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed.clone())
+            }
+        }
+        .None
+    }
+
+    /// WhatsApp display name: address-book name or `~`-prefixed push name.
+    pub fn Contact.label(c: Contact) -> Option<str> {
+        if c.full_name is .Some(name) {
+            if !name.is_empty() {
+                return .Some(name.clone())
+            }
+        }
+        if c.push_name is .Some(name) {
+            if !name.is_empty() {
+                return .Some("~${name}")
+            }
+        }
+        .None
+    }
+
+/// Contact helpers used by the chat model and the views.
+pub fn phone_of(id: str) -> Option<str> {
+    let at = try { id.find("@")? } catch { std.NotFound { .. } => return .None }
+    let user = id[0..at]
+    let server = id[at + 1..id.len()]
+    if server != "s.whatsapp.net" || user.is_empty() {
+        return .None
+    }
+    for i in 0..user.len() {
+        let b = user.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    .Some(user.clone())
+}
+
+/// Whether a name is only a phone number, grouped or masked.
+pub fn is_number_only(name: str) -> bool {
+    let digits = false
+    for c in name.chars() {
+        if c >= '0' && c <= '9' {
+            digits = true
+        } else if c == '+' || c == ' ' || c == '(' || c == ')' || c == '-' || c == 0x2219 {
+            // Allowed punctuation or the middle dot WhatsApp masks with.
+        } else {
+            return false
+        }
+    }
+    digits
+}
+
+/// Whether `id` is an AI bot's chat (Meta AI, or an agent such as Muse).
+pub fn is_bot(id: str) -> bool {
+    let parts = id.split("@")
+    if parts.len() > 1 {
+        return parts[parts.len() - 1] == "bot"
+    }
+    false
+}
+
+/// A group's permissions and admins, as its metadata says.
+@derive(Eq)
+pub struct GroupSettings {
+    pub announce: bool = false
+    pub members_add: bool = false
+    pub approval: bool = false
+    pub members_share_link: bool = false
+    pub admins: Vec<str> = []
+    pub super_admins: Vec<str> = []
+}
+
+/// The latest message shown in the chat list.
+@derive(Eq)
+pub struct LastMessage {
+    pub from_me: bool = false
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+    pub summary: str = ""
+    pub full: str = ""
+    pub labelled: bool = false,
+    pub status: Delivery = .None,
+}
+
+@derive(Eq)
+pub struct Chat {
+    pub id: str = ""
+    pub name: str = ""
+    /// Distinguishes an actual subject "Group" from older cached placeholders.
+    pub group_subject_known: bool = false,
+    pub kind: ChatKind = .Direct,
+    /// Latest-message Unix timestamp used for ordering.
+    pub last_activity: i64 = 0,
+    pub unread: u32 = 0,
+    /// Marked unread here or on another device: the empty unread dot.
+    pub marked_unread: bool = false,
+    pub archived: bool = false,
+    pub pinned: bool = false,
+    /// Pin time in Unix milliseconds; zero for older archives.
+    pub pinned_at: i64 = 0,
+    /// Mute end as Unix seconds; `Some(0)` means indefinite.
+    pub muted_until: Option<i64> = .None,
+    pub last: Option<LastMessage> = .None,
+    pub favorite: bool = false,
+    pub favorite_position: u32 = 0,
+    pub participants: Vec<str> = []
+    pub group_description: Option<str> = .None,
+    pub read_only: bool = false,
+    pub left: bool = false,
+    pub info_locked: Option<bool> = .None,
+    pub admin: bool = false,
+    pub group_settings: Option<GroupSettings> = .None,
+    pub locked: bool = false,
+    /// Disappearing-message duration in seconds. `Some(0)` means turned off.
+    pub ephemeral_expiration: Option<u32> = .None,
+    pub labels: Vec<str> = []
+    /// A stand-in for `settings::NotificationSound` until settings is ported.
+    pub notification_sound: Option<str> = .None,
+    pub unread_mention: Option<str> = .None,
+    pub voice_speed: Option<f32> = .None,
+    pub parent_group_jid: Option<str> = .None,
+    pub is_parent_group: bool = false,
+    pub is_default_sub_group: bool = false,
+}
+
+pub fn Chat.new(id: str, name: str) -> Chat {
+    Chat {
+        id: id.clone(),
+        name: name.clone(),
+        kind: ChatKind.from_id(id),
+    }
+}
+
+pub fn Chat.can_send(c: Chat) -> bool {
+    !c.read_only && !c.left && !c.is_parent_group && c.kind != .Broadcast
+}
+
+pub fn Chat.is_channel(c: Chat) -> bool {
+    c.id.ends_with("@newsletter")
+}
+
+pub fn Chat.is_group(c: Chat) -> bool {
+    c.kind == .Group
+}
+
+pub fn Chat.never_messaged(c: Chat) -> bool {
+    c.last is .None && c.last_activity == 0
+}
+
+pub fn Chat.looks_unread(c: Chat) -> bool {
+    c.unread > 0 || c.marked_unread
+}
+
+pub fn Chat.can_leave(c: Chat, ours: [str]) -> bool {
+    if c.left {
+        return false
+    }
+    if c.is_channel() {
+        return !c.read_only
+    }
+    if !c.is_group() {
+        return false
+    }
+    ours.is_empty() || c.participants.is_empty() || c.lists_any(ours)
+}
+
+pub fn Chat.can_edit_info(c: Chat) -> bool {
+    if !c.is_group() || c.left {
+        return false
+    }
+    if c.admin {
+        return true
+    }
+    if c.info_locked is .Some(locked) {
+        return !locked
+    }
+    false
+}
+
+pub fn Chat.can_add_members(c: Chat) -> bool {
+    if !c.is_group() || c.left {
+        return false
+    }
+    if c.admin {
+        return true
+    }
+    if c.group_settings is .Some(settings) {
+        return settings.members_add
+    }
+    false
+}
+
+pub fn Chat.can_share_invite_link(c: Chat) -> bool {
+    if !c.is_group() || c.left {
+        return false
+    }
+    if c.admin {
+        return true
+    }
+    if c.group_settings is .Some(settings) {
+        return settings.members_share_link
+    }
+    false
+}
+
+pub fn Chat.can_manage_group(c: Chat) -> bool {
+    c.is_group() && !c.left && c.admin
+}
+
+pub fn Chat.is_group_admin(c: Chat, member: str) -> bool {
+    if c.group_settings is .Some(settings) {
+        for id in settings.admins {
+            if id == member {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Chat.is_group_creator(c: Chat, member: str) -> bool {
+    if c.group_settings is .Some(settings) {
+        for id in settings.super_admins {
+            if id == member {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Chat.can_mention_everyone(c: Chat) -> bool {
+    if !c.is_group() || !c.can_send() || c.participants.is_empty() {
+        return false
+    }
+    c.participants.len() <= zapfast_ui.mentions.OPEN_LIMIT || c.admin
+}
+
+pub fn Chat.lists_any(c: Chat, ours: [str]) -> bool {
+    for id in c.participants {
+        for mine in ours {
+            if id == mine {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Chat.muted(c: Chat, now: i64) -> bool {
+    if c.muted_until is .Some(until) {
+        return until == 0 || until > now
+    }
+    false
+}
+
+pub fn Chat.disappearing_timer(c: Chat) -> Option<u32> {
+    if c.ephemeral_expiration is .Some(seconds) {
+        if seconds > 0 {
+            return .Some(seconds)
+        }
+    }
+    .None
+}
+
+pub fn Chat.phone(c: Chat) -> Option<str> {
+    phone_of(c.id)
+}
+
+/// A quoted message shown above a reply.
+@derive(Eq)
+pub struct Quoted {
+    pub chat: Option<str> = .None,
+    pub id: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+    pub summary: str = ""
+    pub labelled: Option<bool> = .None,
+    pub mentions: Vec<MentionRef> = [],
+}
+
+/// One WhatsApp message.
+pub struct Message {
+    pub id: str = ""
+    pub chat: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+    pub from_me: bool = false,
+    /// Unix seconds.
+    pub timestamp: i64 = 0,
+    pub history_order: Option<i64> = .None,
+    pub content: Content = Content.text("")
+    pub status: Delivery = .None,
+    pub delivered_at: Option<i64> = .None,
+    pub read_at: Option<i64> = .None,
+    pub quoted: Option<Quoted> = .None,
+    pub reactions: Vec<Reaction> = []
+    pub edited: bool = false,
+    pub mentions: Vec<MentionRef> = [],
+    pub forwarded: bool = false,
+    pub thumbnail: Option<Vec<u8>> = .None,
+}
+
+pub fn Message.known_to_phone(m: Message) -> bool {
+    if timer_notice_id(m.id) {
+        return false
+    }
+    if m.from_me && (m.status == .Pending || m.status == .Failed) {
+        return false
+    }
+    true
+}
+
+pub fn Message.private_reply_recipient(m: Message) -> Option<str> {
+    if m.from_me || ChatKind.from_id(m.chat) != .Group {
+        return .None
+    }
+    if m.content is .Revoked {
+        return .None
+    }
+    let at = try { m.sender.find("@")? } catch { std.NotFound { .. } => return .None }
+    let user = m.sender[0..at]
+    let server = m.sender[at + 1..m.sender.len()]
+    if !user.is_empty() && (server == "s.whatsapp.net" || server == "lid") {
+        .Some(m.sender.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn Message.summary(m: Message) -> str {
+    Content.summary(m.content)
+}
+
+/// A web link in a chat's messages, for the info panel's Links tab.
+@derive(Eq)
+pub struct ChatLink {
+    pub message: str = ""
+    pub timestamp: i64 = 0
+    pub url: str = ""
+    pub title: Option<str> = .None,
+}
+
+/// What the info panel lists for one chat.
+pub struct ChatMedia {
+    pub chat: str = ""
+    pub media: Vec<Message> = []
+    pub docs: Vec<Message> = []
+    pub links: Vec<ChatLink> = []
+    pub media_truncated: bool = false
+    pub docs_truncated: bool = false
+    pub links_truncated: bool = false,
+}
+
+    /// Files `rows` under their tabs, newest first, each list cut at `limit`.
+    pub fn ChatMedia.collect(chat: str, mut rows: Vec<Message>, limit: u64) -> ChatMedia {
+        rows.sort_by { a, b => b.timestamp.cmp(a.timestamp) }
+        let out = ChatMedia { chat: chat.clone() }
+        for row in rows {
+            match row.content.clone() {
+                .Image { .. } | .Video { .. } => out.media.push(row.clone()),
+                .Document { .. } => out.docs.push(row.clone()),
+                .Text { .. } => {
+                    for (url, title) in Content.web_links(row.content.clone()) {
+                        out.links.push(ChatLink {
+                            message: row.id.clone(),
+                            timestamp: row.timestamp,
+                            url: url.clone(),
+                            title: title.clone(),
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.media_truncated = out.media.len() > limit
+        out.docs_truncated = out.docs.len() > limit
+        out.links_truncated = out.links.len() > limit
+        truncate_messages(mut out.media, limit)
+        truncate_messages(mut out.docs, limit)
+        truncate_links(mut out.links, limit)
+        out
+    }
+
+    /// Whether any list was cut.
+    pub fn ChatMedia.truncated(m: ChatMedia) -> bool {
+        m.media_truncated || m.docs_truncated || m.links_truncated
+    }
+
+priv fn truncate_messages(mut rows: Vec<Message>, limit: u64) {
+    while rows.len() > limit {
+        let _ = try { rows.pop()?; () } catch { std.NotFound { .. } => () }
+    }
+}
+
+priv fn truncate_links(mut rows: Vec<ChatLink>, limit: u64) {
+    while rows.len() > limit {
+        let _ = try { rows.pop()?; () } catch { std.NotFound { .. } => () }
+    }
+}
+
+priv fn fill_media(media: Media, old: Media) -> Media {
+    let out = media.clone()
+    if out.mime.is_empty() {
+        out.mime = old.mime.clone()
+    }
+    if out.size == 0 {
+        out.size = old.size
+    }
+    if out.width is .None || out.height is .None {
+        out.width = old.width
+        out.height = old.height
+    }
+    if out.album is .None {
+        out.album = old.album.clone()
+    }
+    out
+}
+
+priv fn replace_media(c: Content, media: Media) -> Content {
+    match c {
+        .Image { caption, motion, .. } => {
+            .Image { caption: caption.clone(), media: media.clone(), motion: motion.clone() }
+        }
+        .Video { caption, seconds, gif, note, .. } => {
+            .Video { caption: caption.clone(), media: media.clone(), seconds: seconds, gif: gif, note: note }
+        }
+        .Audio { seconds, voice_note, waveform, .. } => {
+            .Audio { media: media.clone(), seconds: seconds, voice_note: voice_note, waveform: waveform.clone() }
+        }
+        .Document { file_name, caption, pages, .. } => {
+            .Document { media: media.clone(), file_name: file_name.clone(), caption: caption.clone(), pages: pages }
+        }
+        .Sticker { animated, audio, .. } => {
+            .Sticker { media: media.clone(), animated: animated, audio: audio.clone() }
+        }
+        .Interactive { text, card } => {
+            let updated = card.clone()
+            if updated is .Some(found) {
+                let next = found.clone()
+                next.image = .Some(media.clone())
+                updated = .Some(next)
+            }
+            .Interactive { text: text.clone(), card: updated }
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn forget_media(mut media: Media, dir: str) -> Media {
+    let remove = if media.path is .Some(found) {
+        found.starts_with(dir)
+    } else {
+        false
+    }
+    if remove {
+        media.path = .None
+        media.state = .Idle
+    }
+    media.clone()
+}
+
+priv fn forget_media_motion(mut motion: Motion, dir: str) -> Motion {
+    let remove = if motion.path is .Some(found) {
+        found.starts_with(dir)
+    } else {
+        false
+    }
+    if remove {
+        motion.path = .None
+        motion.state = .Idle
+    }
+    motion.clone()
+}
+
+/// One status update in the account's status feed.
+pub struct StatusUpdate {
+    pub id: str = ""
+    pub sender: str = ""
+    pub sender_name: Option<str> = .None,
+    pub timestamp: i64 = 0,
+    pub from_me: bool = false,
+    pub content: Content = Content.text("")
+    pub background: Option<u32> = .None,
+    pub viewed: bool = false,
+    pub download_failed: bool = false,
+}
+
+    /// The poster's name to show, falling back to the id's number.
+    pub fn StatusUpdate.display_name(s: StatusUpdate) -> str {
+        if s.sender_name is .Some(name) {
+            if !name.is_empty() {
+                return name.clone()
+            }
+        }
+        let parts = s.sender.split("@")
+        parts[0].clone()
+    }
+
+    /// Whether the post is still within its 24-hour life at `now`.
+    pub fn StatusUpdate.is_live(s: StatusUpdate, now: i64) -> bool {
+        now - s.timestamp < STATUS_LIFE_SECS
+    }
+
+/// Which side of a call this account was on.
+@derive(Copy, Eq)
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+}
+
+/// The tabs of the picker above the composer.
+@derive(Copy, Eq)
+pub enum PickerTab {
+    Emoji,
+    Gifs,
+    Stickers,
+}
+
+/// How the chat list is drawn.
+@derive(Copy, Eq)
+pub enum SidebarDisplayMode {
+    Expanded,
+    CollapsedIconsOnly,
+}
+
+/// Which list the sticker tab shows.
+@derive(Eq)
+pub enum StickerShelf {
+    Recent,
+    Favorites,
+    Received,
+    /// One pack, by its folder.
+    Pack(str),
+    Add,
+}
+
+/// A square region of a picture, in its pixels.
+@derive(Copy, Eq)
+pub struct StickerCrop {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub side: u32 = 0,
+}
+
+    /// The largest square in the middle of the picture.
+    pub fn StickerCrop.centered(width: u32, height: u32) -> StickerCrop {
+        let side = if width < height { width } else { height }
+        let side = if side < 1 { 1 } else { side }
+        let x = width.saturating_sub(side) / 2
+        let y = height.saturating_sub(side) / 2
+        StickerCrop { x: x, y: y, side: side }
+    }
+
+    /// The same square kept inside a picture of this size.
+    pub fn StickerCrop.clamped(c: StickerCrop, width: u32, height: u32) -> StickerCrop {
+        let least = std.num.min(width, height)
+        let most = if least < 1 { 1 } else { least }
+        let side = std.num.clamp(c.side, 1, most)
+        let x = std.num.min(c.x, width.saturating_sub(side))
+        let y = std.num.min(c.y, height.saturating_sub(side))
+        StickerCrop { x: x, y: y, side: side }
+    }
+
+    /// The square moved by whole pixels, staying inside the picture.
+    pub fn StickerCrop.moved(c: StickerCrop, dx: i64, dy: i64, width: u32, height: u32) -> StickerCrop {
+        let nx = std.num.max(c.x.to_i64() + dx, 0).to_u32()
+        let ny = std.num.max(c.y.to_i64() + dy, 0).to_u32()
+        StickerCrop { x: nx, y: ny, side: c.side }.clamped(width, height)
+    }
+
+    /// The square resized around its center, staying inside the picture.
+    pub fn StickerCrop.resized(c: StickerCrop, side: u32, width: u32, height: u32) -> StickerCrop {
+        let cx = c.x.to_i64() + c.side.to_i64() / 2
+        let cy = c.y.to_i64() + c.side.to_i64() / 2
+        let half = side.to_i64() / 2
+        let nx = std.num.max(cx - half, 0).to_u32()
+        let ny = std.num.max(cy - half, 0).to_u32()
+        StickerCrop { x: nx, y: ny, side: side }.clamped(width, height)
+    }
+
+/// Which part of a crop is being dragged.
+@derive(Copy, Eq)
+pub enum CropEdge {
+    Inside,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+    pub fn CropEdge.moves_left(e: CropEdge) -> bool {
+        e == .Left || e == .TopLeft || e == .BottomLeft
+    }
+
+    pub fn CropEdge.moves_right(e: CropEdge) -> bool {
+        e == .Right || e == .TopRight || e == .BottomRight
+    }
+
+    pub fn CropEdge.moves_top(e: CropEdge) -> bool {
+        e == .Top || e == .TopLeft || e == .TopRight
+    }
+
+    pub fn CropEdge.moves_bottom(e: CropEdge) -> bool {
+        e == .Bottom || e == .BottomLeft || e == .BottomRight
+    }
+
+/// A region of a picture to keep, in its pixels, as the picture is shown.
+@derive(Copy, Eq)
+pub struct PictureCrop {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0,
+}
+
+    /// The whole picture.
+    pub fn PictureCrop.full(width: u32, height: u32) -> PictureCrop {
+        PictureCrop {
+            x: 0,
+            y: 0,
+            width: if width < 1 { 1 } else { width },
+            height: if height < 1 { 1 } else { height },
+        }
+    }
+
+    /// The same region kept inside a picture of this size.
+    pub fn PictureCrop.clamped(c: PictureCrop, width: u32, height: u32) -> PictureCrop {
+        let w = if width < 1 { 1 } else { width }
+        let h = if height < 1 { 1 } else { height }
+        let cw = std.num.clamp(c.width, 1, w)
+        let ch = std.num.clamp(c.height, 1, h)
+        let x = std.num.min(c.x, w - cw)
+        let y = std.num.min(c.y, h - ch)
+        PictureCrop { x: x, y: y, width: cw, height: ch }
+    }
+
+    /// The region after one edge or corner is dragged by whole pixels.
+    pub fn PictureCrop.drag(c: PictureCrop, edge: CropEdge, dx: i64, dy: i64, width: u32, height: u32) -> PictureCrop {
+        let w = if width < 1 { 1 } else { width }.to_i64()
+        let h = if height < 1 { 1 } else { height }.to_i64()
+        let left = c.x.to_i64()
+        let top = c.y.to_i64()
+        let right = left + c.width.to_i64()
+        let bottom = top + c.height.to_i64()
+        if edge == .Inside {
+            return PictureCrop.moved(c, dx, dy, width, height)
+        }
+        if CropEdge.moves_left(edge) {
+            left += dx
+        }
+        if CropEdge.moves_right(edge) {
+            right += dx
+        }
+        if CropEdge.moves_top(edge) {
+            top += dy
+        }
+        if CropEdge.moves_bottom(edge) {
+            bottom += dy
+        }
+        left = std.num.clamp(left, 0, w)
+        right = std.num.clamp(right, 0, w)
+        top = std.num.clamp(top, 0, h)
+        bottom = std.num.clamp(bottom, 0, h)
+        let least = std.num.min(std.num.min(CROP_MIN_SIDE.to_i64(), w), h)
+        if CropEdge.moves_left(edge) {
+            left = std.num.max(std.num.min(left, right - least), 0)
+        }
+        if CropEdge.moves_right(edge) {
+            right = std.num.min(std.num.max(right, left + least), w)
+        }
+        if CropEdge.moves_top(edge) {
+            top = std.num.max(std.num.min(top, bottom - least), 0)
+        }
+        if CropEdge.moves_bottom(edge) {
+            bottom = std.num.min(std.num.max(bottom, top + least), h)
+        }
+        PictureCrop {
+            x: left.to_u32(),
+            y: top.to_u32(),
+            width: std.num.max(right - left, 1).to_u32(),
+            height: std.num.max(bottom - top, 1).to_u32(),
+        }
+    }
+
+    /// The region moved by whole pixels, staying inside the picture.
+    pub fn PictureCrop.moved(c: PictureCrop, dx: i64, dy: i64, width: u32, height: u32) -> PictureCrop {
+        let nx = std.num.max(c.x.to_i64() + dx, 0).to_u32()
+        let ny = std.num.max(c.y.to_i64() + dy, 0).to_u32()
+        PictureCrop { x: nx, y: ny, ..c }.clamped(width, height)
+    }
+
+    /// The same content after the picture is turned a quarter clockwise.
+    pub fn PictureCrop.turned_clockwise(c: PictureCrop, old_height: u32) -> PictureCrop {
+        PictureCrop {
+            x: old_height.saturating_sub(c.y + c.height),
+            y: c.x,
+            width: c.height,
+            height: c.width,
+        }
+    }
+
+    /// The same content after the picture is turned a quarter anticlockwise.
+    pub fn PictureCrop.turned_counter_clockwise(c: PictureCrop, old_width: u32) -> PictureCrop {
+        PictureCrop {
+            x: c.y,
+            y: old_width.saturating_sub(c.x + c.width),
+            width: c.height,
+            height: c.width,
+        }
+    }
+
+/// Where a picture being edited comes from.
+pub enum PictureSource {
+    File(str),
+    /// Straight RGBA rows, as the clipboard gives them.
+    Pasted(Vec<u8>),
+}
+
+/// A staged picture on its way to being cropped and sent.
+pub struct PictureEdit {
+    /// The staged attachment it replaces.
+    pub target: u64 = 0
+    pub source: PictureSource = PictureSource.File("")
+    /// The source picture's own size, before any turn.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub crop: PictureCrop = PictureCrop {}
+    /// Quarter turns clockwise already applied to the source.
+    pub turns: u8 = 0,
+}
+
+    pub fn PictureEdit.new(target: u64, source: PictureSource, width: u32, height: u32) -> PictureEdit {
+        PictureEdit {
+            target: target,
+            source: source.clone(),
+            width: if width < 1 { 1 } else { width },
+            height: if height < 1 { 1 } else { height },
+            crop: PictureCrop.full(width, height),
+            turns: 0,
+        }
+    }
+
+    pub fn PictureEdit.displayed_size(e: PictureEdit) -> (u32, u32) {
+        if e.turns % 2 == 0 {
+            (e.width, e.height)
+        } else {
+            (e.height, e.width)
+        }
+    }
+
+    /// Turns the picture, carrying the selection round with it.
+    pub fn PictureEdit.turned(e: PictureEdit, clockwise: bool) -> PictureEdit {
+        let (width, height) = PictureEdit.displayed_size(e.clone())
+        let crop = if clockwise {
+            PictureCrop.turned_clockwise(e.crop, height)
+        } else {
+            PictureCrop.turned_counter_clockwise(e.crop, width)
+        }
+        let turns = if clockwise {
+            (e.turns + 1) % 4
+        } else {
+            (e.turns + 3) % 4
+        }
+        PictureEdit {
+            target: e.target,
+            source: e.source.clone(),
+            width: e.width,
+            height: e.height,
+            turns: turns,
+            crop: crop,
+        }
+    }
+
+    /// The whole picture again, the way it started.
+    pub fn PictureEdit.reset(e: PictureEdit) -> PictureEdit {
+        PictureEdit {
+            target: e.target,
+            source: e.source.clone(),
+            width: e.width,
+            height: e.height,
+            crop: PictureCrop.full(e.width, e.height),
+            turns: 0,
+        }
+    }
+
+/// Where a staged picture came from before it was cropped.
+pub struct PictureOrigin {
+    pub source: PictureSource = PictureSource.File("")
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub crop: PictureCrop = PictureCrop {}
+    pub turns: u8 = 0,
+}
+
+/// A picture on its way to becoming a sticker.
+pub struct StickerDraft {
+    pub source: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub transparent: bool = false
+    pub crop: StickerCrop = StickerCrop {}
+    pub keep_transparent: bool = false
+    pub emojis: str = "",
+}
+
+/// Sticker pack stored as a folder of WebP files.
+pub struct StickerPack {
+    pub name: str = ""
+    pub dir: str = ""
+    pub stickers: Vec<str> = []
+    /// Put together in ZapFast, so stickers can be filed into it.
+    pub local: bool = false,
+}
+
+/// Markup offered for selected composer text.
+@derive(Copy, Eq)
+pub enum ComposerFormat {
+    Bold,
+    Italic,
+    Strikethrough,
+    Monospace,
+}
+
+pub fn ComposerFormat.marker(f: ComposerFormat) -> str {
+    match f {
+        .Bold => "*",
+        .Italic => "_",
+        .Strikethrough => "~",
+        .Monospace => "```",
+    }
+}
+
+/// GIF search failure.
+@derive(Eq)
+pub struct GifError {
+    pub message: str = ""
+    pub bad_key: bool = false,
+}
+
+/// One page from GIPHY.
+pub struct GifPage {
+    pub gifs: Vec<Gif> = []
+    pub next_offset: Option<u64> = .None,
+}
+
+/// A GIF found through GIPHY.
+pub struct Gif {
+    pub id: str = ""
+    pub still: Option<str> = .None,
+    pub animated: Option<str> = .None,
+    pub animated_source: Option<(str, str)> = .None,
+    pub mp4: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0,
+}
+
+/// The tab open in the info panel's media view.
+@derive(Copy, Eq)
+pub enum MediaTab {
+    Media,
+    Docs,
+    Links,
+}
+
+/// What the info panel shows.
+@derive(Copy, Eq)
+pub enum InfoView {
+    Overview,
+    Media(MediaTab),
+    Permissions,
+    Members,
+}
+
+/// The info panel beside the conversation.
+@derive(Eq)
+pub struct InfoPanel {
+    pub chat: str = ""
+    pub view: InfoView = .Overview,
+}
+
+/// One recipient's receipts for one of our group messages.
+@derive(Eq)
+pub struct Recipient {
+    pub id: str = ""
+    pub expected: bool = false,
+    pub delivered_at: Option<i64> = .None,
+    pub read_at: Option<i64> = .None,
+    pub played_at: Option<i64> = .None,
+}
+
+/// Per-recipient receipts for one of our group messages.
+pub struct MessageReceipts {
+    pub chat: str = ""
+    pub message: str = ""
+    pub recipients: Vec<Recipient> = []
+}
+
+    pub fn MessageReceipts.audience_known(m: MessageReceipts) -> bool {
+        for recipient in m.recipients {
+            if recipient.expected {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Recipients who played a voice or video note, most recent first.
+    pub fn MessageReceipts.played(m: MessageReceipts) -> Vec<Recipient> {
+        newest_first(m.recipients, "played")
+    }
+
+    /// Recipients who read the message without playing it, most recent first.
+    pub fn MessageReceipts.read(m: MessageReceipts) -> Vec<Recipient> {
+        newest_first(m.recipients, "read")
+    }
+
+    /// Recipients whose device has the message but who have not read it yet.
+    pub fn MessageReceipts.delivered(m: MessageReceipts) -> Vec<Recipient> {
+        newest_first(m.recipients, "delivered")
+    }
+
+    /// Audience members with no receipt at all.
+    pub fn MessageReceipts.remaining(m: MessageReceipts) -> u64 {
+        let count: u64 = 0
+        for recipient in m.recipients {
+            if recipient.expected
+                && recipient.delivered_at is .None
+                && recipient.read_at is .None
+                && recipient.played_at is .None {
+                count += 1
+            }
+        }
+        count
+    }
+
+priv fn newest_first(recipients: Vec<Recipient>, which: str) -> Vec<Recipient> {
+    let rows: Vec<(i64, Recipient)> = []
+    for recipient in recipients {
+        let at: Option<i64> = if which == "played" {
+            recipient.played_at
+        } else if which == "read" {
+            if recipient.played_at is .None {
+                recipient.read_at
+            } else {
+                .None
+            }
+        } else {
+            if recipient.read_at is .None && recipient.played_at is .None {
+                recipient.delivered_at
+            } else {
+                .None
+            }
+        }
+        if at is .Some(when) {
+            rows.push((when, recipient.clone()))
+        }
+    }
+    rows.sort_by { a, b =>
+        let by_time = b.0.cmp(a.0)
+        if by_time != .Equal {
+            by_time
+        } else {
+            a.1.id.cmp(b.1.id)
+        }
+    }
+    let out: Vec<Recipient> = []
+    for pair in rows {
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+/// A group invite link being previewed or joined.
+pub struct GroupInvite {
+    pub code: str = ""
+    pub state: InviteState = InviteState.Loading,
+}
+
+pub enum InviteState {
+    Loading,
+    Ready(InviteInfo),
+    Joining(InviteInfo),
+    Failed(str),
+}
+
+/// What an invite link says about its group, without joining it.
+@derive(Eq)
+pub struct InviteInfo {
+    pub id: str = ""
+    pub subject: str = ""
+    pub description: Option<str> = .None
+    pub members: u64 = 0
+    pub approval: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum ToastKind {
+    Info,
+    Error,
+}
+
+/// A toast message. `created` is a monotonic millisecond timestamp supplied
+/// by the caller, standing in for Rust's `Instant`.
+pub struct Toast {
+    pub message: str = ""
+    pub kind: ToastKind = .Info
+    pub created: i64 = 0,
+}
+
+/// A scroll request for the open chat's message list.
+@derive(Copy, Eq)
+pub enum Scroll {
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+/// The forwarding limit for messages.
+pub fn forward_limit(frequently_forwarded: bool) -> u64 {
+    if frequently_forwarded {
+        1
+    } else {
+        FORWARD_LIMIT
+    }
+}
+
+/// Text helpers used by model methods and tests.
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn file_name_of(path: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+        i += 1
+    }
+    path[start..path.len()].clone()
+}
+
+pub fn file_extension(path: str) -> str {
+    let name = file_name_of(path)
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            dot = .Some(i)
+        }
+        i += 1
+    }
+    if dot is .Some(at) {
+        if at > 0 && at + 1 < name.len() {
+            return name[at + 1..name.len()].clone()
+        }
+    }
+    ""
+}
+
+test "account ids are safe folder names" {
+    assert is_safe_account_id("1")
+    assert is_safe_account_id("42")
+    assert !is_safe_account_id("")
+    assert !is_safe_account_id("0")
+    assert !is_safe_account_id("01")
+    assert !is_safe_account_id("a1")
+    assert !is_safe_account_id("../1")
+    let id = AccountId.parse("7") ?? AccountId.first()
+    assert id.as_str() == "7"
+    assert id.is_safe()
+    assert AccountId.parse("x") is .None
+    assert AccountId.first().as_str() == "1"
+}
+
+test "chat kinds come from the server part" {
+    assert ChatKind.from_id("1@s.whatsapp.net") == .Direct
+    assert ChatKind.from_id("1@lid") == .Direct
+    assert ChatKind.from_id("1-2@g.us") == .Group
+    assert ChatKind.from_id("1@newsletter") == .Broadcast
+    assert ChatKind.from_id("1@broadcast") == .Broadcast
+}
+
+test "phones only come from phone ids" {
+    assert phone_of("393331234567@s.whatsapp.net") is .Some("393331234567")
+    assert phone_of("12345@lid") is .None
+    assert phone_of("1-2@g.us") is .None
+    assert is_number_only("+55 11 99999-9999")
+    assert is_number_only("+55∙∙∙∙∙∙∙∙12")
+    assert !is_number_only("Ada")
+    assert is_bot("123@bot")
+    assert !is_bot("123@s.whatsapp.net")
+}
+
+test "list and call filters survive their stored form" {
+    for chip in ChatFilter.EVERY {
+        let key = ListFilter.key(chip, .None)
+        if chip == .All {
+            assert key is .None
+        } else if key is .Some(k) {
+            let read = ListFilter.parse(k)
+            if read is .Some(parsed) {
+                assert parsed == .Chip(chip)
+            } else {
+                assert false
+            }
+        }
+    }
+    if ListFilter.key(.All, .Some("label-7")) is .Some(key) {
+        let parsed = ListFilter.parse(key)
+        assert parsed is .Some(.Label("label-7"))
+    }
+    assert ListFilter.parse("something-newer") is .None
+    assert ListFilter.parse("label:") is .None
+    for chip in CallFilter.EVERY {
+        assert CallFilter.parse(CallFilter.key(chip)) == chip
+    }
+    assert CallFilter.parse(.Some("something-newer")) == .All
+}
+
+test "chat rules match the phone" {
+    let me = "me@s.whatsapp.net"
+    let chat = Chat.new("1-2@g.us", "Rust")
+    assert chat.can_leave([me.clone()])
+    assert chat.is_group()
+    assert !chat.is_channel()
+    assert chat.can_send()
+    assert chat.never_messaged()
+    chat.left = true
+    assert !chat.can_leave([me.clone()])
+    assert !chat.can_send()
+    chat.left = false
+    chat.participants = [me.clone()]
+    assert chat.can_leave([me.clone()])
+    chat.participants = ["other@s.whatsapp.net"]
+    assert !chat.can_leave([me.clone()])
+    chat.participants = [me.clone(), "other@s.whatsapp.net"]
+    assert !chat.can_edit_info()
+    chat.info_locked = .Some(false)
+    assert chat.can_edit_info()
+    chat.info_locked = .Some(true)
+    assert !chat.can_edit_info()
+    chat.admin = true
+    assert chat.can_edit_info()
+    chat.left = true
+    assert !chat.can_edit_info()
+    let channel = Chat.new("1@newsletter", "News")
+    assert channel.is_channel()
+    assert channel.can_leave([me.clone()])
+    channel.read_only = true
+    assert !channel.can_leave([me.clone()])
+    let broadcast = Chat.new("1@broadcast", "List")
+    assert !broadcast.is_channel()
+    assert !broadcast.can_leave([me.clone()])
+}
+
+test "mentions, unread dots, mutes and timers" {
+    let chat = Chat.new("1-2@g.us", "Rust")
+    assert !chat.can_mention_everyone()
+    chat.participants = ["1@s.whatsapp.net"]
+    assert chat.can_mention_everyone()
+    chat.participants = []
+    for n in 0..32 {
+        chat.participants.push("${n}@s.whatsapp.net")
+    }
+    assert chat.can_mention_everyone()
+    chat.participants.push("32@s.whatsapp.net")
+    assert !chat.can_mention_everyone()
+    chat.admin = true
+    assert chat.can_mention_everyone()
+    chat.read_only = true
+    assert !chat.can_mention_everyone()
+    assert !chat.looks_unread()
+    chat.marked_unread = true
+    assert chat.looks_unread()
+    assert !chat.muted(100)
+    chat.muted_until = .Some(100)
+    assert !chat.muted(100)
+    assert chat.muted(99)
+    chat.muted_until = .Some(0)
+    assert chat.muted(50)
+    chat.ephemeral_expiration = .Some(0)
+    assert chat.disappearing_timer() is .None
+    chat.ephemeral_expiration = .Some(86400)
+    assert chat.disappearing_timer() is .Some(86400)
+}
+
+test "messages know the phone and private senders" {
+    let message = Message {
+        id: "m1",
+        chat: "1-2@g.us",
+        sender: "2@s.whatsapp.net",
+        content: Content.text("hi"),
+    }
+    assert message.known_to_phone()
+    assert message.private_reply_recipient() is .Some("2@s.whatsapp.net")
+    message.content = Content.Revoked
+    assert message.private_reply_recipient() is .None
+    message.content = Content.text("again")
+    message.from_me = true
+    message.status = .Pending
+    assert !message.known_to_phone()
+    message.status = .Sent
+    assert message.known_to_phone()
+    message.id = "zapfast-timer-1"
+    assert !message.known_to_phone()
+    assert local_message_id("zapfast-call-1")
+    assert timer_notice_id("zapfast-timer-1")
+}
+
+test "summaries read like WhatsApp" {
+    assert Content.text("hi\nthere").summary() == "hi"
+    let photo = Content.Image {
+        caption: .Some("look"),
+        media: Media {},
+        motion: .None,
+    }
+    assert photo.summary() == "Photo: look"
+    assert Content.Image { caption: .None, media: Media {}, motion: .None }.summary() == "Photo"
+    let voice = Content.Audio {
+        media: Media {},
+        seconds: .Some(65),
+        voice_note: true,
+        waveform: [],
+    }
+    assert voice.summary() == "Voice message (1:05)"
+    let cancelled = Content.Call {
+        video: false,
+        status: .Missed,
+        duration: 0,
+        group: false,
+        participants: .None,
+    }
+    assert cancelled.summary() == "Missed voice call"
+    let answered = Content.Call {
+        video: true,
+        status: .Answered,
+        duration: 125,
+        group: false,
+        participants: .None,
+    }
+    assert answered.summary() == "Video call (2 min 5 s)"
+    assert photo.full_summary() == "Photo: look"
+    assert Content.text("a\nb").full_summary() == "a\nb"
+}
+
+test "web links come from the preview and the text, each once" {
+    let content = Content.Text {
+        text: "see spotifast.rocks and https://a.b/c",
+        preview: .Some(LinkPreview {
+            url: "https://spotifast.rocks/",
+            title: .Some("Spotifast"),
+            description: .None,
+        }),
+    }
+    let links = content.web_links()
+    assert links.len() == 2
+    assert links[0].0 == "https://spotifast.rocks/"
+    assert links[0].1 is .Some("Spotifast")
+    assert links[1].0 == "https://a.b/c"
+    assert content.listable()
+    assert !Content.text("plain").listable()
+}
+
+test "content helpers and album kinds" {
+    let picture = Content.Image { caption: .None, media: Media {}, motion: .None }
+    assert picture.gallery_kind() is .Some(.Photo)
+    let clip = Content.Video {
+        caption: .None,
+        media: Media {},
+        seconds: .None,
+        gif: false,
+        note: false,
+    }
+    assert clip.gallery_kind() is .Some(.Video)
+    let gif = Content.Video {
+        caption: .None,
+        media: Media {},
+        seconds: .None,
+        gif: true,
+        note: false,
+    }
+    assert gif.gallery_kind() is .None
+    let file = Content.Document {
+        media: Media {},
+        file_name: "holiday.jpg",
+        caption: .None,
+        pages: .None,
+    }
+    assert file.gallery_kind() is .None
+    let live = Content.LiveLocation {
+        latitude: 0.0,
+        longitude: 0.0,
+        ended: false,
+    }
+    assert !live.live_location_over(1000, 1000 + LIVE_LOCATION_LIMIT)
+    assert live.live_location_over(1000, 1001 + LIVE_LOCATION_LIMIT)
+    let ended = Content.LiveLocation { latitude: 0.0, longitude: 0.0, ended: true }
+    assert ended.live_location_over(1000, 1000)
+    assert Content.text("hi").is_placeholder() == false
+    let placeholder = Content.Unsupported { what: "group invite" }
+    assert placeholder.is_placeholder()
+    assert placeholder.labelled()
+}
+
+test "attachments download under the limit and count by kind" {
+    let media = Media {}
+    media.size = ATTACHMENT_DOWNLOAD_LIMIT
+    assert media.is_within_download_limit()
+    media.size += 1
+    assert !media.is_within_download_limit()
+    let stats = StorageStats {}
+    let stats = stats.add("a.jpg", 10)
+    let stats = stats.add("b.PNG", 5)
+    let stats = stats.add("c.mp4", 100)
+    let stats = stats.add("d.webp", 3)
+    let stats = stats.add("e.pdf", 7)
+    let stats = stats.add("f", 1)
+    assert stats.images == 2 && stats.image_bytes == 15
+    assert stats.videos == 1 && stats.video_bytes == 100
+    assert stats.stickers == 1 && stats.sticker_bytes == 3
+    assert stats.other == 2 && stats.other_bytes == 8
+    assert stats.bytes_total() == 126
+    assert stats.files_total() == 6
+    assert StorageStats.bar_width(0, 0, 100.0) == 0.0
+    assert StorageStats.bar_width(50, 100, 200.0) == 100.0
+}
+
+test "contacts pick the right display name" {
+    let saved = Contact {
+        id: "1",
+        full_name: .Some("Ada"),
+        push_name: .Some("ada l"),
+        saved: true,
+    }
+    assert saved.label() is .Some("Ada")
+    assert saved.display_name() is .Some("Ada")
+    let stranger = Contact { id: "2", push_name: .Some("Bob") }
+    assert stranger.label() is .Some("~Bob")
+    let with_first = Contact {
+        full_name: .Some("Ada Lovelace"),
+        first_name: .Some(" Ada "),
+    }
+    assert with_first.first_name() is .Some("Ada")
+    assert Contact {}.label() is .None
+}
+
+test "status updates name their poster and expire" {
+    let post = StatusUpdate {
+        sender: "4915700000002@s.whatsapp.net",
+        sender_name: .Some("Ada"),
+        timestamp: 1000,
+    }
+    assert post.display_name() == "Ada"
+    assert post.is_live(1000 + STATUS_LIFE_SECS - 1)
+    assert !post.is_live(1000 + STATUS_LIFE_SECS)
+    let unnamed = StatusUpdate { sender: "4915700000002@s.whatsapp.net", timestamp: 0 }
+    assert unnamed.display_name() == "4915700000002"
+}
+
+test "content edits and local files keep their shape" {
+    let stored = Content.Document {
+        media: Media { mime: "application/pdf", size: 2048, path: .Some("/report.pdf") },
+        file_name: "report.pdf",
+        caption: .Some("Old"),
+        pages: .None,
+    }
+    let edit = Content.Document {
+        media: Media {},
+        file_name: "",
+        caption: .Some("New"),
+        pages: .None,
+    }
+    assert stored.apply_caption_edit(edit)
+    match stored {
+        .Document { media, caption, file_name, .. } => {
+            assert media.size == 2048
+            assert caption is .Some("New")
+            assert file_name == "report.pdf"
+        }
+        _ => assert false,
+    }
+    assert !stored.apply_caption_edit(Content.text("New"))
+
+    let old = Content.Image {
+        caption: .None,
+        media: Media { path: .Some("/cached/a.jpg") },
+        motion: .None,
+    }
+    let fresh = Content.Image {
+        caption: .Some("new"),
+        media: Media {},
+        motion: .None,
+    }
+    fresh = fresh.keep_local_paths(old)
+    if fresh is .Image { media, .. } {
+        assert media.path is .Some("/cached/a.jpg")
+    }
+    let outside = Content.Image {
+        caption: .None,
+        media: Media { path: .Some("/home/me/b.jpg") },
+        motion: .None,
+    }
+    let cached = old.forget_files_in("/cached")
+    if cached is .Image { media, .. } {
+        assert media.path is .None
+    }
+    let kept = outside.forget_files_in("/cached")
+    if kept is .Image { media, .. } {
+        assert media.path is .Some("/home/me/b.jpg")
+    }
+}
+
+/// The top-level pages of the window.
+@derive(Copy, Eq)
+pub enum Page {
+    Chats,
+    Calls,
+    Updates,
+    Communities,
+    Settings,
+    Wallpaper,
+}
+
+/// A move of the cursor in a list, standing in for `ui::list_nav::Step`.
+@derive(Copy, Eq)
+pub enum ListStep {
+    Previous,
+    Next,
+    First,
+    Last,
+    PageUp(u64),
+    PageDown(u64),
+}
+
+/// Which of the three kinds of call device a selection belongs to.
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    Microphone,
+    Speaker,
+    Camera,
+}
+
+/// A mention captured when the composer queued a send.
+@derive(Eq)
+pub struct ComposerMention {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// Dialogs the window can open.
+@derive(Eq)
+pub enum Dialog {
+    Shortcuts,
+    About,
+    ConfirmUnlink,
+    ConfirmRemoveAccount(AccountId),
+    /// Confirms emptying one account's media cache.
+    ConfirmClearMediaCache(AccountId),
+    /// Phone number used for pairing-code linking.
+    PairWithPhone,
+    /// Contacts and the self-chat shortcut.
+    NewChat,
+    /// Manually entered number for messaging or saving a contact.
+    NewContact,
+    UnlockLockedChats,
+    ConfirmLockChat(str),
+    BlockedContacts,
+    ConfirmBlock {
+        chat: str,
+        blocked: bool,
+        from_list: bool,
+    }
+    /// Manages the local labels.
+    Labels
+    /// Confirms deleting a chat, which cannot be undone.
+    ConfirmDeleteChat(str)
+    /// Confirms clearing a chat's messages, which cannot be undone.
+    ConfirmClearChat(str)
+    ExportChat {
+        chat: str,
+        include_media: bool,
+    }
+    /// Leaves a group or channel, optionally archiving the chat.
+    ConfirmLeaveGroup(str)
+    /// Confirms deleting one message.
+    ConfirmDeleteMessage {
+        chat: str,
+        message: str,
+        for_everyone: bool,
+    }
+    /// Confirms removing an imported sticker pack from disk.
+    ConfirmRemoveStickerPack {
+        name: str,
+        dir: str,
+    }
+    /// Confirms deleting the complete selection.
+    ConfirmDeleteSelection {
+        chat: str,
+        messages: Vec<str>,
+        for_everyone: bool,
+    }
+    /// Chooses a destination for an archived message.
+    Forward {
+        chat: str,
+        messages: Vec<str>,
+    }
+    CreatePoll(str)
+    /// Picks the spot to send, from coordinates or a map link.
+    SendLocation(str)
+    PollResults {
+        chat: str,
+        message: str,
+    }
+    InteractiveList {
+        chat: str,
+        message: str,
+        button: u64,
+    }
+    /// Previews a group invite link before joining.
+    JoinGroup,
+    /// Confirms setting aside an archive whose key is gone.
+    ConfirmStartOver,
+    /// The stickers of a pack shared in a chat, with a button to add it.
+    StickerPack,
+    /// Crops a picture into a sticker.
+    StickerMaker,
+    /// Who has received and read one of our messages.
+    MessageInfo {
+        chat: str,
+        message: str,
+    }
+    /// Picks people to add to a group, with New group's check boxes.
+    AddGroupMembers(str)
+    /// Confirms revoking a group's invite link for a new one.
+    ConfirmResetInviteLink(str)
+    /// Confirms removing someone from a group.
+    ConfirmRemoveMember {
+        chat: str,
+        member: str,
+    }
+    /// Asks before joining a call link.
+    ConfirmJoinCallLink {
+        token: str,
+        video: bool,
+    }
+}
+
+/// Actions queued by views and applied after drawing.
+///
+/// Settings choices, locales, dates, and app-lock form modes are strings here
+/// until those modules are ported. `AttachmentId` is a `u64`, as in `app`.
+pub enum Action {
+    FetchBlocklist
+    SetBlocked {
+        chat: str,
+        blocked: bool,
+    }
+    Open(Page)
+    /// Opens settings, or closes them when they are already showing.
+    ToggleSettings
+    NavigateBack
+    NavigateForward
+    OpenChat(str)
+    /// Starts a voice call with the chat: the person, or everyone in a group.
+    StartCall(str)
+    /// Starts a video call with the chat: the person, or everyone in a group.
+    StartVideoCall(str)
+    /// Picks a call history row on the Calls page.
+    PickCall {
+        chat: str,
+        message: str,
+    }
+    /// Opens the new-call list over the Calls list, or closes it.
+    ShowNewCall(bool)
+    OpenStatusSender(str)
+    CloseStatusViewer
+    NextStatus
+    PreviousStatus
+    ComposeStatus
+    PostStatusText {
+        text: str,
+        background: u32,
+    }
+    PickStatusImage
+    PostStatusImage {
+        path: str,
+        caption: Option<str>,
+    }
+    MarkStatusViewed {
+        id: str,
+        sender: str,
+    }
+    RetryStatusMedia {
+        id: str,
+    }
+    FetchStatusVideo {
+        id: str,
+    }
+    AnswerCall
+    DeclineCall
+    HangupCall
+    SetCallMuted(bool)
+    SetCallSpeakerMuted(bool)
+    SetCallCamera(bool)
+    SetCallMicrophone(Option<str>)
+    SetCallSpeaker(Option<str>)
+    SetCallCameraDevice(Option<str>)
+    LeaveCallSurface
+    ReturnToCall
+    ToggleCallFullscreen
+    StartChat {
+        id: str,
+        name: str,
+        dismiss_dialog: bool,
+    }
+    PrefillComposer {
+        chat: str,
+        text: str,
+    }
+    OpenMessage {
+        chat: str,
+        message: str,
+    }
+    OpenChatSearch
+    CloseChatSearch
+    OpenInfo(str)
+    CloseInfo
+    ShowInfo(InfoView)
+    RetryInfoMedia
+    CloseContactEdit
+    ChatSearch(str)
+    /// Restricts the in-chat search to a local calendar day.
+    SetChatSearchDay(Option<str>)
+    CloseChat
+    SendText {
+        chat: str,
+        text: str,
+        quoting: Option<ReplyTarget>,
+    }
+    SendLocation {
+        chat: str,
+        latitude: f64,
+        longitude: f64,
+        quoting: Option<ReplyTarget>,
+    }
+    ReplyInteractive {
+        chat: str,
+        message: str,
+        button: u64,
+        choice: Option<u64>,
+    }
+    CreatePoll {
+        chat: str,
+        draft: PollDraft,
+    }
+    RefreshPoll {
+        chat: str,
+        message: str,
+    }
+    VotePoll {
+        chat: str,
+        message: str,
+        choices: Vec<u64>,
+    }
+    Composing {
+        chat: str,
+        composing: bool,
+    }
+    MarkRead(str)
+    MarkUnread(str)
+    LoadOlder {
+        chat: str,
+        explicit: bool,
+    }
+    FetchOlder(str)
+    ReloadHistory {
+        chat: str,
+        message: str,
+    }
+    Download {
+        manual: bool,
+        card: Option<u64>,
+        chat: str,
+        message: str,
+    }
+    UnreadableMedia {
+        chat: str,
+        message: str,
+        path: str,
+    }
+    DownloadMotion {
+        chat: str,
+        message: str,
+    }
+    ToggleMotion {
+        chat: str,
+        message: str,
+    }
+    PlayVoice {
+        message: str,
+        path: str,
+    }
+    SeekVoice {
+        message: str,
+        path: str,
+        fraction: f32,
+    }
+    ToggleVoice
+    StopVoice
+    SetVoiceSpeed(f32)
+    PlayVideo {
+        message: str,
+        path: str,
+    }
+    PlayVideoWhenDownloaded(str)
+    SeekVideo {
+        message: str,
+        fraction: f32,
+    }
+    ToggleVideoSound
+    CycleVideoSpeed
+    ExpandVideo {
+        message: str,
+        path: str,
+    }
+    StartRecording
+    CancelRecording
+    SendRecording
+    DiscardUnsentVoice
+    PreviewImage {
+        path: str,
+        chat: str,
+        message: str,
+        card: Option<u64>,
+    }
+    ViewerStep(i8)
+    ViewImage {
+        message: str,
+        card: Option<u64>,
+    }
+    ZoomImageIn
+    ZoomImageBy(f32)
+    ImageActualSize
+    ZoomImageOut
+    FitImage
+    CloseImagePreview
+    PreviewSticker(str)
+    CloseStickerPreview
+    OpenFile(str)
+    OpenLog(str)
+    OpenFolder(str)
+    ShowFileInFolder {
+        chat: str,
+        message: str,
+        path: str,
+    }
+    ExportChat {
+        chat: str,
+        include_media: bool,
+    }
+    CancelChatExport
+    SaveAttachmentAs {
+        path: str,
+        name: str,
+    }
+    SaveAttachments {
+        files: Vec<(str, str)>,
+    }
+    OpenUrl(str)
+    JoinCallLink {
+        token: str,
+        video: bool,
+    }
+    CopyText(str)
+    CopyImage(str)
+    DismissToast(u64)
+    Reply(str)
+    ReplyPrivately {
+        chat: str,
+        message: str,
+    }
+    CancelReply
+    CancelUpload(u64)
+    DismissLinkPreview
+    StartSelection
+    ToggleForwardRecipient(str)
+    ReviewForward
+    BackToForwardSelection
+    ConfirmForward
+    SelectMessage(str)
+    ToggleSelected(str)
+    SelectRange(str)
+    SweepMessages {
+        anchor: str,
+        to: str,
+    }
+    EndSweep
+    CancelSelection
+    Edit(str)
+    CancelEdit
+    DeleteForEveryone {
+        chat: str,
+        id: str,
+    }
+    DeleteForMe {
+        chat: str,
+        id: str,
+    }
+    SetStar {
+        chat: str,
+        message: str,
+        starred: bool,
+    }
+    Attach {
+        documents: bool,
+    }
+    OpenCamera
+    CloseCamera
+    TakePhoto
+    SetComposerTools(bool)
+    SendFiles(Vec<str>)
+    PasteImage {
+        width: u64,
+        height: u64,
+        rgba: Vec<u8>,
+    }
+    TogglePicker(PickerTab)
+    ClosePicker
+    OpenReactionPicker {
+        chat: str,
+        message: str,
+        beside_menu: bool,
+        from_list: bool,
+    }
+    InsertEmoji(str)
+    InsertEmojiCompletion {
+        emoji: str,
+        start: u64,
+        end: u64,
+    }
+    CloseEmojiSuggestions
+    InsertMention {
+        id: str,
+        name: str,
+        start: u64,
+        end: u64,
+    }
+    CloseMentions
+    SendSticker(str)
+    SaveSticker(str)
+    ForgetSticker(str)
+    RemoveRecentSticker(str)
+    ImportStickerUrl(str)
+    PickStickerArchive
+    DeleteStickerPack(str)
+    CreateStickerPack(str)
+    SelectStickerShelf(StickerShelf)
+    ViewStickerPack(str)
+    AddStickerPack
+    ShareStickerPack(str)
+    PickStickerPicture
+    MakeSticker {
+        send: bool,
+    }
+    SetStickerPack {
+        pack: str,
+        sticker: str,
+        member: bool,
+    }
+    EditContact {
+        id: str,
+        name: str,
+    }
+    SaveContact {
+        id: str,
+        first: str,
+        last: str,
+    }
+    NewContact {
+        phone: str,
+        first: str,
+        last: str,
+        to_phone: Option<bool>,
+    }
+    SearchGifs(str)
+    MoreGifs
+    FormatComposer {
+        format: ComposerFormat,
+        start: u64,
+        end: u64,
+    }
+    CopyComposer {
+        start: u64,
+        end: u64,
+    }
+    CutComposer {
+        start: u64,
+        end: u64,
+    }
+    SelectComposerAll
+    PasteComposer
+    FetchGifAnimation {
+        id: str,
+        url: str,
+        extension: str,
+    }
+    SendGif(Gif)
+    React {
+        chat: str,
+        message: str,
+        emoji: str,
+    }
+    SetArchived(str, bool)
+    LeaveGroup {
+        chat: str,
+        archive: bool,
+    }
+    DeleteChat(str)
+    ClearChat(str)
+    SetPinned(str, bool)
+    SetMessagePinned {
+        chat: str,
+        message: str,
+        pinned: bool,
+    }
+    SetFavorite(str, bool)
+    ShowDialog(Dialog)
+    CloseDialog
+    ToggleSidebar
+    SetChatFilter(ChatFilter)
+    SetCallFilter(CallFilter)
+    SelectLabel(Option<str>)
+    RefreshCommunities
+    SelectCommunity(Option<str>)
+    OpenCommunity(str)
+    JoinCommunitySubgroup {
+        community: str,
+        subgroup: str,
+    }
+    SetChatLabels {
+        chat: str,
+        labels: Vec<str>,
+    }
+    CreateLabel {
+        name: str,
+        color_hex: str,
+    }
+    UpdateLabel {
+        id: str,
+        name: str,
+        color_hex: str,
+    }
+    DeleteLabel(str)
+    ShowArchived(bool)
+    ToggleStarred
+    ShowAllUnread(bool)
+    OpenUnreadIn {
+        account: AccountId,
+        chat: str,
+    }
+    MuteAllChannels(bool)
+    JoinGroup
+    StartNewGroup
+    ToggleNewGroupMember(str)
+    NewGroupNext
+    NewGroupBack
+    PickNewGroupPicture
+    RemoveNewGroupPicture
+    CreateGroup
+    FetchInviteLink(str)
+    CopyInviteLink(str)
+    ResetInviteLink(str)
+    AddGroupMembers
+    SetGroupPermission {
+        chat: str,
+        permission: zapfast_ui.group_admin.Permission,
+        members: bool,
+    }
+    ChangeGroupMember {
+        chat: str,
+        member: str,
+        change: zapfast_ui.group_admin.MemberChange,
+    }
+    KeepUnread(str)
+    FocusChatList
+    FocusSearch
+    FocusSettingsSearch
+    SearchSettings(str)
+    FocusComposer
+    SetShortcutHints(bool)
+    DismissChatLockHint
+    OpenLockedFolder
+    UnlockLockedFolder(str)
+    CreateChatLockCode(str)
+    MessageYourself
+    CloseLockedFolder
+    SetChatLockCode(Option<str>)
+    ScrollToBottom
+    ScrollPage(Scroll)
+    MessageCursor(ListStep)
+    FocusMessages
+    PointMessage(str)
+    OpenMessageMenu(str)
+    MessageMenuOpened
+    ScrollTo(str)
+    GoToReplied(str)
+    Search(str)
+    ShowUpdate
+    CloseUpdate
+    DownloadUpdate
+    InstallUpdate
+    SetTheme(str)
+    SetFont(str)
+    SetCustomTitlebar(bool)
+    SetInterfaceLanguage(Option<str>)
+    SetCustomTheme(str)
+    SetWallpaperColor(str)
+    SetWallpaperDoodles(bool)
+    PickWallpaperImage
+    RemoveWallpaperImage
+    ReloadThemes
+    OpenThemesFolder
+    SettingsChanged
+    SetAccountPrivacy {
+        kind: zapfast_ui.privacy.PrivacyKind,
+        choice: zapfast_ui.privacy.PrivacyChoice,
+    }
+    SetStartWithSystem(bool)
+    SetNotificationSound {
+        mention: bool,
+        sound: str,
+    }
+    PickNotificationSound {
+        mention: bool,
+    }
+    SetChatSound {
+        chat: str,
+        sound: Option<str>,
+    }
+    PickChatSound(str)
+    SetChatVoiceSpeed {
+        chat: str,
+        speed: Option<f32>,
+    }
+    SetDisappearingTimer {
+        chat: str,
+        seconds: u32,
+    }
+    PickDownloadFolder
+    SetProfile {
+        name: Option<str>,
+        about: Option<str>,
+    }
+    PickProfilePicture
+    EditGroupName(str)
+    CloseGroupName
+    SetGroupName {
+        chat: str,
+        name: str,
+    }
+    EditGroupDescription(str)
+    CloseGroupDescription
+    SetGroupDescription {
+        chat: str,
+        description: str,
+    }
+    PickGroupPicture(str)
+    RemoveGroupPicture(str)
+    SetDownloadFolder(Option<str>)
+    SetKeepChatsArchived(bool)
+    SetProxy(str)
+    SetPreferredDevice(DeviceKind, Option<str>)
+    PreviewSound(str)
+    ZoomBy(f32)
+    ResetZoom
+    PairWithPhone(str)
+    Unlink
+    LockApp
+    UnlockApp
+    ForgotAppPassword(bool)
+    UnlinkLockedApp
+    AppLockForm(Option<str>)
+    SubmitAppLockForm
+    SetAutoLock(str)
+    Reconnect
+    StartOverArchive
+    Quit
+    ShowWindow
+    HideWindow
+    CloseWindow
+    SwitchAccount(AccountId)
+    CycleAccount(i8)
+    AddAccount
+    CancelAddAccount
+    RemoveAccount(AccountId)
+    ClearMediaCache(AccountId)
+    SetAccountNotifications(AccountId, bool)
+    SetMuted(str, Option<i64>)
+    SetLocked(str, bool)
+    SendPending {
+        account: AccountId,
+        chat: str,
+        caption: str,
+        mentions: Vec<ComposerMention>,
+    }
+    RemovePending(u64)
+    SetPendingViewOnce(bool)
+    EditPicture(u64)
+    ApplyPictureEdit
+    CancelPictureEdit
+    ClearPending
+}
+
+priv fn test_picture_message(id: str, timestamp: i64) -> Message {
+    Message {
+        id: id.clone(),
+        timestamp: timestamp,
+        content: Content.Image { caption: .None, media: Media {}, motion: .None },
+    }
+}
+
+priv fn test_recipient(
+    id: str,
+    expected: bool,
+    delivered: Option<i64>,
+    read: Option<i64>,
+    played: Option<i64>,
+) -> Recipient {
+    Recipient {
+        id: id.clone(),
+        expected: expected,
+        delivered_at: delivered,
+        read_at: read,
+        played_at: played,
+    }
+}
+
+test "chat media files pictures, documents and links newest first" {
+    let rows: Vec<Message> = [
+        test_picture_message("old-photo", 10),
+        Message { id: "deleted", timestamp: 13, content: Content.Revoked },
+        Message { id: "plain", timestamp: 15, content: Content.text("no link") },
+        Message {
+            id: "bare",
+            timestamp: 17,
+            content: Content.text("https://a.b/c"),
+        },
+        test_picture_message("new-photo", 20),
+    ]
+    let listed = ChatMedia.collect("1@s.whatsapp.net", mut rows, 10)
+    assert listed.media.len() == 2
+    assert listed.media[0].id == "new-photo"
+    assert listed.media[1].id == "old-photo"
+    assert listed.links.len() == 1
+    assert listed.links[0].url == "https://a.b/c"
+    assert !listed.truncated()
+    let four: Vec<Message> = [
+        test_picture_message("a", 1),
+        test_picture_message("b", 2),
+        test_picture_message("c", 3),
+        test_picture_message("d", 4),
+    ]
+    let cut = ChatMedia.collect("1@s.whatsapp.net", mut four, 3)
+    assert cut.media.len() == 3
+    assert cut.media_truncated
+    assert !cut.docs_truncated && !cut.links_truncated
+}
+
+test "sticker and picture crops stay inside the picture" {
+    let crop = StickerCrop.centered(800, 600)
+    assert crop == StickerCrop { x: 100, y: 0, side: 600 }
+    assert crop.moved(-500, 40, 800, 600) == StickerCrop { x: 0, y: 0, side: 600 }
+    let small = crop.resized(200, 800, 600)
+    assert small == StickerCrop { x: 300, y: 200, side: 200 }
+    assert small.moved(1000, 1000, 800, 600) == StickerCrop { x: 600, y: 400, side: 200 }
+    assert small.resized(5000, 800, 600).side == 600
+    assert StickerCrop.centered(0, 0).side == 1
+
+    let full = PictureCrop.full(800, 600)
+    assert full == PictureCrop { x: 0, y: 0, width: 800, height: 600 }
+    let huge = PictureCrop { x: 900, y: 900, width: 4000, height: 4000 }
+    assert huge.clamped(800, 600) == full
+    let off = PictureCrop { x: 700, y: 500, width: 400, height: 300 }
+    assert off.clamped(800, 600) == PictureCrop { x: 400, y: 300, width: 400, height: 300 }
+    assert full.drag(.Left, 100, 0, 800, 600) == PictureCrop { x: 100, y: 0, width: 700, height: 600 }
+    assert full.drag(.TopLeft, 100, 50, 800, 600) == PictureCrop { x: 100, y: 50, width: 700, height: 550 }
+    assert full.drag(.Left, -100, 0, 800, 600) == full
+    assert full.drag(.Left, 1000, 0, 800, 600) == PictureCrop {
+        x: 800 - CROP_MIN_SIDE,
+        y: 0,
+        width: CROP_MIN_SIDE,
+        height: 600,
+    }
+    assert full.drag(.BottomRight, -1000, -1000, 800, 600) == PictureCrop {
+        x: 0,
+        y: 0,
+        width: CROP_MIN_SIDE,
+        height: CROP_MIN_SIDE,
+    }
+    let inner = PictureCrop { x: 100, y: 100, width: 200, height: 200 }
+    assert inner.drag(.Inside, 50, 25, 800, 600) == PictureCrop { x: 150, y: 125, width: 200, height: 200 }
+    assert inner.drag(.Inside, 1000, 1000, 800, 600) == PictureCrop { x: 600, y: 400, width: 200, height: 200 }
+    let turn = PictureCrop { x: 10, y: 5, width: 20, height: 10 }
+    let clockwise = turn.turned_clockwise(50)
+    assert clockwise == PictureCrop { x: 35, y: 10, width: 10, height: 20 }
+    assert clockwise.turned_counter_clockwise(50) == turn
+}
+
+test "drawing edits turn, reset and report their size" {
+    let edit = PictureEdit.new(0, .File("photo.jpg"), 800, 600)
+    assert edit.displayed_size() == (800, 600)
+    let turned = edit.turned(true)
+    assert turned.turns == 1
+    assert turned.displayed_size() == (600, 800)
+    assert turned.crop == PictureCrop.full(600, 800)
+    let round = turned.turned(true).turned(true).turned(true)
+    assert round.turns == 0
+    assert round.displayed_size() == (800, 600)
+    assert round.crop == PictureCrop.full(800, 600)
+    let left = edit.turned(false)
+    assert left.turns == 3
+    let reset = edit.turned(true).reset()
+    assert reset.turns == 0
+    assert reset.crop == PictureCrop.full(800, 600)
+}
+
+test "polls validate trimmed questions and distinct bounded answers" {
+    let draft = PollDraft {
+        question: " Lunch? ",
+        options: [" Pizza ", "Pasta"],
+        multiple: false,
+    }
+    if draft.validated() is .Ok(valid) {
+        assert valid.question == "Lunch?"
+        assert valid.options == ["Pizza", "Pasta"]
+        assert valid.selectable() == 1
+    } else {
+        assert false
+    }
+    let same = PollDraft {
+        question: "Where?",
+        options: ["Pizza", "Pizza"],
+        multiple: true,
+    }
+    assert same.validated() is .Err(.SameAnswers)
+    let short = PollDraft {
+        question: "Where?",
+        options: ["Here"],
+        multiple: true,
+    }
+    assert short.validated() is .Err(.Answers)
+    assert PollRefusal.of_written("Each answer must be different.") is .Some(.SameAnswers)
+    assert PollRefusal.of_written("other") is .None
+    let expanded = PollRefusal.written(.Answers)
+    assert expanded.contains("2–12")
+}
+
+test "message receipts sort each recipient into one list" {
+    let receipts = MessageReceipts {
+        chat: "g@g.us",
+        message: "m",
+        recipients: [
+            test_recipient("a", true, .Some(10), .Some(20), .None),
+            test_recipient("b", true, .Some(11), .Some(30), .None),
+            test_recipient("c", true, .Some(12), .None, .None),
+            test_recipient("d", true, .None, .None, .None),
+            test_recipient("e", true, .Some(13), .Some(14), .Some(15)),
+            test_recipient("f", false, .Some(16), .None, .None),
+        ],
+    }
+    assert receipts.audience_known()
+    let played = receipts.played()
+    assert played.len() == 1 && played[0].id == "e"
+    let read = receipts.read()
+    assert read.len() == 2 && read[0].id == "b" && read[1].id == "a"
+    let delivered = receipts.delivered()
+    assert delivered.len() == 2 && delivered[0].id == "f" && delivered[1].id == "c"
+    assert receipts.remaining() == 1
+    let unknown = MessageReceipts {
+        recipients: [test_recipient("a", false, .Some(1), .None, .None)],
+    }
+    assert !unknown.audience_known()
+    assert unknown.remaining() == 0
+}
+
+test "album items come from media and carousel cards" {
+    let picture = Content.Image {
+        caption: .None,
+        media: Media { path: .Some("/a.jpg") },
+        motion: .None,
+    }
+    let items = MediaItem.of_content("m1", 10, picture, .None, { p => p == "/a.jpg" }, "me", .None)
+    assert items.len() == 1
+    assert !items[0].video
+    assert items[0].path is .Some("/a.jpg")
+    let card = InteractiveCard {
+        image: .Some(Media { path: .Some("/main.jpg") }),
+        carousel: [
+            InteractiveCard { image: .Some(Media { path: .Some("/second.jpg") }) },
+            InteractiveCard { image: .Some(Media { path: .Some("/notes.pdf") }) },
+        ],
+    }
+    let items = MediaItem.of_content(
+        "m2",
+        20,
+        .Interactive { text: "", card: .Some(card) },
+        .None,
+        { p => p != "/missing.jpg" },
+        "me",
+        .None,
+    )
+    assert items.len() == 2
+    assert items[0].card is .None
+    assert items[1].card is .Some(0)
+    assert items[1].path is .Some("/second.jpg")
+}
+
+test "gallery files and forwarding limits" {
+    assert gallery_file("photo.JPG") is .Some(.Photo)
+    assert gallery_file("clip.mp4") is .Some(.Video)
+    assert gallery_file("anim.gif") is .None
+    assert gallery_kind_for_path("/tmp/photo.webp") is .Some(.Photo)
+    assert forward_limit(false) == 5
+    assert forward_limit(true) == 1
+    assert ComposerFormat.Bold.marker() == "*"
+    assert ComposerFormat.Monospace.marker() == "```"
+    assert ReplyTarget { id: "m", chat: .Some("g@g.us") }.source_chat("p@s.whatsapp.net") == "g@g.us"
+    assert ReplyTarget { id: "m" }.source_chat("p@s.whatsapp.net") == "p@s.whatsapp.net"
+}

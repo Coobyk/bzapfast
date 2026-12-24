@@ -1,0 +1,644 @@
+//! Where ZapFast keeps its files.
+//!
+//! Ported from `src/paths.rs`: the pure layout rules — directory and file
+//! names, account folders, and the migration plan that moves a single-account
+//! layout into `accounts/1/`. All strings here are layout paths computed by
+//! pure functions.
+//!
+//! Skipped from the Rust module (kept in the worker): `AppDirs::discover` and
+//! `ProjectDirs` platform lookup, `ensure` and permission changes, every
+//! filesystem probe (`exists`, `is_dir`, `try_exists`), the renames and
+//! directory creation, and `archive::copy_archive_key` keyring access. The
+//! migration functions take a [`LegacyProbe`] describing what the caller
+//! found and return an [`Adoption`] decision.
+
+namespace zapfast_ui.paths
+
+/// The first account folder.
+pub const FIRST_ACCOUNT_ID: str = "1"
+
+/// Earlier app names adopted at start-up, newest first.
+pub const PREVIOUS_NAMES: [str; 2] = ["fastsapp", "fastwhatsapp"]
+
+/// Database files moved from a single-account layout, side files first so a
+/// database is only moved after its write-ahead log.
+pub const DATABASES: [str; 8] = [
+    "session.db-wal",
+    "session.db-shm",
+    "session.db-journal",
+    "session.db",
+    "archive.db-wal",
+    "archive.db-shm",
+    "archive.db-journal",
+    "archive.db",
+]
+
+/// Wallpaper image extensions moved from the state directory.
+pub const WALLPAPER_EXTENSIONS: [str; 4] = ["jpg", "png", "webp", "gif"]
+
+/// Directory names used when no platform directory is available.
+pub const FALLBACK_CONFIG: str = "zapfast-config"
+pub const FALLBACK_STATE: str = "zapfast-state"
+pub const FALLBACK_CACHE: str = "zapfast-cache"
+pub const FALLBACK_RUNTIME: str = "zapfast-run"
+
+/// The application's standard directories.
+@derive(Eq)
+pub struct AppDirs {
+    pub config: str = ""
+    pub state: str = ""
+    pub cache: str = ""
+    /// Per-user directory for the single-instance lock and control socket.
+    pub runtime: str = ""
+}
+
+/// Per-account session, archive, stickers, and caches.
+@derive(Eq)
+pub struct AccountDirs {
+    pub id: str = ""
+    pub state: str = ""
+    pub cache: str = ""
+}
+
+/// One rename the caller should perform, source then destination.
+@derive(Eq)
+pub struct PathMove {
+    pub from: str = ""
+    pub to: str = ""
+}
+
+/// What the caller found on disk before a single-account migration.
+@derive(Eq)
+pub struct LegacyProbe {
+    /// File names found at the root of the state directory.
+    pub state_files: Vec<str> = []
+    /// Whether `state/stickers` exists at the root.
+    pub saved_stickers: bool = false
+    /// File names already present at `accounts/1/state`.
+    pub dest_files: Vec<str> = []
+    /// Whether `accounts/1/state/stickers` already exists.
+    pub dest_saved_stickers: bool = false
+}
+
+/// The plan for moving a single-account layout into `accounts/1/`.
+@derive(Eq)
+pub struct MovePlan {
+    pub dest: AccountDirs = AccountDirs {}
+    /// Database file names to rename into the account's state folder.
+    pub databases: Vec<str> = []
+    /// Archive whose keyring key must be copied before moving, if present.
+    pub key_source: Option<str> = .None
+    /// The destination archive the key belongs to.
+    pub key_dest: str = ""
+    /// Directory renames, caches and saved stickers.
+    pub directories: Vec<PathMove> = []
+    /// Wallpaper file renames, one per extension.
+    pub wallpapers: Vec<PathMove> = []
+}
+
+/// What start-up should do with a single-account layout.
+@derive(Eq)
+pub enum Adoption {
+    /// A linked account folder already exists; leave the older root files
+    /// alone, as an older ZapFast may still be installed.
+    LeaveAlone,
+    /// Two setups are in the way. Nothing moves; the argument is the first
+    /// blocker's path.
+    Blocked(str),
+    /// Safe to move; the plan lists what to move and in what order.
+    Move(MovePlan),
+}
+
+/// Whether `value` is a safe account folder name: one or more digits, no
+/// leading zero, so it cannot be absolute or climb out of `accounts/`.
+pub fn is_safe_account_id(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let first = value.byte(0)
+    if first < '0' || first > '9' || first == '0' {
+        return false
+    }
+    let i: u64 = 1
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Places all data under one directory for tests and temporary runs.
+pub fn AppDirs.under(root: str) -> AppDirs {
+    AppDirs {
+        config: std.path.join(root, "config"),
+        state: std.path.join(root, "state"),
+        cache: std.path.join(root, "cache"),
+        runtime: std.path.join(root, "run"),
+    }
+}
+
+/// Locations used when the platform directories cannot be discovered.
+pub fn fallback(root: str) -> AppDirs {
+    AppDirs {
+        config: std.path.join(root, FALLBACK_CONFIG),
+        state: std.path.join(root, FALLBACK_STATE),
+        cache: std.path.join(root, FALLBACK_CACHE),
+        runtime: std.path.join(root, FALLBACK_RUNTIME),
+    }
+}
+
+pub fn AppDirs.settings_file(d: AppDirs) -> str {
+    std.path.join(d.config, "settings.json")
+}
+
+/// Ordered list of account ids and the active one.
+pub fn AppDirs.accounts_file(d: AppDirs) -> str {
+    std.path.join(d.config, "accounts.json")
+}
+
+/// Builds an account's folders after the caller checked the id.
+priv fn account_dirs(dirs: AppDirs, id: str) -> AccountDirs {
+    AccountDirs {
+        id: id.clone(),
+        state: std.path.join(std.path.join(dirs.state, "accounts"), id),
+        cache: std.path.join(std.path.join(dirs.cache, "accounts"), id),
+    }
+}
+
+/// The folders for a linked account, or `None` when the id is not a safe
+/// folder name (the Rust code asserts on the same rule).
+pub fn AppDirs.account(d: AppDirs, id: str) -> Option<AccountDirs> {
+    if !is_safe_account_id(id) {
+        return .None
+    }
+    .Some(account_dirs(d, id))
+}
+
+/// Session files at the app root, used by tests that have not moved into
+/// `accounts/<id>/`.
+pub fn AppDirs.as_account(d: AppDirs) -> AccountDirs {
+    AccountDirs {
+        id: FIRST_ACCOUNT_ID,
+        state: d.state.clone(),
+        cache: d.cache.clone(),
+    }
+}
+
+/// whatsapp-rust device identity and Signal state.
+pub fn AppDirs.session_db(d: AppDirs) -> str {
+    std.path.join(d.state, "session.db")
+}
+
+/// Local message archive.
+pub fn AppDirs.archive_db(d: AppDirs) -> str {
+    std.path.join(d.state, "archive.db")
+}
+
+/// Current-run log, replaced at startup.
+pub fn AppDirs.log_file(d: AppDirs) -> str {
+    std.path.join(d.state, "zapfast.log")
+}
+
+/// Panic log written before process exit.
+pub fn AppDirs.panic_log(d: AppDirs) -> str {
+    std.path.join(d.state, "panic.log")
+}
+
+/// Downloaded attachments keyed by message id.
+pub fn AppDirs.media_cache_dir(d: AppDirs) -> str {
+    std.path.join(d.cache, "media")
+}
+
+/// Profile pictures keyed by chat.
+pub fn AppDirs.avatar_cache_dir(d: AppDirs) -> str {
+    std.path.join(d.cache, "avatars")
+}
+
+/// Recent phone stickers keyed by file hash.
+pub fn AppDirs.sticker_cache_dir(d: AppDirs) -> str {
+    std.path.join(d.cache, "stickers")
+}
+
+/// Saved stickers keyed by content hash. User data, not cache.
+pub fn AppDirs.saved_sticker_dir(d: AppDirs) -> str {
+    std.path.join(d.state, "stickers")
+}
+
+/// ZapFast's copy of the chosen chat wallpaper image.
+pub fn AppDirs.wallpaper_file(d: AppDirs, extension: str) -> str {
+    std.path.join(d.state, "wallpaper.${extension}")
+}
+
+/// Cached profile-picture path. `full` selects the info-dialog size.
+pub fn AppDirs.avatar_file(d: AppDirs, id: str, full: bool) -> str {
+    std.path.join(d.avatar_cache_dir(), avatar_filename(id, full))
+}
+
+pub fn AccountDirs.session_db(d: AccountDirs) -> str {
+    std.path.join(d.state, "session.db")
+}
+
+pub fn AccountDirs.archive_db(d: AccountDirs) -> str {
+    std.path.join(d.state, "archive.db")
+}
+
+pub fn AccountDirs.settings_file(d: AccountDirs) -> str {
+    std.path.join(d.state, "settings.json")
+}
+
+pub fn AccountDirs.media_cache_dir(d: AccountDirs) -> str {
+    std.path.join(d.cache, "media")
+}
+
+pub fn AccountDirs.avatar_cache_dir(d: AccountDirs) -> str {
+    std.path.join(d.cache, "avatars")
+}
+
+pub fn AccountDirs.sticker_cache_dir(d: AccountDirs) -> str {
+    std.path.join(d.cache, "stickers")
+}
+
+pub fn AccountDirs.saved_sticker_dir(d: AccountDirs) -> str {
+    std.path.join(d.state, "stickers")
+}
+
+pub fn AccountDirs.wallpaper_file(d: AccountDirs, extension: str) -> str {
+    std.path.join(d.state, "wallpaper.${extension}")
+}
+
+pub fn AccountDirs.avatar_file(d: AccountDirs, id: str, full: bool) -> str {
+    std.path.join(d.avatar_cache_dir(), avatar_filename(id, full))
+}
+
+/// Profile-picture file name: only ASCII alphanumerics survive, everything
+/// else becomes `_`, so an id cannot name a folder or another extension.
+priv fn avatar_filename(id: str, full: bool) -> str {
+    let stem: str = ""
+    for c in id.chars() {
+        if is_ascii_letter_or_digit(c) {
+            stem.push_scalar(c)
+        } else {
+            stem.push_scalar('_')
+        }
+    }
+    if full {
+        return "${stem}-full.jpg"
+    }
+    "${stem}.jpg"
+}
+
+priv fn is_ascii_letter_or_digit(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Private directory for the instance lock and control channel.
+///
+/// Uses the Flatpak runtime directory when there is one (`runtime_parent`
+/// plus the id under `app/`), then the project's runtime directory, and
+/// otherwise a sibling `.run` folder beside the state directory — never
+/// inside it, because the state directory must not exist before an earlier
+/// name's data is adopted.
+pub fn runtime_dir(
+    flatpak_id: Option<str>,
+    runtime_parent: Option<str>,
+    runtime: Option<str>,
+    state: str,
+) -> str {
+    if flatpak_id is .Some(id) {
+        if runtime_parent is .Some(base) {
+            return std.path.join(std.path.join(base, "app"), id)
+        }
+    }
+    if runtime is .Some(dir) {
+        return dir.clone()
+    }
+    let name = "${file_name(state)}.run"
+    let parent = parent_dir(state)
+    if parent.is_empty() {
+        return name
+    }
+    std.path.join(parent, name)
+}
+
+/// Directory pairs moved when adopting an earlier app name: configuration,
+/// state, and cache, in that order.
+pub fn adopt_previous_moves(old: AppDirs, new: AppDirs) -> Vec<PathMove> {
+    let moves = Vec.new<PathMove>()
+    moves.push(PathMove { from: old.config.clone(), to: new.config.clone() })
+    moves.push(PathMove { from: old.state.clone(), to: new.state.clone() })
+    moves.push(PathMove { from: old.cache.clone(), to: new.cache.clone() })
+    moves
+}
+
+/// Database files present at the root, in the order they must move.
+pub fn pending_databases(present: Vec<str>) -> Vec<str> {
+    let pending = Vec.new<str>()
+    for name in DATABASES {
+        if present.contains(name) {
+            pending.push(name.clone())
+        }
+    }
+    pending
+}
+
+/// Directories with existing files that would be overwritten by a move.
+pub fn destination_blockers(
+    dest: AccountDirs,
+    pending: Vec<str>,
+    probe: LegacyProbe,
+) -> Vec<str> {
+    let blocked = Vec.new<str>()
+    for name in pending {
+        if probe.dest_files.contains(name) {
+            blocked.push(std.path.join(dest.state, name))
+        }
+    }
+    if probe.saved_stickers && probe.dest_saved_stickers {
+        blocked.push(dest.saved_sticker_dir())
+    }
+    blocked
+}
+
+/// Decides what start-up does with a single-account layout.
+///
+/// The archive is the only copy of the history, so nothing moves unless all
+/// of it can: a file already waiting at the destination stops the move
+/// before anything changes, and an encrypted archive's key is copied to the
+/// new folder's identity before the archive moves. When the account folder
+/// already holds a linked session, the root files stay as they are.
+pub fn plan_single_account(dirs: AppDirs, probe: LegacyProbe) -> Adoption {
+    let pending = pending_databases(probe.state_files.clone())
+    let dest = account_dirs(dirs, FIRST_ACCOUNT_ID)
+    if !pending.is_empty() && probe.dest_files.contains("session.db") {
+        return .LeaveAlone
+    }
+    if !pending.is_empty() {
+        let blockers = destination_blockers(dest.clone(), pending.clone(), probe.clone())
+        if blockers.len() > 0 {
+            return .Blocked(blockers[0].clone())
+        }
+    }
+    let key_source: Option<str> = if pending.contains("archive.db") {
+        Option.Some(dirs.archive_db())
+    } else {
+        Option.None
+    }
+    let directories = Vec.new<PathMove>()
+    directories.push(PathMove {
+        from: dirs.saved_sticker_dir(),
+        to: dest.saved_sticker_dir(),
+    })
+    directories.push(PathMove {
+        from: dirs.media_cache_dir(),
+        to: dest.media_cache_dir(),
+    })
+    directories.push(PathMove {
+        from: dirs.avatar_cache_dir(),
+        to: dest.avatar_cache_dir(),
+    })
+    directories.push(PathMove {
+        from: dirs.sticker_cache_dir(),
+        to: dest.sticker_cache_dir(),
+    })
+    let wallpapers = Vec.new<PathMove>()
+    for extension in WALLPAPER_EXTENSIONS {
+        wallpapers.push(PathMove {
+            from: dirs.wallpaper_file(extension),
+            to: dest.wallpaper_file(extension),
+        })
+    }
+    .Move(MovePlan {
+        dest: dest,
+        databases: pending,
+        key_source: key_source,
+        key_dest: dest.archive_db(),
+        directories: directories,
+        wallpapers: wallpapers,
+    })
+}
+
+priv fn is_separator(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+/// The last path component, as `Path::file_name` would return it.
+priv fn file_name(path: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if is_separator(path.byte(i)) {
+            start = i + 1
+        }
+        i += 1
+    }
+    path[start..].clone()
+}
+
+/// Everything before the last path component, without trailing separators.
+priv fn parent_dir(path: str) -> str {
+    let end = path.len()
+    while end > 0 && is_separator(path.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let at = end
+    while at > 0 {
+        at -= 1
+        if is_separator(path.byte(at)) {
+            let stop = at
+            while stop > 0 && is_separator(path.byte(stop - 1)) {
+                stop -= 1
+            }
+            if stop == 0 {
+                if at == 0 {
+                    return path[0..1].clone()
+                }
+                return ""
+            }
+            return path[0..stop].clone()
+        }
+    }
+    ""
+}
+
+test "root layout and app file names" {
+    let dirs = AppDirs.under("/tmp/app")
+    assert dirs.config == "/tmp/app/config"
+    assert dirs.state == "/tmp/app/state"
+    assert dirs.cache == "/tmp/app/cache"
+    assert dirs.runtime == "/tmp/app/run"
+    assert dirs.settings_file() == "/tmp/app/config/settings.json"
+    assert dirs.accounts_file() == "/tmp/app/config/accounts.json"
+    assert dirs.session_db() == "/tmp/app/state/session.db"
+    assert dirs.archive_db() == "/tmp/app/state/archive.db"
+    assert dirs.log_file() == "/tmp/app/state/zapfast.log"
+    assert dirs.panic_log() == "/tmp/app/state/panic.log"
+    assert dirs.media_cache_dir() == "/tmp/app/cache/media"
+    assert dirs.avatar_cache_dir() == "/tmp/app/cache/avatars"
+    assert dirs.sticker_cache_dir() == "/tmp/app/cache/stickers"
+    assert dirs.saved_sticker_dir() == "/tmp/app/state/stickers"
+    assert dirs.wallpaper_file("png") == "/tmp/app/state/wallpaper.png"
+}
+
+test "fallback names sit under the current directory" {
+    let dirs = fallback("/work")
+    assert dirs.config == "/work/zapfast-config"
+    assert dirs.state == "/work/zapfast-state"
+    assert dirs.cache == "/work/zapfast-cache"
+    assert dirs.runtime == "/work/zapfast-run"
+}
+
+test "account folders are nested and ids are safe" {
+    let dirs = AppDirs.under("/data")
+    assert is_safe_account_id("1")
+    assert is_safe_account_id("42")
+    assert !is_safe_account_id("")
+    assert !is_safe_account_id("0")
+    assert !is_safe_account_id("01")
+    assert !is_safe_account_id("1/2")
+    assert !is_safe_account_id("../2")
+    assert !is_safe_account_id("a1")
+    assert dirs.account("../2").is_none()
+    let account = dirs.account("7") ?? AccountDirs {}
+    assert account.id == "7"
+    assert account.state == "/data/state/accounts/7"
+    assert account.cache == "/data/cache/accounts/7"
+    assert account.session_db() == "/data/state/accounts/7/session.db"
+    assert account.archive_db() == "/data/state/accounts/7/archive.db"
+    assert account.settings_file() == "/data/state/accounts/7/settings.json"
+    assert account.media_cache_dir() == "/data/cache/accounts/7/media"
+    assert account.avatar_cache_dir() == "/data/cache/accounts/7/avatars"
+    assert account.sticker_cache_dir() == "/data/cache/accounts/7/stickers"
+    assert account.saved_sticker_dir() == "/data/state/accounts/7/stickers"
+    assert account.wallpaper_file("webp") == "/data/state/accounts/7/wallpaper.webp"
+}
+
+test "root account layout points at the root itself" {
+    let dirs = AppDirs.under("/data")
+    let account = dirs.as_account()
+    assert account.id == "1"
+    assert account.state == "/data/state"
+    assert account.cache == "/data/cache"
+    assert account.session_db() == "/data/state/session.db"
+}
+
+test "avatar file names sanitize the chat id" {
+    let dirs = AppDirs.under("/data")
+    assert dirs.avatar_file("alice", false) == "/data/cache/avatars/alice.jpg"
+    assert dirs.avatar_file("alice", true) == "/data/cache/avatars/alice-full.jpg"
+    assert dirs.avatar_file("a@b.c/d", false) == "/data/cache/avatars/a_b_c_d.jpg"
+    let account = dirs.account("3") ?? AccountDirs {}
+    assert account.avatar_file("43@lid", true) == "/data/cache/accounts/3/avatars/43_lid-full.jpg"
+}
+
+test "runtime directory follows flatpak, then runtime, then state" {
+    let flatpak = runtime_dir(.Some("me.paolino.ZapFast"), .Some("/run/user/1000"), .Some("/ignored"), "/home/u/.local/state/zapfast")
+    assert flatpak == "/run/user/1000/app/me.paolino.ZapFast"
+    let runtime = runtime_dir(.None, .Some("/run/user/1000"), .Some("/run/user/1000/zapfast"), "/home/u/.local/state/zapfast")
+    assert runtime == "/run/user/1000/zapfast"
+    let sibling = runtime_dir(.None, .None, .None, "/home/u/.local/state/zapfast")
+    assert sibling == "/home/u/.local/state/zapfast.run"
+    let bare = runtime_dir(.None, .None, .None, "zapfast")
+    assert bare == "zapfast.run"
+}
+
+test "pending databases keep the side-file-first order" {
+    let pending = pending_databases(["archive.db", "session.db", "session.db-wal", "other.txt"])
+    assert pending.len() == 3
+    assert pending[0] == "session.db-wal"
+    assert pending[1] == "session.db"
+    assert pending[2] == "archive.db"
+}
+
+test "single-account plan moves databases, caches and wallpapers" {
+    let dirs = AppDirs.under("/data")
+    let probe = LegacyProbe {
+        state_files: ["session.db", "archive.db", "archive.db-wal", "wallpaper.png"],
+    }
+    let adoption = plan_single_account(dirs.clone(), probe)
+    let plan = match adoption {
+        .Move(p) => p,
+        _ => MovePlan {},
+    }
+    assert plan.databases.len() == 3
+    assert plan.databases[0] == "session.db"
+    assert plan.databases[1] == "archive.db-wal"
+    assert plan.databases[2] == "archive.db"
+    assert plan.key_source == .Some("/data/state/archive.db")
+    assert plan.key_dest == "/data/state/accounts/1/archive.db"
+    assert plan.dest.state == "/data/state/accounts/1"
+    assert plan.directories.len() == 4
+    assert plan.directories[0].from == "/data/state/stickers"
+    assert plan.directories[0].to == "/data/state/accounts/1/stickers"
+    assert plan.directories[1].from == "/data/cache/media"
+    assert plan.directories[1].to == "/data/cache/accounts/1/media"
+    assert plan.wallpapers.len() == 4
+    assert plan.wallpapers[0].from == "/data/state/wallpaper.jpg"
+    assert plan.wallpapers[0].to == "/data/state/accounts/1/wallpaper.jpg"
+    assert plan.wallpapers[1].from == "/data/state/wallpaper.png"
+    assert plan.wallpapers[1].to == "/data/state/accounts/1/wallpaper.png"
+}
+
+test "a linked account folder wins and leaves root files alone" {
+    let dirs = AppDirs.under("/data")
+    let probe = LegacyProbe {
+        state_files: ["session.db", "archive.db"],
+        dest_files: ["session.db", "archive.db"],
+        dest_saved_stickers: true,
+        saved_stickers: true,
+    }
+    let adoption = plan_single_account(dirs, probe)
+    assert adoption == .LeaveAlone
+}
+
+test "something in the way blocks the move" {
+    let dirs = AppDirs.under("/data")
+    let probe = LegacyProbe {
+        state_files: ["session.db", "archive.db"],
+        dest_files: ["archive.db"],
+    }
+    let adoption = plan_single_account(dirs.clone(), probe)
+    assert adoption == .Blocked("/data/state/accounts/1/archive.db")
+    let stickers = LegacyProbe {
+        state_files: ["session.db"],
+        saved_stickers: true,
+        dest_saved_stickers: true,
+    }
+    let adoption = plan_single_account(dirs, stickers)
+    assert adoption == .Blocked("/data/state/accounts/1/stickers")
+}
+
+test "no root files means nothing to move and no key copy" {
+    let dirs = AppDirs.under("/data")
+    let probe = LegacyProbe {
+        state_files: ["settings.json"],
+        dest_files: ["session.db"],
+    }
+    let adoption = plan_single_account(dirs, probe)
+    let plan = match adoption {
+        .Move(p) => p,
+        _ => MovePlan {},
+    }
+    assert plan.databases.len() == 0
+    assert plan.key_source is .None
+}
+
+test "adopting previous names moves config, state and cache in order" {
+    assert PREVIOUS_NAMES[0] == "fastsapp"
+    assert PREVIOUS_NAMES[1] == "fastwhatsapp"
+    let old = AppDirs.under("/old")
+    let new = AppDirs.under("/new")
+    let moves = adopt_previous_moves(old, new)
+    assert moves.len() == 3
+    assert moves[0].from == "/old/config"
+    assert moves[0].to == "/new/config"
+    assert moves[1].from == "/old/state"
+    assert moves[1].to == "/new/state"
+    assert moves[2].from == "/old/cache"
+    assert moves[2].to == "/new/cache"
+}

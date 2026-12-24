@@ -1,0 +1,256 @@
+//! The desktop's light or dark preference on Linux, and how an appearance
+//! choice resolves to one.
+//!
+//! Ported from `src/appearance.rs` and the resolution in `src/settings.rs`
+//! and `src/app.rs`: the portal's `org.freedesktop.appearance color-scheme`
+//! value, its preference rule, the once-per-change wake, and the choice,
+//! cached-palette and system resolution.
+//!
+//! The D-Bus watcher (`zbus`), its background thread, and applying a palette
+//! to the window stay native; this is the data and its rules.
+
+namespace zapfast_ui.appearance
+
+/// The desktop's colour scheme as the portal reports it, or unknown before
+/// it has answered.
+@derive(Copy, Eq)
+pub enum Scheme {
+    Unknown,
+    Dark,
+    Light,
+}
+
+/// The portal's setting name and key.
+pub const NAMESPACE: str = "org.freedesktop.appearance"
+pub const KEY: str = "color-scheme"
+
+/// The appearance choices Settings offers, on every platform.
+@derive(Copy, Eq)
+pub enum ThemeChoice {
+    Dark,
+    Light,
+    System,
+    Messages,
+}
+
+/// Every choice, in the order Settings lists them.
+pub fn theme_choices() -> Vec<ThemeChoice> {
+    [.System, .Light, .Dark, .Messages]
+}
+
+/// The choice's name. "Messages" is the theme's own name and stays; the
+/// others are translated by the interface.
+pub fn ThemeChoice.label(choice: ThemeChoice) -> str {
+    match choice {
+        .Dark => "Dark",
+        .Light => "Light",
+        .System => "Follow system",
+        .Messages => "Messages",
+    }
+}
+
+/// What a choice asks the window to follow.
+@derive(Copy, Eq)
+pub enum AppearancePreference {
+    Dark,
+    Light,
+    System,
+}
+
+/// A fixed choice decides; "Follow system" and Messages follow the desktop.
+pub fn ThemeChoice.preference(choice: ThemeChoice) -> AppearancePreference {
+    match choice {
+        .Dark => .Dark,
+        .Light => .Light,
+        .System | .Messages => .System,
+    }
+}
+
+/// A cached custom or Omarchy palette carries its own dark/light and decides
+/// before the choice, so an offline cache keeps the last usable appearance.
+pub fn resolved_preference(
+    choice: ThemeChoice,
+    cached_palette_dark: Option<bool>,
+) -> AppearancePreference {
+    if cached_palette_dark is .Some(dark) {
+        if dark {
+            .Dark
+        } else {
+            .Light
+        }
+    } else {
+        choice.preference()
+    }
+}
+
+/// The dark appearance a choice resolves to. A cached palette decides first;
+/// otherwise a fixed choice wins, and "Follow system" takes the desktop's
+/// answer, or `fallback_dark` while the desktop has not answered.
+pub fn resolve(
+    choice: ThemeChoice,
+    cached_palette_dark: Option<bool>,
+    system: Option<bool>,
+    fallback_dark: bool,
+) -> bool {
+    match resolved_preference(choice, cached_palette_dark) {
+        .Dark => true,
+        .Light => false,
+        .System => system ?? fallback_dark,
+    }
+}
+
+/// The portal's value: 1 prefers dark, 2 prefers light, 0 states no
+/// preference, which desktops draw light.
+pub fn stored(value: u32) -> Scheme {
+    if value == 1 {
+        .Dark
+    } else {
+        .Light
+    }
+}
+
+/// The one or two variants a portal value can be wrapped in.
+@derive(Eq)
+pub enum PortalValue {
+    Number(u32),
+    Text(str),
+    Nested(PortalValue),
+}
+
+/// Unwraps the number from the one or two variants it arrives in.
+pub fn color_scheme(value: PortalValue) -> Option<u32> {
+    match value {
+        .Number(n) => .Some(n),
+        .Nested(inner) => color_scheme(inner),
+        .Text(_) => .None,
+    }
+}
+
+/// The latest preference the portal reported.
+@derive(Copy, Eq)
+pub struct SystemAppearance {
+    pub scheme: Scheme = .Unknown,
+}
+
+pub fn new() -> SystemAppearance {
+    SystemAppearance {}
+}
+
+/// A desktop that always prefers `dark`, for tests elsewhere.
+pub fn SystemAppearance.fixed(dark: bool) -> SystemAppearance {
+    SystemAppearance {
+        scheme: if dark { .Dark } else { .Light },
+    }
+}
+
+/// Whether the desktop prefers dark, once the portal has answered.
+pub fn SystemAppearance.dark(a: SystemAppearance) -> Option<bool> {
+    match a.scheme {
+        .Dark => .Some(true),
+        .Light => .Some(false),
+        .Unknown => .None,
+    }
+}
+
+/// Stores a new portal answer, saying whether the window should wake: true
+/// only when the answer changed.
+pub fn SystemAppearance.publish(mut a: SystemAppearance, value: u32) -> bool {
+    let next = stored(value)
+    if a.scheme == next {
+        return false
+    }
+    a.scheme = next
+    true
+}
+
+/// Like `resolve`, taking the answer from the appearance state.
+pub fn resolve_with_appearance(
+    choice: ThemeChoice,
+    cached_palette_dark: Option<bool>,
+    appearance: SystemAppearance,
+    fallback_dark: bool,
+) -> bool {
+    resolve(choice, cached_palette_dark, appearance.dark(), fallback_dark)
+}
+
+test "the portal's answer is read through either wrapping" {
+    assert color_scheme(.Number(1)) == .Some(1)
+    assert color_scheme(.Nested(.Number(2))) == .Some(2)
+    assert color_scheme(.Nested(.Nested(.Number(0)))) == .Some(0)
+    assert color_scheme(.Text("dark")) is .None
+}
+
+test "no preference is drawn light" {
+    assert stored(1) == .Dark
+    assert stored(2) == .Light
+    assert stored(0) == .Light
+}
+
+test "a change wakes the window once" {
+    let appearance = new()
+    let woken: u64 = 0
+    if appearance.publish(1) {
+        woken += 1
+    }
+    if appearance.publish(1) {
+        woken += 1
+    }
+    if appearance.publish(2) {
+        woken += 1
+    }
+    assert woken == 2
+    assert appearance.dark() == .Some(false)
+    assert appearance.scheme == .Light
+}
+
+test "an unanswered portal reports no preference" {
+    let appearance = new()
+    assert appearance.dark() is .None
+    assert SystemAppearance.fixed(true).dark() == .Some(true)
+    assert SystemAppearance.fixed(false).dark() == .Some(false)
+}
+
+test "follow system takes the desktop's preference and a fixed choice wins" {
+    let dark_desktop = SystemAppearance.fixed(true)
+    let light_desktop = SystemAppearance.fixed(false)
+    // Follow system follows the portal, for the palette and egui alike.
+    assert resolve_with_appearance(.System, .None, dark_desktop, false)
+    assert !resolve_with_appearance(.System, .None, light_desktop, true)
+    // Fixed choices ignore the desktop.
+    assert !resolve_with_appearance(.Light, .None, dark_desktop, true)
+    assert resolve_with_appearance(.Dark, .None, light_desktop, false)
+    // Messages follows the system's appearance, as Messages does.
+    assert resolve_with_appearance(.Messages, .None, dark_desktop, false)
+    assert !resolve_with_appearance(.Messages, .None, light_desktop, true)
+}
+
+test "before the portal answers follow system falls back" {
+    let unanswered = new()
+    assert resolve_with_appearance(.System, .None, unanswered, true)
+    assert !resolve_with_appearance(.System, .None, unanswered, false)
+    // A fixed choice does not wait for the portal.
+    assert resolve_with_appearance(.Dark, .None, unanswered, false)
+}
+
+test "a cached palette decides before the choice" {
+    // An Omarchy or custom palette cached dark stays dark while the choice
+    // says Light, so a missing file does not flip the window.
+    assert resolve(.Light, .Some(true), .Some(false), false)
+    assert !resolve(.Dark, .Some(false), .Some(true), true)
+    assert resolved_preference(.Light, .Some(true)) == .Dark
+    assert resolved_preference(.Dark, .Some(false)) == .Light
+    assert resolved_preference(.System, .None) == .System
+}
+
+test "settings offers every choice with its label" {
+    let choices = theme_choices()
+    assert choices.len() == 4
+    assert choices[0] == .System
+    assert choices[1] == .Light
+    assert choices[2] == .Dark
+    assert choices[3] == .Messages
+    assert ThemeChoice.System.label() == "Follow system"
+    assert ThemeChoice.Light.label() == "Light"
+    assert ThemeChoice.Dark.label() == "Dark"
+    assert ThemeChoice.Messages.label() == "Messages"
+}

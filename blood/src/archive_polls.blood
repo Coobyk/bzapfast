@@ -1,0 +1,312 @@
+//! Poll vote records, the latest-vote rule and the window's selection rule.
+//!
+//! Ported from `src/archive/polls.rs` and the selection helper in
+//! `src/ui/polls.rs`. Each voter keeps only their latest vote: a replayed or
+//! delayed older vote must never undo a newer selection or a withdrawal, and
+//! a decrypted vote fills in a pending one only while it is still pending.
+//!
+//! The SQLite side of `src/archive/polls.rs` stays in the Rust archive for
+//! now: the tables and triggers (`SCHEMA`), the `polls` key rows and their
+//! secret (`save_poll` / `poll_key` carry a creator and encryption key and
+//! are not represented here), the joins that require a poll message and a
+//! known parent, and the transaction/result plumbing. `Polls::known` stands
+//! in for the poll parent join so the queue order and pending filter can be
+//! tested in memory.
+
+namespace zapfast_ui.archive_polls
+
+/// One row of the `poll_votes` table.
+pub struct PollVote {
+    pub chat: str = ""
+    pub poll: str = ""
+    pub voter: str = ""
+    /// Original wire identity, retained for vote decryption across LID migration.
+    pub sender: str = ""
+    pub update_id: str = ""
+    pub at: i64 = 0
+    pub from_me: bool = false
+    pub choices: Option<Vec<u64>> = .None
+    pub encrypted: Option<Vec<u8>> = .None
+    /// Stands in for the `attempted` column: a pending vote is tried once
+    /// until a reconnect resets it.
+    pub attempted: bool = false
+}
+
+/// A known poll parent, standing in for the join on `polls` and `messages`.
+pub struct PollKey {
+    pub chat: str = ""
+    pub id: str = ""
+}
+
+/// The votes kept in memory, plus the parents known to exist.
+pub struct Polls {
+    pub votes: Vec<PollVote> = []
+    pub known: Vec<PollKey> = []
+}
+
+fn poll_known(p: Polls, chat: str, poll: str) -> bool {
+    for key in p.known {
+        if key.chat == chat && key.id == poll {
+            return true
+        }
+    }
+    false
+}
+
+/// Records that a poll exists, so its votes are eligible for decryption.
+pub fn save_poll(mut p: Polls, chat: str, id: str) -> bool {
+    if poll_known(p, chat, id) {
+        return false
+    }
+    p.known.push(PollKey {
+        chat: chat.clone(),
+        id: id.clone(),
+    })
+    true
+}
+
+fn newer(vote: PollVote, existing: PollVote) -> bool {
+    if vote.at > existing.at {
+        return true
+    }
+    if vote.at < existing.at {
+        return false
+    }
+    if vote.update_id > existing.update_id {
+        return true
+    }
+    if vote.update_id < existing.update_id {
+        return false
+    }
+    existing.choices is .None && vote.choices is .Some
+}
+
+/// Stores a vote, keeping whichever vote for this `(chat, poll, voter)` is
+/// newer. Returns whether the stored record changed.
+///
+/// A later timestamp and update id win; equal ones let a decrypted selection
+/// replace a pending one. A replay or delayed older vote changes nothing.
+pub fn save_poll_vote(mut p: Polls, vote: PollVote) -> bool {
+    for row in mut p.votes {
+        if row.chat == vote.chat && row.poll == vote.poll && row.voter == vote.voter {
+            if newer(vote, row) {
+                row.sender = vote.sender.clone()
+                row.update_id = vote.update_id.clone()
+                row.at = vote.at
+                row.from_me = vote.from_me
+                row.choices = vote.choices.clone()
+                row.encrypted = vote.encrypted.clone()
+                row.attempted = false
+                return true
+            }
+            return false
+        }
+    }
+    p.votes.push(PollVote {
+        chat: vote.chat.clone(),
+        poll: vote.poll.clone(),
+        voter: vote.voter.clone(),
+        sender: vote.sender.clone(),
+        update_id: vote.update_id.clone(),
+        at: vote.at,
+        from_me: vote.from_me,
+        choices: vote.choices.clone(),
+        encrypted: vote.encrypted.clone(),
+        attempted: false,
+    })
+    true
+}
+
+/// The votes for one poll, oldest first, ties broken by update id.
+pub fn poll_votes(p: Polls, chat: str, poll: str) -> Vec<PollVote> {
+    let rows: Vec<PollVote> = []
+    for row in p.votes {
+        if row.chat == chat && row.poll == poll {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b =>
+        match a.at.cmp(b.at) {
+            .Equal => a.update_id.cmp(b.update_id),
+            other => other,
+        }
+    }
+    rows
+}
+
+/// At most one small batch of undecrypted votes on known polls, oldest first.
+/// A vote on an unknown parent stays queued, and an attempted one waits for
+/// the next reconnect to be retried.
+pub fn pending_poll_votes(p: Polls, limit: u64) -> Vec<PollVote> {
+    let rows: Vec<PollVote> = []
+    for row in p.votes {
+        if row.choices is .None && row.encrypted is .Some && !row.attempted
+            && poll_known(p, row.chat, row.poll) {
+            rows.push(row.clone())
+        }
+    }
+    rows.sort_by { a, b =>
+        match a.at.cmp(b.at) {
+            .Equal => a.update_id.cmp(b.update_id),
+            other => other,
+        }
+    }
+    if rows.len() > limit {
+        rows.slice(0, limit)
+    } else {
+        rows
+    }
+}
+
+/// Marks a pending vote as tried, so this connection does not try it again.
+pub fn attempt_poll_vote(mut p: Polls, vote: PollVote) -> bool {
+    for row in mut p.votes {
+        if row.chat == vote.chat && row.poll == vote.poll && row.voter == vote.voter
+            && row.at == vote.at && row.update_id == vote.update_id {
+            row.attempted = true
+            return true
+        }
+    }
+    false
+}
+
+/// Fills in a decrypted selection, but only if this exact vote is still
+/// pending. A newer vote or a deletion therefore cannot be overwritten by a
+/// late decryption.
+pub fn finish_poll_vote(mut p: Polls, vote: PollVote, choices: Vec<u64>) -> bool {
+    for row in mut p.votes {
+        if row.chat == vote.chat && row.poll == vote.poll && row.voter == vote.voter
+            && row.at == vote.at && row.update_id == vote.update_id
+            && row.choices is .None {
+            row.choices = .Some(choices.clone())
+            return true
+        }
+    }
+    false
+}
+
+/// Clears the attempt marks of undecrypted votes, for a reconnect.
+pub fn retry_poll_votes(mut p: Polls) {
+    for row in mut p.votes {
+        if row.choices is .None {
+            row.attempted = false
+        }
+    }
+}
+
+/// The selection after clicking an option: a selected option is taken off,
+/// a single-choice poll replaces the old choice, and a poll with a limit
+/// refuses another option once it is full. The result is sorted.
+pub fn selection_after_click(
+    selectable: u64,
+    selected: Vec<u64>,
+    index: u64,
+) -> Option<Vec<u64>> {
+    let choices = selected.clone()
+    if choices.contains(index) {
+        let kept: Vec<u64> = []
+        for choice in choices {
+            if choice != index {
+                kept.push(choice)
+            }
+        }
+        choices = kept
+    } else {
+        if selectable == 1 {
+            choices.clear()
+        }
+        if selectable > 0 && choices.len() >= selectable {
+            return .None
+        }
+        choices.push(index)
+    }
+    choices.sort_by { a, b => a.cmp(b) }
+    .Some(choices)
+}
+
+fn vote(at: i64, choices: Option<Vec<u64>>) -> PollVote {
+    PollVote {
+        chat: "chat".clone(),
+        poll: "poll".clone(),
+        voter: "voter".clone(),
+        sender: "voter".clone(),
+        update_id: "vote-$at",
+        at: at,
+        from_me: true,
+        choices: choices.clone(),
+        encrypted: .Some([1, 2, 3]),
+    }
+}
+
+test "a newer vote wins and a replayed older one is ignored" {
+    let p = Polls {}
+    assert save_poll_vote(mut p, vote(10, .Some([0])))
+    assert save_poll_vote(mut p, vote(20, .Some([1])))
+    assert !save_poll_vote(mut p, vote(10, .Some([0])))
+    assert !save_poll_vote(mut p, vote(20, .Some([0])))
+    let rows = poll_votes(p, "chat", "poll")
+    assert rows.len() == 1
+    assert rows[0].choices == .Some([1])
+    assert rows[0].at == 20
+}
+
+test "a withdrawal is a choice and beats an older selection" {
+    let p = Polls {}
+    assert save_poll_vote(mut p, vote(10, .Some([0])))
+    assert save_poll_vote(mut p, vote(20, .None))
+    assert !save_poll_vote(mut p, vote(10, .Some([0])))
+    let rows = poll_votes(p, "chat", "poll")
+    assert rows.len() == 1
+    assert rows[0].choices is .None
+}
+
+test "same timestamp and id prefers a decrypted choice" {
+    let p = Polls {}
+    let pending = vote(10, .None)
+    assert save_poll_vote(mut p, pending.clone())
+    let decrypted = PollVote {
+        choices: .Some([1]),
+    .. pending.clone() }
+    assert save_poll_vote(mut p, decrypted)
+    assert !save_poll_vote(mut p, pending)
+    let rows = poll_votes(p, "chat", "poll")
+    assert rows[0].choices == .Some([1])
+}
+
+test "pending votes wait for their poll and for a retry" {
+    let p = Polls {}
+    save_poll_vote(mut p, vote(10, .None))
+    assert pending_poll_votes(p, 8).len() == 0
+    assert save_poll(mut p, "chat", "poll")
+    assert pending_poll_votes(p, 8).len() == 1
+    let pending = vote(10, .None)
+    assert attempt_poll_vote(mut p, pending.clone())
+    assert pending_poll_votes(p, 8).len() == 0
+    retry_poll_votes(mut p)
+    assert pending_poll_votes(p, 8).len() == 1
+    assert finish_poll_vote(mut p, pending, [0])
+    assert pending_poll_votes(p, 8).len() == 0
+    assert !finish_poll_vote(mut p, vote(30, .None), [1])
+}
+
+test "poll_votes sorts by time and then update id" {
+    let p = Polls {}
+    let later = PollVote { voter: "b".clone(), update_id: "b".clone(), at: 20, .. vote(20, .Some([1])) }
+    let first = PollVote { voter: "a".clone(), update_id: "a".clone(), at: 20, .. vote(20, .Some([0])) }
+    save_poll_vote(mut p, later)
+    save_poll_vote(mut p, first)
+    let rows = poll_votes(p, "chat", "poll")
+    assert rows.len() == 2
+    assert rows[0].voter == "a"
+    assert rows[1].voter == "b"
+}
+
+test "selection follows single, multi and full rules" {
+    assert selection_after_click(1, [], 1) == .Some([1])
+    assert selection_after_click(1, [1], 2) == .Some([2])
+    assert selection_after_click(1, [1], 1) == .Some([])
+    assert selection_after_click(2, [0], 2) == .Some([0, 2])
+    assert selection_after_click(2, [2, 0], 1) is .None
+    assert selection_after_click(2, [2, 0], 0) == .Some([2])
+    assert selection_after_click(0, [0, 1], 2) == .Some([0, 1, 2])
+}

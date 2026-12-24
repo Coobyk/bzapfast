@@ -1,0 +1,273 @@
+//! Message metadata follows a chat's privacy id into its phone-number chat.
+//!
+//! Ported from `src/archive/reconcile.rs`: which stars, pins and motion clips
+//! move with their messages, which sender a moved clip takes, which copy of a
+//! mark wins in the canonical chat, and when a canonical photo gets its motion
+//! badge.
+//!
+//! The SQLite transactions and their joins (`messages`, `message_removals`,
+//! `motion_clips`), the `meta` lookup of `me_pn`, the row-level upserts and
+//! the JSON updates of `content.motion` stay in the Rust archive for now.
+//! Callers here resolve the relevant messages and deletion barriers and hand
+//! the decisions in; this module owns the pure rules.
+
+namespace zapfast_ui.reconcile
+
+/// The content kinds the move rules distinguish.
+pub enum MessageKind {
+    Image,
+    Revoked,
+    Other,
+}
+
+/// What a message tells the move rules: its content kind and sender.
+pub struct MessageInfo {
+    pub kind: MessageKind = .Other
+    pub sender: str = ""
+}
+
+/// The archive's view of one message id across a move from the source
+/// (privacy-id) chat to its canonical target chat.
+pub struct MessageContext {
+    /// The message filed under the source chat, or `.None` if absent.
+    pub original: Option<MessageInfo> = .None
+    /// The message already filed under the target chat, or `.None` if absent.
+    pub current: Option<MessageInfo> = .None
+    /// Whether a deletion barrier in the target chat for this account claims
+    /// the id.
+    pub removed: bool = false
+}
+
+/// A motion clip as the badge rule sees it.
+pub struct Clip {
+    pub chat: str = ""
+    pub parent: str = ""
+    pub sender: str = ""
+}
+
+/// The shared precondition for moving metadata: no deletion barrier for this
+/// account claims the id in the target chat, and the target copy is present
+/// whenever the source was. A missing target is allowed only while the source
+/// message is also absent (metadata can arrive before the message), never
+/// when a removal excluded the source.
+fn counterpart(c: MessageContext) -> bool {
+    if c.removed {
+        return false
+    }
+    if c.original is .Some(_) && c.current is .None {
+        return false
+    }
+    true
+}
+
+/// Whether a star or pin row moves to the canonical chat.
+///
+/// An unstar or unpin (`marked` false) always moves, so the canonical chat
+/// learns it. A placed mark moves only while its message exists and was not
+/// revoked for everyone.
+fn mark_moves(marked: bool, c: MessageContext) -> bool {
+    if !marked {
+        return true
+    }
+    if !counterpart(c.clone()) {
+        return false
+    }
+    if c.current is .Some(message) {
+        let revoked = match message.kind {
+            .Revoked => true,
+            _ => false,
+        }
+        return !revoked
+    }
+    true
+}
+
+/// Whether a star row should follow its message to the canonical chat.
+pub fn star_moves(starred: bool, c: MessageContext) -> bool {
+    mark_moves(starred, c)
+}
+
+/// Whether a pin row should follow its message to the canonical chat.
+pub fn pin_moves(pinned: bool, c: MessageContext) -> bool {
+    mark_moves(pinned, c)
+}
+
+/// Whether a motion clip should follow its photo to the canonical chat.
+/// A canonical message, when already there, must be the image that owns the
+/// clip, never a revoked or unrelated message.
+pub fn clip_moves(c: MessageContext) -> bool {
+    if !counterpart(c.clone()) {
+        return false
+    }
+    if c.current is .Some(message) {
+        let image = match message.kind {
+            .Image => true,
+            _ => false,
+        }
+        return image
+    }
+    true
+}
+
+/// The sender a moved clip is filed under. When the canonical photo exists,
+/// the clip takes the photo's sender if both are one of the two mapped ids;
+/// when only the source photo is known, a clip sent by the source id is
+/// filed under the target id; every other sender is kept.
+pub fn clip_sender(
+    clip_sender: str,
+    source: str,
+    target: str,
+    current: Option<MessageInfo>,
+) -> str {
+    let mapped = clip_sender == source || clip_sender == target
+    if current is .Some(message) {
+        let photo_mapped = message.sender == source || message.sender == target
+        if mapped && photo_mapped {
+            return message.sender.clone()
+        }
+    } else if clip_sender == source {
+        return target.clone()
+    }
+    clip_sender.clone()
+}
+
+/// Whether a moved row replaces the canonical chat's row. Newer marks win;
+/// an equal timestamp keeps the canonical chat's state. A missing canonical
+/// row is always written.
+pub fn wins_move(existing_at: Option<i64>, moving_at: i64) -> bool {
+    if existing_at is .Some(at) {
+        moving_at > at
+    } else {
+        true
+    }
+}
+
+/// Whether a canonical photo gets its motion badge: it is an image with no
+/// badge yet and a clip in its own chat names it, sent by the photo's own
+/// sender (the two mapped ids are equivalent).
+pub fn marks_motion(
+    chat: str,
+    id: str,
+    sender: str,
+    kind: MessageKind,
+    has_motion: bool,
+    clips: Vec<Clip>,
+) -> bool {
+    let image = match kind {
+        .Image => true,
+        _ => false,
+    }
+    if !image || has_motion {
+        return false
+    }
+    for clip in clips {
+        if clip.chat == chat && clip.parent == id && clip.sender == sender {
+            return true
+        }
+    }
+    false
+}
+
+test "unstar and unpin always move, placed marks follow their message" {
+    let present = MessageContext {
+        original: .Some(MessageInfo {}),
+        current: .Some(MessageInfo {}),
+    }
+    assert star_moves(true, present.clone())
+    assert star_moves(false, present.clone())
+    assert pin_moves(true, present.clone())
+    assert pin_moves(false, present.clone())
+
+    // A missing target is allowed only when the source message is absent too.
+    assert star_moves(true, MessageContext {})
+    let source_only = MessageContext {
+        original: .Some(MessageInfo {}),
+        current: .None,
+    }
+    assert !star_moves(true, source_only.clone())
+    assert pin_moves(false, source_only.clone())
+
+    // A deletion barrier drops a placed mark even when the message exists.
+    let removed = MessageContext {
+        original: .Some(MessageInfo {}),
+        current: .Some(MessageInfo {}),
+        removed: true,
+    }
+    assert !star_moves(true, removed.clone())
+    assert !pin_moves(true, removed.clone())
+
+    // A revoked canonical message takes no mark.
+    let revoked = MessageContext {
+        original: .Some(MessageInfo {}),
+        current: .Some(MessageInfo { kind: .Revoked }),
+    }
+    assert !star_moves(true, revoked.clone())
+    assert !pin_moves(true, revoked.clone())
+}
+
+test "a motion clip moves only onto its image" {
+    let absent = MessageContext {}
+    assert clip_moves(absent)
+
+    let both = MessageContext {
+        original: .Some(MessageInfo { kind: .Image }),
+        current: .Some(MessageInfo { kind: .Image }),
+    }
+    assert clip_moves(both.clone())
+
+    let text_target = MessageContext {
+        original: .Some(MessageInfo { kind: .Image }),
+        current: .Some(MessageInfo { kind: .Other }),
+    }
+    assert !clip_moves(text_target)
+
+    let source_only = MessageContext {
+        original: .Some(MessageInfo { kind: .Image }),
+        current: .None,
+    }
+    assert !clip_moves(source_only)
+
+    let removed = MessageContext {
+        original: .Some(MessageInfo { kind: .Image }),
+        current: .Some(MessageInfo { kind: .Image }),
+        removed: true,
+    }
+    assert !clip_moves(removed)
+}
+
+test "a moved clip takes the canonical photo's sender" {
+    let source = "123@lid"
+    let target = "15550001111@s.whatsapp.net"
+    let photo = Option.Some(MessageInfo { kind: .Image, sender: target.clone() })
+
+    assert clip_sender(source.clone(), source.clone(), target.clone(), photo.clone()) == target
+    assert clip_sender(target.clone(), source.clone(), target.clone(), photo.clone()) == target
+    assert clip_sender("elsewhere".clone(), source.clone(), target.clone(), photo.clone()) == "elsewhere"
+
+    // Source only: a source-id sender is rewritten to the target id.
+    assert clip_sender(source.clone(), source.clone(), target.clone(), .None) == target
+    assert clip_sender("elsewhere".clone(), source.clone(), target.clone(), .None) == "elsewhere"
+}
+
+test "newer marks win and equal timestamps keep the canonical chat" {
+    assert wins_move(.None, 100)
+    assert wins_move(.Some(100), 101)
+    assert !wins_move(.Some(100), 100)
+    assert !wins_move(.Some(100), 99)
+}
+
+test "a photo shows its motion badge only with a clip from its own sender" {
+    let chat = "15550001111@s.whatsapp.net"
+    let id = "photo-1"
+    let sender = "15550001111@s.whatsapp.net"
+    let clips: Vec<Clip> = [
+        Clip { chat: chat.clone(), parent: id.clone(), sender: sender.clone() },
+    ]
+
+    assert marks_motion(chat.clone(), id, sender.clone(), .Image, false, clips.clone())
+    assert !marks_motion(chat.clone(), id, sender.clone(), .Image, true, clips.clone())
+    assert !marks_motion(chat.clone(), id, sender.clone(), .Other, false, clips.clone())
+    assert !marks_motion(chat.clone(), id, "other@s.whatsapp.net", .Image, false, clips.clone())
+    assert !marks_motion("another".clone(), id, sender.clone(), .Image, false, clips.clone())
+    assert !marks_motion(chat.clone(), "other-photo", sender, .Image, false, clips)
+}

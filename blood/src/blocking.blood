@@ -1,0 +1,130 @@
+//! The server's blocklist, kept in memory for one account only.
+//!
+//! Ported from the Rust `src/blocking.rs`: which chats may be blocked, the
+//! loaded list and whether it can be edited right now, and the rule that a
+//! click supersedes an in-flight read instead of losing the change. The
+//! worker commands, network traffic and translated messages stay in Rust.
+
+namespace zapfast_ui.blocking
+
+/// What a failed block or unblock request asks the interface to say.
+pub enum Failure {
+    Offline,
+    Refused,
+}
+
+/// One account's blocklist as the interface knows it.
+pub struct Blocklist {
+    /// `None` until a successful read; an empty set is a confirmed empty list.
+    pub ids: Option<Set<str>> = .None
+    pub loading: bool = false
+    pub failed: bool = false
+    pub pending: bool = false
+    pub generation: u64 = 0
+}
+
+/// Whether the list names this chat.
+pub fn Blocklist.contains(b: Blocklist, chat: str) -> bool {
+    if b.ids is .Some(ids) {
+        ids.contains(chat)
+    } else {
+        false
+    }
+}
+
+/// Whether a block or unblock click can be sent.
+pub fn Blocklist.editable(b: Blocklist) -> bool {
+    b.ids is .Some(_) && !b.loading && !b.pending
+}
+
+/// A click may reach the worker before the UI sees an in-flight read.
+/// Supersede that read rather than silently losing the requested change.
+pub fn Blocklist.begin_change(mut b: Blocklist) -> Option<u64> {
+    if b.ids is .None || b.pending {
+        return .None
+    }
+    b.invalidate()
+    b.pending = true
+    .Some(b.generation)
+}
+
+/// Discard older tasks while retaining the last confirmed list.
+pub fn Blocklist.invalidate(mut b: Blocklist) {
+    b.generation = b.generation.wrapping_add(1)
+    b.loading = false
+    b.pending = false
+}
+
+/// Only a person, addressed by a phone number or privacy id, can be blocked.
+pub fn eligible(chat: str, me: Option<str>, me_lid: Option<str>) -> bool {
+    if !(chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid")) {
+        return false
+    }
+    if me is .Some(id) && id == chat {
+        return false
+    }
+    if me_lid is .Some(id) && id == chat {
+        return false
+    }
+    true
+}
+
+test "only other people can be blocked" {
+    let me = "15550001111@s.whatsapp.net"
+    let lid = "200000000000001@lid"
+    for id in [
+        me.clone(),
+        lid.clone(),
+        "120363000000001@g.us",
+        "status@broadcast",
+        "123@newsletter",
+        "unknown",
+    ] {
+        assert !eligible(id, .Some(me.clone()), .Some(lid.clone()))
+    }
+    assert eligible("15550002222@s.whatsapp.net", .Some(me.clone()), .Some(lid.clone()))
+    assert eligible("200000000000002@lid", .Some(me.clone()), .Some(lid.clone()))
+    assert eligible("15550002222@s.whatsapp.net", .None, .None)
+}
+
+test "blocklist is unreadable and uneditable until loaded" {
+    let b = Blocklist {}
+    assert !b.contains("15550002222@s.whatsapp.net")
+    assert !b.editable()
+    assert b.begin_change() is .None
+    assert !b.pending
+    assert b.generation == 0
+
+    let ids = Set.new<str>()
+    ids.insert("15550002222@s.whatsapp.net")
+    b.ids = .Some(ids)
+    b.loading = true
+    assert b.contains("15550002222@s.whatsapp.net")
+    assert !b.contains("15550003333@s.whatsapp.net")
+    assert !b.editable()
+    b.loading = false
+    assert b.editable()
+}
+
+test "a click supersedes an in-flight read and keeps the confirmed list" {
+    let b = Blocklist {}
+    let ids = Set.new<str>()
+    ids.insert("15550002222@s.whatsapp.net")
+    b.ids = .Some(ids)
+    let generation = b.begin_change()
+    assert generation == .Some(1)
+    assert b.pending
+    assert !b.editable()
+    assert b.begin_change() is .None
+    // The confirmed list survives invalidation so the check stays drawn.
+    b.invalidate()
+    assert b.generation == 2
+    assert !b.pending
+    assert b.editable()
+    assert b.contains("15550002222@s.whatsapp.net")
+
+    let generation = b.begin_change()
+    assert generation == .Some(3)
+    b.invalidate()
+    assert b.generation == 4
+}

@@ -1,0 +1,345 @@
+//! Sticker search: by emoji, by words that name an emoji, and by pack name.
+//!
+//! Ported from the pure logic of the Rust `src/sticker_search.rs`. Stickers
+//! carry the emojis they express in their metadata. Typing 😂 finds stickers
+//! tagged 😂, typing "laugh" finds them through the emoji's name, and typing
+//! part of a pack's name lists that pack.
+//!
+//! Skipped: the storage and network layers stay in Rust (which stickers are
+//! saved, loaded, recent or received); this module only searches the lists it
+//! is handed. Paths are plain strings here instead of `PathBuf`.
+
+namespace zapfast_ui.sticker_search
+
+/// The same emoji with or without its presentation selector compares equal.
+pub fn plain(emoji: str) -> str {
+    let out = ""
+    for c in std.text.chars(emoji) {
+        if c != 0xfe0f {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Whether `word` is one catalogue emoji, with or without its selector.
+priv fn is_emoji(word: str) -> bool {
+    let target = plain(word)
+    if target.is_empty() {
+        return false
+    }
+    for entry in zapfast_ui.emoji.catalogue() {
+        if plain(entry.text) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `word` has a letter or digit in any script.
+priv fn has_alphanumeric(word: str) -> bool {
+    for c in std.text.chars(word) {
+        if std.text.is_alphanumeric(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Emojis a search term names: the emoji itself, or every emoji whose name
+/// or shortcode contains the word.
+priv fn named_emojis(word: str) -> Set<str> {
+    let found = Set.new<str>()
+    if is_emoji(word) {
+        found.insert(plain(word))
+        return found
+    }
+    // An emoji outside the bundled catalogue still names itself.
+    if std.text.next_grapheme(word, 0) == word.len() && !has_alphanumeric(word) {
+        found.insert(plain(word))
+        return found
+    }
+    let word = std.text.lower(word)
+    if word.char_count() < 2 {
+        return found
+    }
+    for entry in zapfast_ui.emoji.catalogue() {
+        let named = std.text.lower(entry.name).contains(word)
+        let coded = false
+        for code in entry.shortcodes {
+            if std.text.lower(code).contains(word) {
+                coded = true
+            }
+        }
+        if named || coded {
+            found.insert(plain(entry.text))
+        }
+    }
+    found
+}
+
+/// Where a search looks: the picker's lists and each sticker's emojis.
+pub struct Library {
+    pub recent: Vec<str> = []
+    pub favorites: Vec<str> = []
+    pub packs: Vec<zapfast_ui.model.StickerPack> = []
+    pub received: Vec<str> = []
+    pub emojis: Map<str, Vec<str>> = Map.new()
+}
+
+/// Stickers matching `query`, favorites and recent ones first, received ones
+/// last, each once.
+pub fn search(library: Library, query: str) -> Vec<str> {
+    let query = query.trim()
+    if query.is_empty() {
+        return []
+    }
+    // Every word or emoji in the query must be matched by the sticker.
+    let terms: Vec<Set<str>> = []
+    for word in std.text.split_whitespace(query) {
+        let split = is_emoji(word) || !has_alphanumeric(word)
+        if split {
+            let at: u64 = 0
+            while at < word.len() {
+                let end = std.text.next_grapheme(word, at)
+                terms.push(named_emojis(word[at..end].clone()))
+                at = end
+            }
+        } else {
+            terms.push(named_emojis(word))
+        }
+    }
+    let needle = search_key(query)
+    let seen = Set.new<str>()
+    let found: Vec<str> = []
+    let everything: Vec<str> = []
+    for path in library.favorites {
+        everything.push(path.clone())
+    }
+    for path in library.recent {
+        everything.push(path.clone())
+    }
+    for pack in library.packs {
+        for sticker in pack.stickers {
+            everything.push(sticker.clone())
+        }
+    }
+    for path in library.received {
+        everything.push(path.clone())
+    }
+    for path in everything {
+        if tagged(library, path, terms) && seen.insert(path.clone()) {
+            found.push(path.clone())
+        }
+    }
+    for pack in library.packs {
+        if search_key(pack.name).contains(needle) {
+            for path in pack.stickers {
+                if seen.insert(path.clone()) {
+                    found.push(path.clone())
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether one sticker carries every emoji term the query requires.
+priv fn tagged(library: Library, path: str, terms: Vec<Set<str>>) -> bool {
+    let tags = Set.new<str>()
+    if library.emojis.lookup(path) is .Some(list) {
+        for emoji in list {
+            tags.insert(plain(emoji))
+        }
+    }
+    if tags.len() == 0 || terms.len() == 0 {
+        return false
+    }
+    for term in terms {
+        let matched = false
+        for emoji in term.items() {
+            if tags.contains(emoji) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Case- and accent-insensitive matching without changing displayed names.
+///
+/// Rust uses ICU NFD and strips every combining mark; Blood has no
+/// normaliser, so this strips combining diacritics and folds the Latin-1 and
+/// Latin Extended-A letters that NFD decomposes, plus Rust's special cases
+/// for ß, final sigma and dotless ı.
+pub fn search_key(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(std.text.lower(text)) {
+        if c == 0x00df {
+            out.push("ss")
+        } else if c == 0x03c2 {
+            out.push_scalar(0x03c3)
+        } else if c == 0x0131 {
+            out.push_scalar('i')
+        } else if c >= 0x0300 && c <= 0x036f {
+            // A combining mark, dropped as NFD + mark stripping does.
+        } else if base_letter(c) is .Some(base) {
+            out.push_scalar(base)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// The unaccented letter for a precomposed Latin character NFD decomposes,
+/// or `None` when it does not.
+priv fn base_letter(c: std.text.Char) -> Option<std.text.Char> {
+    if c >= 0x00e0 && c <= 0x00e5 {
+        return .Some('a')
+    }
+    if c >= 0x00e8 && c <= 0x00eb {
+        return .Some('e')
+    }
+    if c >= 0x00ec && c <= 0x00ef {
+        return .Some('i')
+    }
+    if c >= 0x00f2 && c <= 0x00f6 {
+        return .Some('o')
+    }
+    if c >= 0x00f9 && c <= 0x00fc {
+        return .Some('u')
+    }
+    if c == 0x00e7 {
+        return .Some('c')
+    }
+    if c == 0x00f1 {
+        return .Some('n')
+    }
+    if c == 0x00fd || c == 0x00ff {
+        return .Some('y')
+    }
+    if c == 0x0101 || c == 0x0103 || c == 0x0105 {
+        return .Some('a')
+    }
+    if c >= 0x0107 && c <= 0x010d && (c - 0x0107) % 2 == 0 {
+        return .Some('c')
+    }
+    if c == 0x010f {
+        return .Some('d')
+    }
+    if c >= 0x0113 && c <= 0x011b && (c - 0x0113) % 2 == 0 {
+        return .Some('e')
+    }
+    if c >= 0x011d && c <= 0x0123 && (c - 0x011d) % 2 == 0 {
+        return .Some('g')
+    }
+    if c == 0x0125 {
+        return .Some('h')
+    }
+    if c >= 0x0129 && c <= 0x012f && (c - 0x0129) % 2 == 0 {
+        return .Some('i')
+    }
+    if c == 0x0135 {
+        return .Some('j')
+    }
+    if c == 0x0137 {
+        return .Some('k')
+    }
+    if c == 0x013a || c == 0x013c || c == 0x013e {
+        return .Some('l')
+    }
+    if c == 0x0144 || c == 0x0146 || c == 0x0148 {
+        return .Some('n')
+    }
+    if c == 0x014d || c == 0x014f || c == 0x0151 {
+        return .Some('o')
+    }
+    if c == 0x0155 || c == 0x0157 || c == 0x0159 {
+        return .Some('r')
+    }
+    if c >= 0x015b && c <= 0x0161 && (c - 0x015b) % 2 == 0 {
+        return .Some('s')
+    }
+    if c == 0x0163 || c == 0x0165 {
+        return .Some('t')
+    }
+    if c >= 0x0169 && c <= 0x0173 && (c - 0x0169) % 2 == 0 {
+        return .Some('u')
+    }
+    if c == 0x0175 {
+        return .Some('w')
+    }
+    if c == 0x0177 {
+        return .Some('y')
+    }
+    if c == 0x017a || c == 0x017c || c == 0x017e {
+        return .Some('z')
+    }
+    .None
+}
+
+priv fn test_pack(name: str, move stickers: Vec<str>) -> zapfast_ui.model.StickerPack {
+    zapfast_ui.model.StickerPack {
+        name: name.clone(),
+        dir: "/packs/${name}",
+        stickers: stickers,
+        local: false,
+    }
+}
+
+priv fn test_library() -> Library {
+    let emojis: Map<str, Vec<str>> = Map.new()
+    emojis.insert("/fav/laugh.webp", ["😂"])
+    emojis.insert("/fav/love.webp", ["❤️", "😍"])
+    emojis.insert("/packs/Ducks/1.webp", ["🦆", "😂"])
+    emojis.insert("/recent/frog.webp", ["🐸"])
+    emojis.insert("/received/cat.webp", ["🐱"])
+    Library {
+        recent: ["/recent/frog.webp", "/fav/laugh.webp"],
+        favorites: ["/fav/laugh.webp", "/fav/love.webp"],
+        packs: [
+            test_pack("Ducks", move ["/packs/Ducks/1.webp", "/packs/Ducks/2.webp"]),
+            test_pack("Bom dia", move ["/packs/Bom dia/1.webp"]),
+            test_pack("Café", move ["/packs/Café/1.webp"]),
+        ],
+        received: ["/received/cat.webp"],
+        emojis: emojis,
+    }
+}
+
+test "an emoji finds the stickers tagged with it once" {
+    let library = test_library()
+    assert search(library, "😂") == ["/fav/laugh.webp", "/packs/Ducks/1.webp"]
+    // The heart matches with or without its presentation selector.
+    assert search(library, "❤") == ["/fav/love.webp"]
+}
+
+test "a word finds stickers through the emoji it names" {
+    let library = test_library()
+    assert search(library, "cat") == ["/received/cat.webp"]
+    assert search(library, "DUCK") == ["/packs/Ducks/1.webp", "/packs/Ducks/2.webp"]
+}
+
+test "a pack name lists the whole pack" {
+    let library = test_library()
+    assert search(library, "bom") == ["/packs/Bom dia/1.webp"]
+    assert search(library, "   ").len() == 0
+    assert search(library, "zzzz").len() == 0
+}
+
+test "a pack name ignores accents" {
+    let library = test_library()
+    assert search(library, "cafe") == ["/packs/Café/1.webp"]
+    assert search(library, "CAFÉ") == ["/packs/Café/1.webp"]
+}
+
+test "a sticker only in received is found" {
+    let library = test_library()
+    assert search(library, "🐱") == ["/received/cat.webp"]
+    // A sticker's emoji need not be in the bundled catalogue to be searched.
+    assert search(library, "🐸") == ["/recent/frog.webp"]
+}
