@@ -1,0 +1,740 @@
+//! The camera capture pipeline: what a call opens, the loop that reads,
+//! thins, converts and queues each frame, and the hand-off of an encoded
+//! access unit to the engine.
+//!
+//! Built on the pure rules in `zapfast_ui.camera_capture` (mode choice,
+//! frame pacing, cadence, timestamps, YUV conversion and the bounded frame
+//! line) and matching the capture loop of the Rust `src/calls.rs`.
+//!
+//! Skipped, because they open devices, own threads, encode or use a clock:
+//! - the platform backends (`linuxvideo`, `nokhwa`) and MJPEG decoding
+//!   through the `image` crate (`decode` leaves `Pixel.Mjpeg` `.None`, so a
+//!   decoded RGB frame is passed in as `Pixel.Rgb`);
+//! - the capture thread, its blocking reads and the driver's `Read` outcome
+//!   (a caller hands this module the raw frame it read);
+//! - the openh264 encoder and the engine's `async_channel` hand-off (the
+//!   queue is modelled in memory);
+//! - the preview ticks, logging, atomics and `Instant`, so callers stamp
+//!   each frame in microseconds themselves.
+
+namespace zapfast_ui.camera_pipeline
+
+// ---------------------------------------------------------------------------
+// Frame sources and devices
+// ---------------------------------------------------------------------------
+
+/// A camera the machine reports and the modes it offers.
+@derive(Eq)
+pub struct CaptureDevice {
+    pub id: str = ""
+    pub name: str = ""
+    pub modes: Vec<zapfast_ui.camera_capture.Mode> = []
+}
+
+/// The picture budget a call opens its camera within, either way round.
+pub const DEFAULT_BUDGET: (u64, u64) = (1280, 720)
+/// A size before a camera has delivered one.
+pub const NO_SIZE: (u64, u64) = (0, 0)
+
+/// What a call asks for when it opens a camera: a device (the first one when
+/// `.None`), the picture budget either way round, and the rate it wants.
+@derive(Eq)
+pub struct OpenRequest {
+    pub device: Option<str> = .None
+    pub budget: (u64, u64) = DEFAULT_BUDGET
+    pub fps: u32 = 30
+}
+
+/// One open camera and the geometry it delivers: its mode, the even delivery
+/// size within the budget, and the rate planned for.
+@derive(Eq)
+pub struct Source {
+    pub device: str = ""
+    pub mode: zapfast_ui.camera_capture.Mode = zapfast_ui.camera_capture.Mode {}
+    pub size: (u64, u64) = NO_SIZE
+    pub fps: u32 = 0
+    pub running: bool = false
+}
+
+/// What opening a camera gave.
+pub enum OpenOutcome {
+    /// A camera is open and delivering.
+    Ready(Source),
+    /// The machine reported no cameras.
+    NoCamera,
+    /// The camera has no mode ZapFast reads at a usable size and rate.
+    NoMode,
+}
+
+/// A picture in the layout the encoder reads: Y, U and V packed tight, with
+/// both sides even.
+pub struct Picture {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub planes: Vec<u8> = []
+}
+
+/// One frame as the platform's camera delivered it. `stride` is the driver's
+/// row stride for packed planar layouts (0 means tight rows); `captured_us`
+/// is when the driver handed it over, before any conversion.
+pub struct RawFrame {
+    pub pixel: zapfast_ui.camera_capture.Pixel = .I420
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub stride: u64 = 0
+    pub data: Vec<u8> = []
+    pub captured_us: i64 = 0
+}
+
+/// What one read from a source gave.
+pub enum Read {
+    /// A whole frame, converted and scaled to the requested size.
+    Frame(Picture),
+    /// Something that is not a whole picture; read again.
+    Idle,
+    /// The camera is no longer delivering.
+    Ended,
+}
+
+/// Picks the requested camera, or the first one the machine reports when
+/// none is named or the named one is gone, and opens the best mode that fits
+/// the request. A camera with no usable mode is reported as `.NoMode`.
+pub fn open(devices: [CaptureDevice], request: OpenRequest) -> OpenOutcome {
+    if devices.is_empty() {
+        return .NoCamera
+    }
+    if choose_device(devices.clone(), request.device.clone()) is .Some(device) {
+        let picked = zapfast_ui.camera_capture.plan(
+            device.modes.clone(),
+            request.budget,
+            request.fps,
+        )
+        if picked is .Some(plan) {
+            return .Ready(Source.new(device.id.clone(), plan))
+        }
+        return .NoMode
+    }
+    .NoCamera
+}
+
+priv fn choose_device(devices: [CaptureDevice], wanted: Option<str>) -> Option<CaptureDevice> {
+    if wanted is .Some(named) {
+        if !named.is_empty() {
+            for device in devices.clone() {
+                if device.id == named {
+                    return .Some(device.clone())
+                }
+            }
+        }
+    }
+    if devices.is_empty() {
+        return .None
+    }
+    .Some(devices[0].clone())
+}
+
+pub fn Source.new(device: str, plan: zapfast_ui.camera_capture.Plan) -> Source {
+    Source {
+        device: device.clone(),
+        mode: plan.mode,
+        size: (plan.width, plan.height),
+        fps: plan.fps,
+        running: true,
+    }
+}
+
+/// Stops the stream; the device is released when the source is dropped.
+pub fn Source.stop(mut source: Source) {
+    source.running = false
+}
+
+/// Converts one raw camera frame to full-size YUV 4:2:0, dropping an odd
+/// last row or column. `.None` when the data does not hold a whole frame or
+/// the layout is `Pixel.Mjpeg`, whose decoder is skipped.
+pub fn decode(raw: RawFrame) -> Option<zapfast_ui.camera_capture.I420> {
+    let pixel = raw.pixel
+    let width = raw.width
+    let height = raw.height
+    let stride = if raw.stride == 0 { width } else { raw.stride }
+    let data = raw.data
+    match pixel {
+        .I420 => zapfast_ui.camera_capture.planar_to_i420(data, width, height, stride),
+        .Nv12 => zapfast_ui.camera_capture.nv12_to_i420(data, width, height, stride),
+        _ => zapfast_ui.camera_capture.to_i420(pixel, data, width, height),
+    }
+}
+
+/// Reads one raw frame from `source`, converts it and scales it to `target`:
+/// the picture the encoder gets, at the size the call is sending.
+pub fn Source.read(source: Source, raw: RawFrame, target: (u64, u64)) -> Read {
+    if !source.running {
+        return .Ended
+    }
+    if decode(raw) is .Some(full) {
+        let planes = zapfast_ui.camera_capture.I420.scale(full, target)
+        return .Frame(Picture {
+            width: target.0,
+            height: target.1,
+            planes: planes,
+        })
+    }
+    .Idle
+}
+
+/// Lets the next frame go without converting it, which is what a thinned
+/// camera frame costs instead of a conversion of its full picture. `false`
+/// when the source has stopped.
+pub fn Source.skip(source: Source) -> bool {
+    source.running
+}
+
+// ---------------------------------------------------------------------------
+// Capture loop
+// ---------------------------------------------------------------------------
+
+/// What one pass through the capture loop produced.
+pub enum Step {
+    /// The frame was not a whole picture; the frame that was due goes out
+    /// with the next one instead.
+    Idle,
+    /// The pacer let the frame go without converting it.
+    Skipped,
+    /// The camera stopped delivering frames.
+    Ended,
+    /// A frame is due, but a dropped frame left the engine resyncing: a
+    /// delta frame would only add to a full queue, so nothing is encoded.
+    Holding,
+    /// A converted picture ready for the encoder, then the hand-off.
+    Encode(EncodeTask),
+}
+
+/// A frame to encode and then hand to [`CaptureLoop.finish`].
+pub struct EncodeTask {
+    pub decision: zapfast_ui.camera_capture.FrameDecision = zapfast_ui.camera_capture.FrameDecision {}
+    pub timestamp: u32 = 0
+    /// The newest stamped time, in microseconds from the call's origin, for
+    /// the frame line to carry to a camera that starts next.
+    pub us: Option<u64> = .None
+    pub picture: Picture = Picture {}
+}
+
+/// One camera's capture loop: the open source, the picture and rate being
+/// sent, the frame clock, pacer and measured cadence, and the encode queue
+/// that outlives any one camera.
+pub struct CaptureLoop {
+    pub source: Source = Source {}
+    pub plan: zapfast_ui.camera_capture.SendPlan = zapfast_ui.camera_capture.SendPlan {}
+    pub clock: zapfast_ui.camera_capture.FrameClock = zapfast_ui.camera_capture.FrameClock {}
+    pub cadence: zapfast_ui.camera_capture.Cadence = zapfast_ui.camera_capture.Cadence {}
+    pub pacer: zapfast_ui.camera_capture.Pacer = zapfast_ui.camera_capture.Pacer {}
+    pub queue: zapfast_ui.camera_capture.EncodeQueue = zapfast_ui.camera_capture.EncodeQueue {}
+    pub running: bool = false
+    /// Camera frames the loop saw, sent, or let go unconverted.
+    pub frames_read: u64 = 0
+    pub frames_sent: u64 = 0
+    pub frames_skipped: u64 = 0
+}
+
+/// Starts a capture loop for `source` on a fresh frame line, at the step's
+/// picture size and rate.
+pub fn CaptureLoop.start(source: Source, quality: zapfast_ui.camera_capture.Quality, bitrate: u32) -> CaptureLoop {
+    let full = source.size
+    let camera_fps = source.fps.to_f64()
+    let alive = source.running
+    let plan = zapfast_ui.camera_capture.SendPlan.new(full, camera_fps, quality, bitrate)
+    let c = CaptureLoop {
+        source: source.clone(),
+        plan: plan,
+        queue: zapfast_ui.camera_capture.EncodeQueue.new(),
+        running: alive,
+    }
+    let started = c.queue.next_camera()
+    let clock = zapfast_ui.camera_capture.FrameClock.new(plan.sent_fps())
+    c.clock = clock.after(started.1)
+    c.cadence = zapfast_ui.camera_capture.Cadence.new(plan.camera_fps)
+    c.pacer = zapfast_ui.camera_capture.Pacer.new()
+    c
+}
+
+/// Stops the current camera and starts `source` on the call's existing frame
+/// line: the old camera's queued frames are let go, and the newest timestamp
+/// is carried across so the new camera's first frame follows the last one
+/// sent rather than starting again from zero.
+pub fn CaptureLoop.restart(
+    mut c: CaptureLoop,
+    source: Source,
+    quality: zapfast_ui.camera_capture.Quality,
+    bitrate: u32,
+) {
+    let full = source.size
+    let camera_fps = source.fps.to_f64()
+    let alive = source.running
+    let plan = zapfast_ui.camera_capture.SendPlan.new(full, camera_fps, quality, bitrate)
+    c.source = source.clone()
+    c.plan = plan
+    c.running = alive
+    let started = c.queue.next_camera()
+    let clock = zapfast_ui.camera_capture.FrameClock.new(plan.sent_fps())
+    c.clock = clock.after(started.1)
+    c.cadence = zapfast_ui.camera_capture.Cadence.new(plan.camera_fps)
+    c.pacer = zapfast_ui.camera_capture.Pacer.new()
+}
+
+/// Stops the camera and ends the loop.
+pub fn CaptureLoop.stop(mut c: CaptureLoop) {
+    c.source.running = false
+    c.running = false
+}
+
+/// Moves the call to a new picture step and bitrate. The encoder is rebuilt
+/// by the caller; `false` when the step did not change, with only the
+/// bitrate updated.
+pub fn CaptureLoop.set_quality(
+    mut c: CaptureLoop,
+    quality: zapfast_ui.camera_capture.Quality,
+    bitrate: u32,
+) -> bool {
+    if c.plan.quality == quality {
+        c.plan.bitrate = bitrate
+        return false
+    }
+    c.plan = zapfast_ui.camera_capture.SendPlan.new(c.plan.full, c.plan.camera_fps, quality, bitrate)
+    c.clock.respace(c.plan.sent_fps())
+    c.pacer.reset()
+    true
+}
+
+/// The engine needs a keyframe: the next encoded frame is one, and a
+/// request made while resyncing is kept until a frame is encoded.
+pub fn CaptureLoop.request_keyframe(mut c: CaptureLoop) {
+    c.queue.request_keyframe()
+}
+
+/// The oldest encoded frame ready for the engine.
+pub fn CaptureLoop.take(mut c: CaptureLoop) -> Option<zapfast_ui.camera_capture.EncodedFrame> {
+    c.queue.take()
+}
+
+/// Frames waiting for the engine.
+pub fn CaptureLoop.pending(c: CaptureLoop) -> u64 {
+    c.queue.len()
+}
+
+/// Frames dropped because the queue was full.
+pub fn CaptureLoop.drops(c: CaptureLoop) -> u64 {
+    c.queue.queue_drops
+}
+
+/// Whether a dropped frame has left the loop waiting for a keyframe.
+pub fn CaptureLoop.resyncing(c: CaptureLoop) -> bool {
+    c.queue.resync.pending
+}
+
+/// One camera frame through the loop: convert it if the pacer says it is
+/// due, follow the measured cadence, and decide whether to encode it.
+///
+/// `now_ms` is the loop's wall clock for the resync gap; `requested_keyframe`
+/// is the engine's request since the last encoded frame.
+pub fn CaptureLoop.on_frame(
+    mut c: CaptureLoop,
+    raw: RawFrame,
+    now_ms: i64,
+    requested_keyframe: bool,
+) -> Step {
+    if !c.running || !c.source.running {
+        c.running = false
+        return .Ended
+    }
+    let due = c.pacer.due()
+    let captured_us = raw.captured_us
+    let decoded: Option<zapfast_ui.camera_capture.I420> = if due {
+        decode(raw)
+    } else {
+        .None
+    }
+    // Not a picture: the frame that was due goes out with the next one.
+    if due && decoded is .None {
+        return .Idle
+    }
+    let send = c.pacer.step(c.plan.every)
+    c.frames_read += 1
+    // A camera that slows down in the dark, or never ran at the rate it
+    // claimed, gets a new fraction, so the frames sent stay close to the
+    // step's rate.
+    if c.cadence.observe(captured_us) is .Some(measured) {
+        replan_cadence(mut c, measured)
+    }
+    if !send {
+        c.frames_skipped += 1
+        return .Skipped
+    }
+    if decoded is .Some(full) {
+        let picture = Picture {
+            width: c.plan.size.0,
+            height: c.plan.size.1,
+            planes: zapfast_ui.camera_capture.I420.scale(full, c.plan.size),
+        }
+        if requested_keyframe {
+            c.queue.request_keyframe()
+        }
+        let decision = c.queue.decide(now_ms)
+        if !decision.encode {
+            return .Holding
+        }
+        let micros = if captured_us > 0 { captured_us.to_u64() } else { 0 }
+        let timestamp = c.clock.stamp(micros)
+        let us = c.clock.last_us()
+        return .Encode(EncodeTask {
+            decision: decision,
+            timestamp: timestamp,
+            us: us,
+            picture: picture,
+        })
+    }
+    .Idle
+}
+
+/// Hands an encoded frame to the engine's bounded queue, stamped with the
+/// task's timestamp and carrying the newest time across a camera switch.
+pub fn CaptureLoop.finish(
+    mut c: CaptureLoop,
+    task: EncodeTask,
+    encoded_bytes: u64,
+) -> zapfast_ui.camera_capture.Sent {
+    let sent = c.queue.send(task.decision, task.timestamp, encoded_bytes, task.us)
+    match sent {
+        .Queued => {
+            c.frames_sent += 1
+        }
+        .Full => {}
+        .Stopped => {
+            c.running = false
+        }
+    }
+    sent
+}
+
+priv fn replan_cadence(mut c: CaptureLoop, measured: f64) {
+    c.plan = zapfast_ui.camera_capture.SendPlan.new(
+        c.plan.full,
+        measured,
+        c.plan.quality,
+        c.plan.bitrate,
+    )
+    c.clock.respace(c.plan.sent_fps())
+    c.pacer.reset()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn solid_source(width: u64, height: u64, fps: u32) -> Source {
+    Source {
+        device: "0",
+        mode: zapfast_ui.camera_capture.Mode { width: width.to_u32(), height: height.to_u32(), fps: fps, pixel: .I420 },
+        size: (width, height),
+        fps: fps,
+        running: true,
+    }
+}
+
+priv fn solid_raw(width: u64, height: u64, at_us: i64) -> RawFrame {
+    let y_len = width * height
+    let chroma = (width / 2) * (height / 2)
+    let data: Vec<u8> = []
+    let at: u64 = 0
+    while at < y_len {
+        data.push(16)
+        at += 1
+    }
+    while at < y_len + 2 * chroma {
+        data.push(128)
+        at += 1
+    }
+    RawFrame {
+        pixel: .I420,
+        width: width,
+        height: height,
+        stride: width,
+        data: data,
+        captured_us: at_us,
+    }
+}
+
+priv fn test_quality(fps: u32) -> zapfast_ui.camera_capture.Quality {
+    zapfast_ui.camera_capture.Quality {
+        long_side: 1280,
+        short_side: 720,
+        fps: fps,
+        max_bitrate: 2_000_000,
+    }
+}
+
+test "an open picks the named camera and falls back to the first" {
+    let devices = [
+        CaptureDevice {
+            id: "0",
+            name: "Built-in",
+            modes: [zapfast_ui.camera_capture.Mode { width: 640, height: 480, fps: 30, pixel: .Yuyv }],
+        },
+        CaptureDevice {
+            id: "1",
+            name: "USB",
+            modes: [
+                zapfast_ui.camera_capture.Mode { width: 1920, height: 1080, fps: 30, pixel: .Mjpeg },
+                zapfast_ui.camera_capture.Mode { width: 1280, height: 720, fps: 30, pixel: .Yuyv },
+            ],
+        },
+    ]
+    let opened = open(devices.clone(), OpenRequest { device: .Some("1"), budget: (1280, 720), fps: 25 })
+    assert opened is .Ready(_)
+    let source = match opened {
+        .Ready(ready) => ready,
+        _ => Source {},
+    }
+    assert source.device == "1"
+    assert source.size == (1280, 720)
+    assert source.fps == 30
+    assert source.running
+    let fallback = open(devices, OpenRequest { device: .Some("gone"), budget: (1280, 720), fps: 25 })
+    let first = match fallback {
+        .Ready(ready) => ready,
+        _ => Source {},
+    }
+    assert first.device == "0"
+    assert first.size == (640, 480)
+}
+
+test "opening reports a missing camera or a camera with no usable mode" {
+    let none: [CaptureDevice; 0] = []
+    assert (open(none, OpenRequest {}) is .NoCamera)
+    let unreadable = [CaptureDevice {
+        id: "0",
+        name: "Odd",
+        modes: [zapfast_ui.camera_capture.Mode { width: 1, height: 1, fps: 30, pixel: .Yuyv }],
+    }]
+    assert (open(unreadable, OpenRequest {}) is .NoMode)
+}
+
+test "a raw frame is converted with its stride and scaled to the target" {
+    let values: [u8; 24] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        50, 51, 52, 53, 180, 181, 182, 183,
+    ]
+    let data: Vec<u8> = []
+    data.push_bytes(values)
+    let raw = RawFrame {
+        pixel: .I420,
+        width: 4,
+        height: 4,
+        stride: 4,
+        data: data,
+        captured_us: 1_000,
+    }
+    let source = solid_source(4, 4, 30)
+    let read = source.read(raw, (2, 2))
+    assert read is .Frame(_)
+    let picture = match read {
+        .Frame(p) => p,
+        _ => Picture {},
+    }
+    assert picture.width == 2
+    assert picture.height == 2
+    assert picture.planes == [1, 3, 9, 11, 50, 180]
+}
+
+test "nv12 padding is skipped and a short or stopped read is idle or ended" {
+    let values: [u8; 12] = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60, 0, 0]
+    let padded: Vec<u8> = []
+    padded.push_bytes(values)
+    let raw = RawFrame {
+        pixel: .Nv12,
+        width: 2,
+        height: 2,
+        stride: 4,
+        data: padded,
+        captured_us: 0,
+    }
+    let full = decode(raw) ?? zapfast_ui.camera_capture.I420 {}
+    assert full.y == [1, 2, 3, 4]
+    assert full.u == [50]
+    assert full.v == [60]
+    let short_values: [u8; 4] = [0; 4]
+    let short: Vec<u8> = []
+    short.push_bytes(short_values)
+    let broken = RawFrame {
+        pixel: .Yuyv,
+        width: 2,
+        height: 2,
+        stride: 4,
+        data: short,
+        captured_us: 0,
+    }
+    let source = solid_source(2, 2, 30)
+    assert (source.read(broken.clone(), (2, 2)) is .Idle)
+    source.stop()
+    assert !source.running
+    assert (source.read(broken, (2, 2)) is .Ended)
+    assert !source.skip()
+}
+
+test "the capture loop sends every nth frame and skips the rest" {
+    let source = solid_source(64, 48, 50)
+    let c = CaptureLoop.start(source, test_quality(25), 700_000)
+    assert c.plan.every == 2
+    let first = c.on_frame(solid_raw(64, 48, 0), 0, false)
+    assert first is .Encode(_)
+    let task = match first {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert task.picture.planes.len() == 64 * 48 + 2 * 32 * 24
+    assert c.finish(task, 500) is .Queued
+    assert (c.on_frame(solid_raw(64, 48, 20_000), 10, false) is .Skipped)
+    let third = c.on_frame(solid_raw(64, 48, 40_000), 20, false)
+    assert third is .Encode(_)
+    assert c.frames_read == 3
+    assert c.frames_sent == 1
+    assert c.frames_skipped == 1
+    assert c.pending() == 1
+}
+
+test "a full queue drops the frame and waits for a resync keyframe" {
+    let source = solid_source(64, 48, 30)
+    let c = CaptureLoop.start(source, test_quality(30), 700_000)
+    let frame: u64 = 0
+    while frame < 4 {
+        let step = c.on_frame(solid_raw(64, 48, frame.to_i64() * 33_000), 100, false)
+        let task = match step {
+            .Encode(ready) => ready,
+            _ => EncodeTask {},
+        }
+        assert c.finish(task, 100) is .Queued
+        frame += 1
+    }
+    let dropped_step = c.on_frame(solid_raw(64, 48, 165_000), 100, false)
+    let dropped = match dropped_step {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert c.finish(dropped, 100) is .Full
+    assert c.drops() == 1
+    assert c.resyncing()
+    // The engine takes one frame: the next due frame is a keyframe and
+    // starts the decoder afresh.
+    assert (c.take() is .Some(_))
+    let resumed = c.on_frame(solid_raw(64, 48, 198_000), 1_000, false)
+    let keyframe = match resumed {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert keyframe.decision.keyframe
+    assert c.finish(keyframe, 200) is .Queued
+    assert !c.resyncing()
+    // A second drop starts the wait again; no delta goes out while the gap
+    // has not passed since the resync keyframe.
+    let again = c.on_frame(solid_raw(64, 48, 231_000), 1_050, false)
+    let second = match again {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert c.finish(second, 100) is .Full
+    assert c.drops() == 2
+    assert (c.on_frame(solid_raw(64, 48, 264_000), 1_100, false) is .Holding)
+    let due = c.on_frame(solid_raw(64, 48, 297_000), 1_500, false)
+    assert due is .Encode(_)
+    let resumed_keyframe = match due {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert resumed_keyframe.decision.keyframe
+}
+
+test "a keyframe request is kept while no frame is encoded" {
+    let source = solid_source(64, 48, 30)
+    let c = CaptureLoop.start(source, test_quality(30), 700_000)
+    let frame: u64 = 0
+    while frame < 4 {
+        let step = c.on_frame(solid_raw(64, 48, frame.to_i64() * 33_000), 100, false)
+        let task = match step {
+            .Encode(ready) => ready,
+            _ => EncodeTask {},
+        }
+        assert c.finish(task, 100) is .Queued
+        frame += 1
+    }
+    let over = c.on_frame(solid_raw(64, 48, 165_000), 100, false)
+    let task = match over {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert c.finish(task, 100) is .Full
+    assert (c.take() is .Some(_))
+    let first = c.on_frame(solid_raw(64, 48, 198_000), 1_000, false)
+    let keyframe = match first {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert keyframe.decision.keyframe
+    assert c.finish(keyframe, 200) is .Queued
+    let again = c.on_frame(solid_raw(64, 48, 231_000), 1_050, false)
+    let dropped = match again {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert c.finish(dropped, 100) is .Full
+    assert (c.take() is .Some(_))
+    c.request_keyframe()
+    let requested = c.on_frame(solid_raw(64, 48, 264_000), 1_100, true)
+    assert requested is .Holding
+    assert c.queue.keyframe
+    let resumed = c.on_frame(solid_raw(64, 48, 297_000), 1_500, false)
+    assert resumed is .Encode(_)
+    assert !c.queue.keyframe
+}
+
+test "a camera that slows down is replanned from its measured cadence" {
+    let source = solid_source(64, 48, 30)
+    let c = CaptureLoop.start(source, test_quality(12), 700_000)
+    assert c.plan.every == 3
+    let frame: u64 = 0
+    while frame < 62 {
+        c.on_frame(solid_raw(64, 48, frame.to_i64() * 100_000), frame.to_i64(), false)
+        frame += 1
+    }
+    assert (c.plan.camera_fps - 10.0).abs() < 0.2
+    assert c.plan.every == 1
+}
+
+test "a new camera carries the timeline on and clears the old frames" {
+    let first = solid_source(64, 48, 30)
+    let c = CaptureLoop.start(first, test_quality(30), 700_000)
+    let step = c.on_frame(solid_raw(64, 48, 2_000_000), 0, false)
+    let task = match step {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    let last = task.timestamp
+    assert c.finish(task, 500) is .Queued
+    assert c.pending() == 1
+    let second = solid_source(64, 48, 25)
+    c.restart(second, test_quality(25), 700_000)
+    assert c.pending() == 0
+    let next = c.on_frame(solid_raw(64, 48, 2_000_000), 0, false)
+    let fresh = match next {
+        .Encode(ready) => ready,
+        _ => EncodeTask {},
+    }
+    assert fresh.timestamp > last
+}
+
+test "a stopped loop ends and a quality change only resets when the step moves" {
+    let source = solid_source(64, 48, 30)
+    let c = CaptureLoop.start(source, test_quality(30), 700_000)
+    assert !c.set_quality(test_quality(30), 500_000)
+    assert c.plan.bitrate == 500_000
+    assert c.set_quality(test_quality(15), 500_000)
+    c.stop()
+    assert (c.on_frame(solid_raw(64, 48, 0), 0, false) is .Ended)
+}

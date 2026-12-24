@@ -1,0 +1,468 @@
+//! A generic list picker's controller: the query typed into its field, the
+//! items that survive the filter, the keyboard cursor over them, the chosen
+//! item and the confirm and cancel actions.
+//!
+//! The picker is item-agnostic: callers hand it [`Item`]s (a stable id, the
+//! label, and an optional detail line) and draw whatever the controller
+//! returns. It holds no egui state and touches no files.
+//!
+//! Skipped, since they draw egui widgets or read the live context: the text
+//! field, the result rows, the confirm and cancel buttons, taking the plain
+//! keys from the input queue, and the `Action` the view pushes on confirm.
+
+namespace zapfast_ui.ui_picker_ctl
+
+/// One entry a picker can choose: its id, the label shown and searched, and
+/// an optional second line (a number, a path) that is searched too.
+@derive(Eq)
+pub struct Item {
+    pub id: str = ""
+    pub label: str = ""
+    pub detail: str = ""
+}
+
+/// The arrows that move the keyboard cursor.
+@derive(Copy, Eq)
+pub enum Step {
+    Up,
+    Down,
+    First,
+    Last,
+}
+
+/// A key the picker handles while its query field has focus.
+@derive(Copy, Eq)
+pub enum Key {
+    Up,
+    Down,
+    Enter,
+    Escape,
+}
+
+/// The picker's state: the query typed so far, the row the cursor reached
+/// and the item chosen for confirmation.
+@derive(Eq)
+pub struct Controller {
+    pub query: str = ""
+    pub cursor: Option<u64> = .None
+    pub selection: Option<str> = .None
+}
+
+/// One filtered item, ready to draw, with its cursor and selection marks.
+@derive(Eq)
+pub struct Row {
+    pub id: str = ""
+    pub label: str = ""
+    pub detail: str = ""
+    pub cursor: bool = false
+    pub selected: bool = false
+}
+
+/// What a handled key asked the view to do after updating the controller.
+@derive(Eq)
+pub struct Response {
+    pub controller: Controller = Controller {}
+    /// The chosen item's id when Enter confirmed one.
+    pub confirmed: Option<str> = .None,
+    /// Whether the picker should close (Enter with a choice, or Escape).
+    pub closed: bool = false,
+}
+
+/// Whether the query has text, so the picker is filtering rather than
+/// listing everything.
+pub fn active(ctl: Controller) -> bool {
+    !ctl.query.trim().is_empty()
+}
+
+/// The items matching `query`, in their original order. An empty query
+/// matches everything; otherwise the label or the detail line must match,
+/// case-folded and with word prefixes in order, as contact search does.
+pub fn filter(items: Vec<Item>, query: str) -> Vec<Item> {
+    let needle = zapfast_ui.util.search_key(query.trim())
+    let out: Vec<Item> = []
+    for item in items {
+        if needle.is_empty()
+            || zapfast_ui.util.search_matches(
+                zapfast_ui.util.search_key(item.label.clone()),
+                needle.clone(),
+            )
+            || zapfast_ui.util.search_matches(
+                zapfast_ui.util.search_key(item.detail.clone()),
+                needle.clone(),
+            )
+        {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// The items the controller shows: [`filter`] with its current query.
+pub fn visible(items: Vec<Item>, ctl: Controller) -> Vec<Item> {
+    filter(items, ctl.query.clone())
+}
+
+/// Whether filtering finds nothing, for the empty-state caption.
+pub fn no_matches(items: Vec<Item>, ctl: Controller) -> bool {
+    visible(items, ctl).len() == 0
+}
+
+/// The cursor's index in the visible list, clamped when the list shrank.
+/// None when nothing is reached or the list is empty.
+pub fn cursor_position(items: Vec<Item>, ctl: Controller) -> Option<u64> {
+    let list = visible(items, ctl.clone())
+    if list.len() == 0 {
+        return .None
+    }
+    if ctl.cursor is .Some(at) {
+        return .Some(std.num.min(at, list.len() - 1))
+    }
+    .None
+}
+
+/// The id under the cursor, or None when no row is reached.
+pub fn cursor_id(items: Vec<Item>, ctl: Controller) -> Option<str> {
+    let list = visible(items, ctl.clone())
+    let position = cursor_position(items, ctl)
+    if position is .Some(at) {
+        return .Some(list[at].id.clone())
+    }
+    .None
+}
+
+/// The item under the cursor, or None when no row is reached.
+pub fn cursor_item(items: Vec<Item>, ctl: Controller) -> Option<Item> {
+    let list = visible(items, ctl.clone())
+    let position = cursor_position(items, ctl)
+    if position is .Some(at) {
+        return .Some(list[at].clone())
+    }
+    .None
+}
+
+/// The chosen item, when the selection still names a listed item.
+pub fn selected_item(items: Vec<Item>, ctl: Controller) -> Option<Item> {
+    if ctl.selection is .Some(id) {
+        for item in visible(items, ctl) {
+            if item.id == id {
+                return .Some(item.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The rows to draw: the visible items, the cursor's row marked, and the
+/// selected row marked.
+pub fn rows(items: Vec<Item>, ctl: Controller) -> Vec<Row> {
+    let reached = cursor_position(items.clone(), ctl.clone())
+    let out: Vec<Row> = []
+    let index: u64 = 0
+    for item in visible(items, ctl.clone()) {
+        let on_cursor = reached is .Some(at) && at == index
+        let chosen = ctl.selection is .Some(id) && id == item.id
+        out.push(Row {
+            id: item.id.clone(),
+            label: item.label.clone(),
+            detail: item.detail.clone(),
+            cursor: on_cursor,
+            selected: chosen,
+        })
+        index += 1
+    }
+    out
+}
+
+/// Records a new query. Editing the text resets the cursor, which pointed
+/// into the old results, but keeps a selection the user already made.
+pub fn set_query(ctl: Controller, query: str) -> Controller {
+    if ctl.query == query {
+        return ctl.clone()
+    }
+    Controller {
+        query: query.clone(),
+        cursor: .None,
+        selection: ctl.selection.clone(),
+    }
+}
+
+/// Moves the keyboard cursor through the visible items. Without a cursor,
+/// Down starts at the first result and Up at the last; both clamp at the
+/// ends rather than wrapping.
+pub fn move_cursor(items: Vec<Item>, ctl: Controller, step: Step) -> Controller {
+    let list = visible(items, ctl.clone())
+    if list.len() == 0 {
+        return Controller {
+            query: ctl.query.clone(),
+            cursor: .None,
+            selection: ctl.selection.clone(),
+        }
+    }
+    let last = list.len() - 1
+    let next: u64 = match step {
+        .Up => match ctl.cursor {
+            .None => last,
+            .Some(at) => std.num.min(at, last).saturating_sub(1),
+        },
+        .Down => match ctl.cursor {
+            .None => 0,
+            .Some(at) => std.num.min(at + 1, last),
+        },
+        .First => 0,
+        .Last => last,
+    }
+    Controller {
+        query: ctl.query.clone(),
+        cursor: .Some(next),
+        selection: ctl.selection.clone(),
+    }
+}
+
+/// Chooses a listed item: sets the selection and puts the cursor on its row.
+/// An id that is not among the visible items is ignored.
+pub fn select(items: Vec<Item>, ctl: Controller, id: str) -> Controller {
+    let list = visible(items, ctl.clone())
+    let index = list.find_index { item => item.id == id }
+    if index is .Some(at) {
+        return Controller {
+            query: ctl.query.clone(),
+            cursor: .Some(at),
+            selection: .Some(id.clone()),
+        }
+    }
+    ctl.clone()
+}
+
+/// Chooses the item the cursor reached. Nothing selected or an empty list
+/// leaves the controller as it is.
+pub fn select_cursor(items: Vec<Item>, ctl: Controller) -> Controller {
+    if cursor_id(items, ctl.clone()) is .Some(id) {
+        return select(items, ctl, id)
+    }
+    ctl.clone()
+}
+
+/// The id Enter confirms: the chosen selection when there is one, else the
+/// item under the cursor. None when the picker has nothing to confirm.
+pub fn confirm(items: Vec<Item>, ctl: Controller) -> Option<str> {
+    if ctl.selection is .Some(id) {
+        return .Some(id.clone())
+    }
+    cursor_id(items, ctl)
+}
+
+/// Cancels the picker: drops the query, the cursor and the selection.
+pub fn cancel() -> Controller {
+    Controller {}
+}
+
+/// Handles a key press while the picker's query field has focus. Arrows move
+/// the cursor, Enter confirms the current selection or the cursor's item and
+/// closes, and Escape cancels and closes.
+pub fn key(items: Vec<Item>, ctl: Controller, pressed: Key) -> Response {
+    match pressed {
+        .Up => Response {
+            controller: move_cursor(items, ctl, .Up),
+            confirmed: .None,
+            closed: false,
+        },
+        .Down => Response {
+            controller: move_cursor(items, ctl, .Down),
+            confirmed: .None,
+            closed: false,
+        },
+        .Enter => {
+            if confirm(items, ctl.clone()) is .Some(id) {
+                return Response {
+                    controller: Controller {
+                        query: ctl.query.clone(),
+                        cursor: ctl.cursor.clone(),
+                        selection: .Some(id.clone()),
+                    },
+                    confirmed: .Some(id),
+                    closed: true,
+                }
+            }
+            Response { controller: ctl.clone(), confirmed: .None, closed: false }
+        },
+        .Escape => Response { controller: cancel(), confirmed: .None, closed: true },
+    }
+}
+
+// --- tests -----------------------------------------------------------
+
+priv fn item(id: str, label: str, detail: str) -> Item {
+    Item { id: id.clone(), label: label.clone(), detail: detail.clone() }
+}
+
+priv fn sample() -> Vec<Item> {
+    [
+        item("a", "Alice", "+49 111"),
+        item("b", "Bob", "sales"),
+        item("o", "Alice Old", "+49 222"),
+    ]
+}
+
+priv fn visible_ids(items: Vec<Item>, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for found in filter(items, query) {
+        out.push(found.id.clone())
+    }
+    out
+}
+
+test "an empty query lists every item in order" {
+    let all = visible_ids(sample(), "")
+    assert all.len() == 3
+    assert all[0] == "a"
+    assert all[1] == "b"
+    assert all[2] == "o"
+    assert visible_ids(sample(), "   ").len() == 3
+}
+
+test "the filter matches labels and details, case-folded, in word order" {
+    assert visible_ids(sample(), "ali") == ["a", "o"]
+    assert visible_ids(sample(), "OLD") == ["o"]
+    assert visible_ids(sample(), "alice old") == ["o"]
+    assert visible_ids(sample(), "sales") == ["b"]
+    assert visible_ids(sample(), "49 222") == ["o"]
+    assert visible_ids(sample(), "zzz").len() == 0
+}
+
+test "the filter follows the controller's query and reports empties" {
+    let ctl = Controller { query: "ali" }
+    let found = visible(sample(), ctl.clone())
+    assert found.len() == 2
+    assert found[0].id == "a"
+    assert no_matches(sample(), Controller { query: "zzz" })
+    assert !no_matches(sample(), Controller { query: "ali" })
+    assert !no_matches(sample(), Controller {})
+    assert active(ctl)
+    assert !active(Controller { query: "  " })
+}
+
+test "a changed query resets the cursor but keeps the selection" {
+    let ctl = Controller { query: "ali", cursor: .Some(1), selection: .Some("a".clone()) }
+    let same = set_query(ctl.clone(), "ali")
+    assert same.cursor is .Some(1)
+    let typed = set_query(ctl, "bob")
+    assert typed.query == "bob"
+    assert typed.cursor is .None
+    assert typed.selection is .Some("a")
+}
+
+test "the cursor starts at the ends and clamps instead of wrapping" {
+    let start = Controller {}
+    let down = move_cursor(sample(), start.clone(), .Down)
+    assert down.cursor is .Some(0)
+    let up = move_cursor(sample(), start.clone(), .Up)
+    assert up.cursor is .Some(2)
+    assert move_cursor(sample(), down.clone(), .Up).cursor is .Some(0)
+    let end = move_cursor(sample(), up.clone(), .Down)
+    assert end.cursor is .Some(2)
+    assert move_cursor(sample(), up.clone(), .First).cursor is .Some(0)
+    assert move_cursor(sample(), down.clone(), .Last).cursor is .Some(2)
+
+    // Movement is over the filtered list, not the full one.
+    let filtered = Controller { query: "ali", cursor: .Some(1) }
+    assert move_cursor(sample(), filtered.clone(), .Down).cursor is .Some(1)
+    assert move_cursor(sample(), filtered, .Up).cursor is .Some(0)
+
+    // An empty result leaves no cursor.
+    assert move_cursor(sample(), Controller { query: "zzz" }, .Down).cursor is .None
+}
+
+test "a stale cursor is clamped to the filtered list" {
+    let ctl = Controller { query: "ali", cursor: .Some(9) }
+    assert cursor_position(sample(), ctl.clone()) is .Some(1)
+    assert cursor_id(sample(), ctl.clone()) is .Some("o")
+    assert cursor_item(sample(), ctl).is_some()
+    assert cursor_position(sample(), Controller { query: "zzz" }) is .None
+    assert cursor_position(sample(), Controller {}) is .None
+}
+
+test "rows mark the cursor and the selection" {
+    let ctl = Controller {
+        query: "ali",
+        cursor: .Some(1),
+        selection: .Some("a".clone()),
+    }
+    let list = rows(sample(), ctl)
+    assert list.len() == 2
+    assert !list[0].cursor
+    assert list[0].selected
+    assert list[1].cursor
+    assert !list[1].selected
+    assert list[0].label == "Alice"
+    assert list[0].detail == "+49 111"
+}
+
+test "selecting an item places the cursor and ignores unlisted ids" {
+    let ctl = select(sample(), Controller {}, "b")
+    assert ctl.selection is .Some("b")
+    assert ctl.cursor is .Some(1)
+    let ignored = select(sample(), Controller { query: "ali" }, "b")
+    assert ignored.selection is .None
+    assert ignored.cursor is .None
+    assert ignored.query == "ali"
+}
+
+test "selecting the cursor chooses the reached item" {
+    let ctl = Controller { cursor: .Some(1) }
+    let chosen = select_cursor(sample(), ctl)
+    assert chosen.selection is .Some("b")
+    assert chosen.cursor is .Some(1)
+    let none = select_cursor(sample(), Controller { query: "zzz" })
+    assert none.selection is .None
+    assert none.cursor is .None
+    let empty = select_cursor(sample(), Controller {});
+    assert empty.selection is .None
+}
+
+test "confirm prefers the selection, else the cursor item" {
+    let chosen = Controller { selection: .Some("o".clone()), cursor: .Some(1) }
+    assert confirm(sample(), chosen) is .Some("o")
+    let reached = Controller { cursor: .Some(1) }
+    assert confirm(sample(), reached) is .Some("b")
+    assert confirm(sample(), Controller {}) is .None
+    assert confirm(sample(), Controller { query: "zzz", cursor: .Some(0) }) is .None
+}
+
+test "enter confirms and closes, escape cancels and closes" {
+    let reached = key(sample(), Controller { cursor: .Some(1) }, .Enter)
+    assert reached.confirmed is .Some("b")
+    assert reached.closed
+    assert reached.controller.selection is .Some("b")
+
+    let picked = key(sample(), Controller { selection: .Some("o".clone()) }, .Enter)
+    assert picked.confirmed is .Some("o")
+    assert picked.closed
+
+    let nothing = key(sample(), Controller { query: "zzz" }, .Enter)
+    assert nothing.confirmed is .None
+    assert !nothing.closed
+    assert nothing.controller.query == "zzz"
+
+    let down = key(sample(), Controller { cursor: .Some(0) }, .Down)
+    assert down.confirmed is .None
+    assert !down.closed
+    assert down.controller.cursor is .Some(1)
+
+    let esc = key(
+        sample(),
+        Controller { query: "ali", cursor: .Some(1), selection: .Some("a".clone()) },
+        .Escape,
+    )
+    assert esc.confirmed is .None
+    assert esc.closed
+    assert esc.controller.query.is_empty()
+    assert esc.controller.cursor is .None
+    assert esc.controller.selection is .None
+}
+
+test "cancel leaves a fresh controller" {
+    let cleared = cancel()
+    assert cleared.query.is_empty()
+    assert cleared.cursor is .None
+    assert cleared.selection is .None
+}

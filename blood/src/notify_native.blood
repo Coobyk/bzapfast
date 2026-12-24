@@ -1,0 +1,1016 @@
+//! Native desktop notifications: requests, display rules, coalescing,
+//! per-account dedupe and click routing.
+//!
+//! A notification is offered with [`Facts`] (the account, chat, message or
+//! call, sender and chat state) under a [`Display`] (the window, settings and
+//! app lock). The display rules decide whether it shows at all and how much
+//! it may say; [`Notifier`] drops duplicates per account, honours each
+//! limited chat's throttle, and joins a burst for one chat into a single
+//! pending notification. [`Notifier.take`] hands the shell one
+//! [`Notification`] per pending chat with an id, and [`Notifier.click`] routes
+//! a click on that id back to the account, chat and message (or call) it
+//! announced.
+//!
+//! Skipped, since it belongs to the platform and the window shell:
+//!
+//! - showing, replacing and closing desktop notifications, and their worker
+//!   threads;
+//! - handing the activation token to the next window;
+//! - playing notification sounds (the bundled WAV files and system sound);
+//! - resolving avatars, account labels and the window's active state.
+
+namespace zapfast_ui.notify_native
+
+/// A message older than this is a reconnect backlog, not news.
+pub const MAX_AGE_SECS: i64 = 60
+
+/// How many recent dedupe keys the notifier remembers before forgetting the
+/// oldest.
+pub const DEDUPE_LIMIT: u64 = 1024
+
+/// How many delivered notifications keep a click target before the oldest is
+/// forgotten.
+pub const ACTIVE_LIMIT: u64 = 256
+
+/// The key a call's notification waits under, apart from the chat's message
+/// notifications, so reading a chat leaves a call ringing. This matches the
+/// key `zapfast_ui.notify.Notifications.clear_call` removes.
+fn call_key(chat: str) -> str {
+    "call:${chat}"
+}
+
+/// Facts about a chat and an incoming message or call that decide whether it
+/// may notify and what the notification says.
+@derive(Eq)
+pub struct Facts {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    /// The chat the notification belongs to.
+    pub chat: str = ""
+    /// The message announced. `.None` for an incoming call, whose click
+    /// returns to the call instead of opening a message.
+    pub message: Option<str> = .None
+    /// The key dedupe checks for this account. Empty uses the message id, and
+    /// a call without one never dedupes.
+    pub dedupe: str = ""
+    pub chat_name: str = ""
+    pub is_group: bool = false
+    pub sender: str = ""
+    pub summary: str = ""
+    pub picture: Option<str> = .None
+    /// The chat's own notification sound, when it has one.
+    pub chat_sound: Option<zapfast_ui.settings.NotificationSound> = .None
+    pub archived: bool = false
+    pub unread: u64 = 0
+    pub muted: bool = false
+    /// Whether the chat is locked in the app's locked folder.
+    pub locked: bool = false
+    /// The message's Unix timestamp in seconds.
+    pub timestamp: i64 = 0
+    /// The message mentions us or replies to one of ours.
+    pub for_us: bool = false
+}
+
+/// The window, settings and app-lock state around a notification.
+@derive(Eq)
+pub struct Display {
+    /// Desktop notifications are on for this account.
+    pub notifications: bool = true
+    /// The machine's display is off; nothing should notify.
+    pub display_off: bool = false
+    /// The account's events are hidden because another account is on screen.
+    pub events_hidden: bool = false
+    pub window_hidden: bool = false
+    pub window_focused: bool = false
+    /// The conversation view is showing, so a chat can be read.
+    pub chat_view: bool = false
+    pub open_chat: str = ""
+    /// The app lock is on.
+    pub locked: bool = false
+    /// Notification content is allowed: the lock is off and
+    /// `notification_content` is on.
+    pub content_visible: bool = true
+    /// Which chats notify once, then stay quiet.
+    pub limit: zapfast_ui.settings.NotificationLimit = .off
+    pub message_sound: zapfast_ui.settings.NotificationSound = .receive
+    pub mention_sound: zapfast_ui.settings.NotificationSound = .alert
+    pub group_sounds: bool = true
+    /// The account's label, shown in the title when several accounts are
+    /// linked; none leaves it out.
+    pub account_label: Option<str> = .None
+}
+
+/// What offering a notification did.
+@derive(Copy, Eq)
+pub enum Offer {
+    /// A new notification is pending for the chat.
+    Show,
+    /// The message joined a pending notification for the same chat; the
+    /// notification now carries the newest message and its count grew by one.
+    Coalesced,
+    /// This account already offered this message (or call).
+    Duplicate,
+    /// The chat's notification limit is still counting down.
+    Throttled,
+    /// A display rule suppressed the notification: notifications or the
+    /// display are off, the chat is ineligible, or the person is reading it.
+    Suppressed,
+}
+
+/// A notification for one account's chat that later messages join before the
+/// shell shows it.
+pub struct Pending {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub chat: str = ""
+    pub message: Option<str> = .None
+    pub title: str = ""
+    pub body: str = ""
+    pub picture: Option<str> = .None
+    pub sound: zapfast_ui.settings.NotificationSound = .none
+    pub count: u64 = 1
+    /// The throttle start this notification is responsible for, when its
+    /// chat is limited; a failed delivery undoes it.
+    pub undo: Option<zapfast_ui.notify.ThrottleUndo> = .None
+}
+
+/// A notification the shell was handed, with its click target.
+struct Active {
+    id: u64 = 0
+    chat: str = ""
+    call: bool = false
+    target: zapfast_ui.notify.NotificationTarget = zapfast_ui.notify.NotificationTarget {}
+}
+
+/// A message or call already offered for one account.
+struct Seen {
+    account: str = ""
+    key: str = ""
+}
+
+/// One notification ready for the shell to show.
+pub struct Notification {
+    /// The id the shell reports back on a click.
+    pub id: u64 = 0
+    pub target: zapfast_ui.notify.NotificationTarget = zapfast_ui.notify.NotificationTarget {}
+    pub title: str = ""
+    pub body: str = ""
+    pub picture: Option<str> = .None
+    pub sound: zapfast_ui.settings.NotificationSound = .none
+    /// Messages coalesced into this notification; one for a single message.
+    pub count: u64 = 1
+    /// The waiting handle for closing or releasing this notification.
+    pub wait: zapfast_ui.notify.Wait = zapfast_ui.notify.Wait {}
+    /// The throttle start to undo if delivery fails.
+    pub undo: Option<zapfast_ui.notify.ThrottleUndo> = .None
+}
+
+/// The notification queue, dedupe memory and click table.
+pub struct Notifier {
+    pub notes: zapfast_ui.notify.Notifications = zapfast_ui.notify.Notifications {}
+    pub pending: Vec<Pending> = []
+    active: Vec<Active> = []
+    seen: Vec<Seen> = []
+    pub next_id: u64 = 1
+}
+
+/// Whether an incoming message or call may notify at `now`. Archived, muted
+/// and locked chats stay quiet, and a delayed reconnect backlog is not news.
+/// A message also needs unread messages in its chat; a call does not, since a
+/// call often finds nothing unread.
+pub fn eligible(facts: Facts, now: i64) -> bool {
+    if facts.archived || facts.muted || facts.locked {
+        return false
+    }
+    if facts.message is .Some(_) {
+        if facts.unread == 0 {
+            return false
+        }
+        if now - facts.timestamp > MAX_AGE_SECS {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the person is looking at `chat`, whose notifications then stay
+/// silent. A hidden account is not being read.
+pub fn reading(display: Display, chat: str) -> bool {
+    !display.events_hidden
+        && !display.window_hidden
+        && display.window_focused
+        && display.chat_view
+        && display.open_chat == chat
+}
+
+/// The sound a notification makes. A chat's own sound wins, even for
+/// mentions; a group message that mentions or answers us plays the mention
+/// sound; ordinary group messages stay silent when group sounds are off.
+pub fn notification_sound(
+    display: Display,
+    chat_sound: Option<zapfast_ui.settings.NotificationSound>,
+    is_group: bool,
+    for_us: bool,
+) -> zapfast_ui.settings.NotificationSound {
+    if chat_sound is .Some(sound) {
+        return sound.clone()
+    }
+    if for_us {
+        return display.mention_sound.clone()
+    }
+    if is_group && !display.group_sounds {
+        return .none
+    }
+    display.message_sound.clone()
+}
+
+/// The key dedupe remembers for an offer: an explicit key wins, then the
+/// message id. A call without either is never deduped.
+fn dedupe_key(explicit: str, message: Option<str>) -> str {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    if message is .Some(id) {
+        return id.clone()
+    }
+    ""
+}
+
+/// Offers a notification and applies the display rules. An ineligible or
+/// currently read chat is suppressed; a chat already notified for this
+/// account is a duplicate; a limited chat inside its quiet window is
+/// throttled; and a message that arrives while one for the same chat is
+/// pending joins it. A mention or reply of ours always notifies and leaves
+/// the wait alone.
+pub fn Notifier.offer(
+    mut n: Notifier,
+    catalog: zapfast_ui.i18n.Catalog,
+    locale: zapfast_ui.i18n.Locale,
+    display: Display,
+    facts: Facts,
+    now: i64,
+) -> Offer {
+    if !display.notifications || display.display_off {
+        return .Suppressed
+    }
+    if !eligible(facts.clone(), now) {
+        return .Suppressed
+    }
+    let is_call = facts.message is .None
+    if !is_call && reading(display.clone(), facts.chat.clone()) {
+        return .Suppressed
+    }
+    let account = facts.account.clone()
+    let dedupe = dedupe_key(facts.dedupe.clone(), facts.message.clone())
+    if !dedupe.is_empty() && n.seen_contains(account.as_str(), dedupe.clone()) {
+        return .Duplicate
+    }
+    let limited = !is_call
+        && !facts.for_us
+        && display.limit.applies(facts.is_group)
+    if !n.notes.allow(account.clone(), facts.chat.clone(), now, limited) {
+        return .Throttled
+    }
+    if !dedupe.is_empty() {
+        n.remember(account.as_str(), dedupe)
+    }
+    let hidden = display.locked || !display.content_visible
+    let (title, body) = if hidden {
+        zapfast_ui.notify.locked_lines(catalog, locale)
+    } else {
+        zapfast_ui.notify.lines(
+            catalog,
+            locale,
+            facts.chat_name.clone(),
+            facts.is_group,
+            facts.sender.clone(),
+            facts.summary.clone(),
+            display.account_label.clone(),
+        )
+    }
+    let sound = if hidden {
+        notification_sound(display.clone(), .None, facts.is_group, false)
+    } else {
+        notification_sound(
+            display.clone(),
+            facts.chat_sound.clone(),
+            facts.is_group,
+            facts.for_us,
+        )
+    }
+    let picture: Option<str> = if hidden {
+        .None
+    } else {
+        facts.picture.clone()
+    }
+    if !is_call {
+        let index: u64 = 0
+        while index < n.pending.len() {
+            if n.pending[index].account == account
+                && n.pending[index].chat == facts.chat
+                && n.pending[index].message is .Some(_)
+            {
+                n.pending[index].message = facts.message.clone()
+                n.pending[index].title = title.clone()
+                n.pending[index].body = body.clone()
+                n.pending[index].picture = picture.clone()
+                n.pending[index].sound = sound.clone()
+                n.pending[index].count += 1
+                return .Coalesced
+            }
+            index += 1
+        }
+    }
+    let undo: Option<zapfast_ui.notify.ThrottleUndo> = if limited {
+        .Some(n.notes.undo_throttle(account.clone(), facts.chat.clone()))
+    } else {
+        .None
+    }
+    n.pending.push(Pending {
+        account: account,
+        chat: facts.chat.clone(),
+        message: facts.message.clone(),
+        title: title,
+        body: body,
+        picture: picture,
+        sound: sound,
+        count: 1,
+        undo: undo,
+    })
+    .Show
+}
+
+/// Hands out one notification per pending chat, assigning each an id for
+/// click routing and registering it so reading the chat or locking the app
+/// closes it. The pending queue is emptied.
+pub fn Notifier.take(mut n: Notifier) -> Vec<Notification> {
+    let out: Vec<Notification> = []
+    for pending in n.pending.clone() {
+        let id = n.next_id
+        n.next_id += 1
+        let key = if pending.message is .None {
+            call_key(pending.chat.clone())
+        } else {
+            pending.chat.clone()
+        }
+        let wait = n.notes.register(pending.account.clone(), key)
+        let target = zapfast_ui.notify.NotificationTarget {
+            account: pending.account.clone(),
+            chat: pending.chat.clone(),
+            message: pending.message.clone(),
+        }
+        n.active.push(Active {
+            id: id,
+            chat: pending.chat.clone(),
+            call: pending.message is .None,
+            target: target.clone(),
+        })
+        while n.active.len() > ACTIVE_LIMIT {
+            let _ = try { n.active.remove(0)?; () } catch { std.NotFound { .. } => () }
+        }
+        out.push(Notification {
+            id: id,
+            target: target,
+            title: pending.title.clone(),
+            body: pending.body.clone(),
+            picture: pending.picture.clone(),
+            sound: pending.sound.clone(),
+            count: pending.count,
+            wait: wait,
+            undo: pending.undo.clone(),
+        })
+    }
+    n.pending.clear()
+    out
+}
+
+/// Routes a click on the notification with `id`, if its click target is
+/// still known. The optional activation token is the one the notification
+/// server sent for the window raised in answer; an empty token is no token.
+pub fn Notifier.click(
+    n: Notifier,
+    id: u64,
+    activation: Option<str>,
+    locked: bool,
+) -> Option<RoutedClick> {
+    let index: u64 = 0
+    while index < n.active.len() {
+        if n.active[index].id == id {
+            let target = n.active[index].target.clone()
+            return .Some(route_click_target(target, activation, locked))
+        }
+        index += 1
+    }
+    .None
+}
+
+/// What a clicked notification asks the shell to do.
+@derive(Copy, Eq)
+pub enum ClickAction {
+    OpenMessage,
+    ReturnToCall,
+    ShowWindow,
+    /// Behind the app lock nothing changes yet: the target waits for unlock
+    /// and only the window comes up.
+    Deferred,
+}
+
+/// A clicked notification after the shell has read it.
+@derive(Eq)
+pub struct RoutedClick {
+    pub account: zapfast_ui.model.AccountId = zapfast_ui.model.AccountId {}
+    pub chat: str = ""
+    pub message: Option<str> = .None,
+    pub activation: Option<zapfast_ui.notify.ActivationToken> = .None,
+    pub action: ClickAction = .ShowWindow,
+}
+
+/// Routes a clicked notification. Behind the app lock nothing changes yet:
+/// the target stays deferred and only the window comes up.
+pub fn route_click(click: zapfast_ui.notify.Click, locked: bool) -> RoutedClick {
+    let target = click.target.clone()
+    let activation = click.activation.clone()
+    let action = if locked {
+        ClickAction.Deferred
+    } else if target.message is .Some(_) {
+        ClickAction.OpenMessage
+    } else {
+        ClickAction.ReturnToCall
+    }
+    RoutedClick {
+        account: target.account,
+        chat: target.chat,
+        message: target.message,
+        activation: activation,
+        action: action,
+    }
+}
+
+/// Routes a click from its target and activation token.
+pub fn route_click_target(
+    target: zapfast_ui.notify.NotificationTarget,
+    activation_token: Option<str>,
+    locked: bool,
+) -> RoutedClick {
+    let click = zapfast_ui.notify.Click.new(target, activation_token)
+    route_click(click, locked)
+}
+
+/// The actions a routed notification click pushes in order. A deferred click
+/// only brings the window up; the caller keeps its target for after unlock.
+pub fn RoutedClick.actions(r: RoutedClick) -> Vec<zapfast_ui.model.Action> {
+    let out: Vec<zapfast_ui.model.Action> = []
+    if r.action != .Deferred {
+        out.push(.SwitchAccount(r.account.clone()))
+        if r.action == .OpenMessage {
+            if r.message is .Some(message) {
+                out.push(.OpenMessage {
+                    chat: r.chat.clone(),
+                    message: message.clone(),
+                })
+            }
+        } else if r.action == .ReturnToCall {
+            out.push(.ReturnToCall)
+        }
+    }
+    out.push(.ShowWindow)
+    out
+}
+
+/// Closes a chat's message notifications, drops any pending message for it
+/// and forgets its click targets. A call's notification in the same chat is
+/// left alone.
+pub fn Notifier.clear(mut n: Notifier, account: zapfast_ui.model.AccountId, chat: str) {
+    let kept: Vec<Pending> = []
+    for pending in n.pending.clone() {
+        if pending.account != account || pending.chat != chat || pending.message is .None {
+            kept.push(pending.clone())
+        }
+    }
+    n.pending = kept
+    n.notes.clear(account.clone(), chat.clone())
+    n.forget_active(account, chat, false)
+}
+
+/// Takes back a call's notification for `chat`, leaving its message
+/// notifications alone.
+pub fn Notifier.clear_call(mut n: Notifier, account: zapfast_ui.model.AccountId, chat: str) {
+    let kept: Vec<Pending> = []
+    for pending in n.pending.clone() {
+        if pending.account != account || pending.chat != chat || pending.message is .Some(_) {
+            kept.push(pending.clone())
+        }
+    }
+    n.pending = kept
+    n.notes.clear_call(account.clone(), chat.clone())
+    n.forget_active(account, chat, true)
+}
+
+/// Closes an account's notifications, drops its pending ones, forgets its
+/// click targets and dedupe memory, and forgets its throttle times.
+pub fn Notifier.clear_account(mut n: Notifier, account: zapfast_ui.model.AccountId) {
+    let kept_pending: Vec<Pending> = []
+    for pending in n.pending.clone() {
+        if pending.account != account {
+            kept_pending.push(pending.clone())
+        }
+    }
+    n.pending = kept_pending
+    let kept_active: Vec<Active> = []
+    for active in n.active.clone() {
+        if active.target.account != account {
+            kept_active.push(active.clone())
+        }
+    }
+    n.active = kept_active
+    let id = account.as_str()
+    let kept_seen: Vec<Seen> = []
+    for seen in n.seen.clone() {
+        if seen.account != id {
+            kept_seen.push(seen.clone())
+        }
+    }
+    n.seen = kept_seen
+    n.notes.clear_account(account)
+}
+
+/// Closes every notification, drops pending ones, and keeps the throttle
+/// waits and dedupe memory so unlocking does not reopen the same burst.
+pub fn Notifier.clear_all(mut n: Notifier) {
+    n.pending.clear()
+    n.active.clear()
+    n.notes.clear_all()
+}
+
+/// Lets the chat's next message notify at once, because the chat was looked
+/// at.
+pub fn Notifier.reset_throttle(mut n: Notifier, account: zapfast_ui.model.AccountId, chat: str) {
+    n.notes.reset_throttle(account, chat)
+}
+
+/// Marks a delivered notification finished, so it no longer counts against
+/// the waiting limit.
+pub fn Notifier.finish(mut n: Notifier, wait: zapfast_ui.notify.Wait) {
+    n.notes.finish(wait)
+}
+
+/// How many notifications still wait for a click.
+pub fn Notifier.waiting(n: Notifier) -> u64 {
+    n.notes.waiting()
+}
+
+/// A notification the desktop failed to show: its throttle wait ends, so the
+/// chat's next message notifies at once, and its click target is dropped.
+pub fn Notifier.failed(mut n: Notifier, notification: Notification) {
+    if notification.undo is .Some(undo) {
+        n.notes.undo(undo)
+    }
+    n.notes.finish(notification.wait)
+    let kept: Vec<Active> = []
+    for active in n.active.clone() {
+        if active.id != notification.id {
+            kept.push(active.clone())
+        }
+    }
+    n.active = kept
+}
+
+fn Notifier.seen_contains(n: Notifier, account: str, key: str) -> bool {
+    for seen in n.seen {
+        if seen.account == account && seen.key == key {
+            return true
+        }
+    }
+    false
+}
+
+fn Notifier.remember(mut n: Notifier, account: str, key: str) {
+    n.seen.push(Seen {
+        account: account.clone(),
+        key: key.clone(),
+    })
+    while n.seen.len() > DEDUPE_LIMIT {
+        let _ = try { n.seen.remove(0)?; () } catch { std.NotFound { .. } => () }
+    }
+}
+
+fn Notifier.forget_active(
+    mut n: Notifier,
+    account: zapfast_ui.model.AccountId,
+    chat: str,
+    call: bool,
+) {
+    let kept: Vec<Active> = []
+    for active in n.active.clone() {
+        if active.target.account != account || active.chat != chat || active.call != call {
+            kept.push(active.clone())
+        }
+    }
+    n.active = kept
+}
+
+fn sample_display() -> Display {
+    Display {}
+}
+
+fn sample_facts(account: str, chat: str, message: str) -> Facts {
+    Facts {
+        account: zapfast_ui.model.AccountId { value: account.clone() },
+        chat: chat.clone(),
+        message: .Some(message.clone()),
+        chat_name: "Ada",
+        sender: "Ada",
+        summary: "Hello",
+        unread: 1,
+        timestamp: 1000,
+    }
+}
+
+test "notifications off, display off and ineligible chats stay silent" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let n = Notifier {}
+    let off = sample_display()
+    off.notifications = false
+    assert n.offer(catalog.clone(), locale, off, sample_facts("1", "a", "m1"), 1000) == .Suppressed
+    let display_off = sample_display()
+    display_off.display_off = true
+    assert n.offer(catalog.clone(), locale, display_off, sample_facts("1", "a", "m1"), 1000) == .Suppressed
+    assert n.pending.len() == 0
+
+    let display = sample_display()
+    let archived = sample_facts("1", "a", "m1")
+    archived.archived = true
+    assert n.offer(catalog.clone(), locale, display.clone(), archived, 1000) == .Suppressed
+    let muted = sample_facts("1", "a", "m1")
+    muted.muted = true
+    assert n.offer(catalog.clone(), locale, display.clone(), muted, 1000) == .Suppressed
+    let locked = sample_facts("1", "a", "m1")
+    locked.locked = true
+    assert n.offer(catalog.clone(), locale, display.clone(), locked, 1000) == .Suppressed
+    let read = sample_facts("1", "a", "m1")
+    read.unread = 0
+    assert n.offer(catalog.clone(), locale, display.clone(), read, 1000) == .Suppressed
+    let stale = sample_facts("1", "a", "m1")
+    stale.timestamp = 1000 - MAX_AGE_SECS - 1
+    assert n.offer(catalog.clone(), locale, display.clone(), stale, 1000) == .Suppressed
+    let fresh = sample_facts("1", "a", "m1")
+    fresh.timestamp = 1000 - MAX_AGE_SECS
+    assert n.offer(catalog, locale, display, fresh, 1000) == .Show
+}
+
+test "the open chat stays quiet and a hidden account is not being read" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    display.window_focused = true
+    display.chat_view = true
+    display.open_chat = "a"
+    let n = Notifier {}
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m1"), 1000) == .Suppressed
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "b", "m2"), 1000) == .Show
+
+    let hidden = display.clone()
+    hidden.events_hidden = true
+    assert n.offer(catalog.clone(), locale, hidden, sample_facts("1", "a", "m3"), 1000) == .Show
+
+    let hidden = display.clone()
+    hidden.window_hidden = true
+    assert n.offer(catalog.clone(), locale, hidden, sample_facts("1", "c", "m4"), 1000) == .Show
+
+    let blurred = display.clone()
+    blurred.window_focused = false
+    assert n.offer(catalog.clone(), locale, blurred, sample_facts("1", "d", "m5"), 1000) == .Show
+
+    let other_view = display.clone()
+    other_view.chat_view = false
+    assert n.offer(catalog.clone(), locale, other_view, sample_facts("1", "e", "m6"), 1000) == .Show
+
+    let other_chat = display.clone()
+    other_chat.open_chat = "z"
+    assert n.offer(catalog, locale, other_chat, sample_facts("1", "f", "m7"), 1000) == .Show
+}
+
+test "locked or content-free notifications show neither name nor message" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    display.locked = true
+    display.message_sound = .receive
+    display.mention_sound = .alert
+    let n = Notifier {}
+    let facts = sample_facts("1", "a", "m1")
+    facts.is_group = true
+    facts.for_us = true
+    facts.chat_sound = .Some(.system)
+    facts.picture = .Some("/tmp/ada.png")
+    assert n.offer(catalog.clone(), locale, display, facts, 1000) == .Show
+    assert n.pending[0].title == "ZapFast"
+    assert n.pending[0].body == "New message"
+    assert n.pending[0].sound == .receive
+    assert n.pending[0].picture is .None
+
+    let off = sample_display()
+    off.content_visible = false
+    let n = Notifier {}
+    let facts = sample_facts("1", "a", "m2")
+    facts.picture = .Some("/tmp/ada.png")
+    assert n.offer(catalog, locale, off, facts, 1000) == .Show
+    assert n.pending[0].title == "ZapFast"
+    assert n.pending[0].body == "New message"
+    assert n.pending[0].picture is .None
+}
+
+test "a group names the sender and several accounts name the account" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    display.account_label = .Some("Work")
+    let n = Notifier {}
+    let facts = sample_facts("1", "g", "m1")
+    facts.chat_name = "Rust Berlin"
+    facts.is_group = true
+    facts.sender = "Mira"
+    facts.summary = "Save me a seat"
+    assert n.offer(catalog, locale, display, facts, 1000) == .Show
+    assert n.pending[0].title == "Rust Berlin · Work"
+    assert n.pending[0].body == "Mira: Save me a seat"
+}
+
+test "chat sounds win over mention and group defaults" {
+    let display = sample_display()
+    display.group_sounds = false
+    assert notification_sound(display.clone(), .None, false, false) == .receive
+    assert notification_sound(display.clone(), .None, true, false) == .none
+    assert notification_sound(display.clone(), .None, true, true) == .alert
+    assert notification_sound(display.clone(), .Some(.none), true, true) == .none
+    assert notification_sound(display.clone(), .Some(.system), false, false) == .system
+    display.group_sounds = true
+    assert notification_sound(display, .None, true, false) == .receive
+}
+
+test "a burst for one chat coalesces into one pending notification" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    let n = Notifier {}
+    let first = sample_facts("1", "a", "m1")
+    first.summary = "one"
+    let second = sample_facts("1", "a", "m2")
+    second.summary = "two"
+    assert n.offer(catalog.clone(), locale, display.clone(), first, 1000) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), second, 1001) == .Coalesced
+    assert n.pending.len() == 1
+    assert n.pending[0].count == 2
+    assert n.pending[0].message == .Some("m2")
+    assert n.pending[0].body == "two"
+
+    // Another account, another chat and a call never join it.
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("2", "a", "m3"), 1001) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "b", "m4"), 1001) == .Show
+    let call = sample_facts("1", "a", "")
+    call.message = .None
+    assert n.offer(catalog, locale, display, call, 1001) == .Show
+    assert n.pending.len() == 4
+
+    let shown = n.take()
+    assert shown.len() == 4
+    assert n.pending.len() == 0
+}
+
+test "a message notifies once per account" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    let n = Notifier {}
+    let facts = sample_facts("1", "a", "m1")
+    assert n.offer(catalog.clone(), locale, display.clone(), facts.clone(), 1000) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), facts, 1000) == .Duplicate
+    assert n.pending.len() == 1
+    assert n.pending[0].count == 1
+
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("2", "a", "m1"), 1000) == .Show
+    assert n.pending.len() == 2
+
+    // An explicit key wins over the message id.
+    let keyed = sample_facts("1", "k", "m2")
+    keyed.dedupe = "call-1"
+    assert n.offer(catalog.clone(), locale, display.clone(), keyed.clone(), 1000) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), keyed, 1000) == .Duplicate
+
+    n.clear_account(zapfast_ui.model.AccountId { value: "1" })
+    assert n.pending.len() == 1
+    assert n.offer(catalog, locale, display, sample_facts("1", "a", "m1"), 1000) == .Show
+}
+
+test "limited chats wait ten minutes and mentions always notify" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    display.limit = .both
+    let n = Notifier {}
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m1"), 1000) == .Show
+    let _ = n.take()
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m2"), 1001) == .Throttled
+    let later = 1000 + zapfast_ui.notify.THROTTLE_WINDOW_SECS
+    let fresh = sample_facts("1", "a", "m3")
+    fresh.timestamp = later
+    assert n.offer(catalog.clone(), locale, display.clone(), fresh, later) == .Show
+    let _ = n.take()
+
+    // A mention notifies and leaves the chat's wait alone.
+    let n = Notifier {}
+    let mention = sample_facts("1", "g", "m1")
+    mention.is_group = true
+    mention.for_us = true
+    assert n.offer(catalog.clone(), locale, display.clone(), mention, 1000) == .Show
+    let _ = n.take()
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "g", "m2"), 1001) == .Show
+    let _ = n.take()
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "g", "m3"), 1002) == .Throttled
+
+    // Opening the chat lets its next message notify at once.
+    n.reset_throttle(zapfast_ui.model.AccountId { value: "1" }, "g".clone())
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "g", "m4"), 1003) == .Show
+
+    // A failed delivery ends the wait it started.
+    let n = Notifier {}
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "f", "m1"), 1000) == .Show
+    let shown = n.take()
+    n.failed(shown[0].clone())
+    assert n.offer(catalog, locale, display, sample_facts("1", "f", "m2"), 1001) == .Show
+}
+
+test "taking notifications gives click targets and waits for a click" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    let n = Notifier {}
+    assert n.offer(catalog, locale, display, sample_facts("1", "a", "m1"), 1000) == .Show
+    assert n.waiting() == 0
+    let shown = n.take()
+    assert shown.len() == 1
+    assert shown[0].id == 1
+    assert shown[0].target.chat == "a"
+    assert shown[0].target.message == .Some("m1")
+    assert n.waiting() == 1
+    n.finish(shown[0].wait.clone())
+    assert n.waiting() == 0
+
+    let routed = n.click(shown[0].id, .Some("token-1"), false) ?? RoutedClick {}
+    assert routed.action == .OpenMessage
+    assert routed.account.as_str() == "1"
+    assert routed.chat == "a"
+    assert routed.message == .Some("m1")
+    assert routed.activation is .Some
+    let actions = routed.actions()
+    assert actions.len() == 3
+    let switched = false
+    let opened = false
+    let shown_window = false
+    for action in actions {
+        match action {
+            .SwitchAccount(account) => {
+                if account.value == "1" {
+                    switched = true
+                }
+            }
+            .OpenMessage { chat, message } => {
+                if chat == "a" && message == "m1" {
+                    opened = true
+                }
+            }
+            .ShowWindow => {
+                shown_window = true
+            }
+            _ => {}
+        }
+    }
+    assert switched
+    assert opened
+    assert shown_window
+
+    // An empty activation token is no token.
+    let bare = n.click(shown[0].id, .Some(""), false) ?? RoutedClick {}
+    assert bare.activation is .None
+    assert n.click(999, .None, false) is .None
+}
+
+test "a call notifies while reading and clicks back to the call" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    display.window_focused = true
+    display.chat_view = true
+    display.open_chat = "a"
+    display.limit = .both
+    let n = Notifier {}
+    let call = sample_facts("1", "a", "")
+    call.message = .None
+    call.unread = 0
+    call.timestamp = 0
+    assert n.offer(catalog.clone(), locale, display.clone(), call.clone(), 1000) == .Show
+    // Each call rings, whatever the message limit is.
+    assert n.offer(catalog.clone(), locale, display.clone(), call, 1001) == .Show
+    let shown = n.take()
+    assert shown.len() == 2
+    for note in shown {
+        let routed = n.click(note.id, .None, false) ?? RoutedClick {}
+        assert routed.action == .ReturnToCall
+        assert routed.message is .None
+        let actions = routed.actions()
+        assert actions.len() == 3
+        let returned = false
+        for action in actions {
+            match action {
+                .ReturnToCall => {
+                    returned = true
+                }
+                _ => {}
+            }
+        }
+        assert returned
+    }
+}
+
+test "a click behind the lock only brings the window up" {
+    let target = zapfast_ui.notify.NotificationTarget {
+        account: zapfast_ui.model.AccountId { value: "1" },
+        chat: "a".clone(),
+        message: .Some("m1".clone()),
+    }
+    let routed = route_click_target(target, .Some("token"), true)
+    assert routed.action == .Deferred
+    let actions = routed.actions()
+    assert actions.len() == 1
+    match actions[0] {
+        .ShowWindow => {}
+        _ => assert false,
+    }
+}
+
+test "reading a chat clears only its message notification" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    let n = Notifier {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    let call = sample_facts("1", "a", "")
+    call.message = .None
+    assert n.offer(catalog.clone(), locale, display.clone(), call, 1000) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m1"), 1000) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "b", "m2"), 1000) == .Show
+    assert n.offer(catalog, locale, display, sample_facts("2", "a", "m1"), 1000) == .Show
+    let shown = n.take()
+    assert shown.len() == 4
+    let call_id = shown[0].id
+    let call_wait = shown[0].wait.clone()
+    let message_id = shown[1].id
+    let message_wait = shown[1].wait.clone()
+
+    n.clear(one.clone(), "a".clone())
+    assert n.notes.stop(message_wait) == .Some(.Close)
+    assert n.notes.stop(call_wait) is .None
+    assert n.click(message_id, .None, false) is .None
+    assert n.click(call_id, .None, false) is .Some
+    assert n.click(shown[3].id, .None, false) is .Some
+
+    n.clear_call(one, "a".clone())
+    assert n.click(call_id, .None, false) is .None
+}
+
+test "reading and ending a call drop only their own pending notification" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    let n = Notifier {}
+    let one = zapfast_ui.model.AccountId { value: "1" }
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m1"), 1000) == .Show
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "b", "m2"), 1000) == .Show
+    n.clear(one.clone(), "a".clone())
+    assert n.pending.len() == 1
+    assert n.pending[0].chat == "b"
+
+    let call = sample_facts("1", "b", "")
+    call.message = .None
+    assert n.offer(catalog.clone(), locale, display.clone(), call, 1000) == .Show
+    n.clear_call(one, "b".clone())
+    assert n.pending.len() == 1
+    assert n.pending[0].chat == "b"
+    assert n.pending[0].message == .Some("m2")
+}
+
+test "locking closes notifications but keeps the wait and dedupe memory" {
+    let catalog = zapfast_ui.i18n.Catalog {}
+    let locale = zapfast_ui.i18n.Locale.English
+    let display = sample_display()
+    display.limit = .both
+    let n = Notifier {}
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m1"), 1000) == .Show
+    let shown = n.take()
+    assert n.waiting() == 1
+    n.clear_all()
+    assert n.waiting() == 0
+    assert n.notes.stop(shown[0].wait.clone()) == .Some(.Close)
+    assert n.click(shown[0].id, .None, false) is .None
+    assert n.offer(catalog.clone(), locale, display.clone(), sample_facts("1", "a", "m1"), 1001) == .Duplicate
+    assert n.offer(catalog, locale, display, sample_facts("1", "a", "m2"), 1002) == .Throttled
+}

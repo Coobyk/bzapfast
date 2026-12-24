@@ -1,0 +1,815 @@
+//! The emoji picker's pure rules: its category tabs, search rows, recent
+//! emoji, picker state, keyboard selection and grid layout.
+//!
+//! Ported from the emoji half of the Rust `src/ui/picker.rs`. The drawing
+//! (`show`, the egui grids, frames, scroll areas and focus handling), the
+//! `gettext` lookups and the `Action` pushes are left to the caller; the
+//! English source strings below are translated there.
+//!
+//! Search, catalogue lookup and the usable-recent filter come from
+//! `zapfast_ui.emoji`.
+
+namespace zapfast_ui.ui_emoji_picker
+
+/// Minimum emoji cell width. Columns expand to fill the grid.
+pub const CELL: f32 = 40.0
+/// Width reserved for the grid's scrollbar.
+pub const GRID_SCROLLBAR: f32 = 6.0
+/// About as many emoji as an opening picker shows: ten columns of eight
+/// rows, with a row to spare.
+pub const FIRST_PAGE: u64 = 90
+/// How many remembered recent emoji settings keeps.
+pub const RECENT_LIMIT: u64 = 36
+
+/// Source strings the picker shows. The view translates them through the
+/// active locale's catalog.
+pub const RECENT_LABEL: str = "Recent"
+pub const FREQUENT_LABEL: str = "Frequently Used"
+pub const NOTHING_MATCHES: str = "Nothing matches"
+pub const SEARCH_HINT: str = "Search emoji"
+
+/// One section heading or emoji row in the grid.
+@derive(Eq)
+pub enum Row {
+    Header(str)
+    Emoji {
+        /// Grid index of the row's first emoji, headings excluded.
+        first: u64
+        values: Vec<str>
+    }
+}
+
+/// One category tab under the emoji grid: the group it scrolls to (none for
+/// the recent section), the glyph it shows and its English section name.
+@derive(Eq)
+pub struct Category {
+    pub group: Option<zapfast_ui.emoji.Group> = .None
+    pub glyph: str = ""
+    pub label: str = ""
+}
+
+/// Category tabs under an emoji grid, WhatsApp-style. The first entry stands
+/// for the grid's own recent section, whatever it is called there.
+pub fn categories() -> Vec<Category> {
+    let out: Vec<Category> = []
+    out.push(Category {
+        group: .None,
+        glyph: "🕒",
+        label: FREQUENT_LABEL,
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.SmileysAndEmotion),
+        glyph: "😀",
+        label: "Smileys & Emotion",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.PeopleAndBody),
+        glyph: "👋",
+        label: "People & Body",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.AnimalsAndNature),
+        glyph: "🐻",
+        label: "Animals & Nature",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.FoodAndDrink),
+        glyph: "🍔",
+        label: "Food & Drink",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.TravelAndPlaces),
+        glyph: "🚗",
+        label: "Travel & Places",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.Activities),
+        glyph: "⚽",
+        label: "Activities",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.Objects),
+        glyph: "💡",
+        label: "Objects",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.Symbols),
+        glyph: "🔣",
+        label: "Symbols",
+    })
+    out.push(Category {
+        group: .Some(zapfast_ui.emoji.Group.Flags),
+        glyph: "🏁",
+        label: "Flags",
+    })
+    out
+}
+
+/// The tabs actually shown: the recent entry only when there is a recent
+/// emoji to show, with its label named as the grid names that section.
+pub fn category_entries(has_recent: bool, recent_label: str) -> Vec<Category> {
+    let out: Vec<Category> = []
+    for entry in categories() {
+        if entry.group is .None {
+            if has_recent {
+                out.push(Category {
+                    group: .None,
+                    glyph: entry.glyph.clone(),
+                    label: recent_label.clone(),
+                })
+            }
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// Saved recent emoji that still have a picture, in their stored order.
+pub fn usable_recent(recent: Vec<str>) -> Vec<str> {
+    zapfast_ui.emoji.usable_recent(recent)
+}
+
+/// Whether a saved recent list has any emoji a picker can show.
+pub fn has_recent(recent: Vec<str>) -> bool {
+    !usable_recent(recent).is_empty()
+}
+
+/// Remembers `emoji` at the front of the recent list, removes any older copy
+/// and keeps at most [`RECENT_LIMIT`] entries. Returns whether the list
+/// changed, so the caller knows to save settings.
+pub fn remember(recent: Vec<str>, emoji: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    out.push(emoji.clone())
+    let seen: Set<str> = Set.new<str>()
+    seen.insert(emoji.clone())
+    let count: u64 = 1
+    for entry in recent {
+        if count < RECENT_LIMIT {
+            if seen.insert(entry.clone()) {
+                out.push(entry.clone())
+                count += 1
+            }
+        }
+    }
+    let changed = out != recent
+    (out, changed)
+}
+
+/// What an emoji picker shows as it opens: its category tabs, the recent
+/// emoji, then the first group, up to a page of recent plus catalogue emoji.
+pub fn first_page(recent: Vec<str>) -> Vec<str> {
+    let page: Vec<str> = []
+    for entry in categories() {
+        page.push(entry.glyph.clone())
+    }
+    let count: u64 = 0
+    for emoji in usable_recent(recent) {
+        if count < FIRST_PAGE {
+            page.push(emoji.clone())
+            count += 1
+        }
+    }
+    for entry in zapfast_ui.emoji.catalogue() {
+        if count < FIRST_PAGE {
+            page.push(entry.text.clone())
+            count += 1
+        }
+    }
+    page
+}
+
+/// Splits `list` into `columns`-wide emoji rows, numbering the grid from
+/// `first`, and returns the next index.
+priv fn append_rows(mut rows: Vec<Row>, list: Vec<str>, columns: u64, first: u64) -> u64 {
+    let width = std.num.max(columns, 1)
+    let next = first
+    let index: u64 = 0
+    while index < list.len() {
+        let end = std.num.min(index + width, list.len())
+        let values: Vec<str> = []
+        let cursor = index
+        while cursor < end {
+            values.push(list[cursor].clone())
+            cursor += 1
+        }
+        rows.push(.Emoji { first: next, values: values })
+        next += end - index
+        index = end
+    }
+    next
+}
+
+/// The emoji grid's rows: search results when the query is not empty (name
+/// matches first, then keyword matches, or a "Nothing matches" heading),
+/// else the usable recent emoji and every group in catalogue order.
+pub fn rows_for(query: str, recent: Vec<str>, columns: u64, recent_label: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if !query.trim().is_empty() {
+        let found = zapfast_ui.emoji.search(query)
+        if found.is_empty() {
+            rows.push(.Header(NOTHING_MATCHES))
+        } else {
+            let _ = append_rows(mut rows, found, columns, 0)
+        }
+        return rows
+    }
+    let usable = usable_recent(recent)
+    let next: u64 = 0
+    if !usable.is_empty() {
+        rows.push(.Header(recent_label.clone()))
+        next = append_rows(mut rows, usable, columns, next)
+    }
+    let entries = zapfast_ui.emoji.catalogue()
+    for group in zapfast_ui.emoji.Group.ALL {
+        rows.push(.Header(group.name()))
+        let list: Vec<str> = []
+        for entry in entries {
+            if entry.group == group {
+                list.push(entry.text.clone())
+            }
+        }
+        next = append_rows(mut rows, list, columns, next)
+    }
+    rows
+}
+
+/// How many emoji the rows hold, headings aside.
+pub fn emoji_count(rows: Vec<Row>) -> u64 {
+    let count: u64 = 0
+    for row in rows {
+        if row is .Emoji { values, .. } {
+            count += values.len()
+        }
+    }
+    count
+}
+
+/// The selected emoji, counting only emoji rows.
+pub fn selected_emoji(rows: Vec<Row>, selected: u64) -> Option<str> {
+    for row in rows {
+        if row is .Emoji { first, values } {
+            if selected >= first && selected < first + values.len() {
+                return .Some(values[selected - first].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The row holding the selected emoji, headings included in the count.
+pub fn selection_row(rows: Vec<Row>, selected: u64) -> Option<u64> {
+    let index: u64 = 0
+    for row in rows {
+        if row is .Emoji { first, values } {
+            if selected >= first && selected < first + values.len() {
+                return .Some(index)
+            }
+        }
+        index += 1
+    }
+    .None
+}
+
+/// The row a heading is on, or `.None` when no row has that heading.
+pub fn header_row(rows: Vec<Row>, label: str) -> Option<u64> {
+    let index: u64 = 0
+    for row in rows {
+        if row is .Header(found) {
+            if found == label {
+                return .Some(index)
+            }
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Scroll target for a category tab. A stale Recent / Frequently Used jump
+/// falls back to the first Unicode group when that header is absent.
+pub fn resolve_jump(jump: Option<str>, rows: Vec<Row>) -> Option<str> {
+    if jump is .Some(label) {
+        if header_row(rows.clone(), label.clone()) is .Some(_) {
+            return .Some(label.clone())
+        }
+    } else {
+        return .None
+    }
+    for group in zapfast_ui.emoji.Group.ALL {
+        let name = group.name()
+        if header_row(rows.clone(), name.clone()) is .Some(_) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+/// The arrow that moved the emoji selection.
+@derive(Copy, Eq)
+pub enum MoveKey {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Moves the emoji selection with the arrow keys, wrapping nothing and
+/// staying inside the grid.
+pub fn move_selection(selected: u64, count: u64, columns: u64, key: MoveKey) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    let at = std.num.min(selected, count - 1)
+    let width = std.num.max(columns, 1)
+    match key {
+        .Left => at.saturating_sub(1),
+        .Right => std.num.min(at + 1, count - 1),
+        .Up => if at >= width { at - width } else { at },
+        .Down => if at + width < count { at + width } else { at },
+    }
+}
+
+/// Keeps a selection inside a grid whose count changed.
+pub fn clamped_selection(selected: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    std.num.min(selected, count - 1)
+}
+
+/// The grid width left after reserving the scrollbar.
+pub fn grid_width(available_width: f32) -> f32 {
+    available_width - GRID_SCROLLBAR
+}
+
+/// Emoji columns that fit, at least one.
+pub fn grid_columns(available_width: f32) -> u64 {
+    let columns = std.f32.floor(grid_width(available_width) / CELL).to_u64()
+    std.num.max(columns, 1)
+}
+
+/// One emoji cell's width: the grid width split into whole columns.
+pub fn grid_cell(available_width: f32) -> f32 {
+    grid_width(available_width) / grid_columns(available_width).to_f32()
+}
+
+/// The row a category jump scrolls to, in points.
+pub fn row_offset(row: u64, row_height: f32) -> f32 {
+    row.to_f32() * row_height
+}
+
+/// The scroll offset that brings the row holding the selection into view,
+/// leaving it where it is when it is already visible.
+pub fn scroll_target(current: f32, visible: f32, row: u64, row_height: f32) -> f32 {
+    let top = row_offset(row, row_height)
+    let bottom = top + row_height
+    let target = if top < current {
+        top
+    } else if bottom > current + visible {
+        bottom - visible
+    } else {
+        current
+    }
+    std.num.max(target, 0.0)
+}
+
+/// The heading of the section visible at `offset`, or `.None` when none has
+/// been reached yet.
+pub fn visible_label(rows: Vec<Row>, offset: f32, row_height: f32) -> Option<str> {
+    if row_height <= 0.0 {
+        return .None
+    }
+    let visible_index = std.f32.floor(offset / row_height).to_u64()
+    let take = std.num.min(visible_index.saturating_add(1), rows.len())
+    let at = take
+    while at > 0 {
+        at -= 1
+        if rows[at] is .Header(label) {
+            return .Some(label.clone())
+        }
+    }
+    .None
+}
+
+/// The section a grid reports as visible: search results have no section.
+pub fn visible_category(query: str, stored: Option<str>) -> Option<str> {
+    if !query.trim().is_empty() {
+        return .None
+    }
+    stored.clone()
+}
+
+/// Whether a category tab is shown as selected: the visible section names
+/// it, or nothing is visible and search is empty so the first tab is lit.
+pub fn tab_selected(
+    current: Option<str>,
+    search: str,
+    default_label: Option<str>,
+    label: str,
+) -> bool {
+    if current is .Some(found) {
+        if found == label {
+            return true
+        }
+    }
+    if current is .None && search.is_empty() {
+        if default_label is .Some(default) {
+            return default == label
+        }
+    }
+    false
+}
+
+/// Which picker is open: the composer's picker or the reaction picker.
+@derive(Copy, Eq)
+pub enum Kind {
+    Composer,
+    Reaction,
+}
+
+/// The emoji picker's own state: the open kind, its search, the frozen
+/// recent snapshot, the selection and a pending section jump.
+pub struct Picker {
+    pub kind: Kind = .Composer,
+    pub open: bool = false,
+    pub search: str = ""
+    pub focus: bool = false
+    pub recent: Option<Vec<str>> = .None,
+    pub selected: u64 = 0,
+    pub jump: Option<str> = .None,
+}
+
+/// Opens the composer's emoji picker, or closes it when already open. Opening
+/// starts clean and focused; closing forgets the recent snapshot.
+pub fn Picker.toggle(mut s: Picker) -> bool {
+    if s.open {
+        s.open = false
+        s.focus = false
+        s.search = ""
+        s.selected = 0
+        s.jump = .None
+        s.recent = .None
+        return false
+    }
+    s.open = true
+    s.kind = .Composer
+    s.focus = true
+    s.search = ""
+    s.selected = 0
+    s.jump = .None
+    s.recent = .None
+    true
+}
+
+/// Opens the full reaction picker clean and focused.
+pub fn Picker.open_reaction(mut s: Picker) {
+    s.open = true
+    s.kind = .Reaction
+    s.focus = true
+    s.search = ""
+    s.selected = 0
+    s.jump = .None
+    s.recent = .None
+}
+
+/// Closes the picker and forgets the recent snapshot and pending jump.
+pub fn Picker.close(mut s: Picker) {
+    s.open = false
+    s.focus = false
+    s.search = ""
+    s.selected = 0
+    s.jump = .None
+    s.recent = .None
+}
+
+/// Records a new search text. Changing it resets the selection to the first
+/// result. Returns whether it changed.
+pub fn Picker.set_search(mut s: Picker, text: str) -> bool {
+    if s.search == text {
+        return false
+    }
+    s.search = text.clone()
+    s.selected = 0
+    true
+}
+
+/// A category tab click: clears the search, starts at the first emoji and
+/// asks the grid to jump to that section.
+pub fn Picker.pick_category(mut s: Picker, label: str) {
+    s.search = ""
+    s.selected = 0
+    s.jump = .Some(label.clone())
+}
+
+/// Takes the pending section jump, if any.
+pub fn Picker.take_jump(mut s: Picker) -> Option<str> {
+    let jump = s.jump.clone()
+    s.jump = .None
+    jump
+}
+
+/// Moves the selection with an arrow key.
+pub fn Picker.move_selection(mut s: Picker, count: u64, columns: u64, key: MoveKey) {
+    s.selected = zapfast_ui.ui_emoji_picker.move_selection(s.selected, count, columns, key)
+}
+
+/// Keeps the selection inside the grid after the rows changed.
+pub fn Picker.clamp_selection(mut s: Picker, count: u64) {
+    s.selected = clamped_selection(s.selected, count)
+}
+
+/// Selects the clicked emoji by its grid index.
+pub fn Picker.select_emoji(mut s: Picker, index: u64) {
+    s.selected = index
+}
+
+/// Freezes the recent list when the composer's picker opens, and drops the
+/// snapshot whenever another view or the reaction picker is shown.
+pub fn Picker.prepare_recent(mut s: Picker, settings_recent: Vec<str>) {
+    if s.open && s.kind is .Composer {
+        if s.recent is .None {
+            s.recent = .Some(settings_recent.clone())
+        }
+    } else {
+        s.recent = .None
+    }
+}
+
+/// The recent emoji the grid shows this pass: the frequent reaction list for
+/// the reaction picker, else the frozen snapshot, else settings.
+pub fn recent_shown(s: Picker, frequent: Vec<str>, settings_recent: Vec<str>) -> Vec<str> {
+    if s.kind is .Reaction {
+        return frequent.clone()
+    }
+    if s.recent is .Some(list) {
+        return list.clone()
+    }
+    settings_recent.clone()
+}
+
+// --- tests -----------------------------------------------------------
+
+priv fn test_found(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows_for(query, [], 8, RECENT_LABEL) {
+        if row is .Emoji { values, .. } {
+            for value in values {
+                out.push(value.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn has_header(rows: Vec<Row>, label: str) -> bool {
+    header_row(rows, label) is .Some
+}
+
+test "the first page is the tabs, the recent emoji, then the first group" {
+    let recent: Vec<str> = ["🎉", "not an emoji"]
+    let page = first_page(recent)
+    let tabs = categories().len()
+    let icons: Vec<str> = []
+    for entry in categories() {
+        icons.push(entry.glyph.clone())
+    }
+    let i: u64 = 0
+    while i < tabs {
+        assert page[i] == icons[i]
+        i += 1
+    }
+    assert page[tabs] == "🎉"
+    assert page[tabs + 1] == "😀"
+    assert page.len() == tabs + FIRST_PAGE
+}
+
+test "arrows move through the emoji grid" {
+    assert move_selection(0, 25, 10, .Right) == 1
+    assert move_selection(1, 25, 10, .Down) == 11
+    assert move_selection(11, 25, 10, .Left) == 10
+    assert move_selection(10, 25, 10, .Up) == 0
+    assert move_selection(20, 25, 10, .Down) == 20
+    assert move_selection(24, 25, 10, .Right) == 24
+    assert move_selection(4, 0, 10, .Down) == 0
+    assert move_selection(0, 25, 0, .Down) == 1
+}
+
+test "search finds emoji by name and shortcode" {
+    assert test_found("crab").contains("🦀")
+    assert test_found("heart_eyes").contains("😍")
+}
+
+test "search finds emoji by keyword after those it names" {
+    assert test_found("lol").contains("😂")
+    assert test_found("funny tear").contains("😂")
+    let love = test_found("love")
+    let named = love.find_index { emoji => emoji == "🤟" } ?? 999
+    let keyword = love.find_index { emoji => emoji == "😍" } ?? 999
+    assert named < keyword
+    assert test_found("zzzz").is_empty()
+}
+
+test "empty query lists recent then groups" {
+    let recent: Vec<str> = ["👍"]
+    let rows = rows_for("", recent.clone(), 8, FREQUENT_LABEL)
+    assert rows[0] is .Header("Frequently Used")
+    assert has_header(rows.clone(), "Smileys & Emotion")
+    assert has_header(rows, "Flags")
+}
+
+test "empty recent omits the recent header" {
+    let rows = rows_for("", [], 8, FREQUENT_LABEL)
+    assert !has_header(rows.clone(), FREQUENT_LABEL)
+    assert !has_header(rows.clone(), RECENT_LABEL)
+    assert rows[0] is .Header("Smileys & Emotion")
+    let junk: Vec<str> = ["not-an-emoji"]
+    let rows = rows_for("", junk, 8, FREQUENT_LABEL)
+    assert !has_header(rows.clone(), FREQUENT_LABEL)
+    assert rows[0] is .Header("Smileys & Emotion")
+}
+
+test "search with no matches shows the empty heading" {
+    let rows = rows_for("zzzz", [], 8, RECENT_LABEL)
+    assert rows.len() == 1
+    assert rows[0] is .Header("Nothing matches")
+    assert emoji_count(rows) == 0
+}
+
+test "empty recent omits the frequently used tab" {
+    let labels = category_labels(category_entries(false, FREQUENT_LABEL))
+    assert !labels.contains(FREQUENT_LABEL)
+    assert labels[0] == "Smileys & Emotion"
+    let with_recent = category_labels(category_entries(true, FREQUENT_LABEL))
+    assert with_recent[0] == FREQUENT_LABEL
+    assert with_recent.len() == labels.len() + 1
+    let composer = category_labels(category_entries(true, RECENT_LABEL))
+    assert composer[0] == RECENT_LABEL
+    assert composer.slice(1, composer.len()) == with_recent.slice(1, with_recent.len())
+}
+
+test "empty recent jump falls back to the first unicode group" {
+    let empty = rows_for("", [], 8, FREQUENT_LABEL)
+    assert resolve_jump(.Some(FREQUENT_LABEL), empty.clone()) == .Some("Smileys & Emotion")
+    assert resolve_jump(.Some(RECENT_LABEL), rows_for("", [], 8, RECENT_LABEL)) == .Some("Smileys & Emotion")
+    assert resolve_jump(.Some("Flags"), empty.clone()) == .Some("Flags")
+    assert resolve_jump(.None, empty) == .None
+    let recent: Vec<str> = ["👍"]
+    let with_recent = rows_for("", recent, 8, FREQUENT_LABEL)
+    assert resolve_jump(.Some(FREQUENT_LABEL), with_recent) == .Some(FREQUENT_LABEL)
+}
+
+test "remember puts the emoji first, deduplicates and caps the list" {
+    let (recent, changed) = remember(["😀", "❤️", "😀"], "❤️")
+    assert changed
+    assert recent == ["❤️", "😀"]
+    let (same, again) = remember(recent, "❤️")
+    assert !again
+    assert same == ["❤️", "😀"]
+    let many: Vec<str> = []
+    let i: u64 = 0
+    while i < 50 {
+        many.push("e${i}")
+        i += 1
+    }
+    let (capped, changed) = remember(many, "🎉")
+    assert changed
+    assert capped.len() == RECENT_LIMIT
+    assert capped[0] == "🎉"
+}
+
+test "selection stays in range and follows the grid" {
+    let rows = rows_for("", [], 8, RECENT_LABEL)
+    assert emoji_count(rows.clone()) > 8
+    assert selected_emoji(rows.clone(), 0) == .Some("😀")
+    assert selection_row(rows.clone(), 8) == .Some(2)
+    assert selection_row(rows, 10) == .Some(2)
+    assert clamped_selection(20, 25) == 20
+    assert clamped_selection(25, 5) == 4
+    assert clamped_selection(3, 0) == 0
+}
+
+test "commands select the emoji only while it is in range" {
+    let rows = rows_for("", [], 8, RECENT_LABEL)
+    assert selected_emoji(rows.clone(), 100000) is .None
+    assert selected_emoji(rows, 0) is .Some
+}
+
+test "the visible heading follows the scroll offset" {
+    let rows = rows_for("", [], 8, RECENT_LABEL)
+    assert visible_label(rows.clone(), 0.0, CELL) == .Some("Smileys & Emotion")
+    let people = header_row(rows.clone(), "People & Body") ?? 0
+    assert people > 0
+    assert visible_label(rows, row_offset(people, CELL), CELL) == .Some("People & Body")
+}
+
+test "scrolling brings the selected row into view" {
+    assert scroll_target(0.0, 100.0, 5, 40.0) == 140.0
+    assert scroll_target(200.0, 100.0, 5, 40.0) == 200.0
+    assert scroll_target(300.0, 100.0, 5, 40.0) == 200.0
+}
+
+test "the grid splits into whole columns" {
+    assert grid_columns(1000.0) == 24
+    assert grid_cell(1000.0) == 994.0 / 24.0
+    assert grid_columns(10.0) == 1
+    assert grid_cell(10.0) == 4.0
+}
+
+test "a category tab is lit by its section or by default" {
+    let current: Option<str> = .Some("Flags")
+    let default: Option<str> = .Some("Smileys & Emotion")
+    assert tab_selected(current, "", default.clone(), "Flags")
+    assert !tab_selected(current, "", default.clone(), "Symbols")
+    assert !tab_selected(.None, "crab", default.clone(), "Smileys & Emotion")
+    assert tab_selected(.None, "", default, "Smileys & Emotion")
+    assert !tab_selected(.None, "", .Some("Recent"), "Smileys & Emotion")
+}
+
+test "search results report no visible category" {
+    let stored: Option<str> = .Some("Flags")
+    assert visible_category("crab", stored.clone()) is .None
+    assert visible_category("  ", stored.clone()) == .Some("Flags")
+    assert visible_category("", stored) == .Some("Flags")
+}
+
+test "opening the picker clears its state and freezes recents" {
+    let s = Picker { search: "crab", selected: 4, jump: .Some("Flags") }
+    s.prepare_recent(["👍"])
+    assert !s.open
+    assert s.recent is .None
+    assert s.toggle()
+    assert s.open
+    assert s.kind is .Composer
+    s.prepare_recent(["👍"])
+    assert s.recent == .Some(["👍"])
+    assert s.set_search("crab")
+    assert s.selected == 0
+    assert !s.set_search("crab")
+}
+
+test "the reaction picker opens clean and focused" {
+    let s = Picker { search: "crab", selected: 4, jump: .Some("Flags") }
+    s.open_reaction()
+    assert s.open
+    assert s.kind is .Reaction
+    assert s.focus
+    assert s.search.is_empty()
+    assert s.selected == 0
+    assert s.jump is .None
+    s.prepare_recent(["👍"])
+    assert s.recent is .None
+    let shown = recent_shown(s, ["😂"], ["👍"])
+    assert shown == ["😂"]
+}
+
+test "moving and clamping the selection" {
+    let s = Picker { selected: 1 }
+    s.move_selection(25, 10, .Down)
+    assert s.selected == 11
+    s.clamp_selection(5)
+    assert s.selected == 4
+    s.clamp_selection(0)
+    assert s.selected == 0
+    s.select_emoji(2)
+    assert s.selected == 2
+}
+
+test "a category click clears the search and takes the jump once" {
+    let s = Picker { search: "crab", selected: 3 }
+    s.pick_category("Flags")
+    assert s.search.is_empty()
+    assert s.selected == 0
+    assert s.take_jump() == .Some("Flags")
+    assert s.take_jump() is .None
+}
+
+test "the recent snapshot freezes until the picker closes" {
+    let s = Picker { open: true }
+    s.prepare_recent(["😀", "❤️"])
+    assert s.recent == .Some(["😀", "❤️"])
+    let shown = recent_shown(s.clone(), ["😂"], ["👍"])
+    assert shown == ["😀", "❤️"]
+    s.close()
+    assert !s.open
+    assert s.recent is .None
+    assert !s.focus
+    let shown = recent_shown(s, ["😂"], ["👍"])
+    assert shown == ["👍"]
+}
+
+test "toggle closes an open picker" {
+    let s = Picker { open: true, focus: true, search: "crab", selected: 4 }
+    assert !s.toggle()
+    assert !s.open
+    assert s.search.is_empty()
+    assert s.selected == 0
+    assert s.jump is .None
+}
+
+priv fn category_labels(entries: Vec<Category>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries {
+        out.push(entry.label.clone())
+    }
+    out
+}

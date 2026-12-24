@@ -1,0 +1,451 @@
+//! The archive's SQLite schema and column migrations for the local tables.
+//!
+//! Ported from the archive layer of `src/archive.rs` (`SCHEMA`, `MIGRATIONS`),
+//! `src/archive/drafts.rs` (`SCHEMA`) and `src/archive/labels.rs` (`SCHEMA`):
+//! the chats, messages, contacts, meta, drafts and local-label tables, the
+//! indexes the transcript and labels read, and every column migration for
+//! chats, messages and contacts.
+//!
+//! The `bsqlite` package exists in Blood, but opening the archive needs its
+//! capabilities declared in `package.blood` (and the encrypted archive needs
+//! the keyring). This file creates no other file, so it keeps the same
+//! interface against an in-memory schema: `SCHEMA` is the SQL text to run when
+//! that package is wired in, `parse_schema` builds the table/column model from
+//! that same text, and `migrate`/`pending_migrations` mirror the Rust
+//! `PRAGMA table_info` + `ALTER TABLE` loop.
+//!
+//! Settings: the archive has no standalone settings table. User preferences
+//! live in the settings file (`src/settings.rs`), and the phone's timestamped
+//! settings live in `meta` under the keys below.
+//!
+//! Skipped, because they need SQLite or the other archive tables:
+//! - executing the SQL, opening the SQLCipher archive and its key;
+//! - tables outside this slice (`motion_clips`, statuses, removals, lids,
+//!   stickers, receipts, edit ids, communities, polls, stars, pins,
+//!   favorites, sticker lists);
+//! - their migrations (`message_removals`, `pending_message_removals`,
+//!   `chat_removals`, `statuses`) and the triggers that cascade deletes.
+
+namespace zapfast_ui.archive_schema
+
+/// The SQLite schema for the archive tables ported here: chats, messages,
+/// contacts, meta, drafts and local labels, with their indexes.
+pub const SCHEMA: str = "CREATE TABLE IF NOT EXISTS chats (\n    id TEXT PRIMARY KEY,\n    name TEXT NOT NULL,\n    kind TEXT NOT NULL,\n    last_activity INTEGER NOT NULL DEFAULT 0,\n    unread INTEGER NOT NULL DEFAULT 0,\n    archived INTEGER NOT NULL DEFAULT 0,\n    pinned INTEGER NOT NULL DEFAULT 0,\n    muted_until INTEGER,\n    locked INTEGER NOT NULL DEFAULT 0\n);\nCREATE TABLE IF NOT EXISTS messages (\n    chat TEXT NOT NULL,\n    id TEXT NOT NULL,\n    sender TEXT NOT NULL,\n    sender_name TEXT,\n    from_me INTEGER NOT NULL,\n    timestamp INTEGER NOT NULL,\n    content TEXT NOT NULL,\n    status INTEGER NOT NULL DEFAULT 0,\n    quoted TEXT,\n    reactions TEXT NOT NULL DEFAULT '[]',\n    edited INTEGER NOT NULL DEFAULT 0,\n    raw BLOB,\n    PRIMARY KEY (chat, id)\n);\nCREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, timestamp);\nCREATE TABLE IF NOT EXISTS contacts (\n    id TEXT PRIMARY KEY,\n    full_name TEXT,\n    push_name TEXT\n);\nCREATE TABLE IF NOT EXISTS meta (\n    key TEXT PRIMARY KEY,\n    value TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS drafts (\n    chat TEXT PRIMARY KEY,\n    text TEXT NOT NULL,\n    updated_at INTEGER NOT NULL DEFAULT 0\n);\nCREATE TABLE IF NOT EXISTS local_labels (\n    id TEXT PRIMARY KEY,\n    name TEXT NOT NULL,\n    color TEXT NOT NULL,\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS local_chat_labels (\n    chat TEXT NOT NULL,\n    label TEXT NOT NULL,\n    PRIMARY KEY (chat, label)\n);\nCREATE INDEX IF NOT EXISTS local_chat_labels_by_label ON local_chat_labels (label);"
+
+/// `meta` keys for the phone's "Keep chats archived" and when it changed.
+pub const UNARCHIVE_CHATS: str = "unarchive_chats"
+pub const UNARCHIVE_CHATS_AT: str = "unarchive_chats_at"
+
+/// `meta` keys for the phone's "Disable link previews" and when it changed.
+pub const LINK_PREVIEWS_DISABLED: str = "link_previews_disabled"
+pub const LINK_PREVIEWS_DISABLED_AT: str = "link_previews_disabled_at"
+
+/// `meta` key holding our own phone number, which removal barriers name.
+pub const ME_PN: str = "me_pn"
+
+/// One `ALTER TABLE ... ADD COLUMN` from the archive's migration list.
+@derive(Eq)
+pub struct Migration {
+    pub table: str = ""
+    pub column: str = ""
+    pub definition: str = ""
+}
+
+const MSG: str = "messages"
+const CHAT: str = "chats"
+const CONTACT: str = "contacts"
+
+/// Columns added after the initial schema when missing, in the archive's
+/// order for the tables in this slice.
+pub const MIGRATIONS: [Migration; 35] = [
+    Migration { table: MSG, column: "history_order", definition: "INTEGER" },
+    Migration { table: MSG, column: "thumbnail", definition: "BLOB" },
+    Migration { table: MSG, column: "mentions", definition: "TEXT NOT NULL DEFAULT '[]'" },
+    Migration { table: CHAT, column: "participants", definition: "TEXT NOT NULL DEFAULT '[]'" },
+    Migration { table: CHAT, column: "read_only", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: MSG, column: "forwarded", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: MSG, column: "delivered_at", definition: "INTEGER" },
+    Migration { table: MSG, column: "read_at", definition: "INTEGER" },
+    Migration { table: CHAT, column: "read_through", definition: "INTEGER" },
+    Migration { table: CHAT, column: "pending_read", definition: "INTEGER" },
+    Migration { table: CHAT, column: "ephemeral_expiration", definition: "INTEGER" },
+    Migration { table: CHAT, column: "ephemeral_setting_timestamp", definition: "INTEGER" },
+    Migration { table: CHAT, column: "pinned_at", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "pin_updated_at", definition: "INTEGER" },
+    Migration { table: CHAT, column: "mute_updated_at", definition: "INTEGER" },
+    Migration { table: CHAT, column: "locked", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "lock_updated_at", definition: "INTEGER" },
+    Migration { table: CHAT, column: "archive_updated_at", definition: "INTEGER" },
+    Migration { table: CHAT, column: "notification_sound", definition: "TEXT" },
+    Migration { table: CHAT, column: "left", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "group_subject_known", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "marked_unread", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "pending_unread", definition: "INTEGER" },
+    Migration { table: CHAT, column: "info_locked", definition: "INTEGER" },
+    Migration { table: CHAT, column: "group_admin", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "group_description", definition: "TEXT" },
+    Migration { table: CHAT, column: "history_start", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "voice_speed", definition: "REAL" },
+    Migration { table: CHAT, column: "group_settings", definition: "TEXT" },
+    Migration { table: CONTACT, column: "first_name", definition: "TEXT" },
+    Migration { table: CONTACT, column: "saved", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: MSG, column: "broadcast_list", definition: "TEXT" },
+    Migration { table: CHAT, column: "parent_group_jid", definition: "TEXT" },
+    Migration { table: CHAT, column: "is_parent_group", definition: "INTEGER NOT NULL DEFAULT 0" },
+    Migration { table: CHAT, column: "is_default_sub_group", definition: "INTEGER NOT NULL DEFAULT 0" },
+]
+
+/// One column of a table, in declaration order.
+@derive(Eq)
+pub struct Column {
+    pub name: str = ""
+    pub definition: str = ""
+}
+
+/// One table and its columns.
+@derive(Eq)
+pub struct Table {
+    pub name: str = ""
+    pub columns: Vec<Column> = []
+}
+
+/// The schema as a list of tables, plus the migrations applied to it.
+@derive(Eq)
+pub struct Schema {
+    pub tables: Vec<Table> = []
+    pub applied: Vec<Migration> = []
+}
+
+/// An in-memory `meta` key/value table, for the settings kept there.
+pub struct Meta {
+    pub rows: Map<str, str> = Map.new()
+}
+
+/// Whether a column definition starts with one of SQLite's declared types, so
+/// table constraints such as `PRIMARY KEY (a, b)` are not read as columns.
+fn is_column_definition(definition: str) -> bool {
+    let text = definition.trim()
+    if text.starts_with("TEXT") {
+        return true
+    }
+    if text.starts_with("INTEGER") {
+        return true
+    }
+    if text.starts_with("REAL") {
+        return true
+    }
+    if text.starts_with("BLOB") {
+        return true
+    }
+    if text.starts_with("NUMERIC") {
+        return true
+    }
+    false
+}
+
+/// Parses a `CREATE TABLE` body into columns, skipping table constraints.
+fn parse_columns(body: str) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for piece in body.split(",") {
+        let text = piece.trim()
+        if text.is_empty() {
+            continue
+        }
+        let at = text.find(" ") ?? text.len()
+        if at >= text.len() {
+            continue
+        }
+        let name = text[0..at].trim()
+        let definition = text[at..text.len()].trim()
+        if is_column_definition(definition.clone()) {
+            out.push(Column { name: name.clone(), definition: definition.clone() })
+        }
+    }
+    out
+}
+
+/// Builds the in-memory schema model from the SQL text, reading every
+/// `CREATE TABLE` statement and its columns. Index statements are ignored.
+pub fn parse_schema(sql: str) -> Schema {
+    let out = Schema {}
+    for statement in sql.split(";") {
+        let text = statement.trim()
+        if !text.starts_with("CREATE TABLE ") {
+            continue
+        }
+        let open = text.find("(") ?? text.len()
+        if open >= text.len() {
+            continue
+        }
+        let close = text.rfind(")") ?? text.len()
+        let head = text[0..open].trim()
+        let name_at = head.rfind(" ") ?? 0
+        let name = head[name_at..head.len()].trim()
+        let body = text[open + 1..close].clone()
+        out.tables.push(Table { name: name.clone(), columns: parse_columns(body) })
+    }
+    out
+}
+
+fn table(s: Schema, name: str) -> Option<Table> {
+    for entry in s.tables {
+        if entry.name == name {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// The table's columns in declaration order, or an empty list when missing.
+pub fn columns(s: Schema, name: str) -> Vec<Column> {
+    let found = table(s, name)
+    if found is .Some(t) {
+        return t.columns.clone()
+    }
+    []
+}
+
+/// Column names of a table, in declaration order.
+pub fn column_names(s: Schema, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for column in columns(s, name) {
+        out.push(column.name.clone())
+    }
+    out
+}
+
+/// Whether a table exists.
+pub fn has_table(s: Schema, name: str) -> bool {
+    table(s, name) is .Some
+}
+
+/// Whether a table already has a column.
+pub fn has_column(s: Schema, table_name: str, column: str) -> bool {
+    for entry in columns(s, table_name) {
+        if entry.name == column {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies one migration when its table exists and the column is missing.
+/// Returns whether the column was added.
+pub fn apply_migration(mut s: Schema, migration: Migration) -> bool {
+    let index: u64 = 0
+    let found = false
+    for i in 0..s.tables.len() {
+        if s.tables[i].name == migration.table {
+            index = i
+            found = true
+        }
+    }
+    if !found {
+        return false
+    }
+    for column in s.tables[index].columns {
+        if column.name == migration.column {
+            return false
+        }
+    }
+    s.tables[index].columns.push(Column {
+        name: migration.column.clone(),
+        definition: migration.definition.clone(),
+    })
+    s.applied.push(migration.clone())
+    true
+}
+
+/// Applies every pending migration in order, as `Archive::prepare` does after
+/// reading each table's columns. Safe to call again: present columns are left
+/// alone.
+pub fn migrate(mut s: Schema) {
+    let i = 0
+    while i < MIGRATIONS.len() {
+        let _ = apply_migration(mut s, MIGRATIONS[i].clone())
+        i = i + 1
+    }
+}
+
+/// The migrations whose column is not in the schema yet.
+pub fn pending_migrations(s: Schema) -> Vec<Migration> {
+    let out: Vec<Migration> = []
+    for migration in MIGRATIONS.clone() {
+        if !has_column(s.clone(), migration.table.clone(), migration.column.clone()) {
+            out.push(migration.clone())
+        }
+    }
+    out
+}
+
+/// The parsed base schema with every migration applied.
+pub fn migrated() -> Schema {
+    let s = parse_schema(SCHEMA)
+    let _ = migrate(mut s)
+    s.clone()
+}
+
+/// Reads a `meta` value, as `Archive::meta` does.
+pub fn get_meta(m: Meta, key: str) -> Option<str> {
+    m.rows.lookup(key)
+}
+
+/// Writes a `meta` value, replacing an existing key.
+pub fn set_meta(mut m: Meta, key: str, value: str) {
+    let _ = m.rows.put(key.clone(), value.clone())
+}
+
+/// Deletes a `meta` key.
+pub fn delete_meta(mut m: Meta, key: str) -> bool {
+    if m.rows.lookup(key.clone()) is .Some(_) {
+        let kept: Map<str, str> = Map.new()
+        for row_key in m.rows.keys() {
+            if row_key != key {
+                if m.rows.lookup(row_key.clone()) is .Some(value) {
+                    let _ = kept.put(row_key.clone(), value.clone())
+                }
+            }
+        }
+        m.rows = kept
+        return true
+    }
+    false
+}
+
+/// Reads a stored boolean setting (`"1"` is on), as `parse_setting` does.
+pub fn parse_setting(value: Option<str>) -> Option<bool> {
+    if value is .Some(text) {
+        return .Some(text == "1")
+    }
+    .None
+}
+
+test "the schema declares the archive tables and indexes in this slice" {
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS chats")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS messages")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS contacts")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS meta")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS drafts")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS local_labels")
+    assert SCHEMA.contains("CREATE TABLE IF NOT EXISTS local_chat_labels")
+    assert SCHEMA.contains("CREATE INDEX IF NOT EXISTS messages_by_time")
+    assert SCHEMA.contains("CREATE INDEX IF NOT EXISTS local_chat_labels_by_label")
+    assert SCHEMA.contains("PRIMARY KEY (chat, id)")
+    assert SCHEMA.contains("PRIMARY KEY (chat, label)")
+    assert SCHEMA.contains("key TEXT PRIMARY KEY")
+    assert SCHEMA.contains("value TEXT NOT NULL")
+}
+
+test "parsing the schema yields each table's declared columns" {
+    let s = parse_schema(SCHEMA)
+    assert s.tables.len() == 7
+    assert has_table(s.clone(), "chats")
+    assert has_table(s.clone(), "messages")
+    assert has_table(s.clone(), "contacts")
+    assert has_table(s.clone(), "meta")
+    assert has_table(s.clone(), "drafts")
+    assert has_table(s.clone(), "local_labels")
+    assert has_table(s.clone(), "local_chat_labels")
+    assert !has_table(s.clone(), "missing")
+    assert column_names(s.clone(), "chats") == [
+        "id", "name", "kind", "last_activity", "unread", "archived", "pinned",
+        "muted_until", "locked",
+    ]
+    assert column_names(s.clone(), "messages") == [
+        "chat", "id", "sender", "sender_name", "from_me", "timestamp",
+        "content", "status", "quoted", "reactions", "edited", "raw",
+    ]
+    assert column_names(s, "meta") == ["key", "value"]
+}
+
+test "every migration applies once and the schema stays idempotent" {
+    let base = parse_schema(SCHEMA)
+    // `locked` is already in the base chats table, so 34 of 35 are pending.
+    assert MIGRATIONS.len() == 35
+    assert pending_migrations(base.clone()).len() == 34
+    let once = base.clone()
+    let _ = migrate(mut once)
+    assert once.applied.len() == 34
+    assert pending_migrations(once.clone()).len() == 0
+    let twice = once.clone()
+    let _ = migrate(mut twice)
+    // No further migration is added; `applied` keeps the earlier log.
+    assert twice.applied.len() == once.applied.len()
+    assert pending_migrations(twice.clone()).len() == 0
+    assert column_names(twice.clone(), "chats").len() == column_names(base, "chats").len() + 25
+    assert column_names(twice.clone(), "messages").len() == 19
+    assert column_names(twice.clone(), "contacts").len() == 5
+}
+
+test "migrations add the chat columns the query layer reads" {
+    let s = migrated()
+    assert has_column(s.clone(), "chats", "participants")
+    assert has_column(s.clone(), "chats", "read_only")
+    assert has_column(s.clone(), "chats", "read_through")
+    assert has_column(s.clone(), "chats", "pinned_at")
+    assert has_column(s.clone(), "chats", "ephemeral_expiration")
+    assert has_column(s.clone(), "chats", "locked")
+    assert has_column(s.clone(), "chats", "history_start")
+    assert has_column(s.clone(), "chats", "voice_speed")
+    assert has_column(s.clone(), "chats", "group_settings")
+    assert has_column(s.clone(), "chats", "parent_group_jid")
+    assert has_column(s.clone(), "chats", "is_parent_group")
+    assert has_column(s.clone(), "chats", "is_default_sub_group")
+    assert has_column(s.clone(), "chats", "group_admin")
+    assert has_column(s.clone(), "chats", "group_description")
+    assert !has_column(s, "chats", "not_a_column")
+}
+
+test "migrations add the message and contact columns" {
+    let s = migrated()
+    assert has_column(s.clone(), "messages", "history_order")
+    assert has_column(s.clone(), "messages", "thumbnail")
+    assert has_column(s.clone(), "messages", "mentions")
+    assert has_column(s.clone(), "messages", "forwarded")
+    assert has_column(s.clone(), "messages", "delivered_at")
+    assert has_column(s.clone(), "messages", "read_at")
+    assert has_column(s.clone(), "messages", "broadcast_list")
+    assert has_column(s.clone(), "contacts", "first_name")
+    assert has_column(s, "contacts", "saved")
+}
+
+test "migrations preserve definitions and ignore unknown tables" {
+    let s = parse_schema(SCHEMA)
+    let added = apply_migration(mut s, Migration {
+        table: "chats",
+        column: "voice_speed",
+        definition: "REAL",
+    })
+    assert added
+    let again = apply_migration(mut s, Migration {
+        table: "chats",
+        column: "voice_speed",
+        definition: "TEXT",
+    })
+    assert !again
+    let missing = apply_migration(mut s, Migration {
+        table: "statuses",
+        column: "raw",
+        definition: "BLOB",
+    })
+    assert !missing
+    let rows = columns(s.clone(), "chats")
+    let voice = rows[rows.len() - 1]
+    assert voice.name == "voice_speed"
+    assert voice.definition == "REAL"
+}
+
+test "the meta table holds settings as key and value" {
+    let m = Meta {}
+    set_meta(mut m, UNARCHIVE_CHATS, "1")
+    set_meta(mut m, UNARCHIVE_CHATS_AT, "1700000000")
+    set_meta(mut m, ME_PN, "15550001111")
+    assert get_meta(m.clone(), UNARCHIVE_CHATS) is .Some
+    assert parse_setting(get_meta(m.clone(), UNARCHIVE_CHATS)) == .Some(true)
+    assert parse_setting(get_meta(m.clone(), LINK_PREVIEWS_DISABLED)) is .None
+    set_meta(mut m, UNARCHIVE_CHATS, "0")
+    assert parse_setting(get_meta(m.clone(), UNARCHIVE_CHATS)) == .Some(false)
+    assert delete_meta(mut m, ME_PN)
+    assert !delete_meta(mut m, ME_PN)
+    assert get_meta(m, ME_PN) is .None
+}

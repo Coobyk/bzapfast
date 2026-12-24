@@ -1,0 +1,892 @@
+//! The chat-info panel: contact details, the media gallery, group members
+//! and the panel's info rows and actions.
+//!
+//! This is the pure, Blood-only view shaping for the panel. Drawing, egui
+//! ids, textures, input and the live `App` stay in the caller.
+//!
+//! Skipped, since they draw egui widgets or query the live app:
+//!
+//! - the panel itself (`show`, headers, identity, actions, media grid and
+//!   lists, permission switches, member menus, editors and focus stops):
+//!   layout, painting, scrolling and `Action` pushes;
+//! - `gettext`/`ngettext` lookups: the constants here are the English source
+//!   strings, translated by the caller;
+//! - avatar lookups and thumbnails: the caller resolves pictures and draws
+//!   the gallery cells with [`GalleryCell.uri`];
+//! - lock-code prompting and blocklist loading: the caller supplies the
+//!   connection and blocklist state and applies the returned actions.
+
+namespace zapfast_ui.ui_chat_info
+
+/// Source strings shown by the panel. The view translates them through the
+/// active locale's catalog.
+pub const TITLE_COMMUNITY: str = "Community info"
+pub const TITLE_GROUP: str = "Group info"
+pub const TITLE_CHANNEL: str = "Channel info"
+pub const TITLE_CONTACT: str = "Contact info"
+pub const MEDIA_TITLE: str = "Media, links and docs"
+pub const TAB_MEDIA: str = "Media"
+pub const TAB_DOCS: str = "Docs"
+pub const TAB_LINKS: str = "Links"
+pub const PHONE_LABEL: str = "Phone"
+pub const ABOUT_LABEL: str = "About"
+pub const NO_MEDIA: str = "No media"
+pub const NO_DOCUMENTS: str = "No documents"
+pub const NO_LINKS: str = "No links"
+pub const MUTE: str = "Mute"
+pub const UNMUTE: str = "Unmute"
+pub const MUTED: str = "Muted"
+pub const PIN: str = "Pin"
+pub const UNPIN: str = "Unpin"
+pub const ARCHIVE: str = "Archive"
+pub const UNARCHIVE: str = "Unarchive"
+pub const LOCK_CHAT: str = "Lock chat"
+pub const UNLOCK_CHAT: str = "Unlock chat"
+pub const BLOCK_CONTACT: str = "Block contact"
+pub const UNBLOCK_CONTACT: str = "Unblock contact"
+pub const GROUP_ADMIN: str = "Group admin"
+pub const PERMISSIONS: str = "Group permissions"
+pub const LEAVE: str = "Leave group"
+
+/// The overview's title, given whether the chat is a community's
+/// announcements chat, a group, or a channel.
+pub fn overview_title(is_announcements: bool, group: bool, channel: bool) -> str {
+    if is_announcements {
+        TITLE_COMMUNITY
+    } else if group {
+        TITLE_GROUP
+    } else if channel {
+        TITLE_CHANNEL
+    } else {
+        TITLE_CONTACT
+    }
+}
+
+/// The contact's own details, ready to draw under the name.
+@derive(Eq)
+pub struct ContactDetails {
+    pub name: str = ""
+    pub phone: Option<str> = .None
+    pub about: Option<str> = .None
+}
+
+/// The contact's display name, phone and about text. A chat without a name
+/// falls back to the formatted number, else its id; blank about text is
+/// dropped.
+pub fn contact_details(
+    chat: zapfast_ui.model.Chat,
+    about: Option<str>
+) -> ContactDetails {
+    let title = chat.name.trim()
+    let name = if !title.is_empty() {
+        title.clone()
+    } else if chat.phone() is .Some(phone) {
+        "+${phone}"
+    } else {
+        chat.id.clone()
+    }
+    let clean_about: Option<str> = .None
+    if about is .Some(text) {
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            clean_about = .Some(trimmed.clone())
+        }
+    }
+    ContactDetails {
+        name: name,
+        phone: chat.phone(),
+        about: clean_about,
+    }
+}
+
+/// One label-and-value row in the contact details.
+@derive(Eq)
+pub struct DetailRow {
+    pub id: str = ""
+    pub label: str = ""
+    pub value: str = ""
+}
+
+pub const DETAIL_PHONE: str = "phone"
+pub const DETAIL_ABOUT: str = "about"
+
+/// The details rows worth drawing: the phone number, then the about text.
+pub fn contact_rows(details: ContactDetails) -> Vec<DetailRow> {
+    let rows: Vec<DetailRow> = []
+    if details.phone is .Some(phone) {
+        rows.push(DetailRow {
+            id: DETAIL_PHONE,
+            label: PHONE_LABEL,
+            value: "+${phone}",
+        })
+    }
+    if details.about is .Some(about) {
+        rows.push(DetailRow {
+            id: DETAIL_ABOUT,
+            label: ABOUT_LABEL,
+            value: about.clone(),
+        })
+    }
+    rows
+}
+
+/// One square cell of the media tab's gallery.
+@derive(Eq)
+pub struct GalleryCell {
+    pub message: str = ""
+    /// The thumbnail texture URI, under the info panel's own name.
+    pub uri: str = ""
+    pub timestamp: i64 = 0
+    pub video: bool = false
+}
+
+fn current_listing(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> Option<zapfast_ui.model.ChatMedia> {
+    if listing is .Some(media) {
+        if media.chat == chat {
+            return .Some(media.clone())
+        }
+    }
+    .None
+}
+
+/// The media tab's gallery cells for `chat`, newest first as the listing
+/// stores them. Another chat's listing is ignored.
+pub fn gallery_cells(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> Vec<GalleryCell> {
+    let cells: Vec<GalleryCell> = []
+    if current_listing(listing, chat.clone()) is .Some(media) {
+        for message in media.media {
+            let video = match message.content.clone() {
+                .Video { .. } => true,
+                _ => false,
+            }
+            cells.push(GalleryCell {
+                message: message.id.clone(),
+                uri: zapfast_ui.ui_info.thumbnail_uri(chat.clone(), message.id.clone()),
+                timestamp: message.timestamp,
+                video: video,
+            })
+        }
+    }
+    cells
+}
+
+/// One document row in the Docs tab.
+@derive(Eq)
+pub struct DocumentRow {
+    pub message: str = ""
+    pub name: str = ""
+    pub pages: Option<u32> = .None
+    pub size: u64 = 0
+    pub timestamp: i64 = 0
+}
+
+/// The Docs tab's rows for `chat`, from the listing the chat owns.
+pub fn document_rows(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> Vec<DocumentRow> {
+    let rows: Vec<DocumentRow> = []
+    if current_listing(listing, chat) is .Some(media) {
+        for message in media.docs {
+            match message.content.clone() {
+                .Document { media, file_name, pages, .. } => {
+                    rows.push(DocumentRow {
+                        message: message.id.clone(),
+                        name: file_name.clone(),
+                        pages: pages,
+                        size: media.size,
+                        timestamp: message.timestamp,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+    rows
+}
+
+/// One web-link row in the Links tab.
+@derive(Eq)
+pub struct LinkRow {
+    pub message: str = ""
+    pub title: str = ""
+    pub site: str = ""
+    pub url: str = ""
+    pub timestamp: i64 = 0
+}
+
+/// The Links tab's rows for `chat`: the preview title when there is one,
+/// else the address, with the site name separated for the detail line.
+pub fn link_rows(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> Vec<LinkRow> {
+    let rows: Vec<LinkRow> = []
+    if current_listing(listing, chat) is .Some(media) {
+        for link in media.links {
+            let title = if link.title is .Some(name) {
+                if !name.trim().is_empty() {
+                    name.clone()
+                } else {
+                    link.url.clone()
+                }
+            } else {
+                link.url.clone()
+            }
+            rows.push(LinkRow {
+                message: link.message.clone(),
+                title: title,
+                site: zapfast_ui.ui_info.domain(link.url.clone()),
+                url: link.url.clone(),
+                timestamp: link.timestamp,
+            })
+        }
+    }
+    rows
+}
+
+/// How many items the media row counts for `chat`: pictures, documents and
+/// links together.
+pub fn media_count(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> u64 {
+    if current_listing(listing, chat) is .Some(media) {
+        return media.media.len() + media.docs.len() + media.links.len()
+    }
+    0
+}
+
+/// Whether the listing was cut at the archive's limit in any tab.
+pub fn media_truncated(
+    listing: Option<zapfast_ui.model.ChatMedia>,
+    chat: str
+) -> bool {
+    if current_listing(listing, chat) is .Some(media) {
+        return media.media_truncated || media.docs_truncated || media.links_truncated
+    }
+    false
+}
+
+/// A group member as the info panel lists them.
+@derive(Eq)
+pub struct MemberRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub admin: bool = false,
+    pub creator: bool = false,
+    pub ours: bool = false,
+    pub changes: Vec<zapfast_ui.group_admin.MemberChange> = []
+}
+
+fn listed(ids: Vec<str>, member: str) -> bool {
+    for id in ids {
+        if id == member {
+            return true
+        }
+    }
+    false
+}
+
+/// The group's members with their roles and the changes we may make to each.
+/// `names` maps a member id to its display name; an unknown name falls back
+/// to the formatted number, else the id. Only a group manager gets changes,
+/// and never over themselves or the creator.
+pub fn member_rows(
+    chat: zapfast_ui.model.Chat,
+    names: Map<str, str>,
+    ours: Vec<str>
+) -> Vec<MemberRow> {
+    let manage = chat.can_manage_group()
+    let admins: Vec<str> = match chat.group_settings.clone() {
+        .Some(settings) => settings.admins.clone(),
+        .None => [],
+    }
+    let creators: Vec<str> = match chat.group_settings.clone() {
+        .Some(settings) => settings.super_admins.clone(),
+        .None => [],
+    }
+    let rows: Vec<MemberRow> = []
+    for member in chat.participants {
+        let admin = listed(admins.clone(), member.clone())
+        let creator = listed(creators.clone(), member.clone())
+        let mine = listed(ours.clone(), member.clone())
+        let changes: Vec<zapfast_ui.group_admin.MemberChange> = []
+        if manage && !mine && !creator {
+            if admin {
+                changes.push(.Demote)
+            } else {
+                changes.push(.Promote)
+            }
+            changes.push(.Remove)
+        }
+        let name = if names.lookup(member.clone()) is .Some(found) {
+            if !found.trim().is_empty() {
+                found.clone()
+            } else if zapfast_ui.model.phone_of(member.clone()) is .Some(phone) {
+                "+${phone}"
+            } else {
+                member.clone()
+            }
+        } else if zapfast_ui.model.phone_of(member.clone()) is .Some(phone) {
+            "+${phone}"
+        } else {
+            member.clone()
+        }
+        rows.push(MemberRow {
+            id: member.clone(),
+            name: name,
+            admin: admin,
+            creator: creator,
+            ours: mine,
+            changes: changes,
+        })
+    }
+    rows
+}
+
+/// The state the info panel reads when shaping its rows and actions.
+pub struct InfoState {
+    pub chat: str = ""
+    pub has_chat: bool = true
+    pub group: bool = false
+    pub channel: bool = false
+    pub left: bool = false
+    pub muted: bool = false
+    pub pinned: bool = false
+    pub archived: bool = false
+    pub locked: bool = false
+    pub blocked: bool = false
+    pub can_manage: bool = false
+    pub can_leave: bool = false
+    pub connected: bool = false
+    pub blocklist: zapfast_ui.blocking.Blocklist = zapfast_ui.blocking.Blocklist {}
+    pub me: Option<str> = .None
+    pub me_lid: Option<str> = .None
+}
+
+/// Whether the mute, pin and archive actions may change this chat: a chat we
+/// left stays readable but takes no new settings.
+fn settings_enabled(s: InfoState) -> bool {
+    s.has_chat && !s.left
+}
+
+/// The mute or unmute action.
+pub fn mute_action(s: InfoState) -> Option<zapfast_ui.model.Action> {
+    if !settings_enabled(s.clone()) {
+        return .None
+    }
+    if s.muted {
+        .Some(.SetMuted(s.chat.clone(), .None))
+    } else {
+        .Some(.SetMuted(s.chat.clone(), .Some(0)))
+    }
+}
+
+/// The pin or unpin action.
+pub fn pin_action(s: InfoState) -> Option<zapfast_ui.model.Action> {
+    if !settings_enabled(s.clone()) {
+        return .None
+    }
+    .Some(.SetPinned(s.chat.clone(), !s.pinned))
+}
+
+/// The archive or unarchive action.
+pub fn archive_action(s: InfoState) -> Option<zapfast_ui.model.Action> {
+    if !settings_enabled(s.clone()) {
+        return .None
+    }
+    .Some(.SetArchived(s.chat.clone(), !s.archived))
+}
+
+/// The lock action: unlocking takes effect at once; locking asks first.
+pub fn lock_action(s: InfoState) -> Option<zapfast_ui.model.Action> {
+    if !s.has_chat {
+        return .None
+    }
+    if s.locked {
+        .Some(.SetLocked(s.chat.clone(), false))
+    } else {
+        .Some(.ShowDialog(.ConfirmLockChat(s.chat.clone())))
+    }
+}
+
+/// Whether the block/unblock button can be offered right now.
+pub fn can_block(s: InfoState) -> bool {
+    s.has_chat
+        && s.connected
+        && s.blocklist.editable()
+        && zapfast_ui.blocking.eligible(
+            s.chat.clone(),
+            s.me.clone(),
+            s.me_lid.clone(),
+        )
+}
+
+/// The block or unblock confirmation. Blocking asks first; the confirmed
+/// dialog carries the choice.
+pub fn block_action(s: InfoState) -> Option<zapfast_ui.model.Action> {
+    if !can_block(s.clone()) {
+        return .None
+    }
+    .Some(.ShowDialog(.ConfirmBlock {
+        chat: s.chat.clone(),
+        blocked: !s.blocked,
+        from_list: false,
+    }))
+}
+
+/// The menu label for blocking or unblocking this chat.
+pub fn block_label(blocked: bool) -> str {
+    if blocked {
+        UNBLOCK_CONTACT
+    } else {
+        BLOCK_CONTACT
+    }
+}
+
+/// The menu label for muting or unmuting this chat.
+pub fn mute_label(muted: bool) -> str {
+    if muted {
+        UNMUTE
+    } else {
+        MUTE
+    }
+}
+
+/// The menu label for locking or unlocking this chat.
+pub fn lock_label(locked: bool) -> str {
+    if locked {
+        UNLOCK_CHAT
+    } else {
+        LOCK_CHAT
+    }
+}
+
+/// The dim line under the name when notifications are muted.
+pub fn muted_line(muted: bool) -> str {
+    if muted {
+        MUTED
+    } else {
+        ""
+    }
+}
+
+/// What an info row is for, so a click can route to its action.
+@derive(Copy, Eq)
+pub enum InfoRowKind {
+    Media,
+    Mute,
+    Pin,
+    Archive,
+    Lock,
+    Block,
+    Permissions,
+    Leave,
+}
+
+/// One row of the info panel's overview, ready to draw.
+@derive(Eq)
+pub struct InfoRow {
+    pub kind: InfoRowKind = .Media
+    /// The row's translated source string.
+    pub label: str = ""
+    /// An optional secondary line.
+    pub detail: str = ""
+    pub enabled: bool = true,
+}
+
+/// The overview's rows in reading order. Rows for actions that do not apply
+/// to this chat are left out; unavailable ones stay with `enabled` false.
+pub fn info_rows(s: InfoState) -> Vec<InfoRow> {
+    let rows: Vec<InfoRow> = []
+    rows.push(InfoRow {
+        kind: .Media,
+        label: MEDIA_TITLE,
+        detail: "",
+        enabled: !s.locked,
+    })
+    if s.has_chat {
+        rows.push(InfoRow {
+            kind: .Mute,
+            label: mute_label(s.muted),
+            detail: muted_line(s.muted),
+            enabled: !s.left,
+        })
+        rows.push(InfoRow {
+            kind: .Pin,
+            label: if s.pinned { UNPIN } else { PIN },
+            detail: "",
+            enabled: !s.left,
+        })
+        rows.push(InfoRow {
+            kind: .Archive,
+            label: if s.archived { UNARCHIVE } else { ARCHIVE },
+            detail: "",
+            enabled: !s.left,
+        })
+        rows.push(InfoRow {
+            kind: .Lock,
+            label: lock_label(s.locked),
+            detail: "",
+            enabled: true,
+        })
+        rows.push(InfoRow {
+            kind: .Block,
+            label: block_label(s.blocked),
+            detail: "",
+            enabled: can_block(s.clone()),
+        })
+    }
+    if s.can_manage {
+        rows.push(InfoRow {
+            kind: .Permissions,
+            label: PERMISSIONS,
+            detail: "",
+            enabled: !s.left,
+        })
+    }
+    if s.can_leave && !s.left {
+        rows.push(InfoRow {
+            kind: .Leave,
+            label: LEAVE,
+            detail: "",
+            enabled: true,
+        })
+    }
+    rows
+}
+
+/// The action a row click emits, or `.None` when the row is disabled or its
+/// action is unavailable.
+pub fn row_action(
+    s: InfoState,
+    kind: InfoRowKind
+) -> Option<zapfast_ui.model.Action> {
+    if kind == .Media {
+        if s.locked {
+            return .None
+        }
+        return .Some(.ShowInfo(.Media(.Media)))
+    }
+    if kind == .Mute {
+        return mute_action(s)
+    }
+    if kind == .Pin {
+        return pin_action(s)
+    }
+    if kind == .Archive {
+        return archive_action(s)
+    }
+    if kind == .Lock {
+        return lock_action(s)
+    }
+    if kind == .Block {
+        return block_action(s)
+    }
+    if kind == .Permissions {
+        if s.can_manage && !s.left {
+            return .Some(.ShowInfo(.Permissions))
+        }
+        return .None
+    }
+    if kind == .Leave {
+        if s.can_leave && !s.left {
+            return .Some(.ShowDialog(.ConfirmLeaveGroup(s.chat.clone())))
+        }
+        return .None
+    }
+    .None
+}
+
+/// The action a media tab click emits.
+pub fn media_tab_action(tab: zapfast_ui.model.MediaTab) -> zapfast_ui.model.Action {
+    .ShowInfo(.Media(tab))
+}
+
+test "the overview's title follows the chat kind" {
+    assert overview_title(true, true, false) == TITLE_COMMUNITY
+    assert overview_title(false, true, false) == TITLE_GROUP
+    assert overview_title(false, false, true) == TITLE_CHANNEL
+    assert overview_title(false, false, false) == TITLE_CONTACT
+}
+
+test "contact details fall back to the number and drop blank about text" {
+    let named = zapfast_ui.model.Chat.new("1@s.whatsapp.net", "  Ada  ")
+    let details = contact_details(named.clone(), .Some("  Mathematician "))
+    assert details.name == "Ada"
+    assert details.phone is .Some("1")
+    assert details.about is .Some("Mathematician")
+    let rows = contact_rows(details.clone())
+    assert rows.len() == 2
+    assert rows[0].id == DETAIL_PHONE
+    assert rows[0].value == "+1"
+    assert rows[1].id == DETAIL_ABOUT
+    assert rows[1].value == "Mathematician"
+
+    let unnamed = zapfast_ui.model.Chat.new("2@s.whatsapp.net", "")
+    let fallback = contact_details(unnamed, .Some("   "))
+    assert fallback.name == "+2"
+    assert fallback.about is .None
+    assert contact_rows(fallback).len() == 1
+}
+
+test "the gallery keeps only the chat's own listing" {
+    let listing = zapfast_ui.model.ChatMedia {
+        chat: "a",
+        media: [
+            zapfast_ui.model.Message {
+                id: "m1",
+                timestamp: 20,
+                content: zapfast_ui.model.Content.Image {
+                    caption: .None,
+                    media: zapfast_ui.model.Media {},
+                    motion: .None,
+                },
+            },
+            zapfast_ui.model.Message {
+                id: "m2",
+                timestamp: 10,
+                content: zapfast_ui.model.Content.Video {
+                    caption: .None,
+                    media: zapfast_ui.model.Media {},
+                    seconds: .Some(5),
+                    gif: false,
+                    note: false,
+                },
+            },
+        ],
+        docs: [],
+        links: [],
+        media_truncated: true,
+    }
+    let cells = gallery_cells(.Some(listing.clone()), "a")
+    assert cells.len() == 2
+    assert cells[0].message == "m1"
+    assert cells[0].uri == "bytes://info-a-m1"
+    assert !cells[0].video
+    assert cells[1].video
+    assert media_count(.Some(listing.clone()), "a") == 2
+    assert media_truncated(.Some(listing.clone()), "a")
+    assert gallery_cells(.Some(listing.clone()), "other").len() == 0
+    assert media_count(.Some(listing), "other") == 0
+    assert media_count(.None, "a") == 0
+}
+
+test "document and link rows carry their payloads" {
+    let listing = zapfast_ui.model.ChatMedia {
+        chat: "a",
+        docs: [
+            zapfast_ui.model.Message {
+                id: "d1",
+                timestamp: 5,
+                content: zapfast_ui.model.Content.Document {
+                    media: zapfast_ui.model.Media { size: 2048 },
+                    file_name: "notes.pdf",
+                    caption: .None,
+                    pages: .Some(3),
+                },
+            },
+        ],
+        links: [
+            zapfast_ui.model.ChatLink {
+                message: "l1",
+                timestamp: 7,
+                url: "https://www.example.com/path".clone(),
+                title: .Some("Example".clone()),
+            },
+            zapfast_ui.model.ChatLink {
+                message: "l2",
+                timestamp: 8,
+                url: "https://other.example/".clone(),
+                title: .None,
+            },
+        ],
+    }
+    let docs = document_rows(.Some(listing.clone()), "a")
+    assert docs.len() == 1
+    assert docs[0].name == "notes.pdf"
+    assert docs[0].pages is .Some(3)
+    assert docs[0].size == 2048
+    let links = link_rows(.Some(listing.clone()), "a")
+    assert links.len() == 2
+    assert links[0].title == "Example"
+    assert links[0].site == "example.com"
+    assert links[1].title == "https://other.example/"
+    assert links[1].site == "other.example"
+    assert link_rows(.Some(listing), "other").len() == 0
+}
+
+test "group members carry roles and only managers get changes" {
+    let chat = zapfast_ui.model.Chat.new("1@g.us", "Testers")
+    chat.admin = true
+    chat.group_settings = .Some(zapfast_ui.model.GroupSettings {
+        admins: ["2@s.whatsapp.net".clone()],
+        super_admins: ["3@s.whatsapp.net".clone()],
+    })
+    chat.participants = [
+        "me@s.whatsapp.net".clone(),
+        "2@s.whatsapp.net".clone(),
+        "3@s.whatsapp.net".clone(),
+        "4@s.whatsapp.net".clone(),
+    ]
+    let names: Map<str, str> = Map.new()
+    names.insert("2@s.whatsapp.net".clone(), "Ben".clone())
+    let rows = member_rows(chat.clone(), names.clone(), ["me@s.whatsapp.net"])
+    assert rows.len() == 4
+    assert rows[0].ours && rows[0].changes.len() == 0
+    assert rows[1].admin && rows[1].name == "Ben"
+    assert rows[1].changes.len() == 2
+    assert rows[1].changes[0] == .Demote
+    assert rows[2].creator && rows[2].changes.len() == 0
+    assert rows[3].name == "+4"
+    assert rows[3].changes.len() == 2
+    assert rows[3].changes[0] == .Promote
+    assert rows[3].changes[1] == .Remove
+
+    chat.admin = false
+    let plain = member_rows(chat, names, ["me@s.whatsapp.net"])
+    assert plain[3].changes.len() == 0
+}
+
+test "mute, pin, archive and lock actions follow the panel state" {
+    let s = InfoState { chat: "1@s.whatsapp.net" }
+    let mute = mute_action(s.clone())
+    assert mute is .Some
+    if mute is .Some(action) {
+        match action {
+            .SetMuted(chat, until) => {
+                assert chat == "1@s.whatsapp.net"
+                assert until is .Some
+            }
+            _ => assert false
+        }
+    }
+    let muted = InfoState { chat: "1@s.whatsapp.net", muted: true }
+    if mute_action(muted) is .Some(action) {
+        match action {
+            .SetMuted(_, until) => assert until is .None,
+            _ => assert false,
+        }
+    }
+    if pin_action(s.clone()) is .Some(action) {
+        match action {
+            .SetPinned(chat, on) => {
+                assert chat == "1@s.whatsapp.net"
+                assert on
+            }
+            _ => assert false
+        }
+    }
+    if archive_action(s.clone()) is .Some(action) {
+        match action {
+            .SetArchived(_, on) => assert on,
+            _ => assert false,
+        }
+    }
+    if lock_action(s.clone()) is .Some(action) {
+        match action {
+            .ShowDialog(.ConfirmLockChat(chat)) => assert chat == "1@s.whatsapp.net",
+            _ => assert false,
+        }
+    }
+    let locked = InfoState { chat: "1@s.whatsapp.net", locked: true }
+    if lock_action(locked.clone()) is .Some(action) {
+        match action {
+            .SetLocked(_, on) => assert !on,
+            _ => assert false,
+        }
+    }
+    let left = InfoState { chat: "1@s.whatsapp.net", left: true }
+    assert mute_action(left.clone()) is .None
+    assert pin_action(left.clone()) is .None
+    assert archive_action(left) is .None
+}
+
+test "blocking needs a person, a connection and a loaded list" {
+    let ready = InfoState {
+        chat: "1@s.whatsapp.net",
+        connected: true,
+        blocklist: zapfast_ui.blocking.Blocklist {
+            ids: .Some(Set.new<str>()),
+        },
+    }
+    assert can_block(ready.clone())
+    if block_action(ready.clone()) is .Some(action) {
+        match action {
+            .ShowDialog(.ConfirmBlock { chat, blocked, from_list }) => {
+                assert chat == "1@s.whatsapp.net"
+                assert blocked
+                assert !from_list
+            }
+            _ => assert false,
+        }
+    }
+    let blocked = InfoState {
+        chat: "1@s.whatsapp.net",
+        blocked: true,
+        connected: true,
+        blocklist: zapfast_ui.blocking.Blocklist {
+            ids: .Some(Set.new<str>()),
+        },
+    }
+    if block_action(blocked) is .Some(action) {
+        match action {
+            .ShowDialog(.ConfirmBlock { blocked, .. }) => assert !blocked,
+            _ => assert false,
+        }
+    }
+    let offline = InfoState { chat: "1@s.whatsapp.net" }
+    assert block_action(offline) is .None
+    let group = InfoState {
+        chat: "1@g.us",
+        connected: true,
+        blocklist: zapfast_ui.blocking.Blocklist {
+            ids: .Some(Set.new<str>()),
+        },
+    }
+    assert block_action(group) is .None
+}
+
+test "info rows list what applies and route the enabled ones" {
+    let s = InfoState {
+        chat: "1@g.us",
+        group: true,
+        pinned: true,
+        muted: true,
+        can_manage: true,
+        can_leave: true,
+    }
+    let rows = info_rows(s.clone())
+    assert rows.len() == 8
+    assert rows[0].kind == .Media
+    assert rows[1].kind == .Mute
+    assert rows[1].label == UNMUTE
+    assert rows[1].detail == MUTED
+    assert rows[2].kind == .Pin
+    assert rows[2].label == UNPIN
+    assert rows[6].kind == .Permissions
+    assert rows[7].kind == .Leave
+    assert row_action(s.clone(), .Media) is .Some
+    assert row_action(s.clone(), .Permissions) is .Some
+    if row_action(s.clone(), .Leave) is .Some(action) {
+        match action {
+            .ShowDialog(.ConfirmLeaveGroup(chat)) => assert chat == "1@g.us",
+            _ => assert false,
+        }
+    }
+    let locked = InfoState { chat: "1@g.us", locked: true }
+    if row_action(locked.clone(), .Media) is .None {
+        assert true
+    } else {
+        assert false
+    }
+    assert row_action(locked, .Block) is .None
+    assert media_tab_action(.Docs) is .ShowInfo
+}

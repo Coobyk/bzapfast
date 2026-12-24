@@ -1,0 +1,1553 @@
+//! Opus decoding layers on top of [`zapfast_ui.opus`].
+//!
+//! Covers the pieces beyond packet framing:
+//! - the range decoder (`ec_dec`) and a matching encoder for round-trip tests;
+//! - SILK LSF-to-LPC conversion, LPC synthesis and LTP prediction;
+//! - CELT PVQ (CWRS enumeration), MDCT/IMDCT, windowing and overlap-add;
+//! - SILK mid/side prediction unmixing and CELT stereo split/merge.
+//!
+//! Still to port, because they need the full bitstream syntax and mode
+//! tables:
+//! - SILK header unpacking (VAD/LBRR flags, stereo weight VQ decoding, gain
+//!   and LSF codebooks, pitch lag, pulse/shell excitation decoding), its
+//!   moving-average LPC state and the resampler's exact fixed-point taps;
+//! - CELT band allocation, energy and theta decoding, transient/postfilter
+//!   flags, folding and spreading, the exact low-overlap MDCT rotations and
+//!   the per-band tables;
+//! - redundant frames, FEC, packet-loss concealment, mode transitions and
+//!   the hybrid combination filter.
+//!
+//! The pieces here are called with already-unpacked parameters (or synthetic
+//! ones in tests), so the DSP can land before the bitstream tables do.
+
+namespace zapfast_ui.opus_decode
+
+// ---------------------------------------------------------------------------
+// Range decoder (RFC 6716 section 4.1, libopus entdec.c)
+// ---------------------------------------------------------------------------
+
+/// Bits shifted at a time.
+pub const EC_SYM_BITS: u64 = 8
+/// Bits in the code/range registers.
+pub const EC_CODE_BITS: u64 = 32
+pub const EC_SYM_MAX: u64 = 255
+/// Shift that moves the high-order symbol out of `val`.
+pub const EC_CODE_SHIFT: u64 = 23
+pub const EC_CODE_TOP: u64 = 1 << 31
+pub const EC_CODE_BOT: u64 = EC_CODE_TOP >> 8
+pub const EC_CODE_EXTRA: u64 = 7
+/// Raw bits (`ec_dec_uint`) use this many direct bits before a range symbol.
+pub const EC_UINT_BITS: u64 = 8
+/// End-of-frame raw bits are collected in a 32-bit window.
+pub const EC_WINDOW_SIZE: u64 = 32
+
+/// A range decoder over one Opus frame payload.
+pub struct EcDec {
+    pub buf: Vec<u8> = [],
+    pub storage: u64 = 0,
+    pub offs: u64 = 0,
+    pub end_offs: u64 = 0,
+    pub end_window: u64 = 0,
+    pub nend_bits: u64 = 0,
+    pub nbits_total: u64 = 0,
+    pub rng: u64 = 0,
+    pub val: u64 = 0,
+    /// Cached `rng / ft` from the last `decode`/`decode_bin`.
+    pub ext: u64 = 0,
+    pub rem: u64 = 0,
+    pub error: bool = false,
+}
+
+/// Initializes a range decoder (libopus `ec_dec_init`).
+pub fn EcDec.new(bytes: [u8]) -> EcDec {
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    let storage = data.len()
+    let d = EcDec {
+        buf: data,
+        storage: storage,
+        offs: 0,
+        end_offs: 0,
+        end_window: 0,
+        nend_bits: 0,
+        nbits_total: EC_CODE_BITS + 1
+            - ((EC_CODE_BITS - EC_CODE_EXTRA) / EC_SYM_BITS) * EC_SYM_BITS,
+        rng: 1u64 << EC_CODE_EXTRA,
+        val: 0,
+        ext: 0,
+        rem: 0,
+        error: false,
+    }
+    let first = d.read_byte()
+    d.rem = first
+    d.val = d.rng - 1 - (first >> (EC_SYM_BITS - EC_CODE_EXTRA))
+    d.normalize()
+    d
+}
+
+priv fn EcDec.read_byte(mut d: EcDec) -> u64 {
+    if d.offs < d.storage {
+        let value = d.buf[d.offs].to_u64()
+        d.offs += 1
+        return value
+    }
+    0
+}
+
+priv fn EcDec.read_byte_from_end(mut d: EcDec) -> u64 {
+    if d.end_offs < d.storage {
+        d.end_offs += 1
+        return d.buf[d.storage - d.end_offs].to_u64()
+    }
+    0
+}
+
+priv fn EcDec.normalize(mut d: EcDec) {
+    while d.rng <= EC_CODE_BOT {
+        d.nbits_total += EC_SYM_BITS
+        d.rng = d.rng << EC_SYM_BITS
+        let previous = d.rem
+        let next = d.read_byte()
+        d.rem = next
+        let sym = ((previous << EC_SYM_BITS) | d.rem) >> (EC_SYM_BITS - EC_CODE_EXTRA)
+        let complement = EC_SYM_MAX - (sym & EC_SYM_MAX)
+        d.val = ((d.val << EC_SYM_BITS) + complement) & (EC_CODE_TOP - 1)
+    }
+}
+
+/// Decodes a cumulative frequency in `0..ft` (libopus `ec_decode`).
+pub fn EcDec.decode(mut d: EcDec, ft: u64) -> u64 {
+    if ft == 0 {
+        return 0
+    }
+    d.ext = d.rng / ft
+    let s = d.val / d.ext
+    ft - std.num.min(s + 1, ft)
+}
+
+/// Decodes a cumulative frequency in `0..2^bits`.
+pub fn EcDec.decode_bin(mut d: EcDec, bits: u64) -> u64 {
+    d.ext = d.rng >> bits
+    let s = d.val / d.ext
+    let total = 1u64 << bits
+    total - std.num.min(s + 1, total)
+}
+
+/// Consumes the symbol whose cumulative range is `[fl, fh)` in `0..ft`.
+pub fn EcDec.update(mut d: EcDec, fl: u64, fh: u64, ft: u64) {
+    let s = d.ext * (ft - fh)
+    d.val -= s
+    if fl > 0 {
+        d.rng = d.ext * (fh - fl)
+    } else {
+        d.rng = d.rng - s
+    }
+    d.normalize()
+}
+
+/// A boolean whose probability of being true is `1 / 2^logp`.
+pub fn EcDec.bit_logp(mut d: EcDec, logp: u64) -> bool {
+    let r = d.rng
+    let value = d.val
+    let s = r >> logp
+    let result = value < s
+    if !result {
+        d.val = value - s
+    }
+    if result {
+        d.rng = s
+    } else {
+        d.rng = r - s
+    }
+    d.normalize()
+    result
+}
+
+/// Decodes a symbol from an inverse CDF of 8-bit steps with shift `ftb`.
+pub fn EcDec.icdf(mut d: EcDec, icdf: [u8], ftb: u64) -> u64 {
+    if icdf.len() == 0 {
+        return 0
+    }
+    let r = d.rng >> ftb
+    let t = d.rng
+    let s = r * icdf[0].to_u64()
+    let index: u64 = 0
+    while d.val < s && index + 1 < icdf.len() {
+        t = s
+        index += 1
+        s = r * icdf[index].to_u64()
+    }
+    d.val -= s
+    d.rng = t - s
+    d.normalize()
+    index
+}
+
+/// Decodes a symbol from a 16-bit inverse CDF.
+pub fn EcDec.icdf16(mut d: EcDec, icdf: [u16], ftb: u64) -> u64 {
+    if icdf.len() == 0 {
+        return 0
+    }
+    let r = d.rng >> ftb
+    let t = d.rng
+    let s = r * icdf[0].to_u64()
+    let index: u64 = 0
+    while d.val < s && index + 1 < icdf.len() {
+        t = s
+        index += 1
+        s = r * icdf[index].to_u64()
+    }
+    d.val -= s
+    d.rng = t - s
+    d.normalize()
+    index
+}
+
+/// Decodes a uniform integer in `0..ft`.
+pub fn EcDec.uint(mut d: EcDec, ft: u64) -> u64 {
+    if ft <= 1 {
+        return 0
+    }
+    let full = ft - 1
+    let ftb = ilog(full)
+    if ftb > EC_UINT_BITS {
+        let low_bits = ftb - EC_UINT_BITS
+        let split = (full >> low_bits) + 1
+        let s = d.decode(split)
+        d.update(s, s + 1, split)
+        let t = (s << low_bits) | d.bits(low_bits)
+        if t <= full {
+            return t
+        }
+        d.error = true
+        return full
+    }
+    let s = d.decode(ft)
+    d.update(s, s + 1, ft)
+    s
+}
+
+/// Reads `count` raw bits from the end of the payload.
+pub fn EcDec.bits(mut d: EcDec, count: u64) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    let window = d.end_window
+    let available = d.nend_bits
+    if available < count {
+        let more = true
+        while more {
+            window = window | (d.read_byte_from_end() << available)
+            available += EC_SYM_BITS
+            if available > EC_WINDOW_SIZE - EC_SYM_BITS {
+                more = false
+            }
+        }
+    }
+    let value = window & ((1u64 << count) - 1)
+    d.end_window = window >> count
+    d.nend_bits = available - count
+    d.nbits_total += count
+    value
+}
+
+/// Bits consumed so far, rounded up (`ec_tell`).
+pub fn EcDec.tell(d: EcDec) -> u64 {
+    if d.nbits_total >= ilog(d.rng) {
+        d.nbits_total - ilog(d.rng)
+    } else {
+        0
+    }
+}
+
+/// Bytes read from the front and back of the payload.
+pub fn EcDec.bytes_used(d: EcDec) -> u64 {
+    d.offs + d.end_offs
+}
+
+/// Bit length of `value` (`EC_ILOG`, 0 for 0).
+pub fn ilog(value: u64) -> u64 {
+    let v = value
+    let bits: u64 = 0
+    while v > 0 {
+        v = v >> 1
+        bits += 1
+    }
+    bits
+}
+
+// ---------------------------------------------------------------------------
+// Range encoder (used to exercise the decoder in tests)
+// ---------------------------------------------------------------------------
+
+/// A range encoder matching [`EcDec`] (libopus entenc.c).
+pub struct EcEnc {
+    pub buf: Vec<u8> = [],
+    pub storage: u64 = 0,
+    pub offs: u64 = 0,
+    pub end_offs: u64 = 0,
+    pub end_window: u64 = 0,
+    pub nend_bits: u64 = 0,
+    pub nbits_total: u64 = 0,
+    pub rng: u64 = 0,
+    pub val: u64 = 0,
+    pub rem: i64 = -1,
+    pub ext: u64 = 0,
+    pub error: bool = false,
+}
+
+pub fn EcEnc.new(storage: u64) -> EcEnc {
+    let buf: Vec<u8> = []
+    for _ in 0..storage {
+        buf.push(0)
+    }
+    EcEnc {
+        buf: buf,
+        storage: storage,
+        offs: 0,
+        end_offs: 0,
+        end_window: 0,
+        nend_bits: 0,
+        nbits_total: EC_CODE_BITS + 1,
+        rng: EC_CODE_TOP,
+        val: 0,
+        rem: -1,
+        ext: 0,
+        error: false,
+    }
+}
+
+priv fn EcEnc.write_byte(mut e: EcEnc, value: u64) {
+    if e.offs + e.end_offs >= e.storage {
+        e.error = true
+        return
+    }
+    e.buf[e.offs] = (value & EC_SYM_MAX).to_u8()
+    e.offs += 1
+}
+
+priv fn EcEnc.write_byte_at_end(mut e: EcEnc, value: u64) {
+    if e.offs + e.end_offs >= e.storage {
+        e.error = true
+        return
+    }
+    e.end_offs += 1
+    e.buf[e.storage - e.end_offs] = (value & EC_SYM_MAX).to_u8()
+}
+
+priv fn EcEnc.carry_out(mut e: EcEnc, value: i64) {
+    if value != EC_SYM_MAX.to_i64() {
+        let carry = value >> 8
+        if e.rem >= 0 {
+            e.write_byte((e.rem + carry).to_u64())
+        }
+        if e.ext > 0 {
+            let sym = (EC_SYM_MAX.to_i64() + carry) & 255
+            while e.ext > 0 {
+                e.write_byte(sym.to_u64())
+                e.ext -= 1
+            }
+        }
+        e.rem = value & 255
+    } else {
+        e.ext += 1
+    }
+}
+
+priv fn EcEnc.normalize(mut e: EcEnc) {
+    while e.rng <= EC_CODE_BOT {
+        let c = (e.val >> EC_CODE_SHIFT).to_i64()
+        e.carry_out(c)
+        e.val = (e.val << EC_SYM_BITS) & (EC_CODE_TOP - 1)
+        e.rng = e.rng << EC_SYM_BITS
+        e.nbits_total += EC_SYM_BITS
+    }
+}
+
+/// Encodes `[fl, fh)` in `0..ft`.
+pub fn EcEnc.encode(mut e: EcEnc, fl: u64, fh: u64, ft: u64) {
+    if ft == 0 {
+        return
+    }
+    let r = e.rng / ft
+    if fl > 0 {
+        e.val += e.rng - r * (ft - fl)
+        e.rng = r * (fh - fl)
+    } else {
+        e.rng -= r * (ft - fh)
+    }
+    e.normalize()
+}
+
+/// Encodes a boolean whose probability of being true is `1 / 2^logp`.
+pub fn EcEnc.bit_logp(mut e: EcEnc, value: bool, logp: u64) {
+    let r = e.rng
+    let l = e.val
+    let s = r >> logp
+    let reduced = r - s
+    if value {
+        e.val = l + reduced
+        e.rng = s
+    } else {
+        e.rng = reduced
+    }
+    e.normalize()
+}
+
+/// Encodes symbol `symbol` of an inverse CDF.
+pub fn EcEnc.icdf(mut e: EcEnc, symbol: u64, icdf: [u8], ftb: u64) {
+    if symbol >= icdf.len() {
+        return
+    }
+    let r = e.rng >> ftb
+    if symbol > 0 {
+        let high = icdf[symbol - 1].to_u64()
+        let low = icdf[symbol].to_u64()
+        e.val += e.rng - r * high
+        e.rng = r * (high - low)
+    } else {
+        e.rng -= r * icdf[0].to_u64()
+    }
+    e.normalize()
+}
+
+/// Encodes a uniform integer in `0..ft`.
+pub fn EcEnc.uint(mut e: EcEnc, value: u64, ft: u64) {
+    if ft <= 1 {
+        return
+    }
+    let full = ft - 1
+    let ftb = ilog(full)
+    if ftb > EC_UINT_BITS {
+        let low_bits = ftb - EC_UINT_BITS
+        let split = (full >> low_bits) + 1
+        let high = value >> low_bits
+        e.encode(high, high + 1, split)
+        e.bits(value & ((1u64 << low_bits) - 1), low_bits)
+    } else {
+        e.encode(value, value + 1, ft)
+    }
+}
+
+/// Writes raw bits to the end of the payload.
+pub fn EcEnc.bits(mut e: EcEnc, value: u64, count: u64) {
+    if count == 0 {
+        return
+    }
+    let window = e.end_window
+    let used = e.nend_bits
+    if used + count > EC_WINDOW_SIZE {
+        let more = true
+        while more {
+            e.write_byte_at_end(window & EC_SYM_MAX)
+            window = window >> EC_SYM_BITS
+            if used >= EC_SYM_BITS {
+                used -= EC_SYM_BITS
+            } else {
+                used = 0
+            }
+            if used < EC_SYM_BITS {
+                more = false
+            }
+        }
+    }
+    window = window | ((value & ((1u64 << count) - 1)) << used)
+    used += count
+    e.end_window = window
+    e.nend_bits = used
+    e.nbits_total += count
+}
+
+/// Flushes the encoder and returns the complete payload.
+pub fn EcEnc.finish(mut e: EcEnc) -> Vec<u8> {
+    let l = EC_CODE_BITS.to_i64() - ilog(e.rng).to_i64()
+    let low_mask = (EC_CODE_TOP - 1) ^ ((EC_CODE_TOP - 1) >> l.to_u64())
+    let msk = (EC_CODE_TOP - 1) >> l.to_u64()
+    let end = (e.val + msk) & low_mask
+    if (end | msk) >= e.val + e.rng {
+        l += 1
+        msk = msk >> 1
+        end = (e.val + msk) & ((EC_CODE_TOP - 1) ^ msk)
+    }
+    while l > 0 {
+        let c = (end >> EC_CODE_SHIFT).to_i64()
+        e.carry_out(c)
+        end = (end << EC_SYM_BITS) & (EC_CODE_TOP - 1)
+        l -= EC_SYM_BITS.to_i64()
+    }
+    if e.rem >= 0 || e.ext > 0 {
+        e.carry_out(0)
+    }
+    let window = e.end_window
+    let used = e.nend_bits
+    while used >= EC_SYM_BITS {
+        e.write_byte_at_end(window & EC_SYM_MAX)
+        window = window >> EC_SYM_BITS
+        used -= EC_SYM_BITS
+    }
+    let out: Vec<u8> = []
+    for i in 0..e.offs {
+        out.push(e.buf[i])
+    }
+    if used > 0 {
+        out.push((window & ((1u64 << used) - 1)).to_u8())
+    }
+    let tail_start = e.storage - e.end_offs
+    for i in tail_start..e.storage {
+        out.push(e.buf[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SILK LPC and LTP synthesis
+// ---------------------------------------------------------------------------
+
+/// Samples of excitation history a SILK channel keeps for its LTP filter.
+pub const SILK_LTP_HISTORY: u64 = 320
+
+/// Updates the history to carry at most `limit` newest samples.
+pub fn keep_tail(values: [f32], limit: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if limit == 0 {
+        return out
+    }
+    let count = values.len()
+    let start = if count > limit { count - limit } else { 0 }
+    for i in start..count {
+        out.push(values[i])
+    }
+    out
+}
+
+/// Multiplies a polynomial by `1 - two_cos z^-1 + z^-2`.
+priv fn multiply_quadratic(poly: [f32], two_cos: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..(poly.len() + 2) {
+        out.push(0.0)
+    }
+    for i in 0..poly.len() {
+        out[i] += poly[i]
+        out[i + 1] += -two_cos * poly[i]
+        out[i + 2] += poly[i]
+    }
+    out
+}
+
+/// Converts line spectral frequencies (radians, ascending in `(0, pi)`) to
+/// LPC prediction coefficients.
+///
+/// The result has one entry per LSF: `y[n] = residual[n] +
+/// sum(out[k] * y[n - 1 - k])`. Even orders (SILK's 10 and 16) use the
+/// `(1 + z^-1)`/`(1 - z^-1)` split of the P and Q polynomials; odd orders use
+/// the `(1 - z^-2)` factor on Q. Both give `A(z) = (P(z) + Q(z)) / 2` with
+/// the prediction coefficients negated, so strictly ordered LSFs stay inside
+/// the unit circle.
+pub fn lsf_to_lpc(lsf: [f32]) -> Vec<f32> {
+    let order = lsf.len()
+    let out: Vec<f32> = []
+    if order == 0 {
+        return out
+    }
+    let even = (order % 2) == 0
+    let p: Vec<f32> = if even { [1.0, 1.0] } else { [1.0] }
+    let q: Vec<f32> = if even { [1.0, -1.0] } else { [1.0, 0.0, -1.0] }
+    let i: u64 = 0
+    while i < order {
+        let two_cos = (2.0 * std.f64.cos(lsf[i].to_f64())).to_f32()
+        if (i % 2) == 0 {
+            p = multiply_quadratic(p, two_cos)
+        } else {
+            q = multiply_quadratic(q, two_cos)
+        }
+        i += 1
+    }
+    for k in 0..order {
+        let index = k + 1
+        let pv = if index < p.len() { p[index] } else { 0.0 }
+        let qv = if index < q.len() { q[index] } else { 0.0 }
+        out.push(-(pv + qv) * 0.5)
+    }
+    out
+}
+
+/// One channel frame after LPC synthesis.
+pub struct LpcFrame {
+    pub pcm: Vec<f32> = [],
+    /// The newest `order` output samples, oldest first.
+    pub history: Vec<f32> = [],
+}
+
+/// Runs the LPC synthesis filter over one residual frame.
+///
+/// `coefficients` are prediction coefficients as returned by [`lsf_to_lpc`];
+/// `history` holds the last `order` output samples (oldest first), padded
+/// with zeros when shorter.
+pub fn lpc_synthesize(
+    residual: [f32],
+    coefficients: [f32],
+    history: [f32],
+) -> LpcFrame {
+    let order = coefficients.len()
+    if order == 0 {
+        let pcm: Vec<f32> = []
+        for sample in residual {
+            pcm.push(sample)
+        }
+        return LpcFrame { pcm: pcm, history: [] }
+    }
+    let ring: Vec<f32> = []
+    for _ in 0..order {
+        ring.push(0.0)
+    }
+    let have = std.num.min(history.len(), order)
+    let hist_start = history.len() - have
+    for i in 0..have {
+        ring[order - have + i] = history[hist_start + i]
+    }
+    let out: Vec<f32> = []
+    for n in 0..residual.len() {
+        let predicted: f64 = 0.0
+        for k in 0..order {
+            predicted += coefficients[k].to_f64() * ring[order + n - 1 - k].to_f64()
+        }
+        let value = (residual[n].to_f64() + predicted).to_f32()
+        ring.push(value)
+        out.push(value)
+    }
+    let tail_start = ring.len() - order
+    let tail: Vec<f32> = []
+    for i in tail_start..ring.len() {
+        tail.push(ring[i])
+    }
+    LpcFrame { pcm: out, history: tail }
+}
+
+/// Reads a fractionally delayed sample from an excitation buffer.
+fn delayed_sample(samples: [f32], position: f64) -> f32 {
+    if position < 0.0 || samples.len() == 0 {
+        return 0.0
+    }
+    if position >= samples.len().to_f64() {
+        return 0.0
+    }
+    let left = std.f64.floor(position).to_u64()
+    let fraction = position - left.to_f64()
+    let a = samples[left]
+    let b = if left + 1 < samples.len() {
+        samples[left + 1]
+    } else {
+        a
+    }
+    (a.to_f64() + (b.to_f64() - a.to_f64()) * fraction).to_f32()
+}
+
+/// One channel frame after LTP prediction.
+pub struct LtpFrame {
+    pub excitation: Vec<f32> = [],
+    /// The newest [`SILK_LTP_HISTORY`] excitation samples, oldest first.
+    pub history: Vec<f32> = [],
+}
+
+/// Applies SILK's long-term prediction to one innovation frame.
+///
+/// For each sample, `excitation[n] = innovation[n] + gain *
+/// excitation[n - lag]`, where the delayed excitation is read from `history`
+/// and the samples already produced in this frame. A fractional `lag` is
+/// linearly interpolated; gains are clamped to `[0, 1]`.
+pub fn ltp_synthesize(
+    innovation: [f32],
+    history: [f32],
+    lag: f32,
+    gain: f32,
+) -> LtpFrame {
+    let clamped_gain = if gain < 0.0 {
+        0.0
+    } else if gain > 1.0 {
+        1.0
+    } else {
+        gain
+    }
+    let ext: Vec<f32> = []
+    for sample in history {
+        ext.push(sample)
+    }
+    let history_len = ext.len()
+    let out: Vec<f32> = []
+    for n in 0..innovation.len() {
+        let delayed: f32 = 0.0
+        if lag > 0.0 {
+            let position = (history_len + n).to_f64() - lag.to_f64()
+            delayed = delayed_sample(ext, position)
+        }
+        let value = innovation[n] + clamped_gain * delayed
+        out.push(value)
+        ext.push(value)
+    }
+    LtpFrame {
+        excitation: out,
+        history: keep_tail(ext, SILK_LTP_HISTORY),
+    }
+}
+
+/// Per-channel SILK synthesis state carried across frames.
+pub struct SilkChannel {
+    /// Newest `order` output samples, oldest first.
+    pub lpc_history: Vec<f32> = [],
+    /// Newest [`SILK_LTP_HISTORY`] excitation samples, oldest first.
+    pub excitation_history: Vec<f32> = [],
+}
+
+pub fn SilkChannel.new() -> SilkChannel {
+    SilkChannel { lpc_history: [], excitation_history: [] }
+}
+
+/// Runs one SILK channel frame: LTP prediction followed by LPC synthesis.
+pub fn SilkChannel.process(
+    mut c: SilkChannel,
+    innovation: [f32],
+    coefficients: [f32],
+    lag: f32,
+    gain: f32,
+) -> Vec<f32> {
+    let ltp = ltp_synthesize(innovation, c.excitation_history, lag, gain)
+    c.excitation_history = ltp.history
+    let lpc = lpc_synthesize(ltp.excitation, coefficients, c.lpc_history)
+    c.lpc_history = lpc.history
+    lpc.pcm
+}
+
+// ---------------------------------------------------------------------------
+// CELT PVQ (CWRS) decoding
+// ---------------------------------------------------------------------------
+
+/// Computes the CWRS U row for `n` and pulses up to `k` (small-footprint
+/// `ncwrs_urow`), returning `U(n, 0...k+1)`.
+priv fn pvq_u_row(n: u64, k: u64) -> Vec<u64> {
+    let len = k + 2
+    let u: Vec<u64> = []
+    for _ in 0..len {
+        u.push(0)
+    }
+    u[0] = 0
+    u[1] = 1
+    let j: u64 = 2
+    while j < len {
+        u[j] = 2 * j - 1
+        j += 1
+    }
+    let row: u64 = 2
+    while row < n {
+        let ui0: u64 = 1
+        let idx: u64 = 1
+        while idx < len - 1 {
+            let ui1 = u[1 + idx] + u[idx] + ui0
+            u[idx] = ui0
+            ui0 = ui1
+            idx += 1
+        }
+        u[len - 1] = ui0
+        row += 1
+    }
+    u
+}
+
+/// Number of PVQ codewords for a band of length `n` with `k` pulses, `V(n, k)`.
+pub fn pvq_count(n: u64, k: u64) -> u64 {
+    if n == 0 {
+        return if k == 0 { 1 } else { 0 }
+    }
+    if k == 0 {
+        return 1
+    }
+    if n == 1 {
+        return 2
+    }
+    let u = pvq_u_row(n, k)
+    u[k] + u[k + 1]
+}
+
+/// Steps the U row back one dimension (`uprev`).
+priv fn pvq_uprev(mut u: Vec<u64>, len: u64) {
+    let ui0: u64 = 0
+    let idx: u64 = 1
+    while idx < len {
+        let ui1 = u[idx] - u[idx - 1] - ui0
+        u[idx - 1] = ui0
+        ui0 = ui1
+        idx += 1
+    }
+    u[len - 1] = ui0
+}
+
+/// Decodes the `index`th CWRS pulse vector (`cwrsi`).
+priv fn pvq_cwrsi(n: u64, k_in: u64, i_in: u64, mut u: Vec<u64>) -> (Vec<i64>, f64) {
+    let out: Vec<i64> = []
+    let i = i_in
+    let k = k_in
+    let j: u64 = 0
+    let yy: f64 = 0.0
+    while j < n {
+        let p_neg = u[k + 1]
+        let negative = i >= p_neg
+        if negative {
+            i -= p_neg
+        }
+        let yj = k
+        let p = u[k]
+        while p > i {
+            k -= 1
+            p = u[k]
+        }
+        i -= p
+        yj -= k
+        let value = if negative { -(yj.to_i64()) } else { yj.to_i64() }
+        out.push(value)
+        yy += (value * value).to_f64()
+        pvq_uprev(mut u, k + 2)
+        j += 1
+    }
+    (out, yy)
+}
+
+/// Decodes a PVQ vector of length `n` and `k` pulses from `dec`.
+///
+/// Returns the integer pulse vector and its squared norm. A length-one band
+/// uses one sign bit, as CELT's `quant_band_n1` does.
+pub fn pvq_decode(mut dec: EcDec, n: u64, k: u64) -> (Vec<i64>, f64) {
+    let out: Vec<i64> = []
+    if n == 0 {
+        return (out, 0.0)
+    }
+    if k == 0 {
+        for _ in 0..n {
+            out.push(0)
+        }
+        return (out, 0.0)
+    }
+    if n == 1 {
+        let negative = dec.bits(1) != 0
+        let value = if negative { -(k.to_i64()) } else { k.to_i64() }
+        out.push(value)
+        return (out, (value * value).to_f64())
+    }
+    let u = pvq_u_row(n, k)
+    let count = u[k] + u[k + 1]
+    let index = dec.uint(count)
+    pvq_cwrsi(n, k, index, mut u)
+}
+
+/// Returns the CWRS index and table size of a pulse vector (`icwrs`).
+///
+/// The vector's L1 norm is the pulse count; returns `.None` for an empty
+/// vector.
+pub fn pvq_index(vector: [i64]) -> Option<(u64, u64)> {
+    let n = vector.len()
+    if n == 0 {
+        return .None
+    }
+    let total_k: u64 = 0
+    for value in vector {
+        total_k += abs_i64(value)
+    }
+    if total_k == 0 {
+        return .Some((0, 1))
+    }
+    if n == 1 {
+        let index: u64 = if vector[0] < 0 { 1 } else { 0 }
+        return .Some((index, 2))
+    }
+    let len = total_k + 2
+    let u: Vec<u64> = []
+    for _ in 0..len {
+        u.push(0)
+    }
+    let kk: u64 = 1
+    while kk < len {
+        u[kk] = 2 * kk - 1
+        kk += 1
+    }
+    let last = vector[n - 1]
+    let k = abs_i64(last)
+    let i: u64 = if last < 0 { 1 } else { 0 }
+    i += u[k]
+    let second = vector[n - 2]
+    k += abs_i64(second)
+    if second < 0 {
+        i += u[k + 1]
+    }
+    let j = n - 2
+    while j > 0 {
+        j -= 1
+        let ui0: u64 = 0
+        let idx: u64 = 1
+        while idx < len {
+            let ui1 = u[idx] + u[idx - 1] + ui0
+            u[idx - 1] = ui0
+            ui0 = ui1
+            idx += 1
+        }
+        u[len - 1] = ui0
+        i += u[k]
+        k += abs_i64(vector[j])
+        if vector[j] < 0 {
+            i += u[k + 1]
+        }
+    }
+    .Some((i, u[k] + u[k + 1]))
+}
+
+/// Normalizes a pulse vector to unit norm and scales it by `gain`.
+pub fn pvq_normalize(vector: [i64], gain: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let yy: f64 = 0.0
+    for value in vector {
+        yy += (value * value).to_f64()
+    }
+    if yy <= 0.0 {
+        for _ in 0..vector.len() {
+            out.push(0.0)
+        }
+        return out
+    }
+    let scale = gain.to_f64() / std.f64.sqrt(yy)
+    for value in vector {
+        out.push((value.to_f64() * scale).to_f32())
+    }
+    out
+}
+
+pub fn abs_i64(value: i64) -> u64 {
+    if value < 0 {
+        (-value).to_u64()
+    } else {
+        value.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CELT MDCT, windows and overlap-add
+// ---------------------------------------------------------------------------
+
+/// Forward MDCT: `N` time samples become `N / 2` spectral coefficients.
+pub fn mdct(samples: [f32]) -> Vec<f32> {
+    let n = samples.len()
+    let out: Vec<f32> = []
+    if n < 2 || (n % 2) != 0 {
+        return out
+    }
+    let bins = n / 2
+    let scale = 2.0 * std.f64.PI / n.to_f64()
+    for k in 0..bins {
+        let sum: f64 = 0.0
+        let kf = k.to_f64() + 0.5
+        for i in 0..n {
+            let angle = scale * (i.to_f64() + 0.5 + bins.to_f64()) * kf
+            sum += samples[i].to_f64() * std.f64.cos(angle)
+        }
+        out.push(sum.to_f32())
+    }
+    out
+}
+
+/// Inverse MDCT: `N / 2` spectral coefficients become `N` time samples.
+pub fn imdct(coefficients: [f32]) -> Vec<f32> {
+    let bins = coefficients.len()
+    let out: Vec<f32> = []
+    if bins == 0 {
+        return out
+    }
+    let n = 2 * bins
+    let scale = 2.0 * std.f64.PI / n.to_f64()
+    let gain = 2.0 / bins.to_f64()
+    for i in 0..n {
+        let sum: f64 = 0.0
+        let offset = i.to_f64() + 0.5 + bins.to_f64()
+        for k in 0..bins {
+            let angle = scale * offset * (k.to_f64() + 0.5)
+            sum += coefficients[k].to_f64() * std.f64.cos(angle)
+        }
+        out.push((sum * gain).to_f32())
+    }
+    out
+}
+
+/// The Vorbis window CELT uses on its overlap edges:
+/// `sin(pi/2 * sin^2(pi/2 * x))`, with `x = (index + 0.5) / size`.
+pub fn vorbis_window(size: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if size == 0 {
+        return out
+    }
+    for i in 0..size {
+        let x = (i.to_f64() + 0.5) / size.to_f64()
+        let inner = std.f64.sin(std.f64.PI * 0.5 * x)
+        let value = std.f64.sin(std.f64.PI * 0.5 * inner * inner)
+        out.push(value.to_f32())
+    }
+    out
+}
+
+/// The MLT sine window `sin(pi / size * (n + 0.5))` for a full MDCT frame;
+/// it satisfies the Princen-Bradley condition with a half-frame hop.
+pub fn mdct_window(size: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if size == 0 {
+        return out
+    }
+    for i in 0..size {
+        out.push(std.f64.sin(std.f64.PI * (i.to_f64() + 0.5) / size.to_f64()).to_f32())
+    }
+    out
+}
+
+/// CELT's low-overlap window for a frame of `frame_len` samples: the Vorbis
+/// window over the first and last `overlap` samples, flat `1.0` in between.
+pub fn celt_window(frame_len: u64, overlap: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let edge = std.num.min(overlap, frame_len / 2)
+    if edge == 0 {
+        for _ in 0..frame_len {
+            out.push(1.0)
+        }
+        return out
+    }
+    for i in 0..frame_len {
+        if i < edge {
+            let x = (i.to_f64() + 0.5) / edge.to_f64()
+            let inner = std.f64.sin(std.f64.PI * 0.5 * x)
+            out.push(std.f64.sin(std.f64.PI * 0.5 * inner * inner).to_f32())
+        } else if i + edge >= frame_len {
+            let x = (frame_len - i - 1).to_f64() + 0.5
+            let ratio = x / edge.to_f64()
+            let inner = std.f64.sin(std.f64.PI * 0.5 * ratio)
+            out.push(std.f64.sin(std.f64.PI * 0.5 * inner * inner).to_f32())
+        } else {
+            out.push(1.0)
+        }
+    }
+    out
+}
+
+/// One CELT frame after overlap-add.
+pub struct CeltFrame {
+    pub pcm: Vec<f32> = [],
+    /// The tail that overlaps the next frame, oldest first.
+    pub tail: Vec<f32> = [],
+}
+
+/// Adds the previous frame's tail to the current frame's head and keeps the
+/// new tail. CELT's synthesis advances by `frame_len - overlap` samples, so
+/// the tail is the current frame's last `overlap` samples.
+pub fn celt_overlap_add(previous: [f32], current: [f32], overlap: u64) -> CeltFrame {
+    let edge = std.num.min(overlap, current.len())
+    let pcm: Vec<f32> = []
+    for i in 0..current.len() {
+        let value = current[i]
+        if i < edge && i < previous.len() {
+            value += previous[i]
+        }
+        pcm.push(value)
+    }
+    let tail: Vec<f32> = []
+    let start = current.len() - edge
+    for i in start..current.len() {
+        tail.push(current[i])
+    }
+    CeltFrame { pcm: pcm, tail: tail }
+}
+
+/// Runs CELT's inverse MDCT, window and overlap-add using the frame size and
+/// overlap from [`zapfast_ui.opus.CeltState`].
+pub fn celt_synthesis(
+    celt: zapfast_ui.opus.CeltState,
+    bins: [f32],
+    window: [f32],
+    previous: [f32],
+) -> CeltFrame {
+    let frame = imdct(bins)
+    let windowed: Vec<f32> = []
+    for i in 0..frame.len() {
+        if i < window.len() {
+            windowed.push(frame[i] * window[i])
+        } else {
+            windowed.push(frame[i])
+        }
+    }
+    celt_overlap_add(previous, windowed, celt.overlap)
+}
+
+// ---------------------------------------------------------------------------
+// Stereo
+// ---------------------------------------------------------------------------
+
+/// SILK stereo unmixing state. SILK predicts the side channel from the mid
+/// channel and converts the result to left/right.
+pub struct SilkStereoState {
+    pub pred0: f32 = 0.0,
+    pub pred1: f32 = 0.0,
+    /// Last two raw mid samples, oldest first.
+    pub mid_history: Vec<f32> = [],
+    /// Last two raw side samples, oldest first.
+    pub side_history: Vec<f32> = [],
+}
+
+pub struct SilkStereoFrame {
+    pub left: Vec<f32> = [],
+    pub right: Vec<f32> = [],
+}
+
+/// Converts one SILK mid/side frame to left/right.
+///
+/// The prediction weights are interpolated from the previous frame's values
+/// over `interp_samples` samples (8 ms at the internal rate). The side
+/// estimate follows libopus's `silk_stereo_MS_to_LR`:
+/// `side'[n] = side[n] + pred0 * (mid[n-1] + 2*mid[n] + mid[n+1]) / 4
+/// + pred1 * mid[n]`, with `left = mid + side'` and `right = mid - side'`.
+/// The missing next mid sample at the frame end is treated as zero; the
+/// decoder's one-sample delay is part of the still-unported SILK header
+/// unpacking.
+pub fn silk_stereo_unmix(
+    mut state: SilkStereoState,
+    mid: [f32],
+    side: [f32],
+    pred0: f32,
+    pred1: f32,
+    interp_samples: u64,
+) -> SilkStereoFrame {
+    let count = std.num.min(mid.len(), side.len())
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let old0 = state.pred0
+    let old1 = state.pred1
+    for n in 0..count {
+        let fraction = if interp_samples > 0 && n < interp_samples {
+            (n + 1).to_f32() / interp_samples.to_f32()
+        } else {
+            1.0
+        }
+        let w0 = old0 + (pred0 - old0) * fraction
+        let w1 = old1 + (pred1 - old1) * fraction
+        let previous_mid = if n > 0 {
+            mid[n - 1]
+        } else if state.mid_history.len() > 0 {
+            state.mid_history[state.mid_history.len() - 1]
+        } else {
+            0.0
+        }
+        let current_mid = mid[n]
+        let next_mid = if n + 1 < count { mid[n + 1] } else { 0.0 }
+        let smoothed = (previous_mid + 2.0 * current_mid + next_mid) * 0.25
+        let predicted_side = side[n] + w0 * smoothed + w1 * current_mid
+        left.push(current_mid + predicted_side)
+        right.push(current_mid - predicted_side)
+    }
+    state.pred0 = pred0
+    state.pred1 = pred1
+    let mid_tail = keep_tail(mid, 2)
+    let side_tail = keep_tail(side, 2)
+    let next_mid_history: Vec<f32> = []
+    for value in mid_tail {
+        next_mid_history.push(value)
+    }
+    let next_side_history: Vec<f32> = []
+    for value in side_tail {
+        next_side_history.push(value)
+    }
+    state.mid_history = next_mid_history
+    state.side_history = next_side_history
+    SilkStereoFrame { left: left, right: right }
+}
+
+/// CELT's mid/side weights for an angle `itheta` in `0..=16384` (Q14 of a
+/// quarter turn): returns `(cos, sin)`.
+pub fn stereo_weights(itheta: u64) -> (f32, f32) {
+    let clamped = std.num.min(itheta, 16_384)
+    let angle = std.f64.PI * 0.5 * (clamped.to_f64() / 16_384.0)
+    (std.f64.cos(angle).to_f32(), std.f64.sin(angle).to_f32())
+}
+
+/// CELT stereo merge (libopus `stereo_merge`): reconstructs left and right
+/// normalized bands from the mid band `X`, the side band `Y` and the mid
+/// weight. Returns `.None` when either channel collapses to silence, which
+/// in CELT means the side is dropped and both channels equal the mid band.
+pub fn celt_stereo_merge(
+    mid_band: [f32],
+    side_band: [f32],
+    mid_weight: f32,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let count = std.num.min(mid_band.len(), side_band.len())
+    let norm_mid: f64 = 0.0
+    let norm_side: f64 = 0.0
+    let dot: f64 = 0.0
+    for j in 0..count {
+        let x = mid_band[j].to_f64()
+        let y = side_band[j].to_f64()
+        norm_mid += x * x
+        norm_side += y * y
+        dot += x * y
+    }
+    let m = mid_weight.to_f64()
+    let scaled = m * m * norm_mid
+    let el = scaled + norm_side - 2.0 * m * dot
+    let er = scaled + norm_side + 2.0 * m * dot
+    if el < 6.0e-4 || er < 6.0e-4 {
+        return .None
+    }
+    let lgain = 1.0 / std.f64.sqrt(el)
+    let rgain = 1.0 / std.f64.sqrt(er)
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    for j in 0..count {
+        let l = m * mid_band[j].to_f64()
+        let r = side_band[j].to_f64()
+        left.push(((l - r) * lgain).to_f32())
+        right.push(((l + r) * rgain).to_f32())
+    }
+    .Some((left, right))
+}
+
+/// CELT's stereo split (libopus `stereo_split`): rotates left/right bands
+/// into the mid/side basis (`X = (L + R) / sqrt(2)`, `Y = (R - L) / sqrt(2)`).
+pub fn celt_stereo_split(left: [f32], right: [f32]) -> (Vec<f32>, Vec<f32>) {
+    let count = std.num.min(left.len(), right.len())
+    let mid: Vec<f32> = []
+    let side: Vec<f32> = []
+    let scale = 0.7071067811865476
+    for j in 0..count {
+        let l = left[j].to_f64() * scale
+        let r = right[j].to_f64() * scale
+        mid.push((l + r).to_f32())
+        side.push((r - l).to_f32())
+    }
+    (mid, side)
+}
+
+// ---------------------------------------------------------------------------
+// Bridge to `zapfast_ui.opus`
+// ---------------------------------------------------------------------------
+
+/// Wraps interleaved samples into the shared Opus PCM type, clamping every
+/// sample to full scale.
+pub fn to_pcm(samples: [f32], channels: u64) -> zapfast_ui.opus.Pcm {
+    let pcm = zapfast_ui.opus.Pcm.new(channels)
+    for sample in samples {
+        pcm.samples.push(zapfast_ui.opus.clamp_sample(sample))
+    }
+    pcm
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "range decoder consumes empty input and reads uniform bits" {
+    let empty = EcDec.new([])
+    assert empty.decode(2) == 0
+    assert empty.uint(4) == 0
+    assert empty.bits(1) == 0
+    assert !empty.bit_logp(1)
+    assert empty.tell() > 0
+}
+
+test "range decoder round-trips mixed symbols" {
+    let icdf: Vec<u8> = [255, 128, 64, 0]
+    let enc = EcEnc.new(64)
+    enc.uint(0, 10)
+    enc.uint(7, 10)
+    enc.uint(999, 1000)
+    enc.icdf(0, icdf, 8)
+    enc.icdf(2, icdf, 8)
+    enc.icdf(3, icdf, 8)
+    enc.bit_logp(true, 1)
+    enc.bit_logp(false, 1)
+    enc.bit_logp(true, 3)
+    enc.bits(0x15, 5)
+    enc.bits(0xABC, 12)
+    enc.uint(123, 300)
+    let encoded = enc.finish()
+    assert !enc.error
+    assert encoded.len() > 0
+
+    let dec = EcDec.new(encoded)
+    assert dec.uint(10) == 0
+    assert dec.uint(10) == 7
+    assert dec.uint(1000) == 999
+    assert dec.icdf(icdf, 8) == 0
+    assert dec.icdf(icdf, 8) == 2
+    assert dec.icdf(icdf, 8) == 3
+    assert dec.bit_logp(1)
+    assert !dec.bit_logp(1)
+    assert dec.bit_logp(3)
+    assert dec.bits(5) == 0x15
+    assert dec.bits(12) == 0xABC
+    assert dec.uint(300) == 123
+    assert !dec.error
+    assert dec.tell() > 0
+}
+
+test "range decoder icdf16 matches icdf" {
+    let icdf: Vec<u16> = [32768, 16384, 8192, 0]
+    let enc = EcEnc.new(32)
+    enc.icdf(2, [128, 64, 32, 0], 8)
+    let encoded = enc.finish()
+
+    let dec = EcDec.new(encoded)
+    assert dec.icdf16(icdf, 16) == 2
+
+    let enc2 = EcEnc.new(32)
+    enc2.icdf(1, [128, 64, 32, 0], 8)
+    let encoded2 = enc2.finish()
+    let dec2 = EcDec.new(encoded2)
+    assert dec2.icdf16(icdf, 16) == 1
+}
+
+test "LSF to LPC gives stable prediction coefficients" {
+    let pi = std.f64.PI.to_f32()
+    let lpc = lsf_to_lpc([pi * 0.25, pi * 0.5])
+    assert lpc.len() == 2
+    assert std.f32.abs(lpc[0] - 0.7071068) < 0.0001
+    assert std.f32.abs(lpc[1] + 0.2928932) < 0.0001
+
+    // An impulse through the filter decays.
+    let impulse: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let frame = lpc_synthesize(impulse, lpc, [])
+    assert std.f32.abs(frame.pcm[0] - 1.0) < 0.0001
+    assert std.f32.abs(frame.pcm[1] - 0.7071068) < 0.0001
+    assert std.f32.abs(frame.pcm[2] - 0.2071068) < 0.001
+
+    // A SILK wideband 16th-order filter with evenly spaced LSFs stays stable.
+    let lsf: Vec<f32> = []
+    for i in 0..16 {
+        lsf.push((pi.to_f64() * (i.to_f64() + 1.0) / 17.0).to_f32())
+    }
+    let wide = lsf_to_lpc(lsf)
+    assert wide.len() == 16
+    let long_impulse: Vec<f32> = []
+    for i in 0..512 {
+        if i == 0 {
+            long_impulse.push(1.0)
+        } else {
+            long_impulse.push(0.0)
+        }
+    }
+    let response = lpc_synthesize(long_impulse, wide, [])
+    let peak: f32 = 0.0
+    for i in 480..response.pcm.len() {
+        peak = std.num.max(peak, std.f32.abs(response.pcm[i]))
+    }
+    assert peak < 0.001
+}
+
+test "LPC synthesis extends its history" {
+    let frame = lpc_synthesize([1.0, 0.0, 0.0, 0.0], [0.5, 0.25], [0.0, 0.0])
+    assert frame.pcm.len() == 4
+    assert std.f32.abs(frame.pcm[0] - 1.0) < 0.0001
+    assert std.f32.abs(frame.pcm[1] - 0.5) < 0.0001
+    assert std.f32.abs(frame.pcm[2] - 0.5) < 0.0001
+    assert std.f32.abs(frame.pcm[3] - 0.375) < 0.0001
+    assert frame.history.len() == 2
+    assert std.f32.abs(frame.history[0] - 0.5) < 0.0001
+    assert std.f32.abs(frame.history[1] - 0.375) < 0.0001
+
+    let next = lpc_synthesize([0.0], [0.5, 0.25], frame.history)
+    assert std.f32.abs(next.pcm[0] - (0.5 * 0.375 + 0.25 * 0.5)) < 0.0001
+}
+
+test "SILK channel combines LTP and LPC state" {
+    let channel = SilkChannel.new()
+    let first = channel.process([1.0, 0.0, 0.0, 0.0], [0.5], 4.0, 0.0)
+    assert first.len() == 4
+    assert std.f32.abs(first[0] - 1.0) < 0.0001
+    assert std.f32.abs(first[1] - 0.5) < 0.0001
+    assert channel.excitation_history.len() == 4
+    assert channel.lpc_history.len() == 1
+    let second = channel.process([0.0], [0.5], 4.0, 0.5)
+    assert second.len() == 1
+    assert channel.excitation_history.len() == 5
+}
+
+test "PVQ counts match the CWRS table" {
+    assert pvq_count(2, 1) == 4
+    assert pvq_count(3, 2) == 18
+    assert pvq_count(4, 1) == 8
+    assert pvq_count(4, 2) == 32
+    assert pvq_count(5, 0) == 1
+    assert pvq_count(1, 3) == 2
+}
+
+test "PVQ round-trips pulse vectors through the range coder" {
+    let vectors: Vec<Vec<i64>> = [
+        [1, -1, 0],
+        [0, 2, 0],
+        [-2, 0, 0],
+        [0, 0, 2],
+        [1, 0, -1],
+        [0, -1, 1],
+    ]
+    for vector in vectors {
+        let enc = EcEnc.new(32)
+        let encoded = pvq_index(vector)
+        let .Some(pair) = encoded else {
+            assert false
+            return
+        }
+        let index = pair.0
+        let count = pair.1
+        assert count == pvq_count(3, 2)
+        enc.uint(index, count)
+        let bytes = enc.finish()
+        let dec = EcDec.new(bytes)
+        let decoded = pvq_decode(mut dec, 3, 2)
+        let back = decoded.0
+        assert back.len() == 3
+        let expected_norm: f64 = 0.0
+        for i in 0..3 {
+            assert back[i] == vector[i]
+            expected_norm += (vector[i] * vector[i]).to_f64()
+        }
+        assert decoded.1 == expected_norm
+    }
+
+    // The length-one band uses one raw sign bit.
+    let sign_enc = EcEnc.new(16)
+    sign_enc.bits(1, 1)
+    let sign_bytes = sign_enc.finish()
+    let sign_dec = EcDec.new(sign_bytes)
+    let one = pvq_decode(mut sign_dec, 1, 3)
+    assert one.0[0] == -3
+    assert one.1 == 9.0
+}
+
+test "PVQ normalization scales the unit pulse vector" {
+    let normalized = pvq_normalize([1, 1], 2.0)
+    assert std.f32.abs(normalized[0] - 1.4142135) < 0.0001
+    assert std.f32.abs(normalized[1] - 1.4142135) < 0.0001
+    let zero = pvq_normalize([0, 0, 0], 1.0)
+    assert zero.len() == 3
+    assert zero[0] == 0.0
+}
+
+test "CELT window matches the low-overlap table" {
+    let window = celt_window(960, 120)
+    assert window.len() == 960
+    assert std.f32.abs(window[0] - 0.00006728697) < 0.0000005
+    assert std.f32.abs(window[119] - 1.0) < 0.01
+    assert window[480] == 1.0
+    for i in 0..120 {
+        let a = window[i]
+        let b = window[959 - i]
+        assert std.f32.abs(a - b) < 0.00001
+    }
+    assert window[900] < 1.0
+    let flat = celt_window(16, 0)
+    assert flat.len() == 16
+    assert flat[0] == 1.0
+}
+
+test "CELT overlap-add keeps the tail for the next frame" {
+    let frame = celt_overlap_add([0.5, 0.5], [1.0, 2.0, 3.0, 4.0], 2)
+    assert frame.pcm.len() == 4
+    assert frame.pcm[0] == 1.5
+    assert frame.pcm[1] == 2.5
+    assert frame.pcm[2] == 3.0
+    assert frame.pcm[3] == 4.0
+    assert frame.tail.len() == 2
+    assert frame.tail[0] == 3.0
+    assert frame.tail[1] == 4.0
+}
+
+test "CELT synthesis uses the opus state and overlap" {
+    let packet = zapfast_ui.opus.parse_packet([0xfb, 0x83, 1, 0xa1, 2, 0xb1, 0xb2, 0xc1, 0xc2, 0xc3])
+    let .Some(parsed) = packet else {
+        assert false
+        return
+    }
+    let state = zapfast_ui.opus.celt_state(parsed.mode, parsed.bandwidth, 1, parsed.frame_samples)
+    assert state.frame_size == 960
+    let bins: Vec<f32> = []
+    for i in 0..480 {
+        bins.push(if i == 10 { 1.0 } else { 0.0 })
+    }
+    let window = celt_window(state.frame_size, state.overlap)
+    let first = celt_synthesis(state, bins, window, [])
+    assert first.pcm.len() == 960
+    assert first.tail.len() == 120
+    let second = celt_synthesis(state, bins, window, first.tail)
+    assert second.pcm.len() == 960
+    assert first.tail.len() == 120
+    let pcm = to_pcm(second.pcm, state.channels)
+    assert pcm.rate == zapfast_ui.opus.RATE
+    assert pcm.channels == 1
+    assert pcm.samples.len() == 960
+    for sample in pcm.samples {
+        assert sample >= -1.0 && sample <= 1.0
+    }
+}
+
+test "SILK stereo unmix interpolates predictors" {
+    let state = SilkStereoState { mid_history: [1.0, 1.0], side_history: [0.0, 0.0] }
+    let mid: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    let side: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let frame = silk_stereo_unmix(mut state, mid, side, 1.0, 0.0, 4)
+    assert frame.left.len() == 4
+    assert std.f32.abs(frame.left[0] - 1.25) < 0.0001
+    assert std.f32.abs(frame.right[0] - 0.75) < 0.0001
+    assert std.f32.abs(frame.left[1] - 1.5) < 0.0001
+    assert std.f32.abs(frame.left[2] - 1.75) < 0.0001
+    assert std.f32.abs(frame.left[3] - 1.75) < 0.0001
+    assert std.f32.abs(frame.right[3] - 0.25) < 0.0001
+    assert state.pred0 == 1.0
+    assert state.mid_history.len() == 2
+    assert state.mid_history[1] == 1.0
+
+    // Constant mid with a constant side prediction.
+    let constant = silk_stereo_unmix(mut SilkStereoState {}, mid, side, 0.0, 0.5, 0)
+    for i in 0..4 {
+        assert std.f32.abs(constant.left[i] - 1.5) < 0.0001
+        assert std.f32.abs(constant.right[i] - 0.5) < 0.0001
+    }
+
+    // A varying mid uses the 4-tap smoothing for pred0.
+    let varying = silk_stereo_unmix(
+        mut SilkStereoState {},
+        [1.0, 2.0, 3.0, 4.0],
+        [0.0, 0.0, 0.0, 0.0],
+        0.25,
+        0.0,
+        0,
+    )
+    assert std.f32.abs(varying.left[1] - 2.5) < 0.0001
+    assert std.f32.abs(varying.right[1] - 1.5) < 0.0001
+}
+
+test "CELT stereo weights and merge" {
+    let half = stereo_weights(8192)
+    assert std.f32.abs(half.0 - 0.7071068) < 0.0001
+    assert std.f32.abs(half.1 - 0.7071068) < 0.0001
+    let full = stereo_weights(16_384)
+    assert std.f32.abs(full.0) < 0.0001
+    assert std.f32.abs(full.1 - 1.0) < 0.0001
+    let zero = stereo_weights(0)
+    assert std.f32.abs(zero.0 - 1.0) < 0.0001
+    assert std.f32.abs(zero.1) < 0.0001
+
+    let merged = celt_stereo_merge([1.0, 0.0], [0.0, 1.0], 1.0)
+    let .Some(pair) = merged else {
+        assert false
+        return
+    }
+    assert std.f32.abs(pair.0[0] - 0.7071068) < 0.0001
+    assert std.f32.abs(pair.0[1] + 0.7071068) < 0.0001
+    assert std.f32.abs(pair.1[0] - 0.7071068) < 0.0001
+    assert std.f32.abs(pair.1[1] - 0.7071068) < 0.0001
+
+    let collapsed = celt_stereo_merge([1.0, 0.0], [1.0, 0.0], 1.0)
+    assert collapsed is .None
+
+    let split = celt_stereo_split([1.0, 0.0], [0.0, 1.0])
+    assert std.f32.abs(split.0[0] - 0.7071068) < 0.0001
+    assert std.f32.abs(split.0[1] - 0.7071068) < 0.0001
+    assert std.f32.abs(split.1[0] + 0.7071068) < 0.0001
+    assert std.f32.abs(split.1[1] - 0.7071068) < 0.0001
+}

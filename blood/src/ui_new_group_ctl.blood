@@ -1,0 +1,849 @@
+//! The New group dialog's controller: the member search and selection, the
+//! group name, the photo, and the Create action.
+//!
+//! Ported from the view logic in the Rust `src/ui/new_group.rs` over the
+//! draft rules in `zapfast_ui.ui_new_group`: the choosing and naming steps,
+//! the search field that narrows the contacts, the picked members' chips,
+//! the optional photo, the name counter and the Back/Next/Add/Create
+//! actions.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - drawing the dialog: the header, the picked members' chips, the search
+//!   field, the contact rows, the photo buttons and preview, the name field,
+//!   the selection count and the Back/Next/Add/Create action row;
+//! - resolving avatars, locales and translations, and the shell's handling
+//!   of the pushed `Action`s;
+//! - the `CreateFailure::message` translations, left to the view.
+
+namespace zapfast_ui.ui_new_group_ctl
+
+/// The id the new group's photo is drawn under before it has a chat.
+pub const PREVIEW_ID: str = zapfast_ui.ui_new_group.PREVIEW_ID
+
+// Source strings, translated by the caller.
+pub const TITLE: str = "New group"
+pub const BACK: str = "Back"
+pub const NEXT: str = "Next"
+pub const ADD: str = "Add"
+pub const CREATE: str = "Create"
+pub const ADD_GROUP_MEMBERS: str = "Add group members"
+pub const ADD_MEMBERS: str = "Add members"
+pub const SEARCH_CONTACTS: str = "Search contacts"
+pub const NO_MATCHING_CONTACTS: str = "No matching contacts"
+pub const ADD_GROUP_PHOTO: str = "Add group photo"
+pub const CHANGE_PHOTO: str = "Change photo"
+pub const REMOVE_PHOTO: str = "Remove photo"
+pub const GROUP_NAME: str = "Group name (required)"
+pub const CREATING: str = "Creating the group…"
+pub const CHOOSE_ONE: str = "Choose at least one person"
+pub const NAME_NEEDED: str = "Enter a name for the group."
+pub const REMOVE_MEMBER: str = "Remove {name}"
+
+/// The New group dialog's state: the draft being put together and the
+/// member search field's text.
+pub struct Controller {
+    pub draft: zapfast_ui.ui_new_group.Draft = zapfast_ui.ui_new_group.Draft {}
+    pub query: str = ""
+}
+
+/// The people the picker chooses from and the names to draw them with.
+pub struct Directory {
+    pub contacts: Vec<zapfast_ui.model.Contact> = []
+    pub chats: Vec<zapfast_ui.model.Chat> = []
+    /// Our own id; never offered.
+    pub me: Option<str> = .None
+    /// Resolved display names by id, when the caller has them.
+    pub names: Map<str, str> = Map.new()
+}
+
+/// One offered contact row: the id to toggle, its display name, the number
+/// line when it differs and whether it is picked.
+@derive(Eq)
+pub struct Row {
+    pub id: str = ""
+    pub name: str = ""
+    pub detail: str = ""
+    pub picked: bool = false,
+}
+
+/// One picked member's chip: the id to let go and the label it carries.
+@derive(Eq)
+pub struct Chip {
+    pub id: str = ""
+    pub name: str = ""
+    pub label: str = "",
+}
+
+/// The result of a step: the updated controller and whether the dialog
+/// returned to the plain contact list.
+pub struct Stepped {
+    pub controller: Controller = Controller {},
+    pub step: zapfast_ui.ui_new_group.Step = .Stay,
+    /// Whether the dialog that left was the Add members one.
+    pub adding: bool = false,
+}
+
+/// A fresh New group draft.
+pub fn start() -> Controller {
+    Controller {}
+}
+
+/// The Add members dialog for `chat`: its `existing` members are not
+/// offered.
+pub fn adding(chat: str, existing: Vec<str>) -> Controller {
+    Controller {
+        draft: zapfast_ui.ui_new_group.Draft.adding(chat.clone(), existing.clone()),
+        query: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Member search and selection
+// ---------------------------------------------------------------------------
+
+/// Whether the search field holds any text.
+pub fn active(ctl: Controller) -> bool {
+    !ctl.query.trim().is_empty()
+}
+
+/// A new query: the draft is untouched.
+pub fn set_query(ctl: Controller, query: str) -> Controller {
+    Controller { draft: ctl.draft.clone(), query: query.clone() }
+}
+
+/// Clears the search field.
+pub fn clear_query(ctl: Controller) -> Controller {
+    set_query(ctl, "")
+}
+
+fn needle(ctl: Controller) -> str {
+    zapfast_ui.util.search_key(ctl.query.trim())
+}
+
+/// The ids offered for the current query: New chat's contacts, except the
+/// group's existing members, matched by name or number.
+pub fn choices(dir: Directory, ctl: Controller) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in zapfast_ui.ui_dialogs.contact_choices(
+        dir.contacts.clone(),
+        dir.chats.clone(),
+        dir.me.clone(),
+        needle(ctl.clone()),
+    ) {
+        if ctl.draft.offers(id.clone()) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// The display name for a contact: the caller's resolved name, else the
+/// contact's own name, else the formatted number.
+pub fn name_of(dir: Directory, id: str) -> str {
+    if dir.names.lookup(id.clone()) is .Some(name) {
+        return name.clone()
+    }
+    let own = match dir.me {
+        .Some(me) => me.clone(),
+        .None => "",
+    }
+    zapfast_ui.contact_names.chat_name(dir.contacts.clone(), id.clone(), own, .None)
+}
+
+/// The number line under a row's name, when it differs from the name.
+pub fn detail_of(dir: Directory, id: str, name: str) -> str {
+    if zapfast_ui.model.phone_of(id.clone()) is .Some(_) {
+        let number = zapfast_ui.contact_names.fallback_name(id.clone())
+        if number != name {
+            return number
+        }
+    }
+    ""
+}
+
+/// The contact rows to draw for the current query, in the picker's order.
+pub fn rows(dir: Directory, ctl: Controller) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for id in choices(dir.clone(), ctl.clone()) {
+        let name = name_of(dir.clone(), id.clone())
+        out.push(Row {
+            id: id.clone(),
+            name: name.clone(),
+            detail: detail_of(dir.clone(), id.clone(), name.clone()),
+            picked: ctl.draft.picked(id.clone()),
+        })
+    }
+    out
+}
+
+/// Whether filtering leaves no contacts to offer.
+pub fn no_matches(dir: Directory, ctl: Controller) -> bool {
+    choices(dir, ctl).len() == 0
+}
+
+/// The picked members, in the order they were picked.
+pub fn chips(dir: Directory, ctl: Controller) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    for id in ctl.draft.members.clone() {
+        let name = name_of(dir.clone(), id.clone())
+        out.push(Chip {
+            id: id.clone(),
+            name: name.clone(),
+            label: REMOVE_MEMBER.replace("{name}", name.clone()),
+        })
+    }
+    out
+}
+
+/// Check or uncheck someone. Picking clears the search so the next person
+/// can be found at once. Letting the last one go while choosing returns to
+/// the plain list and leaves a fresh controller; the Add members dialog
+/// stays.
+pub fn toggle(ctl: Controller, id: str) -> Stepped {
+    if ctl.draft.creating || !ctl.draft.offers(id.clone()) {
+        return Stepped { controller: ctl.clone(), step: .Stay, adding: false }
+    }
+    let picking = !ctl.draft.picked(id.clone())
+    let out = ctl.clone()
+    let draft = out.draft.clone()
+    match draft.toggle(id.clone()) {
+        .Leave => Stepped { controller: Controller {}, step: .Leave, adding: false },
+        .Stay => {
+            out.draft = draft.clone()
+            if picking {
+                out.query = ""
+            }
+            let was_adding = out.draft.adding is .Some(_)
+            Stepped { controller: out, step: .Stay, adding: was_adding }
+        }
+    }
+}
+
+/// Moves from choosing to naming once someone is picked. Adding has no next
+/// step.
+pub fn next(ctl: Controller) -> Stepped {
+    let was_adding = ctl.draft.adding is .Some(_)
+    let out = ctl.clone()
+    if out.draft.can_advance() {
+        let draft = out.draft.clone()
+        draft.advance()
+        out.draft = draft.clone()
+    }
+    Stepped { controller: out, step: .Stay, adding: was_adding }
+}
+
+/// Back from naming returns to the choice; from the choice it leaves to the
+/// plain list; in the Add members dialog it closes the dialog. Nothing
+/// moves while WhatsApp is creating the group.
+pub fn back(ctl: Controller) -> Stepped {
+    let was_adding = ctl.draft.adding is .Some(_)
+    let out = ctl.clone()
+    let draft = out.draft.clone()
+    match draft.back() {
+        .Leave => Stepped {
+            controller: Controller {},
+            step: .Leave,
+            adding: was_adding,
+        },
+        .Stay => {
+            out.draft = draft.clone()
+            Stepped { controller: out, step: .Stay, adding: was_adding }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group name
+// ---------------------------------------------------------------------------
+
+/// Sets the name being typed.
+pub fn set_name(ctl: Controller, name: str) -> Controller {
+    let out = ctl.clone()
+    if !out.draft.creating {
+        out.draft.name = name.clone()
+    }
+    out
+}
+
+/// The name as it is sent: trimmed.
+pub fn subject(ctl: Controller) -> str {
+    ctl.draft.subject()
+}
+
+fn count_chars(text: str) -> u64 {
+    let count: u64 = 0
+    for c in text.chars() {
+        count = count + 1
+    }
+    count
+}
+
+/// How many characters the typed name has, in characters rather than bytes.
+pub fn name_count(ctl: Controller) -> u64 {
+    count_chars(ctl.draft.name.clone())
+}
+
+/// The name field's counter: `typed/limit`.
+pub fn name_counter(ctl: Controller) -> str {
+    "${name_count(ctl.clone())}/${zapfast_ui.model.GROUP_NAME_LIMIT}"
+}
+
+/// Why the draft cannot be created yet, if anything stops it.
+pub fn problem(ctl: Controller) -> Option<zapfast_ui.ui_new_group.CreateFailure> {
+    ctl.draft.problem()
+}
+
+/// Whether the choosing step's primary button (Next or Add) is offered.
+pub fn can_advance(ctl: Controller) -> bool {
+    if ctl.draft.adding is .Some(_) {
+        ctl.draft.can_add()
+    } else {
+        ctl.draft.can_advance()
+    }
+}
+
+/// Whether Create is offered.
+pub fn can_create(ctl: Controller) -> bool {
+    ctl.draft.can_create()
+}
+
+// ---------------------------------------------------------------------------
+// Photo
+// ---------------------------------------------------------------------------
+
+/// Whether the group has a photo picked.
+pub fn has_picture(ctl: Controller) -> bool {
+    ctl.draft.picture is .Some(_)
+}
+
+/// The picked photo, if any.
+pub fn picture(ctl: Controller) -> Option<str> {
+    ctl.draft.picture.clone()
+}
+
+/// The name drawn under the preview avatar: the trimmed subject.
+pub fn preview_name(ctl: Controller) -> str {
+    ctl.draft.subject()
+}
+
+/// Whether the photo buttons are offered: not while the group is creating.
+pub fn photo_enabled(ctl: Controller) -> bool {
+    !ctl.draft.creating
+}
+
+/// The photo pick button's label: Change photo once one is picked.
+pub fn photo_pick_label(ctl: Controller) -> str {
+    if ctl.draft.picture is .Some(_) {
+        CHANGE_PHOTO
+    } else {
+        ADD_GROUP_PHOTO
+    }
+}
+
+/// Whether Remove photo is offered.
+pub fn photo_remove_visible(ctl: Controller) -> bool {
+    ctl.draft.picture is .Some(_) && !ctl.draft.creating
+}
+
+/// Sets the picked photo; the crop and encode happened before.
+pub fn set_picture(ctl: Controller, picture: Option<str>) -> Controller {
+    let out = ctl.clone()
+    if !out.draft.creating {
+        out.draft.picture = picture.clone()
+    }
+    out
+}
+
+/// Drops the picked photo.
+pub fn remove_picture(ctl: Controller) -> Controller {
+    set_picture(ctl, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Labels and actions
+// ---------------------------------------------------------------------------
+
+/// The dialog's heading for the current stage.
+pub fn heading(ctl: Controller) -> str {
+    if ctl.draft.adding is .Some(_) {
+        ADD_MEMBERS
+    } else if ctl.draft.stage is .Naming {
+        TITLE
+    } else {
+        ADD_GROUP_MEMBERS
+    }
+}
+
+/// The choosing step's primary button: Add in the Add members dialog, else
+/// Next.
+pub fn primary_label(ctl: Controller) -> str {
+    if ctl.draft.adding is .Some(_) {
+        ADD
+    } else {
+        NEXT
+    }
+}
+
+/// The selection count in the choosing step's footer.
+pub fn selected_label(ctl: Controller) -> str {
+    "${ctl.draft.members.len()} selected"
+}
+
+/// The member count shown while naming.
+pub fn member_count_label(ctl: Controller) -> str {
+    let count = ctl.draft.members.len()
+    if count == 1 {
+        "1 member besides you"
+    } else {
+        "${count} members besides you"
+    }
+}
+
+/// The action Create pushes when the draft is ready to send.
+pub fn create_action(ctl: Controller) -> Option<zapfast_ui.model.Action> {
+    if can_create(ctl) {
+        .Some(zapfast_ui.model.Action.CreateGroup)
+    } else {
+        .None
+    }
+}
+
+/// The action the primary choosing button pushes: Add members to the worker
+/// in the Add members dialog; Next is a local step.
+pub fn primary_action(ctl: Controller) -> Option<zapfast_ui.model.Action> {
+    if ctl.draft.adding is .Some(_) && ctl.draft.can_add() {
+        return .Some(zapfast_ui.model.Action.AddGroupMembers)
+    }
+    .None
+}
+
+/// The action the photo pick button pushes, when picking is offered.
+pub fn pick_picture_action(ctl: Controller) -> Option<zapfast_ui.model.Action> {
+    if photo_enabled(ctl) {
+        .Some(zapfast_ui.model.Action.PickNewGroupPicture)
+    } else {
+        .None
+    }
+}
+
+/// Clears the creating flag after WhatsApp refused the request, so the
+/// person can try again.
+pub fn create_failed(ctl: Controller) -> Controller {
+    let out = ctl.clone()
+    out.draft.creating = false
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// What a clicked control asks the controller to do.
+@derive(Eq)
+pub enum Msg {
+    QueryChanged(str),
+    ToggleMember(str),
+    NameChanged(str),
+    Next,
+    Back,
+    PickPicture,
+    RemovePicture,
+    PicturePicked(str),
+    Create,
+}
+
+/// What a message did: the updated controller, the action the shell runs,
+/// if any, and whether the dialog stepped out to the plain list.
+pub struct Outcome {
+    pub controller: Controller = Controller {},
+    pub action: Option<zapfast_ui.model.Action> = .None,
+    pub closed: bool = false,
+}
+
+/// Applies a control's message to the controller.
+pub fn apply(ctl: Controller, msg: Msg) -> Outcome {
+    match msg {
+        .QueryChanged(query) => Outcome {
+            controller: set_query(ctl, query),
+            action: .None,
+            closed: false,
+        },
+        .ToggleMember(id) => {
+            let stepped = toggle(ctl, id.clone())
+            let closed = stepped.step is .Leave
+            Outcome { controller: stepped.controller, action: .None, closed: closed }
+        }
+        .NameChanged(name) => Outcome {
+            controller: set_name(ctl, name),
+            action: .None,
+            closed: false,
+        },
+        .Next => {
+            let was_adding = ctl.draft.adding is .Some(_)
+            let stepped = next(ctl)
+            let action: Option<zapfast_ui.model.Action> =
+                if was_adding && stepped.controller.draft.can_add() {
+                    .Some(zapfast_ui.model.Action.AddGroupMembers)
+                } else {
+                    .None
+                }
+            Outcome { controller: stepped.controller, action: action, closed: false }
+        }
+        .Back => {
+            let was_adding = ctl.draft.adding is .Some(_)
+            let stepped = back(ctl)
+            let closed = stepped.step is .Leave
+            let action: Option<zapfast_ui.model.Action> = if closed {
+                if was_adding {
+                    .Some(zapfast_ui.model.Action.CloseDialog)
+                } else {
+                    .Some(zapfast_ui.model.Action.NewGroupBack)
+                }
+            } else {
+                .None
+            }
+            Outcome { controller: stepped.controller, action: action, closed: closed }
+        }
+        .PickPicture => {
+            let action = pick_picture_action(ctl.clone())
+            Outcome { controller: ctl.clone(), action: action, closed: false }
+        }
+        .RemovePicture => Outcome {
+            controller: remove_picture(ctl),
+            action: .None,
+            closed: false,
+        },
+        .PicturePicked(path) => Outcome {
+            controller: set_picture(ctl, .Some(path.clone())),
+            action: .None,
+            closed: false,
+        },
+        .Create => {
+            if can_create(ctl.clone()) {
+                let out = ctl.clone()
+                out.draft.creating = true
+                Outcome {
+                    controller: out,
+                    action: .Some(zapfast_ui.model.Action.CreateGroup),
+                    closed: false,
+                }
+            } else {
+                Outcome { controller: ctl.clone(), action: .None, closed: false }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn ada() -> str {
+    "491700000001@s.whatsapp.net"
+}
+
+priv fn grace() -> str {
+    "491700000002@s.whatsapp.net"
+}
+
+priv fn linus() -> str {
+    "491700000003@s.whatsapp.net"
+}
+
+priv fn group() -> str {
+    "120363000000000001@g.us"
+}
+
+priv fn directory() -> Directory {
+    let names: Map<str, str> = Map.new()
+    names.insert(ada().clone(), "Ada".clone())
+    names.insert(grace().clone(), "Grace".clone())
+    names.insert(linus().clone(), "Linus".clone())
+    let contacts: Vec<zapfast_ui.model.Contact> = [
+        zapfast_ui.model.Contact {
+            id: ada().clone(),
+            full_name: .Some("Ada".clone()),
+        },
+        zapfast_ui.model.Contact {
+            id: grace().clone(),
+            full_name: .Some("Grace".clone()),
+        },
+    ]
+    let chats: Vec<zapfast_ui.model.Chat> = [
+        zapfast_ui.model.Chat.new(linus().clone(), "Linus".clone()),
+    ]
+    Directory {
+        contacts: contacts.clone(),
+        chats: chats.clone(),
+        me: .Some("490000000000@s.whatsapp.net".clone()),
+        names: names.clone(),
+    }
+}
+
+priv fn naming() -> Controller {
+    let picked = toggle(Controller {}, ada().clone()).controller
+    next(picked).controller
+}
+
+test "the search narrows the offered contacts by name and number" {
+    let dir = directory()
+    let all = choices(dir.clone(), Controller {})
+    assert all == [ada().clone(), grace().clone(), linus().clone()]
+    assert !active(Controller {})
+    let typed = set_query(Controller {}, "gra".clone())
+    assert active(typed.clone())
+    assert choices(dir.clone(), typed.clone()) == [grace().clone()]
+    let number = set_query(Controller {}, "491700000003".clone())
+    assert choices(dir.clone(), number) == [linus().clone()]
+    let none = set_query(Controller {}, "zzz".clone())
+    assert no_matches(dir.clone(), none.clone())
+    assert !no_matches(dir, typed)
+}
+
+test "rows carry the display name, number line and pick mark" {
+    let dir = directory()
+    let ctl = toggle(Controller {}, grace().clone()).controller
+    let list = rows(dir.clone(), ctl.clone())
+    assert list.len() == 3
+    assert list[0].name == "Ada"
+    assert !list[0].picked
+    assert list[1].name == "Grace"
+    assert list[1].picked
+    assert list[2].name == "Linus"
+    assert list[0].detail != ""
+    assert list[0].detail != list[0].name
+    assert list[2].detail != list[2].name
+    let picked = chips(dir.clone(), ctl)
+    assert picked.len() == 1
+    assert picked[0].id == grace()
+    assert picked[0].name == "Grace"
+    assert picked[0].label == "Remove Grace"
+}
+
+test "picking clears the search and chips follow the picking order" {
+    let ctl = set_query(Controller {}, "ada".clone())
+    let first = toggle(ctl, ada().clone())
+    assert first.step is .Stay
+    assert first.controller.draft.picked(ada())
+    assert first.controller.query.is_empty()
+    let second = toggle(first.controller, grace().clone())
+    assert second.controller.draft.members.len() == 2
+    assert second.controller.draft.members[0] == ada()
+    assert second.controller.draft.members[1] == grace()
+    // Unpicking keeps the search text and the other picks.
+    let searched = set_query(second.controller, "g".clone())
+    let unpicked = toggle(searched, ada().clone())
+    assert unpicked.step is .Stay
+    assert !unpicked.controller.draft.picked(ada())
+    assert unpicked.controller.query == "g"
+    // Letting the last one go returns to the plain list with a fresh draft.
+    let left = toggle(unpicked.controller, grace().clone())
+    assert left.step is .Leave
+    assert left.controller.draft.members.len() == 0
+    assert left.controller.query.is_empty()
+}
+
+test "the add members dialog offers only people outside the group" {
+    let dir = directory()
+    let ctl = adding(group(), [ada().clone()])
+    assert !ctl.draft.offers(ada())
+    assert choices(dir.clone(), ctl.clone()) == [grace().clone(), linus().clone()]
+    let existing = toggle(ctl.clone(), ada().clone())
+    assert existing.step is .Stay
+    assert existing.controller.draft.members.len() == 0
+    // Unchecking everyone keeps the Add members dialog.
+    let picked = toggle(ctl.clone(), grace().clone()).controller
+    assert picked.draft.members.len() == 1
+    let unpicked = toggle(picked, grace().clone())
+    assert unpicked.step is .Stay
+    assert unpicked.controller.draft.adding is .Some(_)
+    assert unpicked.controller.draft.members.len() == 0
+    // Back leaves the Add members dialog, which closes.
+    let closed = back(ctl)
+    assert closed.step is .Leave
+    assert closed.adding
+}
+
+test "next reaches naming and back steps out one stage at a time" {
+    let empty = next(Controller {})
+    assert empty.controller.draft.stage is .Choosing
+    let picked = toggle(Controller {}, ada().clone()).controller
+    let naming = next(picked)
+    assert naming.controller.draft.stage is .Naming
+    assert !can_create(naming.controller.clone())
+    let stepped = back(naming.controller)
+    assert stepped.step is .Stay
+    assert stepped.controller.draft.stage is .Choosing
+    assert stepped.controller.draft.picked(ada())
+    let left = back(stepped.controller)
+    assert left.step is .Leave
+    assert left.controller.draft.members.len() == 0
+}
+
+test "the group name is trimmed and follows whatsapps character limit" {
+    let blank = set_name(naming(), "   ".clone())
+    assert subject(blank.clone()).is_empty()
+    assert !can_create(blank.clone())
+    match problem(blank) {
+        .Some(.NoName) => {}
+        _ => assert false,
+    }
+    let named = set_name(naming(), " Book club ".clone())
+    assert subject(named.clone()) == "Book club"
+    assert can_create(named.clone())
+    assert name_counter(named) == "11/100"
+
+    let full_name: str = ""
+    let i: u64 = 0
+    while i < zapfast_ui.model.GROUP_NAME_LIMIT {
+        full_name.push("é")
+        i = i + 1
+    }
+    let full = set_name(naming(), full_name.clone())
+    assert can_create(full.clone())
+    assert name_count(full) == 100
+    let too_long = set_name(naming(), "${full_name}é")
+    match problem(too_long.clone()) {
+        .Some(.NameTooLong) => {}
+        _ => assert false,
+    }
+    assert !can_create(too_long)
+
+    // A naming draft with no members has nobody to create it with.
+    let alone = Controller {
+        draft: zapfast_ui.ui_new_group.Draft {
+            stage: .Naming,
+            name: "Trip".clone(),
+        },
+        query: "",
+    }
+    match problem(alone) {
+        .Some(.NoMembers) => {}
+        _ => assert false,
+    }
+}
+
+test "the photo pick offers add then change and remove" {
+    let named = set_name(naming(), "Trip".clone())
+    assert !has_picture(named.clone())
+    assert photo_enabled(named.clone())
+    assert photo_pick_label(named.clone()) == ADD_GROUP_PHOTO
+    assert !photo_remove_visible(named.clone())
+    assert preview_name(named.clone()) == "Trip"
+    let picked = set_picture(named.clone(), .Some("/tmp/group.png".clone()))
+    assert has_picture(picked.clone())
+    assert picture(picked.clone()) is .Some("/tmp/group.png")
+    assert photo_pick_label(picked.clone()) == CHANGE_PHOTO
+    assert photo_remove_visible(picked.clone())
+    let removed = remove_picture(picked.clone())
+    assert !has_picture(removed.clone())
+    assert photo_pick_label(removed) == ADD_GROUP_PHOTO
+    // While creating, the photo buttons are off and changes are ignored.
+    let busy = picked.clone()
+    busy.draft.creating = true
+    assert !photo_enabled(busy.clone())
+    assert !photo_remove_visible(busy.clone())
+    assert picture(set_picture(busy.clone(), .Some("/tmp/other.png".clone()))) is .Some("/tmp/group.png")
+    assert picture(remove_picture(busy)) is .Some("/tmp/group.png")
+}
+
+test "create is offered only on naming with a name and members" {
+    assert create_action(Controller {}) is .None
+    let ready = set_name(naming(), "Trip".clone())
+    match create_action(ready.clone()) {
+        .Some(.CreateGroup) => {}
+        _ => assert false,
+    }
+    let created = apply(ready, Msg.Create)
+    assert created.controller.draft.creating
+    match created.action {
+        .Some(.CreateGroup) => {}
+        _ => assert false,
+    }
+    // A second click while creating sends nothing, and nothing moves.
+    let again = apply(created.controller.clone(), Msg.Create)
+    assert again.action is .None
+    let blocked = apply(created.controller.clone(), Msg.Back)
+    assert blocked.controller.draft.stage is .Naming
+    let blocked_toggle = toggle(created.controller.clone(), grace().clone())
+    assert blocked_toggle.controller.draft.members.len() == 1
+    let blocked_name = set_name(created.controller.clone(), "Other".clone())
+    assert blocked_name.draft.name == "Trip"
+    // A refusal clears the flag so the person can try again.
+    let retry = create_failed(created.controller)
+    assert !retry.draft.creating
+    assert can_create(retry)
+}
+
+test "the add members primary button offers Add only with someone picked" {
+    let ctl = adding(group(), [ada().clone()])
+    assert primary_label(ctl.clone()) == ADD
+    assert primary_action(ctl.clone()) is .None
+    let picked = toggle(ctl, grace().clone()).controller
+    match primary_action(picked.clone()) {
+        .Some(.AddGroupMembers) => {}
+        _ => assert false,
+    }
+    let pressed = apply(picked, Msg.Next)
+    match pressed.action {
+        .Some(.AddGroupMembers) => {}
+        _ => assert false,
+    }
+    assert pressed.controller.draft.stage is .Choosing
+}
+
+test "a complete draft goes from search to naming and creates" {
+    let dir = directory()
+    let ctl = apply(start(), Msg.QueryChanged("ada".clone())).controller
+    assert choices(dir, ctl.clone()) == [ada().clone()]
+    let ctl = apply(ctl, Msg.ToggleMember(ada().clone())).controller
+    assert ctl.query.is_empty()
+    assert ctl.draft.picked(ada())
+    let advanced = apply(ctl, Msg.Next)
+    assert advanced.action is .None
+    assert advanced.controller.draft.stage is .Naming
+    let named = apply(advanced.controller, Msg.NameChanged(" Book club ".clone()))
+    assert subject(named.controller.clone()) == "Book club"
+    let created = apply(named.controller, Msg.Create)
+    match created.action {
+        .Some(.CreateGroup) => {}
+        _ => assert false,
+    }
+    assert created.controller.draft.creating
+    assert !created.closed
+}
+
+test "back leaves the dialog and the add dialog closes it" {
+    let naming = set_name(naming(), "Trip".clone())
+    let to_choose = apply(naming, Msg.Back)
+    assert !to_choose.closed
+    assert to_choose.action is .None
+    assert to_choose.controller.draft.stage is .Choosing
+    let left = apply(to_choose.controller, Msg.Back)
+    assert left.closed
+    match left.action {
+        .Some(.NewGroupBack) => {}
+        _ => assert false,
+    }
+    let add = adding(group(), [ada().clone()])
+    let closed = apply(add, Msg.Back)
+    assert closed.closed
+    match closed.action {
+        .Some(.CloseDialog) => {}
+        _ => assert false,
+    }
+}
+
+test "the photo button asks the worker to pick a picture" {
+    let named = set_name(naming(), "Trip".clone())
+    let picked = apply(named.clone(), Msg.PickPicture)
+    match picked.action {
+        .Some(.PickNewGroupPicture) => {}
+        _ => assert false,
+    }
+    let with_picture = apply(picked.controller, Msg.PicturePicked("/tmp/group.png".clone()))
+    assert picture(with_picture.controller.clone()) is .Some("/tmp/group.png")
+    let removed = apply(with_picture.controller, Msg.RemovePicture)
+    assert !has_picture(removed.controller)
+}

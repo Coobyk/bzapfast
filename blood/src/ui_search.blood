@@ -1,0 +1,350 @@
+//! The chat list's search: its query field, the result rows it lists, the
+//! arrow-key selection while typing and the clear action.
+//!
+//! Matching and order are the chat list's own: [`results`] returns
+//! `zapfast_ui.state.visible_chats`, which matches the query against chat
+//! names and previews and keeps the list's order. This module adds the
+//! field's state, the result rows and the keyboard cursor over them.
+//!
+//! Skipped, since they draw egui widgets or read the live context: the text
+//! field, the results scroll area, drawing the rows, and taking the plain
+//! keys from the input queue (`zapfast_ui.keys`).
+
+namespace zapfast_ui.ui_search
+
+/// Source strings, translated by the caller.
+pub const LABEL: str = "Search"
+pub const CLEAR: str = "Clear"
+pub const NO_MATCHES: str = "No chats match your search"
+
+/// Height of the query field, matching the sidebar's other controls.
+pub const FIELD_HEIGHT: f32 = 32.0
+
+/// The arrows that move the result selection.
+@derive(Copy, Eq)
+pub enum Move {
+    Up,
+    Down,
+}
+
+/// A key the focused query field handles.
+@derive(Copy, Eq)
+pub enum Key {
+    Up,
+    Down,
+    Enter,
+    Escape,
+}
+
+/// The search field's state: the query typed so far and the result the
+/// arrows reached.
+@derive(Eq)
+pub struct Search {
+    pub query: str = ""
+    pub selected: Option<str> = .None
+}
+
+/// One result row, ready to draw.
+@derive(Eq)
+pub struct Row {
+    pub id: str = ""
+    pub name: str = ""
+    pub preview: str = ""
+    pub unread: u64 = 0
+    pub selected: bool = false
+}
+
+/// What a key press asked the view to do after updating the search.
+@derive(Eq)
+pub struct Response {
+    pub search: Search = Search {}
+    /// The chat to open: Enter picks the reached result, else the first one.
+    pub open: Option<str> = .None,
+    /// Whether the query field should give up focus (Enter or Escape).
+    pub blur: bool = false,
+}
+
+/// Whether the query has text, so the results replace the chat list.
+pub fn active(search: Search) -> bool {
+    !search.query.trim().is_empty()
+}
+
+/// Whether the clear button shows: the field holds any text at all.
+pub fn clear_visible(search: Search) -> bool {
+    !search.query.is_empty()
+}
+
+/// The chats matching the query, in the chat list's own order.
+pub fn results(base: zapfast_ui.state.State, search: Search) -> Vec<zapfast_ui.state.Chat> {
+    let state = base.clone()
+    state.search = search.query.clone()
+    zapfast_ui.state.visible_chats(state)
+}
+
+/// Whether the query finds no chats, for the empty-state caption.
+pub fn no_matches(base: zapfast_ui.state.State, search: Search) -> bool {
+    active(search.clone()) && results(base, search).len() == 0
+}
+
+/// The reached chat, when it is still among the results. A stale id from an
+/// earlier query is forgotten.
+pub fn selected(base: zapfast_ui.state.State, search: Search) -> Option<str> {
+    if search.selected is .Some(id) {
+        for chat in results(base, search) {
+            if chat.id == id {
+                return .Some(id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Index of the reached chat in `chats`, or None when nothing is reached.
+fn position(chats: Vec<zapfast_ui.state.Chat>, selected: Option<str>) -> Option<u64> {
+    let .Some(id) = selected else { return .None }
+    let index: u64 = 0
+    for chat in chats {
+        if chat.id == id {
+            return .Some(index)
+        }
+        index = index + 1
+    }
+    .None
+}
+
+/// The result rows, with the arrow-key reached chat marked.
+pub fn rows(base: zapfast_ui.state.State, search: Search) -> Vec<Row> {
+    let reached = selected(base.clone(), search.clone())
+    let out: Vec<Row> = []
+    for chat in results(base, search) {
+        out.push(Row {
+            id: chat.id.clone(),
+            name: chat.name.clone(),
+            preview: zapfast_ui.state.preview_text(chat.preview.clone()),
+            unread: chat.unread,
+            selected: reached is .Some(id) && id == chat.id,
+        })
+    }
+    out
+}
+
+/// Records a new query. Editing the text drops the cursor, which pointed
+/// into the old results.
+pub fn set_query(search: Search, query: str) -> Search {
+    Search { query: query.clone(), selected: .None }
+}
+
+/// Clears the query and the cursor: the clear button's action, or Escape.
+pub fn clear() -> Search {
+    Search { query: "", selected: .None }
+}
+
+/// Moves the arrow-key selection through the results: down starts at the
+/// first result and clamps at the last, up clamps at the first and leaves
+/// nothing selected before the first arrow reaches a chat.
+pub fn move_selection(
+    base: zapfast_ui.state.State,
+    search: Search,
+    step: Move,
+) -> Search {
+    let query = search.query.clone()
+    let chats = results(base.clone(), search.clone())
+    if chats.len() == 0 {
+        return Search { query: query.clone(), selected: .None }
+    }
+    let current = position(chats.clone(), selected(base, search))
+    let last = chats.len() - 1
+    let reached: Option<u64> = match step {
+        .Down => match current {
+            .None => .Some(0),
+            .Some(index) => .Some(std.num.min(index + 1, last)),
+        },
+        .Up => match current {
+            .None => .None,
+            .Some(index) => .Some(index.saturating_sub(1)),
+        },
+    }
+    match reached {
+        .Some(index) => Search { query: query.clone(), selected: .Some(chats[index].id.clone()) },
+        .None => Search { query: query.clone(), selected: .None },
+    }
+}
+
+/// The chat Enter opens: the reached result, else the first result. None
+/// when the query has no results, which leaves the search open.
+pub fn enter(base: zapfast_ui.state.State, search: Search) -> Option<str> {
+    let chats = results(base.clone(), search.clone())
+    if chats.len() == 0 {
+        return .None
+    }
+    if selected(base, search) is .Some(id) {
+        return .Some(id)
+    }
+    .Some(chats[0].id.clone())
+}
+
+/// Handles a key press while the query field has focus. Arrows move the
+/// cursor, Enter opens a chat and leaves search, Escape clears and leaves.
+pub fn key(base: zapfast_ui.state.State, search: Search, key: Key) -> Response {
+    match key {
+        .Up => Response {
+            search: move_selection(base, search, .Up),
+            open: .None,
+            blur: false,
+        },
+        .Down => Response {
+            search: move_selection(base, search, .Down),
+            open: .None,
+            blur: false,
+        },
+        .Enter => {
+            let open = enter(base, search.clone())
+            if open is .None {
+                return Response { search: search.clone(), open: .None, blur: false }
+            }
+            Response { search: clear(), open: open, blur: true }
+        },
+        .Escape => Response { search: clear(), open: .None, blur: true },
+    }
+}
+
+test "the query field is active and shows its clear button only with text" {
+    let empty = Search {}
+    assert !active(empty.clone())
+    assert !clear_visible(empty)
+
+    let spaces = Search { query: "   " }
+    assert !active(spaces.clone())
+    assert clear_visible(spaces)
+
+    let typed = Search { query: "ali" }
+    assert active(typed.clone())
+    assert clear_visible(typed.clone())
+    assert !clear_visible(clear())
+    assert set_query(typed.clone(), "bob").query == "bob"
+}
+
+test "results match chats through state.visible_chats" {
+    let base = zapfast_ui.state.State {
+        chats: [
+            zapfast_ui.state.Chat { id: "a", name: "Alice", preview: "hola" },
+            zapfast_ui.state.Chat { id: "b", name: "Bob", preview: "see you" },
+            zapfast_ui.state.Chat { id: "o", name: "Alice Old", preview: "old", archived: true },
+        ],
+    }
+    assert results(base.clone(), Search {}).len() == 2
+    let hits = results(base.clone(), Search { query: "ali" })
+    assert hits.len() == 1
+    assert hits[0].id == "a"
+    assert results(base.clone(), Search { query: "see" })[0].id == "b"
+    assert results(base.clone(), Search { query: "nobody" }).len() == 0
+    assert no_matches(base.clone(), Search { query: "nobody" })
+    assert !no_matches(base.clone(), Search { query: "ali" })
+    assert !no_matches(base, Search {})
+
+    let archived = zapfast_ui.state.State {
+        show_archived: true,
+        chats: base_chats(),
+    }
+    assert results(archived, Search { query: "ali" }).len() == 2
+}
+
+fn base_chats() -> Vec<zapfast_ui.state.Chat> {
+    [
+        zapfast_ui.state.Chat { id: "a", name: "Alice", preview: "hola" },
+        zapfast_ui.state.Chat { id: "o", name: "Alice Old", preview: "old", archived: true },
+    ]
+}
+
+test "rows carry the plain preview and mark the reached chat" {
+    let base = zapfast_ui.state.State {
+        chats: [
+            zapfast_ui.state.Chat { id: "a", name: "Alice", preview: "*hi*", unread: 3 },
+            zapfast_ui.state.Chat { id: "b", name: "Bob", preview: "yo" },
+        ],
+    }
+    let list = rows(base.clone(), Search { query: "", selected: .Some("b".clone()) })
+    assert list.len() == 2
+    assert list[0].id == "a"
+    assert list[0].preview == "hi"
+    assert list[0].unread == 3
+    assert !list[0].selected
+    assert list[1].selected
+    // An id that is not a result is not marked.
+    let stale = rows(base, Search { query: "ali", selected: .Some("b".clone()) })
+    assert stale.len() == 1
+    assert !stale[0].selected
+}
+
+test "arrows walk the results, clamp at the ends and forget a stale id" {
+    let base = zapfast_ui.state.State {
+        chats: [
+            zapfast_ui.state.Chat { id: "a", name: "Alice" },
+            zapfast_ui.state.Chat { id: "b", name: "Bob" },
+        ],
+    }
+    let start = Search {}
+    // Up before any arrow reaches nothing.
+    assert move_selection(base.clone(), start.clone(), .Up).selected is .None
+    // Down starts at the first result.
+    let first = move_selection(base.clone(), start.clone(), .Down)
+    assert first.selected is .Some("a")
+    // Down clamps at the last.
+    let second = move_selection(base.clone(), first.clone(), .Down)
+    assert second.selected is .Some("b")
+    assert move_selection(base.clone(), second.clone(), .Down).selected is .Some("b")
+    // Up clamps at the first.
+    assert move_selection(base.clone(), second, .Up).selected is .Some("a")
+    assert move_selection(base.clone(), first.clone(), .Up).selected is .Some("a")
+    // A selection that the query dropped is ignored.
+    let stale = Search { query: "ali", selected: .Some("b".clone()) }
+    let next = move_selection(base.clone(), stale, .Down)
+    assert next.selected is .Some("a")
+    // No results leaves nothing selected.
+    let none = move_selection(base, Search { query: "zzz" }, .Down)
+    assert none.selected is .None
+    assert none.query == "zzz"
+}
+
+test "enter opens the reached chat or the first result and clears search" {
+    let base = zapfast_ui.state.State {
+        chats: [
+            zapfast_ui.state.Chat { id: "a", name: "Alice" },
+            zapfast_ui.state.Chat { id: "b", name: "Bob" },
+        ],
+    }
+    let answer = key(base.clone(), Search { query: "o", selected: .Some("b".clone()) }, .Enter)
+    assert answer.open is .Some("b")
+    assert answer.blur
+    assert answer.search.query.is_empty()
+    assert answer.search.selected is .None
+
+    let fallback = key(base.clone(), Search { query: "ali" }, .Enter)
+    assert fallback.open is .Some("a")
+    assert fallback.blur
+
+    let nothing = key(base.clone(), Search { query: "zzz" }, .Enter)
+    assert nothing.open is .None
+    assert !nothing.blur
+    assert nothing.search.query == "zzz"
+
+    let arrow = key(base.clone(), Search { query: "ali" }, .Down)
+    assert arrow.open is .None
+    assert !arrow.blur
+    assert arrow.search.selected is .Some("a")
+
+    let esc = key(base, Search { query: "ali", selected: .Some("a".clone()) }, .Escape)
+    assert esc.open is .None
+    assert esc.blur
+    assert esc.search.query.is_empty()
+    assert esc.search.selected is .None
+}
+
+test "clear drops both the query and the cursor" {
+    let cleared = clear()
+    assert cleared.query.is_empty()
+    assert cleared.selected is .None
+    let still_query = set_query(Search { selected: .Some("a".clone()) }, "ali")
+    assert still_query.query == "ali"
+    assert still_query.selected is .None
+}

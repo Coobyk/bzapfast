@@ -1,0 +1,559 @@
+//! WhatsApp connection lifecycle: WebSocket connect, Noise XX handshake
+//! driver, 3-byte frame length prefix and reconnect state.
+//!
+//! Ported from the whatsapp-rust reference (`wacore/src/socket`,
+//! `wacore/src/handshake/runner.rs` and `wacore/src/protocol/reconnect.rs`).
+//! The Noise primitives come from `zapfast_ui.noise`; this module drives them
+//! through the WhatsApp handshake and the connection's framing.
+
+namespace zapfast_bridge.conn
+
+/// The endpoint the WhatsApp WebSocket client dials.
+pub const DEFAULT_URL: str = "wss://web.whatsapp.com/ws/chat"
+
+/// `WA_CONN_HEADER`: `W`, `A`, magic 6, dictionary version 3. It is both the
+/// Noise prologue and the first handshake frame's header.
+pub const WA_CONN_HEADER: [u8; 4] = [87u8, 65u8, 6u8, 3u8]
+
+/// Length of the big-endian frame length prefix (`FRAME_LENGTH_SIZE`).
+pub const FRAME_LENGTH_SIZE: u64 = 3
+
+/// Largest payload a frame can carry (`1 << 24`; the prefix has 3 bytes).
+pub const FRAME_MAX_SIZE: u64 = 16_777_216
+
+/// Maximum edge routing pre-intro payload (`0xFF_FFFF`).
+pub const MAX_EDGE_ROUTING_LEN: u64 = 16_777_215
+
+/// How long the server hello may take before the handshake gives up.
+pub const HANDSHAKE_TIMEOUT_MS: i64 = 20_000
+
+/// A connection that stayed up this long resets the reconnect backoff.
+pub const STABLE_CONNECTION_MS: i64 = 30_000
+
+/// Upper bound on the reconnect attempt counter.
+pub const MAX_BACKOFF_ATTEMPTS: u32 = 64
+
+/// Upper bound on a reconnect delay in milliseconds (WA Web: 9e5).
+pub const MAX_BACKOFF_MS: u64 = 900_000
+
+// ---------------------------------------------------------------------------
+// Framing
+// ---------------------------------------------------------------------------
+
+/// Prefixes `payload` with a 3-byte big-endian length and the optional
+/// connection header. Fails when the payload cannot fit in three length bytes.
+pub fn encode_frame(payload: [u8], header: [u8]) -> Option<Vec<u8>> {
+    if payload.len() >= FRAME_MAX_SIZE {
+        return .None
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(header)
+    out.push(((payload.len() >> 16) & 0xff).to_u8())
+    out.push(((payload.len() >> 8) & 0xff).to_u8())
+    out.push((payload.len() & 0xff).to_u8())
+    out.push_bytes(payload)
+    .Some(out)
+}
+
+/// The declared payload length once the 3-byte prefix has arrived.
+pub fn pending_frame_len(buffer: [u8]) -> Option<u64> {
+    if buffer.len() < FRAME_LENGTH_SIZE {
+        return .None
+    }
+    .Some(
+        buffer[0].to_u64() * 65_536
+            + buffer[1].to_u64() * 256
+            + buffer[2].to_u64(),
+    )
+}
+
+/// Reassembles length-prefixed frames across arbitrary socket reads.
+pub struct FrameDecoder {
+    pub buffer: Vec<u8> = []
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder {}
+}
+
+pub fn FrameDecoder.feed(mut d: FrameDecoder, data: [u8]) {
+    d.buffer.push_bytes(data)
+}
+
+/// The length of the frame at the front of the buffer, if its prefix is there.
+pub fn FrameDecoder.pending_len(d: FrameDecoder) -> Option<u64> {
+    pending_frame_len(d.buffer.view_of())
+}
+
+/// Removes and returns the next complete frame's payload, keeping any bytes
+/// that follow it for the next call.
+pub fn FrameDecoder.decode(mut d: FrameDecoder) -> Option<Vec<u8>> {
+    let length = pending_frame_len(d.buffer.view_of())?
+    let total = FRAME_LENGTH_SIZE + length
+    if d.buffer.len() < total {
+        return .None
+    }
+    let payload = d.buffer[FRAME_LENGTH_SIZE..total].to_vec()
+    let rest = d.buffer[total..d.buffer.len()].to_vec()
+    d.buffer = rest
+    .Some(payload)
+}
+
+/// Whether the decoder has no bytes left over.
+pub fn FrameDecoder.is_empty(d: FrameDecoder) -> bool {
+    d.buffer.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Handshake
+// ---------------------------------------------------------------------------
+
+/// The outer header for the first handshake frame: the optional edge routing
+/// pre-intro (`ED\0\1` + 3-byte length + routing data) followed by
+/// [`WA_CONN_HEADER`]. It matches WA Web, which drops oversized routing info
+/// and sends the bare connection header instead.
+pub fn handshake_header(edge_routing: Option<[u8]>) -> Vec<u8> {
+    let header: Vec<u8> = []
+    if edge_routing is .Some(routing) {
+        if routing.len() <= MAX_EDGE_ROUTING_LEN {
+            header.push_bytes([69u8, 68u8, 0u8, 1u8])
+            header.push(((routing.len() >> 16) & 0xff).to_u8())
+            header.push(((routing.len() >> 8) & 0xff).to_u8())
+            header.push((routing.len() & 0xff).to_u8())
+            header.push_bytes(routing)
+        }
+    }
+    header.push_bytes(WA_CONN_HEADER)
+    header
+}
+
+/// The first handshake frame (the ClientHello): the Noise initiator's first
+/// message, framed under the connection header.
+pub fn hello_frame(ephemeral_public: [u8; 32], edge_routing: Option<[u8]>) -> Option<Vec<u8>> {
+    encode_frame(ephemeral_public, handshake_header(edge_routing))
+}
+
+/// One client-side Noise XX handshake in progress.
+pub struct ClientHandshake {
+    pub state: zapfast_ui.noise.Handshake = zapfast_ui.noise.Handshake {},
+    pub prologue: Vec<u8> = [],
+    pub payload: Vec<u8> = [],
+}
+
+/// Starts the handshake and returns it with the hello frame to send.
+pub fn begin(
+    static_key: zapfast_ui.noise.KeyPair,
+    ephemeral: zapfast_ui.noise.KeyPair,
+    client_payload: [u8],
+    edge_routing: Option<[u8]>,
+) -> Option<(ClientHandshake, Vec<u8>)> {
+    let prologue: Vec<u8> = []
+    prologue.push_bytes(WA_CONN_HEADER)
+    let state = zapfast_ui.noise.initialize(.Initiator, prologue.clone(), static_key)?
+    let (state, hello) = zapfast_ui.noise.write_message(state, .Some(ephemeral), [])?
+    let frame = encode_frame(hello, handshake_header(edge_routing))?
+    .Some((
+        ClientHandshake {
+            state: state,
+            prologue: prologue,
+            payload: client_payload.to_vec(),
+        },
+        frame,
+    ))
+}
+
+/// Consumes the server hello and returns the handshake with the client finish
+/// frame to send.
+pub fn respond(driver: ClientHandshake, server_hello: [u8]) -> Option<(ClientHandshake, Vec<u8>)> {
+    let (state, _server_payload) = zapfast_ui.noise.read_message(driver.state.clone(), server_hello)?
+    let (state, finish) = zapfast_ui.noise.write_message(state, .None, driver.payload.clone())?
+    let frame = encode_frame(finish, [])?
+    .Some((
+        ClientHandshake {
+            state: state,
+            prologue: driver.prologue.clone(),
+            payload: driver.payload.clone(),
+        },
+        frame,
+    ))
+}
+
+/// One direction pair of transport cipher states.
+pub struct Transport {
+    pub write: zapfast_ui.noise.CipherState = zapfast_ui.noise.CipherState {},
+    pub read: zapfast_ui.noise.CipherState = zapfast_ui.noise.CipherState {},
+}
+
+/// Splits a completed handshake into its transport cipher states.
+pub fn split(driver: ClientHandshake) -> Option<Transport> {
+    let (write, read) = zapfast_ui.noise.split(driver.state.clone())?
+    .Some(Transport { write: write, read: read })
+}
+
+/// Encrypts one plaintext into a length-prefixed transport frame.
+pub fn Transport.seal(t: Transport, plaintext: [u8]) -> Option<(Transport, Vec<u8>)> {
+    let (write, ciphertext) = zapfast_ui.noise.CipherState.encrypt(t.write.clone(), plaintext)?
+    let frame = encode_frame(ciphertext, [])?
+    let next = Transport { write: write, read: t.read.clone() }
+    .Some((next, frame))
+}
+
+/// Opens one transport frame's payload.
+pub fn Transport.open(t: Transport, payload: [u8]) -> Option<(Transport, Vec<u8>)> {
+    let (read, plaintext) = zapfast_ui.noise.CipherState.decrypt(t.read.clone(), payload)?
+    let next = Transport { write: t.write.clone(), read: read }
+    .Some((next, plaintext))
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+/// Dials the WhatsApp WebSocket endpoint with the connection's frame limits.
+pub fn connect(url: str) -> http.WsConn
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+    }
+    fails { http.WsConnError } {
+    let config: http.WsDialConfig = http.WsDialConfig {
+        connect_timeout_ms: HANDSHAKE_TIMEOUT_MS.to_u64(),
+        client: http.WsClientConfig {
+            max_frame_bytes: FRAME_MAX_SIZE,
+            max_message_bytes: FRAME_MAX_SIZE,
+        },
+    }
+    http.WsConn.connect(url, [], Option.None, config)?
+}
+
+/// Reads the next complete WhatsApp frame from the WebSocket, feeding binary
+/// messages into `decoder`. Returns `None` once the connection has closed.
+pub fn read_frame(
+    mut conn: http.WsConn,
+    mut decoder: FrameDecoder,
+    deadline: u64,
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.WsConnError } {
+    loop {
+        if decoder.decode() is .Some(payload) {
+            return Option.Some(payload)
+        }
+        let event = conn.next_event(deadline)?
+        if event is .Some(ev) {
+            match ev {
+                http.WsEvent.Message(http.WsMessage.Binary(data)) => decoder.feed(data),
+                http.WsEvent.Closed(_) => return Option.None,
+                _ => (),
+            }
+        } else {
+            return Option.None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reconnect state
+// ---------------------------------------------------------------------------
+
+pub enum ReconnectAction {
+    Stop,
+    Immediate,
+    Backoff
+}
+
+/// Whether a connection that stayed up for the stable window resets the
+/// attempt counter. A pending penalty blocks the reset.
+pub fn should_reset_backoff(connected_at: Option<i64>, now: i64, penalty_pending: bool) -> bool {
+    if penalty_pending {
+        return false
+    }
+    if connected_at is .Some(at) {
+        return now - at >= STABLE_CONNECTION_MS
+    }
+    false
+}
+
+/// Advances the backoff attempt counter, saturating at the cap.
+pub fn next_backoff_attempt(previous: u32) -> u32 {
+    if previous >= MAX_BACKOFF_ATTEMPTS {
+        return MAX_BACKOFF_ATTEMPTS
+    }
+    previous + 1
+}
+
+/// The Fibonacci base delay in milliseconds for one attempt: 1 s, 1 s, 2 s,
+/// 3 s, 5 s, ... up to 900 s.
+pub fn fibonacci_base_millis(attempt: u32) -> u64 {
+    let a: u64 = 1000
+    let b: u64 = 1000
+    let i: u32 = 0
+    while i < attempt {
+        if a >= MAX_BACKOFF_MS {
+            break
+        }
+        let next = a + b
+        let capped = if next > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { next }
+        a = b
+        b = capped
+        i += 1
+    }
+    if a > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { a }
+}
+
+/// Applies up to ±10% jitter (`sample` in `0..=2 * spread`) to a base delay.
+pub fn backoff_delay(base_millis: u64, sample: u64) -> Option<u64> {
+    if base_millis > MAX_BACKOFF_MS {
+        return .None
+    }
+    let spread = base_millis / 10
+    if sample > spread * 2 {
+        return .None
+    }
+    .Some(base_millis - spread + sample)
+}
+
+/// What to do after the connection ends: shut down, reconnect at once for an
+/// expected disconnect, or back off.
+pub fn reconnect_action(stopping: bool, expected_disconnect: bool) -> ReconnectAction {
+    if stopping {
+        ReconnectAction.Stop
+    } else if expected_disconnect {
+        ReconnectAction.Immediate
+    } else {
+        ReconnectAction.Backoff
+    }
+}
+
+/// The connection loop's reconnect state: how many attempts have been made,
+/// when it last came up, and whether a penalty is pending.
+pub struct Reconnect {
+    pub attempt: u32 = 0,
+    pub connected_at_ms: Option<i64> = .None,
+    pub penalty_pending: bool = false,
+    pub stopping: bool = false,
+}
+
+pub fn Reconnect.new() -> Reconnect {
+    Reconnect {}
+}
+
+/// Records a successful connection and clears the attempt counter.
+pub fn Reconnect.connected(r: Reconnect, now_ms: i64) -> Reconnect {
+    let out = r
+    out.attempt = 0
+    out.connected_at_ms = .Some(now_ms)
+    out.penalty_pending = false
+    out
+}
+
+/// Records a disconnect and returns the action and delay before the next try.
+pub fn Reconnect.disconnected(
+    r: Reconnect,
+    now_ms: i64,
+    expected: bool,
+    jitter_sample: u64,
+) -> (Reconnect, ReconnectAction, u64) {
+    let action = reconnect_action(r.stopping, expected)
+    let out = r
+    if action is ReconnectAction.Stop {
+        return (out, action, 0)
+    }
+    if should_reset_backoff(out.connected_at_ms, now_ms, out.penalty_pending) {
+        out.attempt = 0
+    }
+    if action is ReconnectAction.Immediate {
+        return (out, action, 0)
+    }
+    let base = fibonacci_base_millis(out.attempt)
+    out.attempt = next_backoff_attempt(out.attempt)
+    let delay = backoff_delay(base, jitter_sample) ?? base
+    (out, action, delay)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn hex_bytes(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? []
+}
+
+priv fn hex32(text: str) -> [u8; 32] {
+    let bytes = hex_bytes(text)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+test "frame prefix is three big-endian bytes and round-trips through the decoder" {
+    let header = handshake_header(.None)
+    assert std.bytes.eq(header, WA_CONN_HEADER)
+    let framed = encode_frame(hex_bytes("01020304"), header.clone()) ?? []
+    assert std.enc.hex_str(header) == "57410603"
+    assert std.enc.hex_str(framed[4..framed.len()].to_vec()) == "00000401020304"
+
+    let body = encode_frame(hex_bytes("01020304"), []) ?? []
+    let decoder = FrameDecoder.new()
+    decoder.feed(body[0..5].to_vec())
+    assert decoder.pending_len() == Option.Some(4u64)
+    assert decoder.decode() == Option.None
+    decoder.feed(body[5..body.len()].to_vec())
+    if decoder.decode() is .Some(payload) {
+        assert std.enc.hex_str(payload) == "01020304"
+    } else {
+        assert false
+    }
+    assert decoder.is_empty()
+}
+
+test "decoder yields back-to-back frames and keeps a trailing partial one" {
+    let first = encode_frame(hex_bytes("aa"), []) ?? []
+    let second = encode_frame(hex_bytes("bbcc"), []) ?? []
+    let joined = first.clone()
+    joined.push_bytes(second[0..4].to_vec())
+
+    let decoder = FrameDecoder.new()
+    decoder.feed(joined)
+    assert std.enc.hex_str(decoder.decode() ?? []) == "aa"
+    assert decoder.pending_len() is .Some { .. }
+    assert decoder.decode() == Option.None
+    decoder.feed(second[4..second.len()].to_vec())
+    assert std.enc.hex_str(decoder.decode() ?? []) == "bbcc"
+    assert decoder.is_empty()
+}
+
+test "edge routing pre-intro precedes the connection header" {
+    let routing = hex_bytes("010203")
+    let header = handshake_header(.Some(routing))
+    // "ED\0\1" + 3-byte length + routing data + WA_CONN_HEADER
+    assert std.enc.hex_str(header) == "4544000100000301020357410603"
+    let frame = encode_frame(hex_bytes("beef"), header.clone()) ?? []
+    // After the header: 3-byte length 2, then the payload.
+    let tail = 7u64 + 3u64 + 4u64
+    assert std.enc.hex_str(frame[tail..frame.len()].to_vec()) == "000002beef"
+}
+
+test "the Noise handshake driver completes XX, frames messages and derives transport keys" {
+    let init_static = zapfast_ui.noise.KeyPair.from_private(
+        hex32("0101010101010101010101010101010101010101010101010101010101010101"),
+    )
+    let init_ephemeral = zapfast_ui.noise.KeyPair.from_private(
+        hex32("0202020202020202020202020202020202020202020202020202020202020202"),
+    )
+    let resp_static = zapfast_ui.noise.KeyPair.from_private(
+        hex32("0303030303030303030303030303030303030303030303030303030303030303"),
+    )
+    let resp_ephemeral = zapfast_ui.noise.KeyPair.from_private(
+        hex32("0404040404040404040404040404040404040404040404040404040404040404"),
+    )
+
+    let started = begin(
+        init_static,
+        init_ephemeral,
+        hex_bytes("c0ffee"),
+        .None,
+    ) ?? (ClientHandshake {}, [])
+    let (client, hello) = started
+    // The first handshake frame is the 32-byte ephemeral under the header and
+    // its 3-byte length.
+    assert hello.len() == 4u64 + 3u64 + 32u64
+    let hello_body = hello[7..hello.len()].to_vec()
+
+    let prologue = handshake_header(.None)
+    let server = zapfast_ui.noise.initialize(.Responder, prologue, resp_static) ?? zapfast_ui.noise.Handshake {}
+    let (server, _client_payload) = zapfast_ui.noise.read_message(server, hello_body) ?? (zapfast_ui.noise.Handshake {}, [])
+    let (server, server_hello) = zapfast_ui.noise.write_message(server, .Some(resp_ephemeral), hex_bytes("c0ff")) ?? (zapfast_ui.noise.Handshake {}, [])
+    let (client, finish_frame) = respond(client, server_hello.clone()) ?? (ClientHandshake {}, [])
+    let finish = finish_frame[3..finish_frame.len()].to_vec()
+    let (server, client_payload) = zapfast_ui.noise.read_message(server, finish) ?? (zapfast_ui.noise.Handshake {}, [])
+    assert std.enc.hex_str(client_payload) == "c0ffee"
+
+    let client_transport = split(client) ?? Transport {}
+    let (server_write, server_read) = zapfast_ui.noise.split(server) ?? (zapfast_ui.noise.CipherState {}, zapfast_ui.noise.CipherState {})
+    let server_transport = Transport { write: server_write, read: server_read }
+
+    let sealed = client_transport.seal(hex_bytes("68656c6c6f")) ?? (Transport {}, [])
+    let (_client_transport, frame) = sealed
+    // 3-byte length + 5-byte plaintext + 16-byte tag.
+    assert frame.len() == 24u64
+    let opened = server_transport.open(frame[3..frame.len()].to_vec()) ?? (Transport {}, [])
+    let (_server_transport, plaintext) = opened
+    assert std.enc.hex_str(plaintext) == "68656c6c6f"
+}
+
+test "reconnect backoff follows Fibonacci seconds and caps at fifteen minutes" {
+    let expected = [
+        1000u64, 1000u64, 2000u64, 3000u64, 5000u64, 8000u64, 13_000u64,
+        21_000u64, 34_000u64, 55_000u64, 89_000u64, 144_000u64, 233_000u64,
+        377_000u64, 610_000u64, 900_000u64,
+    ]
+    let i: u32 = 0
+    while i < 16 {
+        assert fibonacci_base_millis(i) == expected[i.to_u64()]
+        i += 1
+    }
+    assert fibonacci_base_millis(1_000) == 900_000u64
+
+    assert backoff_delay(1000, 0) == Option.Some(900u64)
+    assert backoff_delay(1000, 100) == Option.Some(1000u64)
+    assert backoff_delay(1000, 200) == Option.Some(1100u64)
+    assert backoff_delay(1000, 201) == Option.None
+    assert backoff_delay(900_001, 0) == Option.None
+
+    assert next_backoff_attempt(0) == 1
+    assert next_backoff_attempt(MAX_BACKOFF_ATTEMPTS - 1) == MAX_BACKOFF_ATTEMPTS
+    assert next_backoff_attempt(MAX_BACKOFF_ATTEMPTS) == MAX_BACKOFF_ATTEMPTS
+    assert next_backoff_attempt(0xffff_ffff) == MAX_BACKOFF_ATTEMPTS
+
+    assert reconnect_action(true, true) is ReconnectAction.Stop
+    assert reconnect_action(true, false) is ReconnectAction.Stop
+    assert reconnect_action(false, true) is ReconnectAction.Immediate
+    assert reconnect_action(false, false) is ReconnectAction.Backoff
+}
+
+test "reconnect state resets only after a stable connection without a penalty" {
+    assert !should_reset_backoff(.None, 100_000, false)
+    assert !should_reset_backoff(.Some(10_000), 39_999, false)
+    assert should_reset_backoff(.Some(10_000), 40_000, false)
+    assert !should_reset_backoff(.Some(10_000), 40_001, true)
+    assert !should_reset_backoff(.Some(40_000), 10_000, false)
+
+    let state = Reconnect.new()
+    let (state, action, delay) = state.disconnected(100_000, false, 0)
+    assert action is ReconnectAction.Backoff
+    assert delay == 900u64
+    assert state.attempt == 1
+    let (state, action, delay) = state.disconnected(101_000, false, 0)
+    assert action is ReconnectAction.Backoff
+    assert delay == 900u64
+    assert state.attempt == 2
+    let (state, action, delay) = state.disconnected(102_000, true, 0)
+    assert action is ReconnectAction.Immediate
+    assert delay == 0u64
+    assert state.attempt == 2
+
+    // A stable connection clears the counter, so the next backoff restarts.
+    let state = state.connected(70_000)
+    assert state.attempt == 0
+    let (state, action, delay) = state.disconnected(100_001, false, 0)
+    assert action is ReconnectAction.Backoff
+    assert delay == 900u64
+    assert state.attempt == 1
+
+    let stopped = Reconnect {
+        attempt: state.attempt,
+        connected_at_ms: state.connected_at_ms.clone(),
+        penalty_pending: state.penalty_pending,
+        stopping: true,
+    }
+    let (_stopped, action, delay) = stopped.disconnected(100_002, false, 0)
+    assert action is ReconnectAction.Stop
+    assert delay == 0u64
+}

@@ -1,0 +1,973 @@
+//! Group administration and the New group flow: the member list and its
+//! menu, the group permission switches, the invite link row, the Add
+//! members picker and the creation stages.
+//!
+//! Built on `zapfast_ui.group_admin`'s rules and `zapfast_ui.ui_new_group`'s
+//! draft. Ported from the pure logic of the Rust `src/ui/info.rs` group
+//! views and `src/ui/new_group.rs`.
+//!
+//! Skipped, since they draw egui widgets or touch the app:
+//!
+//! - `members`, `member_row`, `member_menu`, `permissions_view`,
+//!   `permission_row`, `invite_link`, `add_members`, `new_group` and the
+//!   rest of the layout, painting, focus and scrolling;
+//! - stable egui ids (`member_row_id`, `permission_id`, `name_field_id`);
+//! - resolving names, avatars, `gettext`, translations and the caller's
+//!   `App` lookups;
+//! - pushing `Action`s onto `App::actions`: every click here returns the
+//!   change for the caller to send.
+
+namespace zapfast_ui.ui_group_admin
+
+/// Source strings shown by the group info panel. The view translates them
+/// through the active locale's catalog.
+pub const MEMBERS_TITLE: str = "Members"
+pub const MEMBERS_EMPTY: str = "No members yet."
+pub const ADD_MEMBERS: str = "Add members"
+pub const GROUP_PERMISSIONS: str = "Group permissions"
+pub const INVITE_LINK: str = "Invite link"
+pub const RESET_LINK: str = "Reset link"
+pub const LINK_LOADING: str = "Loading the invite link…"
+pub const LINK_UNAVAILABLE: str = "The invite link is not available."
+pub const ADMIN: str = "Group admin"
+pub const CREATOR: str = "Group creator"
+pub const YOU: str = "You"
+pub const NEW_GROUP: str = "New group"
+pub const ADD_GROUP_MEMBERS: str = "Add group members"
+pub const NEXT: str = "Next"
+pub const CREATE: str = "Create"
+pub const CREATING: str = "Creating…"
+
+/// One person in a group.
+@derive(Eq)
+pub struct Member {
+    pub id: str = ""
+    pub name: str = ""
+    pub admin: bool = false
+    pub creator: bool = false
+    pub is_me: bool = false
+}
+
+/// The name to draw: their name, or their id while it is unknown.
+pub fn Member.title(m: Member) -> str {
+    if m.name.is_empty() {
+        return m.id.clone()
+    }
+    m.name.clone()
+}
+
+/// The role shown beside the member, if any. The creator also runs the
+/// group, so their creator label wins.
+pub fn Member.role_label(m: Member) -> str {
+    if m.creator {
+        return CREATOR
+    }
+    if m.admin {
+        return ADMIN
+    }
+    ""
+}
+
+fn lists_any(ids: Vec<str>, id: str) -> bool {
+    for known in ids {
+        if known == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The member list of a group, with the changes our role allows on each row.
+pub struct MemberList {
+    pub chat: zapfast_ui.group_admin.Chat = zapfast_ui.group_admin.Chat {}
+    pub members: Vec<Member> = []
+    /// Every id that may name us in the member list.
+    pub ours: Vec<str> = []
+}
+
+/// Builds the list, marking admins and creators from the chat's metadata
+/// and us from `ours`.
+pub fn MemberList.of(
+    chat: zapfast_ui.group_admin.Chat,
+    members: Vec<Member>,
+    ours: Vec<str>,
+) -> MemberList {
+    let roles = zapfast_ui.group_admin.Roles.of(chat)
+    let admins = roles.admins.clone()
+    let creators = roles.creators.clone()
+    let out: Vec<Member> = []
+    for m in members {
+        let creator = m.creator || lists_any(creators.clone(), m.id.clone())
+        out.push(Member {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            admin: m.admin || creator || lists_any(admins.clone(), m.id.clone()),
+            creator: creator,
+            is_me: lists_any(ours.clone(), m.id.clone()),
+        })
+    }
+    MemberList { chat: chat.clone(), members: out, ours: ours.clone() }
+}
+
+pub fn MemberList.find(list: MemberList, id: str) -> Option<Member> {
+    for m in list.members.clone() {
+        if m.id == id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn MemberList.count(list: MemberList) -> u64 {
+    list.members.len()
+}
+
+pub fn MemberList.admins(list: MemberList) -> u64 {
+    let total: u64 = 0
+    for m in list.members.clone() {
+        if m.admin || m.creator {
+            total = total + 1
+        }
+    }
+    total
+}
+
+/// The member menu's changes for `id`: none for us, the creator, or unless
+/// we run the group.
+pub fn MemberList.changes(list: MemberList, id: str) -> Vec<zapfast_ui.group_admin.MemberChange> {
+    let roles = zapfast_ui.group_admin.Roles.of(list.chat)
+    roles.changes(id, list.ours.view_of())
+}
+
+/// Whether `id` may be added to this group: the group allows adding, and
+/// they are neither us nor already a member.
+pub fn MemberList.addable(list: MemberList, id: str) -> bool {
+    if !list.chat.can_add_members() {
+        return false
+    }
+    if lists_any(list.ours.clone(), id.clone()) {
+        return false
+    }
+    if list.find(id.clone()) is .Some(_) {
+        return false
+    }
+    true
+}
+
+pub fn MemberList.add(mut list: MemberList, member: Member) -> bool {
+    if !list.addable(member.id.clone()) {
+        return false
+    }
+    list.members.push(Member {
+        id: member.id.clone(),
+        name: member.name.clone(),
+        admin: member.admin,
+        creator: member.creator,
+        is_me: false,
+    })
+    true
+}
+
+pub fn MemberList.remove(mut list: MemberList, id: str) -> bool {
+    if !list.changes(id.clone()).contains(zapfast_ui.group_admin.MemberChange.Remove) {
+        return false
+    }
+    let kept: Vec<Member> = []
+    for m in list.members.clone() {
+        if m.id != id {
+            kept.push(m.clone())
+        }
+    }
+    let removed = kept.len() != list.members.len()
+    list.members = kept
+    removed
+}
+
+fn set_admin_rows(members: Vec<Member>, id: str, admin: bool) -> (Vec<Member>, bool) {
+    let rows: Vec<Member> = []
+    let changed: bool = false
+    for m in members {
+        if m.id == id {
+            if m.admin != admin {
+                changed = true
+            }
+            rows.push(Member {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                admin: admin,
+                creator: m.creator,
+                is_me: m.is_me,
+            })
+        } else {
+            rows.push(m.clone())
+        }
+    }
+    (rows, changed)
+}
+
+fn admins_updated(admins: Vec<str>, id: str, admin: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let found: bool = false
+    for known in admins {
+        if known == id {
+            found = true
+            if admin {
+                out.push(known.clone())
+            }
+        } else {
+            out.push(known.clone())
+        }
+    }
+    if admin && !found {
+        out.push(id.clone())
+    }
+    out
+}
+
+fn settings_admin(
+    settings: Option<zapfast_ui.group_admin.GroupSettings>,
+    id: str,
+    admin: bool,
+) -> Option<zapfast_ui.group_admin.GroupSettings> {
+    if settings is .Some(s) {
+        return .Some(zapfast_ui.group_admin.GroupSettings {
+            announce: s.announce,
+            members_add: s.members_add,
+            approval: s.approval,
+            members_share_link: s.members_share_link,
+            admins: admins_updated(s.admins.clone(), id.clone(), admin),
+            super_admins: s.super_admins.clone(),
+        })
+    }
+    settings.clone()
+}
+
+pub fn MemberList.promote(mut list: MemberList, id: str) -> bool {
+    if !list.changes(id.clone()).contains(zapfast_ui.group_admin.MemberChange.Promote) {
+        return false
+    }
+    let (rows, changed) = set_admin_rows(list.members.clone(), id.clone(), true)
+    list.members = rows
+    if changed {
+        list.chat.group_settings =
+            settings_admin(list.chat.group_settings.clone(), id.clone(), true)
+    }
+    changed
+}
+
+pub fn MemberList.demote(mut list: MemberList, id: str) -> bool {
+    if !list.changes(id.clone()).contains(zapfast_ui.group_admin.MemberChange.Demote) {
+        return false
+    }
+    let (rows, changed) = set_admin_rows(list.members.clone(), id.clone(), false)
+    list.members = rows
+    if changed {
+        list.chat.group_settings =
+            settings_admin(list.chat.group_settings.clone(), id.clone(), false)
+    }
+    changed
+}
+
+/// A candidate in the Add members dialog, ready to draw.
+@derive(Eq)
+pub struct CandidateRow {
+    pub member: Member = Member {}
+    pub picked: bool = false
+    pub enabled: bool = false
+}
+
+/// The Add members dialog: the group's current members, the contacts the
+/// caller can offer, and the people picked so far.
+pub struct AddPicker {
+    pub list: MemberList = MemberList {}
+    pub candidates: Vec<Member> = []
+    pub picked: Vec<str> = []
+    pub busy: bool = false
+    pub failure: Option<zapfast_ui.group_admin.Failure> = .None
+}
+
+pub fn AddPicker.of(list: MemberList, candidates: Vec<Member>) -> AddPicker {
+    AddPicker { list: list.clone(), candidates: candidates.clone() }
+}
+
+/// Whether the dialog may be opened at all.
+pub fn AddPicker.open(p: AddPicker) -> bool {
+    p.list.chat.can_add_members()
+}
+
+pub fn AddPicker.offers(p: AddPicker, id: str) -> bool {
+    p.list.addable(id)
+}
+
+pub fn AddPicker.picked(p: AddPicker, id: str) -> bool {
+    p.picked.contains(id)
+}
+
+pub fn AddPicker.rows(p: AddPicker) -> Vec<CandidateRow> {
+    let rows: Vec<CandidateRow> = []
+    let can_add = p.list.chat.can_add_members()
+    for m in p.candidates.clone() {
+        let offered = can_add && p.list.addable(m.id.clone())
+        rows.push(CandidateRow {
+            member: m.clone(),
+            picked: p.picked.contains(m.id.clone()),
+            enabled: offered && !p.busy,
+        })
+    }
+    rows
+}
+
+/// Picks someone or lets them go. Returns false when the pick was refused.
+pub fn AddPicker.toggle(mut p: AddPicker, id: str) -> bool {
+    if p.busy || !p.list.addable(id.clone()) {
+        return false
+    }
+    let index = p.picked.find_index { member => member == id }
+    if index is .Some(at) {
+        let _ = try { p.picked.remove(at)?; () } catch { std.NotFound { .. } => () }
+        p.failure = .None
+        return true
+    }
+    p.picked.push(id.clone())
+    p.failure = .None
+    true
+}
+
+pub fn AddPicker.can_submit(p: AddPicker) -> bool {
+    !p.busy && p.picked.len() > 0 && p.list.chat.can_add_members()
+}
+
+pub fn AddPicker.submit(mut p: AddPicker) -> bool {
+    if !p.can_submit() {
+        return false
+    }
+    p.busy = true
+    p.failure = .None
+    true
+}
+
+/// WhatsApp accepted the add: the added people join the list and the
+/// dialog clears its picks.
+pub fn AddPicker.finish(mut p: AddPicker, added: Vec<Member>) {
+    for m in added {
+        p.list.add(m)
+    }
+    p.picked = []
+    p.busy = false
+    p.failure = .None
+}
+
+pub fn AddPicker.fail(mut p: AddPicker, failure: zapfast_ui.group_admin.Failure) {
+    p.busy = false
+    p.failure = .Some(failure)
+}
+
+pub fn AddPicker.cancel(mut p: AddPicker) {
+    p.picked = []
+    p.busy = false
+    p.failure = .None
+}
+
+/// One of the Group permissions switches as the panel draws it.
+@derive(Eq)
+pub struct PermissionRow {
+    pub permission: zapfast_ui.group_admin.Permission = .EditInfo
+    pub label: str = ""
+    pub description: str = ""
+    pub value: Option<bool> = .None
+    pub enabled: bool = false
+}
+
+/// A permission switch the caller sends to WhatsApp.
+@derive(Eq)
+pub struct PermissionChange {
+    pub permission: zapfast_ui.group_admin.Permission = .EditInfo
+    pub enabled: bool = false
+}
+
+/// The group settings panel: the chat, the invite link row, and the one
+/// change in flight.
+pub struct SettingsState {
+    pub chat: zapfast_ui.group_admin.Chat = zapfast_ui.group_admin.Chat {}
+    pub link: zapfast_ui.group_admin.LinkState = .Loading
+    pub pending: Option<zapfast_ui.group_admin.Permission> = .None
+    pub link_pending: bool = false
+    pub failure: Option<zapfast_ui.group_admin.Failure> = .None
+    /// The chat before the pending switch, restored when WhatsApp refuses.
+    pub before: Option<zapfast_ui.group_admin.Chat> = .None
+}
+
+pub fn SettingsState.manageable(s: SettingsState) -> bool {
+    s.chat.can_manage_group()
+}
+
+pub fn SettingsState.rows(s: SettingsState) -> Vec<PermissionRow> {
+    let rows: Vec<PermissionRow> = []
+    let can_manage = s.chat.can_manage_group()
+    let busy = s.pending is .Some(_)
+    for permission in zapfast_ui.group_admin.Permission.ALL {
+        let value = permission.value(s.chat.clone())
+        rows.push(PermissionRow {
+            permission: permission,
+            label: permission.label(),
+            description: permission.description(),
+            value: value,
+            enabled: can_manage && !busy && value is .Some(_),
+        })
+    }
+    rows
+}
+
+fn changed_settings(
+    settings: zapfast_ui.group_admin.GroupSettings,
+    permission: zapfast_ui.group_admin.Permission,
+    enabled: bool,
+) -> zapfast_ui.group_admin.GroupSettings {
+    match permission {
+        .SendMessages => zapfast_ui.group_admin.GroupSettings {
+            announce: !enabled,
+            members_add: settings.members_add,
+            approval: settings.approval,
+            members_share_link: settings.members_share_link,
+            admins: settings.admins.clone(),
+            super_admins: settings.super_admins.clone(),
+        },
+        .AddMembers => zapfast_ui.group_admin.GroupSettings {
+            announce: settings.announce,
+            members_add: enabled,
+            approval: settings.approval,
+            members_share_link: settings.members_share_link,
+            admins: settings.admins.clone(),
+            super_admins: settings.super_admins.clone(),
+        },
+        .ApproveMembers => zapfast_ui.group_admin.GroupSettings {
+            announce: settings.announce,
+            members_add: settings.members_add,
+            approval: enabled,
+            members_share_link: settings.members_share_link,
+            admins: settings.admins.clone(),
+            super_admins: settings.super_admins.clone(),
+        },
+        .EditInfo => settings,
+    }
+}
+
+/// Applies a switch locally, before WhatsApp answers.
+pub fn SettingsState.apply(
+    mut s: SettingsState,
+    permission: zapfast_ui.group_admin.Permission,
+    enabled: bool,
+) {
+    match permission {
+        .EditInfo => s.chat.info_locked = .Some(!enabled),
+        other => {
+            if s.chat.group_settings is .Some(settings) {
+                s.chat.group_settings = .Some(changed_settings(settings, other, enabled))
+            }
+        }
+    }
+}
+
+/// Flips a permission switch. Returns the change to send, or none when it
+/// cannot move: not an admin, nothing in flight, or the metadata has not
+/// said.
+pub fn SettingsState.toggle(
+    mut s: SettingsState,
+    permission: zapfast_ui.group_admin.Permission,
+) -> Option<PermissionChange> {
+    if !s.manageable() || s.pending is .Some(_) {
+        return .None
+    }
+    let current = permission.value(s.chat.clone())
+    if current is .None {
+        return .None
+    }
+    let before = s.chat.clone()
+    let enabled = if current is .Some(on) { !on } else { false }
+    s.apply(permission, enabled)
+    s.before = .Some(before)
+    s.pending = .Some(permission)
+    s.failure = .None
+    .Some(PermissionChange { permission: permission, enabled: enabled })
+}
+
+/// WhatsApp answered the pending switch. A failure rolls the switch back.
+pub fn SettingsState.settle(
+    mut s: SettingsState,
+    failure: Option<zapfast_ui.group_admin.Failure>,
+) -> Option<zapfast_ui.group_admin.Failure> {
+    s.pending = .None
+    if failure is .Some(why) {
+        if s.before is .Some(previous) {
+            s.chat = previous.clone()
+        }
+        s.before = .None
+        s.failure = failure
+        return failure
+    }
+    s.before = .None
+    .None
+}
+
+pub fn SettingsState.link_text(s: SettingsState) -> Option<str> {
+    if s.link is .Known(link) {
+        return .Some(link.as_str())
+    }
+    .None
+}
+
+pub fn SettingsState.link_loading(s: SettingsState) -> bool {
+    s.link is .Loading
+}
+
+pub fn SettingsState.link_failure(s: SettingsState) -> Option<zapfast_ui.group_admin.Failure> {
+    if s.link is .Failed(failure) {
+        return .Some(failure)
+    }
+    .None
+}
+
+/// Asks for the invite link. Returns false when there is no link to ask for.
+pub fn SettingsState.request_link(mut s: SettingsState) -> bool {
+    if !s.manageable() || s.link_pending {
+        return false
+    }
+    s.link = .Loading
+    s.link_pending = true
+    s.failure = .None
+    true
+}
+
+pub fn SettingsState.link_ready(mut s: SettingsState, link: zapfast_ui.group_admin.InviteLink) {
+    s.link = .Known(link.clone())
+    s.link_pending = false
+}
+
+pub fn SettingsState.link_failed(mut s: SettingsState, failure: zapfast_ui.group_admin.Failure) {
+    s.link = .Failed(failure)
+    s.link_pending = false
+}
+
+/// Whether Reset link is offered: only while the link is known and we run
+/// the group.
+pub fn SettingsState.can_reset_link(s: SettingsState) -> bool {
+    s.manageable() && !s.link_pending && s.link is .Known(_)
+}
+
+/// Where the New group dialog is.
+@derive(Eq)
+pub enum CreateStage {
+    Choosing,
+    Naming,
+    Creating,
+}
+
+/// The New group dialog's state: `zapfast_ui.ui_new_group`'s draft plus the
+/// last failure WhatsApp answered with.
+pub struct Creation {
+    pub draft: zapfast_ui.ui_new_group.Draft = zapfast_ui.ui_new_group.Draft {}
+    pub failure: Option<zapfast_ui.ui_new_group.CreateFailure> = .None
+}
+
+pub fn Creation.stage(c: Creation) -> CreateStage {
+    if c.draft.creating {
+        return .Creating
+    }
+    match c.draft.stage {
+        .Naming => .Naming,
+        .Choosing => .Choosing,
+    }
+}
+
+pub fn Creation.heading(c: Creation) -> str {
+    match c.stage() {
+        .Choosing => ADD_GROUP_MEMBERS,
+        .Naming => NEW_GROUP,
+        .Creating => NEW_GROUP,
+    }
+}
+
+pub fn Creation.primary(c: Creation) -> str {
+    match c.stage() {
+        .Choosing => NEXT,
+        .Naming => CREATE,
+        .Creating => CREATING,
+    }
+}
+
+pub fn Creation.picked(c: Creation, id: str) -> bool {
+    c.draft.picked(id)
+}
+
+pub fn Creation.toggle(mut c: Creation, id: str) -> zapfast_ui.ui_new_group.Step {
+    c.failure = .None
+    c.draft.toggle(id)
+}
+
+/// Next is offered once someone is picked.
+pub fn Creation.can_advance(c: Creation) -> bool {
+    c.draft.can_advance()
+}
+
+pub fn Creation.next(mut c: Creation) -> bool {
+    if !c.draft.can_advance() {
+        return false
+    }
+    c.failure = .None
+    c.draft.advance()
+    true
+}
+
+pub fn Creation.back(mut c: Creation) -> zapfast_ui.ui_new_group.Step {
+    c.failure = .None
+    c.draft.back()
+}
+
+pub fn Creation.subject(c: Creation) -> str {
+    c.draft.subject()
+}
+
+pub fn Creation.set_name(mut c: Creation, name: str) {
+    c.draft.name = name.clone()
+    c.failure = .None
+}
+
+pub fn Creation.problem(c: Creation) -> Option<zapfast_ui.ui_new_group.CreateFailure> {
+    c.draft.problem()
+}
+
+pub fn Creation.can_create(c: Creation) -> bool {
+    c.draft.can_create()
+}
+
+/// Starts the group's creation. Returns false when the draft is not ready
+/// or a request is already in flight.
+pub fn Creation.create(mut c: Creation) -> bool {
+    if !c.draft.can_create() {
+        return false
+    }
+    c.failure = .None
+    c.draft.creating = true
+    true
+}
+
+/// WhatsApp answered with an error code.
+pub fn Creation.failed_code(mut c: Creation, code: u64) {
+    c.draft.creating = false
+    c.failure = .Some(zapfast_ui.ui_new_group.CreateFailure.from_code(code))
+}
+
+pub fn Creation.failed(
+    mut c: Creation,
+    failure: zapfast_ui.ui_new_group.CreateFailure,
+) {
+    c.draft.creating = false
+    c.failure = .Some(failure.clone())
+}
+
+/// The group was made, or the dialog returned to rest.
+pub fn Creation.settled(mut c: Creation) {
+    c.draft.creating = false
+    c.failure = .None
+}
+
+/// The line under the dialog when creation failed, or empty.
+pub fn Creation.message(c: Creation) -> str {
+    if c.failure is .Some(failure) {
+        return create_failure_message(failure)
+    }
+    ""
+}
+
+/// What the window says about a group that was not created.
+pub fn create_failure_message(failure: zapfast_ui.ui_new_group.CreateFailure) -> str {
+    match failure {
+        .NoName => "Enter a group name.",
+        .NameTooLong => "The group name is too long.",
+        .NoMembers => "Choose at least one person.",
+        .Offline => "Connect to WhatsApp to create a group.",
+        .Timeout => "WhatsApp did not answer in time. The group may still have been created.",
+        .Refused => "WhatsApp did not allow this group to be created.",
+        .RateLimited => "Too many groups made recently. Try again later.",
+        .NotAccepted => "WhatsApp did not accept the group's name or members.",
+        .Failed => "Could not create the group. Try again.",
+    }
+}
+
+fn group(admin: bool) -> zapfast_ui.group_admin.Chat {
+    zapfast_ui.group_admin.Chat {
+        id: "120363000000000001@g.us",
+        admin: admin,
+        info_locked: .Some(false),
+        group_settings: .Some(zapfast_ui.group_admin.GroupSettings {
+            members_add: true,
+            members_share_link: true,
+            admins: ["1@s.whatsapp.net"],
+            super_admins: ["9@s.whatsapp.net"],
+        }),
+    }
+}
+
+fn person(id: str, name: str) -> Member {
+    Member { id: id.clone(), name: name.clone() }
+}
+
+fn invite(link: str) -> Option<zapfast_ui.group_admin.InviteLink> {
+    zapfast_ui.group_admin.InviteLink.new(link)
+}
+
+test "member rows keep their roles and the menu spares us and the creator" {
+    let list = MemberList.of(
+        group(true),
+        [
+            person("1@s.whatsapp.net", "Ada"),
+            person("2@s.whatsapp.net", "Ben"),
+            person("me@s.whatsapp.net", "Me"),
+            person("9@s.whatsapp.net", "Cora"),
+        ],
+        ["me@s.whatsapp.net"],
+    )
+    let ada = list.find("1@s.whatsapp.net") ?? Member {}
+    assert ada.title() == "Ada"
+    assert ada.admin
+    assert !ada.creator
+    assert ada.role_label() == ADMIN
+
+    let ben = list.find("2@s.whatsapp.net") ?? Member {}
+    assert !ben.admin
+    assert ben.role_label() == ""
+
+    let me = list.find("me@s.whatsapp.net") ?? Member {}
+    assert me.is_me
+
+    let cora = list.find("9@s.whatsapp.net") ?? Member {}
+    assert cora.creator
+    assert cora.admin
+    assert cora.role_label() == CREATOR
+
+    assert list.count() == 4
+    assert list.admins() == 2
+
+    let demote: Vec<zapfast_ui.group_admin.MemberChange> = [.Demote, .Remove]
+    assert list.changes("1@s.whatsapp.net") == demote
+    let promote: Vec<zapfast_ui.group_admin.MemberChange> = [.Promote, .Remove]
+    assert list.changes("2@s.whatsapp.net") == promote
+    assert list.changes("me@s.whatsapp.net").is_empty()
+    assert list.changes("9@s.whatsapp.net").is_empty()
+
+    let plain = MemberList.of(group(false), [], [])
+    assert plain.changes("2@s.whatsapp.net").is_empty()
+}
+
+test "adding, promoting and removing update the member list" {
+    let list = MemberList.of(group(false), [person("1@s.whatsapp.net", "Ada")], [])
+    assert list.addable("2@s.whatsapp.net")
+    assert !list.addable("1@s.whatsapp.net")
+    assert list.add(person("2@s.whatsapp.net", "Ben"))
+    assert list.count() == 2
+    assert list.find("2@s.whatsapp.net") is .Some(_)
+    assert !list.add(person("2@s.whatsapp.net", "Ben"))
+
+    let managed = MemberList.of(
+        group(true),
+        [
+            person("1@s.whatsapp.net", "Ada"),
+            person("2@s.whatsapp.net", "Ben"),
+        ],
+        [],
+    )
+    assert managed.promote("2@s.whatsapp.net")
+    let ben = managed.find("2@s.whatsapp.net") ?? Member {}
+    assert ben.admin
+    assert managed.demote("2@s.whatsapp.net")
+    let ben = managed.find("2@s.whatsapp.net") ?? Member {}
+    assert !ben.admin
+    assert !managed.promote("1@s.whatsapp.net")
+    assert managed.remove("2@s.whatsapp.net")
+    assert managed.count() == 1
+    assert !managed.remove("2@s.whatsapp.net")
+
+    let closed = MemberList.of(
+        zapfast_ui.group_admin.Chat { id: "1@g.us", admin: false },
+        [],
+        [],
+    )
+    assert !closed.addable("2@s.whatsapp.net")
+    assert !closed.add(person("2@s.whatsapp.net", "Ben"))
+}
+
+test "the add picker offers outsiders, submits its picks and reports failures" {
+    let list = MemberList.of(group(false), [person("1@s.whatsapp.net", "Ada")], [])
+    let p = AddPicker.of(
+        list,
+        [
+            person("1@s.whatsapp.net", "Ada"),
+            person("2@s.whatsapp.net", "Ben"),
+            person("3@s.whatsapp.net", "Cleo"),
+        ],
+    )
+    assert p.open()
+    assert !p.offers("1@s.whatsapp.net")
+    assert p.offers("2@s.whatsapp.net")
+    assert !p.can_submit()
+    assert !p.submit()
+
+    assert p.toggle("2@s.whatsapp.net")
+    assert p.picked("2@s.whatsapp.net")
+    assert p.can_submit()
+    assert p.toggle("2@s.whatsapp.net")
+    assert !p.picked("2@s.whatsapp.net")
+
+    let rows = p.rows()
+    assert rows.len() == 3
+    assert !rows[0].enabled
+    assert rows[1].enabled
+    assert !rows[1].picked
+
+    assert p.toggle("3@s.whatsapp.net")
+    assert p.submit()
+    assert p.busy
+    assert !p.toggle("2@s.whatsapp.net")
+    p.finish([person("3@s.whatsapp.net", "Cleo")])
+    assert !p.busy
+    assert p.picked.is_empty()
+    assert p.list.count() == 2
+    assert p.list.find("3@s.whatsapp.net") is .Some(_)
+
+    assert p.toggle("2@s.whatsapp.net")
+    assert p.submit()
+    p.fail(.Timeout)
+    assert !p.busy
+    assert p.failure is .Some(.Timeout)
+    p.cancel()
+    assert p.picked.is_empty()
+    assert p.failure is .None
+}
+
+test "a permission switch applies, locks while pending and rolls back" {
+    let s = SettingsState { chat: group(true) }
+    assert s.manageable()
+    let rows = s.rows()
+    let expected: Vec<zapfast_ui.group_admin.Permission> = [
+        .EditInfo,
+        .SendMessages,
+        .AddMembers,
+        .ApproveMembers,
+    ]
+    assert rows.len() == 4
+    assert rows[0].permission == expected[0]
+    assert rows[0].label == "Edit group settings"
+    assert rows[0].value is .Some(true)
+    assert rows[0].enabled
+
+    let change = s.toggle(.AddMembers) ?? PermissionChange {}
+    assert change.permission == .AddMembers
+    assert !change.enabled
+    assert !s.rows()[2].enabled
+    assert s.pending is .Some(.AddMembers)
+    assert s.toggle(.AddMembers) is .None
+
+    let refused = s.settle(.Some(.Refused))
+    assert refused is .Some(.Refused)
+    assert s.pending is .None
+    assert s.failure is .Some(.Refused)
+    assert s.rows()[2].value is .Some(true)
+
+    let sent = s.toggle(.SendMessages) ?? PermissionChange {}
+    assert !sent.enabled
+    assert s.rows()[1].value is .Some(false)
+    assert s.settle(.None) is .None
+    assert s.rows()[1].value is .Some(false)
+
+    let locked = SettingsState {
+        chat: zapfast_ui.group_admin.Chat { id: "1@g.us", admin: false },
+    }
+    assert !locked.manageable()
+    assert locked.toggle(.EditInfo) is .None
+    assert !locked.rows()[0].enabled
+}
+
+test "the invite link is asked for, shown and reset by admins only" {
+    let s = SettingsState { chat: group(true) }
+    assert s.link_loading()
+    assert !s.can_reset_link()
+    assert s.request_link()
+    assert s.link_loading()
+    assert !s.request_link()
+    let made = invite("https://chat.whatsapp.com/AbC123")
+    if made is .Some(link) {
+        s.link_ready(link)
+    }
+    assert s.link_text() is .Some("https://chat.whatsapp.com/AbC123")
+    assert s.can_reset_link()
+    assert s.request_link()
+    s.link_failed(.Timeout)
+    assert !s.link_loading()
+    assert s.link_failure() is .Some(.Timeout)
+    assert s.link_text() is .None
+    assert !s.can_reset_link()
+
+    let member = SettingsState {
+        chat: zapfast_ui.group_admin.Chat { id: "1@g.us", admin: false },
+    }
+    assert !member.request_link()
+    assert member.link_loading()
+}
+
+test "the creation flow chooses, names, creates and retries after failures" {
+    let c = Creation {}
+    assert c.stage() is .Choosing
+    assert c.heading() == ADD_GROUP_MEMBERS
+    assert c.primary() == NEXT
+    assert !c.can_advance()
+    assert !c.next()
+    assert !c.can_create()
+    assert !c.create()
+
+    assert c.toggle("1@s.whatsapp.net") is .Stay
+    assert c.picked("1@s.whatsapp.net")
+    assert c.can_advance()
+    assert c.next()
+    assert c.stage() is .Naming
+    assert c.heading() == NEW_GROUP
+    assert c.primary() == CREATE
+    assert c.problem() is .Some(.NoName)
+
+    c.set_name("   ")
+    assert c.problem() is .Some(.NoName)
+    assert !c.can_create()
+    c.set_name(" Book club ")
+    assert c.subject() == "Book club"
+    assert c.can_create()
+    assert c.create()
+    assert c.stage() is .Creating
+    assert c.primary() == CREATING
+    assert !c.create()
+    assert !c.can_advance()
+
+    c.failed_code(429)
+    assert c.stage() is .Naming
+    assert c.message() == "Too many groups made recently. Try again later."
+    assert c.can_create()
+    assert c.create()
+    c.failed(.Timeout)
+    assert c.message() == "WhatsApp did not answer in time. The group may still have been created."
+    assert c.create()
+    c.settled()
+    assert c.stage() is .Naming
+    assert c.message() == ""
+
+    assert c.back() is .Stay
+    assert c.stage() is .Choosing
+    assert c.back() is .Leave
+}
+
+test "every creation failure explains itself" {
+    assert create_failure_message(.NoName) == "Enter a group name."
+    assert create_failure_message(.NameTooLong) == "The group name is too long."
+    assert create_failure_message(.NoMembers) == "Choose at least one person."
+    assert create_failure_message(.Offline) == "Connect to WhatsApp to create a group."
+    assert create_failure_message(.Refused) == "WhatsApp did not allow this group to be created."
+    assert create_failure_message(.NotAccepted) == "WhatsApp did not accept the group's name or members."
+    assert create_failure_message(.Failed) == "Could not create the group. Try again."
+}
