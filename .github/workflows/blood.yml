@@ -1,7 +1,8 @@
 name: Blood
 
-# Builds and tests the Blood frontend and bridge on every push to main (and
-# on the blood-frontend branch while the rewrite is in review).
+# Builds and tests the Blood frontend on Linux, Windows and macOS on every
+# push to main (and on the blood-frontend branch while the rewrite is in
+# review).
 on:
   push:
     branches: [main, blood-frontend]
@@ -9,6 +10,8 @@ on:
     paths:
       - blood/**
       - workspace.blood
+      - package.lock
+      - .github/scripts/bloodcc.c
       - .github/workflows/blood.yml
   workflow_dispatch:
 
@@ -16,20 +19,28 @@ permissions:
   contents: read
 
 concurrency:
-  group: blood-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: blood-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ matrix.os }}
   cancel-in-progress: true
 
 jobs:
   blood:
-    name: Build and test (Blood)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
     env:
       BLOOD_VERSION: "0.0.22"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -37,17 +48,49 @@ jobs:
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
             libasound2-dev libpipewire-0.3-dev libpulse-dev
 
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          xcode-select -p
+          clang --version
+
+      - name: Install build dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            choco install llvm -y --no-progress
+            $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+          }
+          $real = (Get-Command clang.exe).Source
+          Split-Path -Parent $real | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_REAL_CC=$real" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          clang --version
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o install.sh \
             "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh"
           sh install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      # pkg/ui's C sources emit GNU inline asm; Blood passes
-      # -fno-gnu-inline-asm by default, so hand clang a wrapper that drops it
-      # and enables GNU asm instead.
-      - name: Set C compiler wrapper
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 5 --retry-all-errors -o install.ps1 `
+            "https://github.com/anomalyco/blood/raw/v$($env:BLOOD_VERSION)/tools/install/install.ps1"
+          pwsh -File install.ps1 -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # Blood appends -fno-gnu-inline-asm to every external package's C
+      # sources. pkg/ui's Linux C sources emit GNU inline asm, and Clang's own
+      # headers on Windows do too (through the Windows SDK), so hand clang a
+      # wrapper that drops the flag.
+      - name: Set C compiler wrapper (Linux/macOS)
+        if: runner.os != 'Windows'
         run: |
           cat > "$RUNNER_TEMP/bloodcc" <<'EOF'
           #!/bin/sh
@@ -55,13 +98,25 @@ jobs:
           for a in "$@"; do
             case "$a" in
               -fno-gnu-inline-asm) ;;
+              -fno-asm-blocks) ;;
+              -fno-autolink) ;;
               *) args="$args $a" ;;
             esac
           done
-          exec /usr/bin/clang -fgnu-inline-asm $args
+          if [ "$(uname -s)" = "Linux" ]; then
+            exec /usr/bin/clang -fgnu-inline-asm $args
+          fi
+          exec /usr/bin/clang $args
           EOF
           chmod +x "$RUNNER_TEMP/bloodcc"
           echo "BLOOD_CC=$RUNNER_TEMP/bloodcc" >> "$GITHUB_ENV"
+
+      - name: Set C compiler wrapper (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & (Get-Command clang.exe).Source -O2 .github/scripts/bloodcc.c -o "$env:RUNNER_TEMP/bloodcc.exe"
+          "BLOOD_CC=$env:RUNNER_TEMP/bloodcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Fetch packages
         run: blood pkg fetch
