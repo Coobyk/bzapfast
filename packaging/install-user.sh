@@ -41,7 +41,7 @@ if [[ ! -x "$binary" ]]; then
   exit 1
 fi
 
-installed="$bin_dir/zapfast"
+installed="$bin_dir/bzapfast"
 install -Dm755 "$binary" "$installed"
 install -Dm644 "$here/icons/zapfast.svg" "$icons_dir/zapfast.svg"
 mkdir -p "$apps_dir"

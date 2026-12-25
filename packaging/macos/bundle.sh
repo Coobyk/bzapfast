@@ -19,8 +19,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-cp "$binary" "$app/Contents/MacOS/zapfast"
-chmod 755 "$app/Contents/MacOS/zapfast"
+cp "$binary" "$app/Contents/MacOS/bzapfast"
+chmod 755 "$app/Contents/MacOS/bzapfast"
 sed "s/__VERSION__/$numeric_version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
 
 # Starting in the tray at login: a login item cannot pass --start-hidden, so

@@ -33,7 +33,7 @@
 #endif
 
 #define AppName "ZapFast"
-#define AppExeName "zapfast.exe"
+#define AppExeName "bzapfast.exe"
 
 [Setup]
 ; Never change: this is how Windows tells an update from a new program.
