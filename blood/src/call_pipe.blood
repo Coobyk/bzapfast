@@ -1,0 +1,139 @@
+//! The call audio pipeline tying the native audio devices, the 16 kHz engine
+//! frames and the Opus/SRTP packet path together:
+//!
+//! - captured 16 kHz S16LE bytes become engine frames through
+//!   `call_audio::Converter`;
+//! - each engine frame is resampled to 48 kHz and encoded as 20 ms Opus
+//!   packets for the SRTP path;
+//! - received Opus packets decode back to one engine frame, which
+//!   `call_audio::Playback` lays out and `audio_native` turns into the
+//!   speaker's S16LE bytes.
+
+namespace zapfast_ui.call_pipe
+
+/// The samples one 20 ms Opus frame holds at [`zapfast_ui.opus.RATE`].
+pub const FRAME_48K: u64 = 960
+/// The call engine's audio clock.
+pub const ENGINE_RATE: u32 = zapfast_ui.call_audio.RATE
+
+/// Converts one device read of S16LE bytes into whole engine frames.
+pub fn capture_frames(
+    mut converter: zapfast_ui.call_audio.Converter,
+    bytes: [u8],
+) -> Vec<Vec<i16>> {
+    let samples = zapfast_ui.audio_native.s16le_to_f32(bytes)
+    converter.push(samples.view_of())
+}
+
+/// Encodes one 16 kHz engine frame into 20 ms Opus packets (three for a
+/// 60 ms frame) using `encoder`'s carried overlap state.
+pub fn encode_engine_frame(
+    mut encoder: zapfast_ui.opus_encode.Encoder,
+    frame: [i16],
+) -> Vec<Vec<u8>> {
+    let pcm: Vec<f32> = []
+    for value in frame {
+        pcm.push(value.to_f32() / 32767.0)
+    }
+    let upsampled = zapfast_ui.call_audio.resample(
+        pcm.view_of(),
+        ENGINE_RATE,
+        zapfast_ui.opus.RATE,
+    )
+    let packets: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + FRAME_48K <= upsampled.len() {
+        let chunk = upsampled[at..at + FRAME_48K].to_vec()
+        if encoder.encode_packet(chunk.view_of()) is .Some(payload) {
+            packets.push(payload)
+        }
+        at += FRAME_48K
+    }
+    packets
+}
+
+/// Decodes received Opus packets into one 16 kHz engine frame.
+pub fn decode_packets(payloads: Vec<Vec<u8>>) -> Vec<i16> {
+    let decoded: Vec<f32> = []
+    for payload in payloads {
+        if zapfast_ui.opus.decode_packet(payload.view_of(), 1) is .Some(pcm) {
+            for sample in pcm.samples {
+                decoded.push(sample)
+            }
+        }
+    }
+    let resampled = zapfast_ui.call_audio.resample(
+        decoded.view_of(),
+        zapfast_ui.opus.RATE,
+        ENGINE_RATE,
+    )
+    let frame: Vec<i16> = []
+    for sample in resampled {
+        frame.push((std.f32.clamp(sample, -1.0, 1.0) * 32767.0).to_i16())
+    }
+    frame
+}
+
+/// Lays one engine frame out for the speaker and returns its S16LE bytes.
+pub fn playback_bytes(
+    mut playback: zapfast_ui.call_audio.Playback,
+    frame: [i16],
+) -> Vec<u8> {
+    let samples = playback.convert(frame)
+    zapfast_ui.audio_native.f32_to_s16le(samples.view_of())
+}
+
+test "captured device bytes become engine frames" {
+    let converter = zapfast_ui.call_audio.Converter.new(1, 16_000)
+    let samples: Vec<f32> = []
+    for _ in 0..960 {
+        samples.push(0.5)
+    }
+    let bytes = zapfast_ui.audio_native.f32_to_s16le(samples.view_of())
+    let frames = capture_frames(mut converter, bytes.view_of())
+    assert frames.len() == 1
+    assert frames[0].len() == 960
+    assert frames[0][0] == 16_383
+}
+
+test "an engine frame encodes to three Opus packets" {
+    let frame: Vec<i16> = []
+    for i in 0..960 {
+        let phase = 2.0 * 3.141592653589793 * 440.0 * i.to_f64() / 16_000.0
+        frame.push((std.f64.sin(phase) * 8_000.0).to_i16())
+    }
+    let encoder = zapfast_ui.opus_encode.Encoder.new(1)
+    let packets = encode_engine_frame(mut encoder, frame.view_of())
+    assert packets.len() == 3
+    for packet in packets.clone() {
+        if zapfast_ui.opus.parse_packet(packet.view_of()) is .Some(parsed) {
+            assert parsed.frame_samples == 960
+        } else {
+            assert false
+        }
+    }
+}
+
+test "received Opus packets decode to one engine frame" {
+    let frame: Vec<i16> = []
+    for i in 0..960 {
+        let phase = 2.0 * 3.141592653589793 * 220.0 * i.to_f64() / 16_000.0
+        frame.push((std.f64.sin(phase) * 4_000.0).to_i16())
+    }
+    let encoder = zapfast_ui.opus_encode.Encoder.new(1)
+    let packets = encode_engine_frame(mut encoder, frame.view_of())
+    let decoded = decode_packets(packets)
+    assert decoded.len() == 960
+}
+
+test "an engine frame becomes speaker S16LE bytes" {
+    let playback = zapfast_ui.call_audio.Playback.new(
+        zapfast_ui.call_audio.Layout { rate: 16_000, channels: 1 },
+    )
+    let frame: Vec<i16> = []
+    for i in 0..960 {
+        frame.push((i % 100).to_i16())
+    }
+    let bytes = playback_bytes(mut playback, frame.view_of())
+    assert bytes.len() == 1920
+}

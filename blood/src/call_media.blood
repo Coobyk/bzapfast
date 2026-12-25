@@ -1,7 +1,203 @@
-//! The call media transport: SRTP key installation from a relay block, the
+//! The call media transport: the STUN/TURN allocation and ICE connectivity
+//! checks on the relay socket, SRTP key installation from a relay block, the
 //! UDP relay socket, and the SRTP-wrapped RTP audio packet path.
 
 namespace zapfast_ui.call_media
+
+/// The relay's long-term credentials for a TURN allocation.
+pub struct RelayCredentials {
+    pub username: str = ""
+    pub password: str = ""
+    pub realm: str = ""
+    pub nonce: Vec<u8> = []
+    pub lifetime: u32 = 600
+}
+
+/// The result of one relay allocation attempt.
+pub enum AllocateResult {
+    /// The relay allocated a transport address for media.
+    Allocated { address: str, port: u16 }
+    /// The relay answered with a 401 challenge naming a realm and nonce.
+    Challenged { realm: str, nonce: Vec<u8> }
+    /// The relay refused the allocation with a STUN error code.
+    Failed { code: u16 }
+    /// The relay did not answer before the deadline.
+    NoResponse
+}
+
+/// The next transaction id for a retry: the same id with its last byte bumped.
+pub fn next_transaction(tx: [u8; 12]) -> [u8; 12] {
+    let out = tx.clone()
+    out[11] = ((out[11].to_u64() + 1) & 0xff).to_u8()
+    out
+}
+
+/// Sends a STUN request on a UDP socket and waits for the reply carrying the
+/// same transaction id, or returns `None` at the deadline.
+pub fn stun_exchange(
+    fd: std.os.Fd,
+    request: [u8],
+    timeout_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if zapfast_ui.stun.transaction_of(request) is .None {
+        return Option.None
+    }
+    let sent: bool = try {
+        let _ = std.sys.Net.send(fd, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent {
+        return Option.None
+    }
+    let tx = zapfast_ui.stun.transaction_of(request) ?? [0; 12]
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return Option.None
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let registered: bool = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !registered {
+        return Option.None
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let buffer = std.bytes.Bytes.with_capacity(2048)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return Option.None
+        }
+        events.clear()
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, Option.Some(deadline - now))?
+        } catch {
+            std.sys.IoError { .. } => return Option.None
+        }
+        if ready == 0 {
+            continue
+        }
+        let received: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut buffer, 2048)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if received is .Some(count) && count > 0 {
+            if zapfast_ui.stun.response_matches(buffer.view_of(), tx) {
+                return Option.Some(buffer.view_of().to_vec())
+            }
+        }
+    }
+}
+
+/// Sends one Allocate request and classifies the relay's reply.
+pub fn allocate(
+    fd: std.os.Fd,
+    username: str,
+    password: str,
+    realm: str,
+    nonce: [u8],
+    lifetime: u32,
+    transaction: [u8; 12],
+    timeout_ms: u64,
+) -> AllocateResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let request = zapfast_ui.stun.allocate_request(
+        username,
+        realm,
+        nonce,
+        password,
+        lifetime,
+        transaction,
+    )
+    if stun_exchange(fd, request.view_of(), timeout_ms) is .Some(response) {
+        match zapfast_ui.stun.classify_allocate(response.view_of()) {
+            .Allocated { address, port } => {
+                return AllocateResult.Allocated { address: address, port: port }
+            }
+            .Challenge { realm: realm_text, nonce: nonce_bytes } => {
+                return AllocateResult.Challenged {
+                    realm: realm_text,
+                    nonce: nonce_bytes,
+                }
+            }
+            .Failed { code } => return AllocateResult.Failed { code: code },
+        }
+    }
+    AllocateResult.NoResponse
+}
+
+/// Runs the TURN Allocate handshake: an initial request, then one retry with
+/// the realm and nonce of a 401 challenge on a fresh transaction id.
+pub fn allocate_with_challenge(
+    fd: std.os.Fd,
+    username: str,
+    password: str,
+    lifetime: u32,
+    transaction: [u8; 12],
+    timeout_ms: u64,
+) -> AllocateResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let first = allocate(
+        fd,
+        username.clone(),
+        password.clone(),
+        "",
+        [],
+        lifetime,
+        transaction,
+        timeout_ms,
+    )
+    match first {
+        .Challenged { realm, nonce } => allocate(
+            fd,
+            username.clone(),
+            password.clone(),
+            realm.clone(),
+            nonce.clone(),
+            lifetime,
+            next_transaction(transaction),
+            timeout_ms,
+        ),
+        _ => first,
+    }
+}
+
+/// Sends an ICE connectivity check and returns the reflexive address the
+/// relay reports when it succeeds.
+pub fn connectivity_check(
+    fd: std.os.Fd,
+    username: str,
+    priority: u32,
+    controlling: bool,
+    tie_breaker: u64,
+    use_candidate: bool,
+    transaction: [u8; 12],
+    timeout_ms: u64,
+) -> Option<(str, u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let request = zapfast_ui.stun.ice_binding_request(
+        username,
+        priority,
+        controlling,
+        tie_breaker,
+        use_candidate,
+        transaction,
+    )
+    if stun_exchange(fd, request.view_of(), timeout_ms) is .Some(response) {
+        return zapfast_ui.stun.binding_success(response.view_of())
+    }
+    Option.None
+}
 
 /// Builds the SRTP master key from the call ack's 30-byte `hbh_key`.
 pub fn srtp_master(hbh_key: [u8]) -> Option<zapfast_ui.srtp.MasterKey> {
@@ -123,5 +319,14 @@ test "relay hbh keys become an SRTP master key" {
     } else {
         assert false
     }
+}
+
+test "allocate retries use a fresh transaction id" {
+    let tx: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255]
+    let next = next_transaction(tx)
+    assert next[0] == 1
+    assert next[10] == 11
+    assert next[11] == 0
+    assert !std.bytes.eq(next.to_vec(), tx.to_vec())
 }
 

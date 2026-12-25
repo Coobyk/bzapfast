@@ -1,0 +1,514 @@
+//! STUN/TURN and ICE request construction for the WhatsApp call relay: a
+//! binding request, an ICE connectivity check, and an Allocate request
+//! carrying the relay's USERNAME, REALM, NONCE, REQUESTED-TRANSPORT,
+//! LIFETIME, MESSAGE-INTEGRITY and FINGERPRINT.
+//!
+//! Also parses allocation and binding responses: message type, transaction
+//! id, ERROR-CODE, REALM/NONCE challenges, XOR-MAPPED-ADDRESS and
+//! XOR-RELAYED-ADDRESS, and verifies MESSAGE-INTEGRITY.
+
+namespace zapfast_ui.stun
+
+pub const MAGIC: u32 = 0x2112_a442
+pub const HEADER_LEN: u64 = 20
+pub const MSG_BINDING_REQUEST: u16 = 0x0001
+pub const MSG_ALLOCATE_REQUEST: u16 = 0x0003
+pub const MSG_BINDING_SUCCESS: u16 = 0x0101
+pub const MSG_BINDING_ERROR: u16 = 0x0111
+pub const MSG_ALLOCATE_SUCCESS: u16 = 0x0103
+pub const MSG_ALLOCATE_ERROR: u16 = 0x0113
+
+const ATTR_USERNAME: u16 = 0x0006
+const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+const ATTR_ERROR_CODE: u16 = 0x0009
+const ATTR_LIFETIME: u16 = 0x000D
+const ATTR_REALM: u16 = 0x0014
+const ATTR_NONCE: u16 = 0x0015
+const ATTR_XOR_RELAYED: u16 = 0x0016
+const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019
+const ATTR_XOR_MAPPED: u16 = 0x0020
+const ATTR_PRIORITY: u16 = 0x0024
+const ATTR_USE_CANDIDATE: u16 = 0x0025
+const ATTR_ICE_CONTROLLED: u16 = 0x8029
+const ATTR_ICE_CONTROLLING: u16 = 0x802a
+const ATTR_FINGERPRINT: u16 = 0x8028
+const FINGERPRINT_XOR: u32 = 0x5354_554e
+const INTEGRITY_LEN: u64 = 20
+const MESSAGE_INTEGRITY_ATTR_LEN: u64 = 4 + INTEGRITY_LEN
+
+fn push_u16_be(mut out: Vec<u8>, value: u16) {
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+}
+
+fn push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 0xff).to_u8())
+    out.push(((value >> 16) & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+}
+
+fn push_u64_be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 56) & 0xff).to_u8())
+    out.push(((value >> 48) & 0xff).to_u8())
+    out.push(((value >> 40) & 0xff).to_u8())
+    out.push(((value >> 32) & 0xff).to_u8())
+    out.push(((value >> 24) & 0xff).to_u8())
+    out.push(((value >> 16) & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+}
+
+fn padded_len(len: u64) -> u64 {
+    (len + 3) / 4 * 4
+}
+
+fn push_attr(mut out: Vec<u8>, kind: u16, value: [u8]) {
+    push_u16_be(mut out, kind)
+    push_u16_be(mut out, value.len().to_u16())
+    out.push_bytes(value)
+    let pad = padded_len(value.len()) - value.len()
+    let i: u64 = 0
+    while i < pad {
+        out.push(0)
+        i += 1
+    }
+}
+
+fn header(kind: u16, length: u16, transaction: [u8; 12]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16_be(mut out, kind)
+    push_u16_be(mut out, length)
+    push_u32_be(mut out, MAGIC)
+    out.push_bytes(transaction)
+    out
+}
+
+fn set_length(mut message: Vec<u8>, body_len: u64) {
+    message[2] = ((body_len >> 8) & 0xff).to_u8()
+    message[3] = (body_len & 0xff).to_u8()
+}
+
+/// A bare STUN Binding request.
+pub fn binding_request(transaction: [u8; 12]) -> Vec<u8> {
+    header(MSG_BINDING_REQUEST, 0, transaction)
+}
+
+/// A TURN Allocate request authenticated with the relay's long-term
+/// credentials. `lifetime` is in seconds.
+pub fn allocate_request(
+    username: str,
+    realm: str,
+    nonce: [u8],
+    password: str,
+    lifetime: u32,
+    transaction: [u8; 12],
+) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_attr(mut body, ATTR_REQUESTED_TRANSPORT, [17, 0, 0, 0])
+    let life: Vec<u8> = []
+    push_u32_be(mut life, lifetime)
+    push_attr(mut body, ATTR_LIFETIME, life.view_of())
+    push_attr(mut body, ATTR_USERNAME, std.bytes.of_str(username.clone()).view_of())
+    push_attr(mut body, ATTR_REALM, std.bytes.of_str(realm.clone()).view_of())
+    push_attr(mut body, ATTR_NONCE, nonce)
+    // MESSAGE-INTEGRITY covers the message with its length including the
+    // integrity attribute itself.
+    let body_with_integrity = body.len() + MESSAGE_INTEGRITY_ATTR_LEN
+    let message = header(MSG_ALLOCATE_REQUEST, body_with_integrity.to_u16(), transaction)
+    message.push_bytes(body.view_of())
+    let mac = std.crypto.hmac_sha1(
+        std.bytes.of_str(password.clone()).view_of(),
+        message.view_of(),
+    )
+    push_attr(mut message, ATTR_MESSAGE_INTEGRITY, mac.to_vec())
+    // FINGERPRINT covers the message with the length updated to include it.
+    set_length(mut message, message.len() - HEADER_LEN + 8)
+    let crc = std.hash.crc32(message.view_of()) ^ FINGERPRINT_XOR
+    let fp: Vec<u8> = []
+    push_u32_be(mut fp, crc)
+    push_attr(mut message, ATTR_FINGERPRINT, fp.view_of())
+    message
+}
+
+/// An ICE connectivity-check Binding request: the peer's username fragment,
+/// tie breaker and priority, and the controlling/controlled role.
+pub fn ice_binding_request(
+    username: str,
+    priority: u32,
+    controlling: bool,
+    tie_breaker: u64,
+    use_candidate: bool,
+    transaction: [u8; 12],
+) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_attr(mut body, ATTR_USERNAME, std.bytes.of_str(username.clone()).view_of())
+    let prio: Vec<u8> = []
+    push_u32_be(mut prio, priority)
+    push_attr(mut body, ATTR_PRIORITY, prio.view_of())
+    let tb: Vec<u8> = []
+    push_u64_be(mut tb, tie_breaker)
+    push_attr(
+        mut body,
+        if controlling { ATTR_ICE_CONTROLLING } else { ATTR_ICE_CONTROLLED },
+        tb.view_of(),
+    )
+    if use_candidate {
+        push_attr(mut body, ATTR_USE_CANDIDATE, [])
+    }
+    let message = header(MSG_BINDING_REQUEST, body.len().to_u16(), transaction)
+    message.push_bytes(body.view_of())
+    message
+}
+
+fn attr_value(packet: [u8], want: u16) -> Option<Vec<u8>> {
+    if packet.len() < HEADER_LEN {
+        return Option.None
+    }
+    let length = packet[2].to_u64() * 256 + packet[3].to_u64()
+    let total = std.num.min(packet.len(), HEADER_LEN + length)
+    let pos: u64 = HEADER_LEN
+    let current = pos
+    while current + 4 <= total {
+        let kind = packet[current].to_u64() * 256 + packet[current + 1].to_u64()
+        let len = packet[current + 2].to_u64() * 256 + packet[current + 3].to_u64()
+        if current + 4 + len > total {
+            return Option.None
+        }
+        if kind == want.to_u64() {
+            return Option.Some(packet[current + 4..current + 4 + len].to_vec())
+        }
+        current = current + 4 + padded_len(len)
+    }
+    Option.None
+}
+
+/// The STUN message type when `packet` has a valid header.
+pub fn message_type(packet: [u8]) -> Option<u16> {
+    if packet.len() < HEADER_LEN {
+        return Option.None
+    }
+    if std.bytes.load_u32_be(packet, 4) != MAGIC {
+        return Option.None
+    }
+    let length = std.bytes.load_u16_be(packet, 2).to_u64()
+    if HEADER_LEN + length > packet.len() {
+        return Option.None
+    }
+    Option.Some(std.bytes.load_u16_be(packet, 0))
+}
+
+/// The 12-byte transaction id of a STUN message.
+pub fn transaction_of(packet: [u8]) -> Option<[u8; 12]> {
+    if message_type(packet) is .None {
+        return Option.None
+    }
+    let tx: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 12 {
+        tx[i] = packet[8 + i]
+        i += 1
+    }
+    Option.Some(tx)
+}
+
+/// Whether `packet` answers the request with this transaction id.
+pub fn response_matches(packet: [u8], transaction: [u8; 12]) -> bool {
+    if transaction_of(packet) is .Some(found) {
+        return std.bytes.eq(found.to_vec(), transaction.to_vec())
+    }
+    false
+}
+
+/// The STUN class/number error from an ERROR-CODE attribute (`code`).
+pub fn parse_error_code(packet: [u8]) -> Option<u16> {
+    if attr_value(packet, ATTR_ERROR_CODE) is .Some(value) {
+        if value.len() >= 4 {
+            return Option.Some(value[2].to_u16() * 100 + value[3].to_u16())
+        }
+    }
+    Option.None
+}
+
+/// The realm text of a challenge or authentication attribute.
+pub fn realm(packet: [u8]) -> Option<str> {
+    if attr_value(packet, ATTR_REALM) is .Some(value) {
+        let text: Option<str> = try {
+            Option.Some(std.bytes.to_str(value.view_of())?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        return text
+    }
+    Option.None
+}
+
+/// The opaque NONCE bytes a relay returns in a challenge.
+pub fn nonce(packet: [u8]) -> Option<Vec<u8>> {
+    attr_value(packet, ATTR_NONCE)
+}
+
+fn xor_address(value: [u8]) -> Option<(str, u16)> {
+    if value.len() >= 8 && value[1] == 1 {
+        let port = (value[2].to_u16() * 256 + value[3].to_u16()) ^ 0x2112
+        let ip0 = value[4] ^ 0x21
+        let ip1 = value[5] ^ 0x12
+        let ip2 = value[6] ^ 0xa4
+        let ip3 = value[7] ^ 0x42
+        let address = "${ip0}.${ip1}.${ip2}.${ip3}"
+        return Option.Some((address, port))
+    }
+    Option.None
+}
+
+/// The reflexive IPv4 address from an XOR-MAPPED-ADDRESS attribute.
+pub fn parse_xor_mapped(packet: [u8]) -> Option<(str, u16)> {
+    if attr_value(packet, ATTR_XOR_MAPPED) is .Some(value) {
+        return xor_address(value.view_of())
+    }
+    Option.None
+}
+
+/// The relay-reflexive IPv4 address from an XOR-RELAYED-ADDRESS attribute.
+pub fn parse_xor_relayed(packet: [u8]) -> Option<(str, u16)> {
+    if attr_value(packet, ATTR_XOR_RELAYED) is .Some(value) {
+        return xor_address(value.view_of())
+    }
+    Option.None
+}
+
+/// Verifies MESSAGE-INTEGRITY over a received message with its password.
+pub fn verify_integrity(packet: [u8], password: str) -> bool {
+    if message_type(packet) is .None {
+        return false
+    }
+    let length = std.bytes.load_u16_be(packet, 2).to_u64()
+    let total = std.num.min(packet.len(), HEADER_LEN + length)
+    let at = HEADER_LEN
+    while at + 4 <= total {
+        let kind = std.bytes.load_u16_be(packet, at)
+        let len = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        if at + 4 + len > total {
+            return false
+        }
+        if kind == ATTR_MESSAGE_INTEGRITY && len == INTEGRITY_LEN {
+            // The HMAC covers everything before MESSAGE-INTEGRITY, with the
+            // header length set as if MESSAGE-INTEGRITY were included.
+            let prefix = packet[0..at].to_vec()
+            let body_len = (at - HEADER_LEN + 4 + INTEGRITY_LEN).to_u16()
+            prefix[2] = ((body_len >> 8) & 0xffu16).to_u8()
+            prefix[3] = (body_len & 0xffu16).to_u8()
+            return std.crypto.hmac_sha1_verify(
+                std.bytes.of_str(password.clone()).view_of(),
+                prefix.view_of(),
+                packet[at + 4..at + 4 + INTEGRITY_LEN].to_vec(),
+            )
+        }
+        at = at + 4 + padded_len(len)
+    }
+    false
+}
+
+/// What an Allocate response means for the relay handshake.
+pub enum AllocateOutcome {
+    /// A 401 challenge naming the realm and a fresh nonce to retry with.
+    Challenge { realm: str, nonce: Vec<u8> }
+    /// The relay allocated a transport address for media.
+    Allocated { address: str, port: u16 }
+    /// The relay refused the allocation with a STUN error code.
+    Failed { code: u16 }
+}
+
+/// Classifies an Allocate response into success, a 401 challenge, or a
+/// failure.
+pub fn classify_allocate(packet: [u8]) -> AllocateOutcome {
+    if message_type(packet) is .Some(kind) {
+        if kind == MSG_ALLOCATE_SUCCESS {
+            if parse_xor_relayed(packet) is .Some(addr) {
+                return AllocateOutcome.Allocated { address: addr.0, port: addr.1 }
+            }
+            if parse_xor_mapped(packet) is .Some(addr) {
+                return AllocateOutcome.Allocated { address: addr.0, port: addr.1 }
+            }
+            return AllocateOutcome.Failed { code: 0 }
+        }
+        if kind == MSG_ALLOCATE_ERROR {
+            let code = parse_error_code(packet) ?? 0
+            if code == 401 {
+                if nonce(packet) is .Some(value) {
+                    if value.len() > 0 {
+                        return AllocateOutcome.Challenge {
+                            realm: realm(packet) ?? "",
+                            nonce: value,
+                        }
+                    }
+                }
+            }
+            return AllocateOutcome.Failed { code: code }
+        }
+    }
+    AllocateOutcome.Failed { code: 0 }
+}
+
+/// The reflexive address from a success response to an ICE Binding check.
+pub fn binding_success(packet: [u8]) -> Option<(str, u16)> {
+    if message_type(packet) is .Some(kind) {
+        if kind == MSG_BINDING_SUCCESS {
+            return parse_xor_mapped(packet)
+        }
+    }
+    Option.None
+}
+
+test "binding requests carry the STUN magic and transaction" {
+    let tx: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let packet = binding_request(tx)
+    assert packet.len() == 20
+    assert packet[0] == 0 && packet[1] == 1
+    assert packet[2] == 0 && packet[3] == 0
+    assert packet[4] == 0x21 && packet[5] == 0x12
+    assert packet[6] == 0xa4 && packet[7] == 0x42
+    assert std.bytes.eq(packet[8..20].to_vec(), tx.to_vec())
+}
+
+/// Builds a 401 challenge response for tests.
+priv fn test_challenge(code: u16, realm_text: str, nonce_bytes: [u8], tx: [u8; 12]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let ec: Vec<u8> = []
+    ec.push(0)
+    ec.push(0)
+    ec.push((code / 100).to_u8())
+    ec.push((code % 100).to_u8())
+    push_attr(mut body, ATTR_ERROR_CODE, ec.view_of())
+    push_attr(mut body, ATTR_REALM, std.bytes.of_str(realm_text).view_of())
+    push_attr(mut body, ATTR_NONCE, nonce_bytes)
+    let message = header(MSG_ALLOCATE_ERROR, body.len().to_u16(), tx)
+    message.push_bytes(body.view_of())
+    message
+}
+
+/// The XOR-encoded IPv4 value for 203.0.113.7:3478.
+priv fn test_xor_address() -> Vec<u8> {
+    let port: u16 = 3478u16 ^ 0x2112u16
+    let out: Vec<u8> = []
+    out.push(0)
+    out.push(1)
+    let high = (port >> 8u16) & 0xffu16
+    out.push(high.to_u8())
+    out.push((port & 0xffu16).to_u8())
+    out.push(203u8 ^ 0x21u8)
+    out.push(0u8 ^ 0x12u8)
+    out.push(113u8 ^ 0xa4u8)
+    out.push(7u8 ^ 0x42u8)
+    out
+}
+
+test "allocate requests carry credentials, integrity and fingerprint" {
+    let tx: [u8; 12] = [9; 12]
+    let packet = allocate_request(
+        "user",
+        "realm",
+        [1, 2, 3],
+        "pass",
+        600,
+        tx,
+    )
+    assert packet[0] == 0 && packet[1] == 3
+    assert attr_value(packet.view_of(), ATTR_USERNAME) is .Some
+    let nonce = attr_value(packet.view_of(), ATTR_NONCE) ?? []
+    assert std.bytes.eq(nonce, [1, 2, 3])
+    // The header length covers the attributes and the fingerprint.
+    let length = std.bytes.load_u16_be(packet.view_of(), 2).to_u64()
+    assert length + HEADER_LEN == packet.len()
+    // FINGERPRINT is the last attribute and matches the CRC of the rest.
+    let fp = attr_value(packet.view_of(), ATTR_FINGERPRINT) ?? []
+    assert fp.len() == 4
+    let prefix = packet[0..packet.len() - 8].to_vec()
+    let crc = std.hash.crc32(prefix.view_of()) ^ FINGERPRINT_XOR
+    assert std.bytes.load_u32_be(fp.view_of(), 0) == crc
+    // MESSAGE-INTEGRITY verifies with the password and fails with another.
+    assert verify_integrity(packet.view_of(), "pass")
+    assert !verify_integrity(packet.view_of(), "wrong")
+}
+
+test "xor mapped and relayed addresses decode" {
+    let tx: [u8; 12] = [3; 12]
+    let body: Vec<u8> = []
+    push_attr(mut body, ATTR_XOR_MAPPED, test_xor_address().view_of())
+    let mapped = header(MSG_BINDING_SUCCESS, body.len().to_u16(), tx)
+    mapped.push_bytes(body.view_of())
+    if parse_xor_mapped(mapped.view_of()) is .Some(addr) {
+        assert addr.0 == "203.0.113.7"
+        assert addr.1 == 3478
+    } else {
+        assert false
+    }
+    if binding_success(mapped.view_of()) is .Some(addr) {
+        assert addr.0 == "203.0.113.7"
+    } else {
+        assert false
+    }
+    let relay_body: Vec<u8> = []
+    push_attr(mut relay_body, ATTR_XOR_RELAYED, test_xor_address().view_of())
+    let relayed = header(MSG_ALLOCATE_SUCCESS, relay_body.len().to_u16(), tx)
+    relayed.push_bytes(relay_body.view_of())
+    if parse_xor_relayed(relayed.view_of()) is .Some(addr) {
+        assert addr.0 == "203.0.113.7"
+        assert addr.1 == 3478
+    } else {
+        assert false
+    }
+}
+
+test "allocate success yields the relay address" {
+    let tx: [u8; 12] = [4; 12]
+    let body: Vec<u8> = []
+    push_attr(mut body, ATTR_XOR_RELAYED, test_xor_address().view_of())
+    let packet = header(MSG_ALLOCATE_SUCCESS, body.len().to_u16(), tx)
+    packet.push_bytes(body.view_of())
+    assert response_matches(packet.view_of(), tx)
+    match classify_allocate(packet.view_of()) {
+        .Allocated { address, port } => {
+            assert address == "203.0.113.7"
+            assert port == 3478
+        }
+        _ => assert false,
+    }
+}
+
+test "401 challenges carry the realm and nonce" {
+    let tx: [u8; 12] = [5; 12]
+    let packet = test_challenge(401, "wa", [9, 8, 7], tx)
+    assert parse_error_code(packet.view_of()) is .Some
+    assert realm(packet.view_of()) is .Some
+    match classify_allocate(packet.view_of()) {
+        .Challenge { realm: r, nonce: n } => {
+            assert r == "wa"
+            assert std.bytes.eq(n, [9, 8, 7])
+        }
+        _ => assert false,
+    }
+    let refused = test_challenge(486, "", [], tx)
+    match classify_allocate(refused.view_of()) {
+        .Failed { code } => assert code == 486,
+        _ => assert false,
+    }
+}
+
+test "ICE binding checks carry role, priority and use-candidate" {
+    let tx: [u8; 12] = [7; 12]
+    let packet = ice_binding_request("ufrag:peer", 0x7e00_0001, true, 123456789, true, tx)
+    if message_type(packet.view_of()) is .Some(kind) {
+        assert kind == MSG_BINDING_REQUEST
+    } else {
+        assert false
+    }
+    let user = attr_value(packet.view_of(), ATTR_USERNAME) ?? []
+    assert (std.bytes.to_str(user.view_of()) ?? "") == "ufrag:peer"
+    assert attr_value(packet.view_of(), ATTR_ICE_CONTROLLING) is .Some
+    assert attr_value(packet.view_of(), ATTR_USE_CANDIDATE) is .Some
+    let controlled = ice_binding_request("u", 1, false, 2, false, tx)
+    assert attr_value(controlled.view_of(), ATTR_ICE_CONTROLLED) is .Some
+    assert attr_value(controlled.view_of(), ATTR_USE_CANDIDATE) is .None
+    assert response_matches(packet.view_of(), tx)
+}
