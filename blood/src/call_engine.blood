@@ -1,0 +1,257 @@
+//! Call signalling stanzas and the SRTP/RTP audio packet path.
+//!
+//! Builds the `<call>` offer/accept/terminate stanzas and wraps Opus payloads
+//! in RTP/SRTP using the keying material `voip` derives from the relay block.
+//! The socket and the audio devices live outside this module; it is the pure
+//! packet/signalling layer the live call loop drives.
+
+namespace zapfast_ui.call_engine
+
+pub struct CallSignal {
+    pub action: str = ""
+    pub call_id: str = ""
+    pub from: str = ""
+    pub call_creator: str = ""
+    pub peer: str = ""
+    pub stanza_id: str = ""
+    pub video: bool = false,
+}
+
+fn attr(node: zapfast_ui.wa_binary.Node, key: str) -> str {
+    for item in node.attrs.clone() {
+        if item.key == key {
+            return item.value.clone()
+        }
+    }
+    "".clone()
+}
+
+fn child_bytes(node: zapfast_ui.wa_binary.Node, tag: str) -> Vec<u8> {
+    if node.content is .Some(content) {
+        match content {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        if child.content is .Some(inner) {
+                            match inner {
+                                zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return bytes.clone(),
+                                zapfast_ui.wa_binary.NodeContent.String(text) => {
+                                    return std.bytes.of_str(text)
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Vec.new<u8>()
+}
+
+/// Builds an outgoing `<call>` offer with an SDP body.
+pub fn offer(
+    peer: str,
+    call_id: str,
+    call_creator: str,
+    sdp: str,
+) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "call",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: peer.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: call_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "offer",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "call-creator", value: call_creator.clone() },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(std.bytes.of_str(sdp))),
+            },
+        ])),
+    }
+}
+
+/// Builds an outgoing `<call>` accept to the answering device.
+pub fn accept(
+    peer: str,
+    call_id: str,
+    call_creator: str,
+    answering_device: str,
+    sdp: str,
+) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "call",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: peer.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: call_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "accept",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "call-creator", value: call_creator.clone() },
+                    zapfast_ui.wa_binary.Attr { key: "call-id", value: call_id.clone() },
+                    zapfast_ui.wa_binary.Attr {
+                        key: "answering-device",
+                        value: answering_device.clone(),
+                    },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(std.bytes.of_str(sdp))),
+            },
+        ])),
+    }
+}
+
+/// Builds an outgoing `<call>` terminate with a reason code.
+pub fn terminate(
+    peer: str,
+    call_id: str,
+    call_creator: str,
+    reason: str,
+) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "call",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "to", value: peer.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: call_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "terminate",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "call-creator", value: call_creator.clone() },
+                    zapfast_ui.wa_binary.Attr { key: "reason", value: reason.clone() },
+                ],
+                content: .None,
+            },
+        ])),
+    }
+}
+
+/// Parses an incoming `<call>` node into the signal it carries.
+pub fn parse_call(node: zapfast_ui.wa_binary.Node) -> Option<CallSignal> {
+    if node.tag != "call" {
+        return Option.None
+    }
+    let signal = CallSignal {
+        action: "".clone(),
+        call_id: attr(node.clone(), "id"),
+        from: attr(node.clone(), "from"),
+        call_creator: "",
+        peer: attr(node.clone(), "to"),
+        stanza_id: attr(node.clone(), "id"),
+    }
+    if signal.call_id.is_empty() {
+        return Option.None
+    }
+    if node.content is .Some(content) {
+        match content {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    let tag = child.tag.clone()
+                    if tag == "offer" || tag == "accept" || tag == "terminate"
+                        || tag == "preaccept" || tag == "reject" {
+                        let out = signal.clone()
+                        out.action = tag
+                        let creator = attr(child.clone(), "call-creator")
+                        if !creator.is_empty() {
+                            out.call_creator = creator
+                        }
+                        return Option.Some(out)
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+/// The SDP body carried by an offer/accept child, if any.
+pub fn signal_sdp(node: zapfast_ui.wa_binary.Node, action: str) -> Vec<u8> {
+    child_bytes(node, action)
+}
+
+/// Wraps one Opus payload in an RTP packet and protects it with SRTP.
+pub fn protect_audio(
+    master: zapfast_ui.srtp.MasterKey,
+    ssrc: u32,
+    sequence: u16,
+    timestamp: u32,
+    payload: [u8],
+) -> Option<Vec<u8>> {
+    let index = sequence.to_u64()
+    let keys = zapfast_ui.srtp.derive_srtp(master, index, 0)?
+    let packet = zapfast_ui.rtp.RtpPacket {
+        payload_type: 111,
+        sequence: sequence,
+        timestamp: timestamp,
+        ssrc: ssrc,
+        marker: false,
+        payload: payload.to_vec(),
+    }
+    let rtp = packet.encode()?
+    zapfast_ui.srtp.protect_srtp(rtp.view_of(), keys, index)
+}
+
+/// Removes SRTP protection and returns the RTP header and Opus payload.
+pub fn unprotect_audio(
+    master: zapfast_ui.srtp.MasterKey,
+    srtp: [u8],
+) -> Option<(zapfast_ui.rtp.RtpPacket, Vec<u8>)> {
+    let header = zapfast_ui.srtp.parse_rtp(srtp)?
+    let index = header.seq.to_u64()
+    let keys = zapfast_ui.srtp.derive_srtp(master, index, 0)?
+    let rtp = zapfast_ui.srtp.unprotect_srtp(srtp, keys, index)?
+    let packet = zapfast_ui.rtp.parse_rtp(rtp.view_of())?
+    Option.Some((packet.clone(), packet.payload.clone()))
+}
+
+test "call offer, accept and terminate stanzas parse back" {
+    let offer_node = offer("4917@s.whatsapp.net", "call-1", "4917@s.whatsapp.net", "v=0")
+    if parse_call(offer_node.clone()) is .Some(signal) {
+        assert signal.action == "offer"
+        assert signal.call_id == "call-1"
+        assert signal.peer == "4917@s.whatsapp.net"
+    } else {
+        assert false
+    }
+    assert std.bytes.eq(signal_sdp(offer_node, "offer"), std.bytes.of_str("v=0"))
+    let accept_node = accept("4917@s.whatsapp.net", "call-1", "4917@s.whatsapp.net", "2", "v=0")
+    if parse_call(accept_node) is .Some(signal) {
+        assert signal.action == "accept"
+    } else {
+        assert false
+    }
+    let term = terminate("4917@s.whatsapp.net", "call-1", "4917@s.whatsapp.net", "ended")
+    if parse_call(term) is .Some(signal) {
+        assert signal.action == "terminate"
+    } else {
+        assert false
+    }
+}
+
+test "srtp audio packets round-trip" {
+    let key: [u8; 16] = [7; 16]
+    let salt: [u8; 14] = [9; 14]
+    let master = zapfast_ui.srtp.MasterKey {
+        key: key.to_vec(),
+        salt: salt.to_vec(),
+    }
+    let payload: [u8] = [1, 2, 3, 4, 5]
+    if protect_audio(master.clone(), 1234, 77, 960, payload) is .Some(protected) {
+        if unprotect_audio(master, protected.view_of()) is .Some(result) {
+            assert result.0.sequence == 77
+            assert result.0.ssrc == 1234
+            assert std.bytes.eq(result.1, payload)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
