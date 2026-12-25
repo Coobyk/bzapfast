@@ -1,0 +1,582 @@
+//! WhatsApp profile and contact wire protocol (IQ/nodes builders and parsers).
+//!
+//! Ports the profile-picture, About/status, blocklist and push-name requests
+//! and their responses from whatsapp-rust's `wacore/src/iq/contacts.rs`,
+//! `wacore/src/iq/profile.rs`, `wacore/src/iq/blocklist.rs` and
+//! `wacore/src/iq/usync.rs` (with the push-name presence shape from
+//! `src/features/profile.rs`). Nodes are built and read through
+//! `zapfast_ui.wa_binary`.
+
+namespace zapfast_ui.wa_profile
+
+/// The WhatsApp server, the recipient of profile IQs.
+const SERVER_JID: str = "s.whatsapp.net"
+
+/// Profile-picture IQ namespace.
+const PICTURE_NAMESPACE: str = "w:profile:picture"
+
+/// About/status IQ namespace.
+const STATUS_NAMESPACE: str = "status"
+
+/// Blocklist IQ namespace.
+const BLOCKLIST_NAMESPACE: str = "blocklist"
+
+/// Usync IQ namespace used for contact status lookups.
+const USYNC_NAMESPACE: str = "usync"
+
+/// A profile picture URL as the server describes it.
+pub struct ProfilePicture {
+    pub url: str = ""
+    pub direct_path: str = ""
+    pub id: str = ""
+    /// The node's tag (`picture`).
+    pub tag: str = ""
+}
+
+/// One contact's About/status text.
+pub struct ContactStatus {
+    pub jid: str = ""
+    pub status: str = ""
+}
+
+fn attr_value(node: zapfast_ui.wa_binary.Node, key: str) -> Option<str> {
+    for attr in node.attrs.clone() {
+        if attr.key == key {
+            return Option.Some(attr.value.clone())
+        }
+    }
+    Option.None
+}
+
+fn child_node(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn children_with_tag(node: zapfast_ui.wa_binary.Node, tag: str) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        out.push(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+fn node_text(node: zapfast_ui.wa_binary.Node) -> str {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.String(text) => return text.clone(),
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => {
+                return std.bytes.to_str(bytes.view_of()) ?? ""
+            }
+            _ => (),
+        }
+    }
+    ""
+}
+
+fn iq_node(
+    request_id: str,
+    iq_type: str,
+    ns: str,
+    to: str,
+    children: Vec<zapfast_ui.wa_binary.Node>,
+) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: ns.clone() },
+            zapfast_ui.wa_binary.Attr { key: "type", value: iq_type.clone() },
+            zapfast_ui.wa_binary.Attr { key: "to", value: to.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+        ],
+        content: if children.len() > 0 {
+            .Some(zapfast_ui.wa_binary.NodeContent.Nodes(children.clone()))
+        } else {
+            .None
+        },
+    }
+}
+
+fn user_nodes(jids: Vec<str>) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    for jid in jids {
+        out.push(zapfast_ui.wa_binary.Node {
+            tag: "user",
+            attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: jid.clone() }],
+            content: .None,
+        })
+    }
+    out
+}
+
+fn list_node(users: Vec<zapfast_ui.wa_binary.Node>) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "list",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(users.clone())),
+    }
+}
+
+fn usync_node(
+    request_id: str,
+    query_child: zapfast_ui.wa_binary.Node,
+    users: Vec<zapfast_ui.wa_binary.Node>,
+) -> zapfast_ui.wa_binary.Node {
+    let query = zapfast_ui.wa_binary.Node {
+        tag: "query",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([query_child.clone()])),
+    }
+    let list = list_node(users)
+    zapfast_ui.wa_binary.Node {
+        tag: "usync",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "sid", value: request_id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "mode", value: "query" },
+            zapfast_ui.wa_binary.Attr { key: "context", value: "interactive" },
+            zapfast_ui.wa_binary.Attr { key: "index", value: "0" },
+            zapfast_ui.wa_binary.Attr { key: "last", value: "true" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([query, list])),
+    }
+}
+
+/// Builds the IQ that asks for a contact's profile picture URL.
+///
+/// `<iq xmlns="w:profile:picture" type="get" to="s.whatsapp.net"
+///      target="{jid}" id="{request_id}">
+///    <picture type="preview|image" query="url"/>
+///  </iq>`
+pub fn build_profile_picture_query(
+    request_id: str,
+    jid: str,
+    preview: bool,
+) -> zapfast_ui.wa_binary.Node {
+    let picture_type = if preview { "preview" } else { "image" }
+    let picture = zapfast_ui.wa_binary.Node {
+        tag: "picture",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "type", value: picture_type },
+            zapfast_ui.wa_binary.Attr { key: "query", value: "url" },
+        ],
+        content: .None,
+    }
+    let iq = iq_node(
+        request_id,
+        "get",
+        PICTURE_NAMESPACE,
+        SERVER_JID,
+        [picture],
+    )
+    iq.attrs.push(zapfast_ui.wa_binary.Attr { key: "target", value: jid.clone() })
+    iq
+}
+
+/// Builds the IQ that removes the account's own profile picture.
+///
+/// `<iq xmlns="w:profile:picture" type="set" to="s.whatsapp.net"
+///      id="{request_id}"/>`
+pub fn build_remove_picture(request_id: str) -> zapfast_ui.wa_binary.Node {
+    iq_node(request_id, "set", PICTURE_NAMESPACE, SERVER_JID, [])
+}
+
+fn picture_node_of(node: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.tag == "picture" {
+        return Option.Some(node.clone())
+    }
+    if child_node(node.clone(), "pictures".clone()) is .Some(pictures) {
+        if child_node(pictures, "picture".clone()) is .Some(picture) {
+            return Option.Some(picture)
+        }
+    }
+    child_node(node, "picture".clone())
+}
+
+/// Parses a profile-picture response into its URL and id.
+///
+/// Accepts the `<iq>` wrapper, a `<pictures><picture>` wrapper, or the
+/// `<picture>` node itself. Error, not-found and unchanged responses return
+/// `None`.
+pub fn parse_profile_picture(
+    node: zapfast_ui.wa_binary.Node,
+) -> Option<ProfilePicture> {
+    if picture_node_of(node) is .Some(picture) {
+        if child_node(picture.clone(), "error".clone()).is_some() {
+            return Option.None
+        }
+        if attr_value(picture.clone(), "status".clone()) is .Some(status) {
+            if status == "304" || status == "204" || status == "404"
+                || status == "500" || status == "405"
+            {
+                return Option.None
+            }
+        }
+        let id = attr_value(picture.clone(), "id".clone()) ?? ""
+        let url = attr_value(picture.clone(), "url".clone()) ?? ""
+        if id.is_empty() || url.is_empty() {
+            return Option.None
+        }
+        let direct_path = attr_value(picture.clone(), "direct_path".clone()) ?? ""
+        return Option.Some(ProfilePicture {
+            url: url,
+            direct_path: direct_path,
+            id: id,
+            tag: picture.tag.clone(),
+        })
+    }
+    Option.None
+}
+
+/// Builds the usync IQ that asks for several contacts' About/status text.
+///
+/// `<iq xmlns="usync" type="get" to="s.whatsapp.net" id="{request_id}">
+///    <usync sid="{request_id}" mode="query" context="interactive"
+///           index="0" last="true">
+///      <query><status/></query>
+///      <list><user jid="..."/></list>
+///    </usync>
+///  </iq>`
+pub fn build_status_query(
+    request_id: str,
+    jids: Vec<str>,
+) -> zapfast_ui.wa_binary.Node {
+    let empty_status = zapfast_ui.wa_binary.Node {
+        tag: "status",
+        attrs: [],
+        content: .None,
+    }
+    let usync = usync_node(request_id.clone(), empty_status, user_nodes(jids))
+    iq_node(request_id, "get", USYNC_NAMESPACE, SERVER_JID, [usync])
+}
+
+fn usync_of(node: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.tag == "usync" {
+        return Option.Some(node.clone())
+    }
+    child_node(node, "usync".clone())
+}
+
+/// Parses a usync status response into one entry per user.
+///
+/// Accepts the `<iq>` wrapper or the `<usync>` node itself. Users without a
+/// `<status>` child are returned with an empty status.
+pub fn parse_status_response(node: zapfast_ui.wa_binary.Node) -> Vec<ContactStatus> {
+    let out: Vec<ContactStatus> = []
+    if usync_of(node) is .Some(usync) {
+        let list = if usync.tag == "list" {
+            Option.Some(usync.clone())
+        } else {
+            child_node(usync, "list".clone())
+        }
+        if list is .Some(list_node_value) {
+            for user in children_with_tag(list_node_value, "user".clone()) {
+                let jid = attr_value(user.clone(), "jid".clone()) ?? ""
+                if jid.is_empty() {
+                    continue
+                }
+                let status = if child_node(user, "status".clone()) is .Some(status_node) {
+                    node_text(status_node)
+                } else {
+                    ""
+                }
+                out.push(ContactStatus { jid: jid, status: status })
+            }
+        }
+    }
+    out
+}
+
+/// Builds the IQ that sets the account's own About/status text.
+///
+/// `<iq xmlns="status" type="set" to="s.whatsapp.net" id="{request_id}">
+///    <status>{text}</status>
+///  </iq>`
+pub fn build_set_own_status(
+    request_id: str,
+    text: str,
+) -> zapfast_ui.wa_binary.Node {
+    let status = zapfast_ui.wa_binary.Node {
+        tag: "status",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.String(text.clone())),
+    }
+    iq_node(request_id, "set", STATUS_NAMESPACE, SERVER_JID, [status])
+}
+
+fn blocklist_iq(
+    request_id: str,
+    action: str,
+    jids: Vec<str>,
+) -> zapfast_ui.wa_binary.Node {
+    let items: Vec<zapfast_ui.wa_binary.Node> = []
+    for jid in jids {
+        items.push(zapfast_ui.wa_binary.Node {
+            tag: "item",
+            attrs: [
+                zapfast_ui.wa_binary.Attr { key: "jid", value: jid.clone() },
+                zapfast_ui.wa_binary.Attr { key: "action", value: action.clone() },
+            ],
+            content: .None,
+        })
+    }
+    iq_node(request_id, "set", BLOCKLIST_NAMESPACE, SERVER_JID, items)
+}
+
+/// Builds the IQ that blocks each JID.
+pub fn build_block(request_id: str, jids: Vec<str>) -> zapfast_ui.wa_binary.Node {
+    blocklist_iq(request_id, "block", jids)
+}
+
+/// Builds the IQ that unblocks each JID.
+pub fn build_unblock(request_id: str, jids: Vec<str>) -> zapfast_ui.wa_binary.Node {
+    blocklist_iq(request_id, "unblock", jids)
+}
+
+/// Builds the presence stanza that announces the account's push name.
+///
+/// `<presence name="{name}"/>`
+///
+/// WhatsApp Web sends this presence without a `type` attribute and without an
+/// IQ id, so `request_id` is accepted for API regularity but not emitted.
+pub fn build_push_name(request_id: str, name: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "presence",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "name", value: name.clone() }],
+        content: .None,
+    }
+}
+
+test "profile picture query builds preview and full requests" {
+    let preview = build_profile_picture_query(
+        "req-1",
+        "551199887766@s.whatsapp.net",
+        true,
+    )
+    assert preview.tag == "iq"
+    assert attr_value(preview.clone(), "xmlns".clone()) is .Some("w:profile:picture")
+    assert attr_value(preview.clone(), "type".clone()) is .Some("get")
+    assert attr_value(preview.clone(), "to".clone()) is .Some("s.whatsapp.net")
+    assert attr_value(preview.clone(), "id".clone()) is .Some("req-1")
+    assert attr_value(preview.clone(), "target".clone()) is .Some("551199887766@s.whatsapp.net")
+    let child = child_node(preview, "picture".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert attr_value(child.clone(), "type".clone()) is .Some("preview")
+    assert attr_value(child, "query".clone()) is .Some("url")
+
+    let full = build_profile_picture_query(
+        "req-2",
+        "551199887766@s.whatsapp.net",
+        false,
+    )
+    let full_child = child_node(full, "picture".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert attr_value(full_child, "type".clone()) is .Some("image")
+}
+
+test "remove picture builds an empty set IQ" {
+    let iq = build_remove_picture("req-1")
+    assert iq.tag == "iq"
+    assert attr_value(iq.clone(), "xmlns".clone()) is .Some("w:profile:picture")
+    assert attr_value(iq.clone(), "type".clone()) is .Some("set")
+    assert attr_value(iq.clone(), "to".clone()) is .Some("s.whatsapp.net")
+    assert attr_value(iq, "id".clone()) is .Some("req-1")
+    assert iq.content is .None
+}
+
+test "profile picture response parses id, url and direct path" {
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "type", value: "result" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "picture",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "id", value: "123456789" },
+                    zapfast_ui.wa_binary.Attr { key: "url", value: "https://example.com/pic.jpg" },
+                    zapfast_ui.wa_binary.Attr { key: "direct_path", value: "/v/pic.jpg" },
+                ],
+                content: .None,
+            },
+        ])),
+    }
+    let parsed = parse_profile_picture(response)
+    assert parsed.is_some()
+    match parsed {
+        .Some(picture) => {
+            assert picture.id == "123456789"
+            assert picture.url == "https://example.com/pic.jpg"
+            assert picture.direct_path == "/v/pic.jpg"
+            assert picture.tag == "picture"
+        }
+        .None => ()
+    }
+
+    let not_found = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "type", value: "result" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "picture",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "error",
+                        attrs: [zapfast_ui.wa_binary.Attr { key: "code", value: "404" }],
+                        content: .None,
+                    },
+                ])),
+            },
+        ])),
+    }
+    assert parse_profile_picture(not_found) is .None
+}
+
+test "status query builds the usync envelope with a status protocol" {
+    let query = build_status_query(
+        "req-3",
+        ["551199887766@s.whatsapp.net", "100000001@lid"],
+    )
+    assert query.tag == "iq"
+    assert attr_value(query.clone(), "xmlns".clone()) is .Some("usync")
+    assert attr_value(query.clone(), "type".clone()) is .Some("get")
+    assert attr_value(query.clone(), "to".clone()) is .Some("s.whatsapp.net")
+    assert attr_value(query.clone(), "id".clone()) is .Some("req-3")
+    let usync = child_node(query, "usync".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert attr_value(usync.clone(), "sid".clone()) is .Some("req-3")
+    assert attr_value(usync.clone(), "mode".clone()) is .Some("query")
+    assert attr_value(usync.clone(), "context".clone()) is .Some("interactive")
+    let query_node = child_node(usync.clone(), "query".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert child_node(query_node, "status".clone()).is_some()
+    let list = child_node(usync, "list".clone()) ?? zapfast_ui.wa_binary.Node {}
+    let users = children_with_tag(list, "user".clone())
+    assert users.len() == 2
+    assert attr_value(users[0].clone(), "jid".clone()) is .Some("551199887766@s.whatsapp.net")
+    assert attr_value(users[1], "jid".clone()) is .Some("100000001@lid")
+}
+
+test "status response parses each user's about text" {
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "type", value: "result" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: "req-3" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "usync",
+                attrs: [],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "list",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                            zapfast_ui.wa_binary.Node {
+                                tag: "user",
+                                attrs: [
+                                    zapfast_ui.wa_binary.Attr {
+                                        key: "jid",
+                                        value: "551199887766@s.whatsapp.net",
+                                    },
+                                ],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                                    zapfast_ui.wa_binary.Node {
+                                        tag: "status",
+                                        attrs: [zapfast_ui.wa_binary.Attr {
+                                            key: "t",
+                                            value: "1700000000",
+                                        }],
+                                        content: .Some(zapfast_ui.wa_binary.NodeContent.String(
+                                            "Hello world",
+                                        )),
+                                    },
+                                ])),
+                            },
+                            zapfast_ui.wa_binary.Node {
+                                tag: "user",
+                                attrs: [
+                                    zapfast_ui.wa_binary.Attr {
+                                        key: "jid",
+                                        value: "100000001@lid",
+                                    },
+                                ],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                                    zapfast_ui.wa_binary.Node {
+                                        tag: "status",
+                                        attrs: [],
+                                        content: .Some(zapfast_ui.wa_binary.NodeContent.String("")),
+                                    },
+                                ])),
+                            },
+                        ])),
+                    },
+                ])),
+            },
+        ])),
+    }
+    let parsed = parse_status_response(response)
+    assert parsed.len() == 2
+    assert parsed[0].jid == "551199887766@s.whatsapp.net"
+    assert parsed[0].status == "Hello world"
+    assert parsed[1].jid == "100000001@lid"
+    assert parsed[1].status == ""
+}
+
+test "set own status builds the status IQ with a text child" {
+    let iq = build_set_own_status("req-4", "Hello world!")
+    assert iq.tag == "iq"
+    assert attr_value(iq.clone(), "xmlns".clone()) is .Some("status")
+    assert attr_value(iq.clone(), "type".clone()) is .Some("set")
+    assert attr_value(iq.clone(), "to".clone()) is .Some("s.whatsapp.net")
+    assert attr_value(iq.clone(), "id".clone()) is .Some("req-4")
+    let status = child_node(iq, "status".clone()) ?? zapfast_ui.wa_binary.Node {}
+    assert node_text(status) == "Hello world!"
+}
+
+test "block and unblock build blocklist items for each jid" {
+    let blocked = build_block(
+        "req-5",
+        ["551199887766@s.whatsapp.net", "100000001@lid"],
+    )
+    assert blocked.tag == "iq"
+    assert attr_value(blocked.clone(), "xmlns".clone()) is .Some("blocklist")
+    assert attr_value(blocked.clone(), "type".clone()) is .Some("set")
+    assert attr_value(blocked.clone(), "to".clone()) is .Some("s.whatsapp.net")
+    let items = children_with_tag(blocked, "item".clone())
+    assert items.len() == 2
+    assert attr_value(items[0].clone(), "jid".clone()) is .Some("551199887766@s.whatsapp.net")
+    assert attr_value(items[0].clone(), "action".clone()) is .Some("block")
+    assert attr_value(items[1].clone(), "jid".clone()) is .Some("100000001@lid")
+    assert attr_value(items[1], "action".clone()) is .Some("block")
+
+    let unblocked = build_unblock("req-6", ["551199887766@s.whatsapp.net"])
+    let unblocked_items = children_with_tag(unblocked, "item".clone())
+    assert unblocked_items.len() == 1
+    assert attr_value(unblocked_items[0].clone(), "jid".clone()) is .Some("551199887766@s.whatsapp.net")
+    assert attr_value(unblocked_items[0], "action".clone()) is .Some("unblock")
+}
+
+test "push name builds a bare presence stanza" {
+    let presence = build_push_name("req-7", "New Name")
+    assert presence.tag == "presence"
+    assert attr_value(presence.clone(), "name".clone()) is .Some("New Name")
+    assert attr_value(presence.clone(), "type".clone()) is .None
+    assert attr_value(presence, "id".clone()) is .None
+}

@@ -1,0 +1,460 @@
+//! Wire protobuf encoders for WhatsApp message actions.
+//!
+//! Every action is a `Message` content sent (Signal-encrypted) like any other
+//! message. This module builds the protobuf bytes for reactions, replies
+//! (with `ContextInfo`), edits, revokes (delete for everyone), poll creation
+//! and poll votes, using field numbers from `waproto/src/whatsapp.proto`.
+//! Encryption, stanza wrapping and send-time metadata stay in the caller.
+//!
+//! Two reference details are worth noting:
+//! - WhatsApp's `PollUpdateMessage.vote` is a `PollEncValue` holding the
+//!   encrypted `PollVoteMessage` (wacore/src/poll.rs encrypts the selected
+//!   option hashes). The encoder here emits the inner `PollVoteMessage`
+//!   plaintext the caller hands to that encryption step.
+//! - A real `PollVoteMessage.selectedOptions` entry is the SHA-256 digest of
+//!   the option's text (wacore/src/poll.rs `compute_option_hash`). This
+//!   function only receives option indexes, not texts, so each index is
+//!   encoded as its 8-byte big-endian form: callers that encrypt a real vote
+//!   hash the option names and replace these placeholders.
+
+namespace zapfast_ui.wa_actions
+
+/// Message content field numbers.
+const MSG_EXTENDED_TEXT: u32 = 6
+const MSG_PROTOCOL_MESSAGE: u32 = 12
+const MSG_REACTION_MESSAGE: u32 = 46
+const MSG_POLL_CREATION_MESSAGE: u32 = 49
+const MSG_POLL_UPDATE_MESSAGE: u32 = 50
+const MSG_POLL_CREATION_MESSAGE_V3: u32 = 64
+
+/// MessageKey field numbers.
+const KEY_FROM_ME: u32 = 2
+const KEY_ID: u32 = 3
+
+/// Message.conversation, used for the quoted message and the edited text.
+const MESSAGE_CONVERSATION: u32 = 1
+
+/// ExtendedTextMessage fields.
+const EXTENDED_TEXT: u32 = 1
+const EXTENDED_CONTEXT_INFO: u32 = 17
+
+/// ContextInfo fields.
+const CONTEXT_STANZA_ID: u32 = 1
+const CONTEXT_PARTICIPANT: u32 = 2
+const CONTEXT_QUOTED_MESSAGE: u32 = 3
+
+/// ProtocolMessage fields and its `Type` values.
+const PROTOCOL_KEY: u32 = 1
+const PROTOCOL_TYPE: u32 = 2
+const PROTOCOL_EDITED_MESSAGE: u32 = 14
+const PROTOCOL_TYPE_REVOKE: u64 = 0
+const PROTOCOL_TYPE_MESSAGE_EDIT: u64 = 14
+
+/// ReactionMessage fields.
+const REACTION_KEY: u32 = 1
+const REACTION_TEXT: u32 = 2
+
+/// PollCreationMessage and its Option fields.
+const POLL_NAME: u32 = 2
+const POLL_OPTIONS: u32 = 3
+const POLL_SELECTABLE_OPTIONS_COUNT: u32 = 4
+const POLL_CONTENT_TYPE: u32 = 6
+const POLL_CONTENT_TYPE_TEXT: u64 = 1
+const POLL_OPTION_NAME: u32 = 1
+
+/// PollUpdateMessage fields.
+const POLL_UPDATE_KEY: u32 = 1
+const POLL_UPDATE_VOTE: u32 = 2
+const POLL_UPDATE_SENDER_TIMESTAMP_MS: u32 = 4
+
+/// PollVoteMessage.selectedOptions, repeated bytes.
+const POLL_VOTE_SELECTED_OPTIONS: u32 = 1
+
+/// The quoted message a reply references.
+pub struct ReplyContext {
+    /// The quoted message's stanza id.
+    pub stanza_id: str = ""
+    /// The quoted message's sender.
+    pub participant: str = ""
+    /// The quoted text shown in the reply preview.
+    pub quoted_text: str = ""
+}
+
+/// Encodes the `ContextInfo` of a reply: stanza id, participant and the
+/// quoted message (a `Message` carrying the quoted text as conversation).
+pub fn encode_context_info(ctx: ReplyContext) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !ctx.stanza_id.is_empty() {
+        zapfast_ui.wa_proto.write_string_field(mut out, CONTEXT_STANZA_ID, ctx.stanza_id.clone())
+    }
+    if !ctx.participant.is_empty() {
+        zapfast_ui.wa_proto.write_string_field(
+            mut out,
+            CONTEXT_PARTICIPANT,
+            ctx.participant.clone(),
+        )
+    }
+    if !ctx.quoted_text.is_empty() {
+        let quoted: Vec<u8> = []
+        zapfast_ui.wa_proto.write_string_field(
+            mut quoted,
+            MESSAGE_CONVERSATION,
+            ctx.quoted_text.clone(),
+        )
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut out,
+            CONTEXT_QUOTED_MESSAGE,
+            quoted.view_of(),
+        )
+    }
+    out
+}
+
+/// Encodes a reply: an `ExtendedTextMessage` with the reply text and the
+/// reply's `ContextInfo`.
+pub fn reply_message(text: str, ctx: ReplyContext) -> Vec<u8> {
+    let extended: Vec<u8> = []
+    if !text.is_empty() {
+        zapfast_ui.wa_proto.write_string_field(mut extended, EXTENDED_TEXT, text.clone())
+    }
+    let context = encode_context_info(ctx)
+    if context.len() > 0 {
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut extended,
+            EXTENDED_CONTEXT_INFO,
+            context.view_of(),
+        )
+    }
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut out, MSG_EXTENDED_TEXT, extended.view_of())
+    out
+}
+
+/// Encodes a reaction to `target_id`: `Message.reactionMessage` carrying the
+/// message key (`id`, `fromMe`) and the emoji text (empty removes the
+/// reaction). `senderTimestampMs` is left to the caller's send-time metadata.
+pub fn reaction_message(target_id: str, emoji: str, from_me: bool) -> Vec<u8> {
+    let key = message_key(target_id.clone(), from_me)
+    let reaction: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut reaction, REACTION_KEY, key.view_of())
+    zapfast_ui.wa_proto.write_string_field(mut reaction, REACTION_TEXT, emoji.clone())
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut out, MSG_REACTION_MESSAGE, reaction.view_of())
+    out
+}
+
+/// Encodes an edit of our own message `target_id`:
+/// `Message.protocolMessage` with `type = MESSAGE_EDIT` (14) and the new text
+/// under `editedMessage` (field 14) as a conversation `Message`.
+pub fn edit_message(target_id: str, new_text: str) -> Vec<u8> {
+    let key = message_key(target_id.clone(), true)
+    let edited: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut edited, MESSAGE_CONVERSATION, new_text.clone())
+    let protocol: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut protocol, PROTOCOL_KEY, key.view_of())
+    zapfast_ui.wa_proto.write_varint_field(
+        mut protocol,
+        PROTOCOL_TYPE,
+        PROTOCOL_TYPE_MESSAGE_EDIT,
+    )
+    zapfast_ui.wa_proto.write_bytes_field(
+        mut protocol,
+        PROTOCOL_EDITED_MESSAGE,
+        edited.view_of(),
+    )
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut out, MSG_PROTOCOL_MESSAGE, protocol.view_of())
+    out
+}
+
+/// Encodes a revoke (delete for everyone) of `target_id`:
+/// `Message.protocolMessage` with `type = REVOKE` (0).
+pub fn revoke_message(target_id: str, from_me: bool) -> Vec<u8> {
+    let key = message_key(target_id.clone(), from_me)
+    let protocol: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut protocol, PROTOCOL_KEY, key.view_of())
+    zapfast_ui.wa_proto.write_varint_field(mut protocol, PROTOCOL_TYPE, PROTOCOL_TYPE_REVOKE)
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut out, MSG_PROTOCOL_MESSAGE, protocol.view_of())
+    out
+}
+
+/// Encodes a poll creation: `Message.pollCreationMessage` (field 49, or
+/// `pollCreationMessageV3` field 64 when single-select, as WA Web does) with
+/// the question, options and `selectableOptionsCount`.
+pub fn poll_create_message(question: str, options: Vec<str>, selectable_count: u64) -> Vec<u8> {
+    let poll: Vec<u8> = []
+    zapfast_ui.wa_proto.write_string_field(mut poll, POLL_NAME, question.clone())
+    for option in options {
+        let encoded: Vec<u8> = []
+        zapfast_ui.wa_proto.write_string_field(mut encoded, POLL_OPTION_NAME, option.clone())
+        zapfast_ui.wa_proto.write_bytes_field(mut poll, POLL_OPTIONS, encoded.view_of())
+    }
+    zapfast_ui.wa_proto.write_varint_field(
+        mut poll,
+        POLL_SELECTABLE_OPTIONS_COUNT,
+        selectable_count,
+    )
+    zapfast_ui.wa_proto.write_varint_field(mut poll, POLL_CONTENT_TYPE, POLL_CONTENT_TYPE_TEXT)
+    let out: Vec<u8> = []
+    if selectable_count == 1 {
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut out,
+            MSG_POLL_CREATION_MESSAGE_V3,
+            poll.view_of(),
+        )
+    } else {
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut out,
+            MSG_POLL_CREATION_MESSAGE,
+            poll.view_of(),
+        )
+    }
+    out
+}
+
+/// Encodes a vote on poll `target_id`: `Message.pollUpdateMessage` carrying
+/// the poll's message key, the `PollVoteMessage` selected options and the
+/// vote's sender timestamp.
+///
+/// `selectedOptions` entries are SHA-256 option hashes on the wire; because
+/// this helper receives option indexes, each index is written as its 8-byte
+/// big-endian form for the caller's encryption step to replace with the real
+/// hashes.
+pub fn poll_vote_message(
+    target_id: str,
+    option_indexes: Vec<u64>,
+    sender_timestamp_ms: i64,
+) -> Vec<u8> {
+    let vote: Vec<u8> = []
+    for index in option_indexes {
+        let selected = index_bytes(index)
+        zapfast_ui.wa_proto.write_bytes_field(
+            mut vote,
+            POLL_VOTE_SELECTED_OPTIONS,
+            selected.view_of(),
+        )
+    }
+    let key = message_key(target_id.clone(), false)
+    let update: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut update, POLL_UPDATE_KEY, key.view_of())
+    zapfast_ui.wa_proto.write_bytes_field(mut update, POLL_UPDATE_VOTE, vote.view_of())
+    zapfast_ui.wa_proto.write_varint_field(
+        mut update,
+        POLL_UPDATE_SENDER_TIMESTAMP_MS,
+        sender_timestamp_ms.to_u64(),
+    )
+    let out: Vec<u8> = []
+    zapfast_ui.wa_proto.write_bytes_field(mut out, MSG_POLL_UPDATE_MESSAGE, update.view_of())
+    out
+}
+
+/// A message key naming `id` with `fromMe`, as the action messages carry it.
+priv fn message_key(id: str, from_me: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !id.is_empty() {
+        zapfast_ui.wa_proto.write_string_field(mut out, KEY_ID, id.clone())
+    }
+    zapfast_ui.wa_proto.write_bool_field(mut out, KEY_FROM_ME, from_me)
+    out
+}
+
+/// The 8-byte big-endian encoding of an option index.
+priv fn index_bytes(index: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let offset: u64 = 0
+    while offset < 64 {
+        out.push(((index >> (56 - offset)) & 0xff).to_u8())
+        offset += 8
+    }
+    out
+}
+
+/// The decoded fields of `data`, empty when it is malformed.
+priv fn fields_of(data: Vec<u8>) -> Vec<zapfast_ui.wa_proto.Field> {
+    zapfast_ui.wa_proto.field_list(data.view_of()) ?? Vec.new<zapfast_ui.wa_proto.Field>()
+}
+
+test "context info encodes stanza id, participant and quoted message" {
+    let ctx = ReplyContext {
+        stanza_id: "3EB0TARGET",
+        participant: "111@s.whatsapp.net",
+        quoted_text: "original",
+    }
+    let encoded = encode_context_info(ctx.clone())
+    let list = fields_of(encoded.clone())
+    assert list.len() == 3
+    if list.len() == 3 {
+        assert list[0].number == CONTEXT_STANZA_ID
+        assert list[0].wire == zapfast_ui.wa_proto.WIRE_LEN
+        assert std.bytes.eq(list[0].bytes.view_of(), b"3EB0TARGET")
+        assert list[1].number == CONTEXT_PARTICIPANT
+        assert std.bytes.eq(list[1].bytes.view_of(), b"111@s.whatsapp.net")
+        assert list[2].number == CONTEXT_QUOTED_MESSAGE
+        let quoted = zapfast_ui.wa_proto.decode_message(list[2].bytes.view_of())
+            ?? zapfast_ui.wa_proto.Message {}
+        assert quoted.conversation == "original"
+    }
+}
+
+test "reply message wraps extended text with its context info" {
+    let ctx = ReplyContext {
+        stanza_id: "3EB0TARGET",
+        participant: "111@s.whatsapp.net",
+        quoted_text: "original",
+    }
+    let encoded = reply_message("my reply", ctx.clone())
+    let message = fields_of(encoded.clone())
+    assert message.len() == 1
+    if message.len() == 1 {
+        assert message[0].number == MSG_EXTENDED_TEXT
+        let extended = fields_of(message[0].bytes.clone())
+        assert extended.len() == 2
+        if extended.len() == 2 {
+            assert extended[0].number == EXTENDED_TEXT
+            assert std.bytes.eq(extended[0].bytes.view_of(), b"my reply")
+            assert extended[1].number == EXTENDED_CONTEXT_INFO
+            let context = fields_of(extended[1].bytes.clone())
+            assert context.len() == 3
+            if context.len() == 3 {
+                assert context[0].number == CONTEXT_STANZA_ID
+                assert std.bytes.eq(context[0].bytes.view_of(), b"3EB0TARGET")
+            }
+        }
+    }
+}
+
+test "reaction message carries key and emoji" {
+    let encoded = reaction_message("3EB0TARGET", "👍", true)
+    let message = fields_of(encoded.clone())
+    assert message.len() == 1
+    if message.len() == 1 {
+        assert message[0].number == MSG_REACTION_MESSAGE
+        let reaction = fields_of(message[0].bytes.clone())
+        assert reaction.len() == 2
+        if reaction.len() == 2 {
+            assert reaction[0].number == REACTION_KEY
+            let key = zapfast_ui.wa_proto.decode_message_key(reaction[0].bytes.view_of())
+                ?? zapfast_ui.wa_proto.MessageKey {}
+            assert key.id == "3EB0TARGET"
+            assert key.from_me
+            assert reaction[1].number == REACTION_TEXT
+            assert std.bytes.eq(reaction[1].bytes.view_of(), "👍")
+        }
+    }
+}
+
+test "edit message sets protocol type and edited conversation" {
+    let encoded = edit_message("3EB0TARGET", "corrected")
+    let message = fields_of(encoded.clone())
+    assert message.len() == 1
+    if message.len() == 1 {
+        assert message[0].number == MSG_PROTOCOL_MESSAGE
+        let protocol = fields_of(message[0].bytes.clone())
+        assert protocol.len() == 3
+        if protocol.len() == 3 {
+            assert protocol[0].number == PROTOCOL_KEY
+            let key = zapfast_ui.wa_proto.decode_message_key(protocol[0].bytes.view_of())
+                ?? zapfast_ui.wa_proto.MessageKey {}
+            assert key.id == "3EB0TARGET"
+            assert key.from_me
+            assert protocol[1].number == PROTOCOL_TYPE
+            assert protocol[1].varint == 14
+            assert protocol[2].number == PROTOCOL_EDITED_MESSAGE
+            let edited = zapfast_ui.wa_proto.decode_message(protocol[2].bytes.view_of())
+                ?? zapfast_ui.wa_proto.Message {}
+            assert edited.conversation == "corrected"
+        }
+    }
+}
+
+test "revoke message sets protocol type zero and key" {
+    let encoded = revoke_message("3EB0TARGET", false)
+    let message = fields_of(encoded.clone())
+    assert message.len() == 1
+    if message.len() == 1 {
+        assert message[0].number == MSG_PROTOCOL_MESSAGE
+        let protocol = fields_of(message[0].bytes.clone())
+        assert protocol.len() == 2
+        if protocol.len() == 2 {
+            assert protocol[0].number == PROTOCOL_KEY
+            let key = zapfast_ui.wa_proto.decode_message_key(protocol[0].bytes.view_of())
+                ?? zapfast_ui.wa_proto.MessageKey {}
+            assert key.id == "3EB0TARGET"
+            assert !key.from_me
+            assert protocol[1].number == PROTOCOL_TYPE
+            assert protocol[1].varint == 0
+        }
+    }
+}
+
+test "poll creation encodes question, options and selectable count" {
+    let options: Vec<str> = ["Red", "Green"]
+    let single = poll_create_message("Favorite?", options.clone(), 1)
+    let single_fields = fields_of(single.clone())
+    assert single_fields.len() == 1
+    if single_fields.len() == 1 {
+        assert single_fields[0].number == MSG_POLL_CREATION_MESSAGE_V3
+        let poll = fields_of(single_fields[0].bytes.clone())
+        assert poll.len() == 5
+        if poll.len() == 5 {
+            assert poll[0].number == POLL_NAME
+            assert std.bytes.eq(poll[0].bytes.view_of(), b"Favorite?")
+            assert poll[1].number == POLL_OPTIONS
+            let first = fields_of(poll[1].bytes.clone())
+            assert first.len() == 1
+            if first.len() == 1 {
+                assert first[0].number == POLL_OPTION_NAME
+                assert std.bytes.eq(first[0].bytes.view_of(), b"Red")
+            }
+            assert poll[2].number == POLL_OPTIONS
+            let second = fields_of(poll[2].bytes.clone())
+            assert second.len() == 1
+            if second.len() == 1 {
+                assert std.bytes.eq(second[0].bytes.view_of(), b"Green")
+            }
+            assert poll[3].number == POLL_SELECTABLE_OPTIONS_COUNT
+            assert poll[3].varint == 1
+            assert poll[4].number == POLL_CONTENT_TYPE
+            assert poll[4].varint == 1
+        }
+    }
+
+    let multi = poll_create_message("Favorite?", options.clone(), 2)
+    let multi_fields = fields_of(multi.clone())
+    assert multi_fields.len() == 1
+    if multi_fields.len() == 1 {
+        assert multi_fields[0].number == MSG_POLL_CREATION_MESSAGE
+    }
+}
+
+test "poll vote encodes key, selected indexes and timestamp" {
+    let encoded = poll_vote_message("3EB0POLL", [0, 2], 1_700_000_000_123)
+    let message = fields_of(encoded.clone())
+    assert message.len() == 1
+    if message.len() == 1 {
+        assert message[0].number == MSG_POLL_UPDATE_MESSAGE
+        let update = fields_of(message[0].bytes.clone())
+        assert update.len() == 3
+        if update.len() == 3 {
+            assert update[0].number == POLL_UPDATE_KEY
+            let key = zapfast_ui.wa_proto.decode_message_key(update[0].bytes.view_of())
+                ?? zapfast_ui.wa_proto.MessageKey {}
+            assert key.id == "3EB0POLL"
+            assert !key.from_me
+            assert update[1].number == POLL_UPDATE_VOTE
+            let vote = fields_of(update[1].bytes.clone())
+            assert vote.len() == 2
+            if vote.len() == 2 {
+                assert vote[0].number == POLL_VOTE_SELECTED_OPTIONS
+                assert vote[0].bytes.len() == 8
+                assert vote[0].bytes[7] == 0
+                assert vote[1].number == POLL_VOTE_SELECTED_OPTIONS
+                assert vote[1].bytes.len() == 8
+                assert vote[1].bytes[7] == 2
+            }
+            assert update[2].number == POLL_UPDATE_SENDER_TIMESTAMP_MS
+            assert update[2].varint == 1_700_000_000_123
+        }
+    }
+}

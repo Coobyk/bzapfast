@@ -1,0 +1,598 @@
+//! WhatsApp group-management wire protocol (IQ node builders and parsers).
+//!
+//! Ports the group-management subset of whatsapp-rust's
+//! `wacore/src/iq/groups.rs`: fetching group metadata, creating a group,
+//! adding, removing, promoting and demoting participants, leaving a group,
+//! and resetting a group's invite code. Nodes are built and read through
+//! `zapfast_ui.wa_binary`.
+
+namespace zapfast_ui.wa_group
+
+/// IQ namespace for group operations.
+pub const GROUP_IQ_NAMESPACE: str = "w:g2"
+
+/// The group JID server, used as the recipient of group-management IQ stanzas
+/// that act on the account's groups rather than a single group.
+pub const GROUP_SERVER: str = "g.us"
+
+/// A participant as a group's metadata reports it.
+pub struct GroupParticipant {
+    pub jid: str = ""
+    /// `"admin"`, `"superadmin"`, or empty for an ordinary member.
+    pub admin: str = ""
+    pub display_name: str = ""
+}
+
+/// A group's metadata as parsed from a `<group>` (or `<community>`) node.
+pub struct GroupMetadata {
+    pub jid: str = ""
+    pub subject: str = ""
+    pub description: str = ""
+    pub participants: Vec<GroupParticipant> = []
+    pub announce: bool = false
+    pub locked: bool = false
+    pub invite_code: str = ""
+    pub is_parent: bool = false
+    pub is_default_subgroup: bool = false
+}
+
+/// One participant named in a membership-change request or response.
+pub struct GroupMemberChange {
+    pub jid: str = ""
+    pub admin: str = ""
+}
+
+fn attr_value(node: zapfast_ui.wa_binary.Node, key: str) -> Option<str> {
+    for attr in node.attrs.clone() {
+        if attr.key == key {
+            return Option.Some(attr.value.clone())
+        }
+    }
+    Option.None
+}
+
+fn attr_is_true(node: zapfast_ui.wa_binary.Node, key: str) -> bool {
+    if attr_value(node, key) is .Some(value) {
+        return value == "true" || value == "1"
+    }
+    false
+}
+
+fn child_node(node: zapfast_ui.wa_binary.Node, tag: str) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        return Option.Some(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+fn children_with_tag(node: zapfast_ui.wa_binary.Node, tag: str) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => {
+                for child in children {
+                    if child.tag == tag {
+                        out.push(child.clone())
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+fn has_child(node: zapfast_ui.wa_binary.Node, tag: str) -> bool {
+    child_node(node, tag).is_some()
+}
+
+fn node_text(node: zapfast_ui.wa_binary.Node) -> str {
+    if node.content is .Some(inner) {
+        match inner {
+            zapfast_ui.wa_binary.NodeContent.String(text) => return text.clone(),
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => {
+                return std.bytes.to_str(bytes.view_of()) ?? ""
+            }
+            _ => (),
+        }
+    }
+    ""
+}
+
+fn iq_node(request_id: str, iq_type: str, to: str, children: Vec<zapfast_ui.wa_binary.Node>) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: GROUP_IQ_NAMESPACE },
+            zapfast_ui.wa_binary.Attr { key: "type", value: iq_type.clone() },
+            zapfast_ui.wa_binary.Attr { key: "to", value: to.clone() },
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(children.clone())),
+    }
+}
+
+fn participant_nodes(jids: Vec<str>) -> Vec<zapfast_ui.wa_binary.Node> {
+    let out: Vec<zapfast_ui.wa_binary.Node> = []
+    for jid in jids {
+        out.push(zapfast_ui.wa_binary.Node {
+            tag: "participant",
+            attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: jid.clone() }],
+            content: .None,
+        })
+    }
+    out
+}
+
+fn participant_change_iq(
+    request_id: str,
+    group_jid: str,
+    action: str,
+    jids: Vec<str>,
+) -> zapfast_ui.wa_binary.Node {
+    let action_node = zapfast_ui.wa_binary.Node {
+        tag: action.clone(),
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(participant_nodes(jids))),
+    }
+    iq_node(request_id, "set", group_jid, [action_node])
+}
+
+/// Builds the IQ that asks for one group's metadata.
+///
+/// `<iq xmlns="w:g2" type="get" to="{group_jid}" id="{request_id}">
+///    <query request="interactive"/>
+///  </iq>`
+pub fn build_metadata_query(request_id: str, group_jid: str) -> zapfast_ui.wa_binary.Node {
+    let query = zapfast_ui.wa_binary.Node {
+        tag: "query",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "request", value: "interactive" }],
+        content: .None,
+    }
+    iq_node(request_id, "get", group_jid, [query])
+}
+
+fn parse_participant(node: zapfast_ui.wa_binary.Node) -> GroupParticipant {
+    let jid = attr_value(node.clone(), "jid".clone()) ?? ""
+    let admin = attr_value(node.clone(), "type".clone()) ?? ""
+    let display_name = if attr_value(node.clone(), "display_name".clone()) is .Some(name) {
+        name
+    } else if attr_value(node.clone(), "notify".clone()) is .Some(name) {
+        name
+    } else {
+        ""
+    }
+    GroupParticipant { jid: jid, admin: admin, display_name: display_name }
+}
+
+fn parse_metadata_node(group: zapfast_ui.wa_binary.Node) -> GroupMetadata {
+    let jid = attr_value(group.clone(), "id".clone()) ?? ""
+    let subject = attr_value(group.clone(), "subject".clone()) ?? ""
+
+    let description = ""
+    if child_node(group.clone(), "description".clone()) is .Some(desc_node) {
+        if child_node(desc_node.clone(), "body".clone()) is .Some(body) {
+            description = node_text(body)
+        } else {
+            description = node_text(desc_node)
+        }
+    }
+
+    let invite_code = ""
+    if child_node(group.clone(), "invite_code".clone()) is .Some(code_node) {
+        invite_code = node_text(code_node)
+    } else if child_node(group.clone(), "invite".clone()) is .Some(invite_node) {
+        invite_code = attr_value(invite_node, "code".clone()) ?? ""
+    }
+
+    let announce = attr_is_true(group.clone(), "announce".clone())
+        || has_child(group.clone(), "announcement".clone())
+    let locked = attr_is_true(group.clone(), "lock".clone())
+        || attr_is_true(group.clone(), "locked".clone())
+        || has_child(group.clone(), "locked".clone())
+    let is_parent = has_child(group.clone(), "parent".clone())
+    let is_default_subgroup = attr_is_true(group.clone(), "default_sub_group".clone())
+        || has_child(group.clone(), "default_sub_group".clone())
+
+    let participants: Vec<GroupParticipant> = []
+    for participant in children_with_tag(group.clone(), "participant".clone()) {
+        participants.push(parse_participant(participant))
+    }
+
+    GroupMetadata {
+        jid: jid,
+        subject: subject,
+        description: description,
+        participants: participants,
+        announce: announce,
+        locked: locked,
+        invite_code: invite_code,
+        is_parent: is_parent,
+        is_default_subgroup: is_default_subgroup,
+    }
+}
+
+fn group_child(node: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
+    if node.tag == "group" || node.tag == "community" {
+        return Option.Some(node.clone())
+    }
+    if child_node(node.clone(), "group".clone()) is .Some(group) {
+        return Option.Some(group)
+    }
+    child_node(node, "community".clone())
+}
+
+/// Parses a group-metadata response into a `GroupMetadata`.
+///
+/// Accepts either the `<iq>` wrapper or the `<group>`/`<community>` node itself.
+pub fn parse_metadata_response(node: zapfast_ui.wa_binary.Node) -> Option<GroupMetadata> {
+    if group_child(node) is .Some(group) {
+        return Option.Some(parse_metadata_node(group))
+    }
+    Option.None
+}
+
+/// Builds the IQ that creates a group with `subject` and the given members.
+pub fn build_create_group(request_id: str, subject: str, participants: Vec<str>) -> zapfast_ui.wa_binary.Node {
+    let group = zapfast_ui.wa_binary.Node {
+        tag: "group",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "subject", value: subject.clone() }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(participant_nodes(participants))),
+    }
+    let create = zapfast_ui.wa_binary.Node {
+        tag: "create",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "subject", value: subject.clone() }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([group])),
+    }
+    iq_node(request_id, "set", "s.whatsapp.net", [create])
+}
+
+/// Parses a group-creation response into the new group's JID and metadata.
+pub fn parse_create_group_response(node: zapfast_ui.wa_binary.Node) -> Option<(str, GroupMetadata)> {
+    if group_child(node) is .Some(group) {
+        let metadata = parse_metadata_node(group)
+        if metadata.jid.is_empty() {
+            return Option.None
+        }
+        return Option.Some((metadata.jid.clone(), metadata))
+    }
+    Option.None
+}
+
+/// Builds the IQ that adds participants to a group.
+pub fn build_add_participants(
+    request_id: str,
+    group_jid: str,
+    jids: Vec<str>,
+) -> zapfast_ui.wa_binary.Node {
+    participant_change_iq(request_id, group_jid, "add", jids)
+}
+
+/// Builds the IQ that removes participants from a group.
+pub fn build_remove_participants(
+    request_id: str,
+    group_jid: str,
+    jids: Vec<str>,
+) -> zapfast_ui.wa_binary.Node {
+    participant_change_iq(request_id, group_jid, "remove", jids)
+}
+
+/// Builds the IQ that promotes participants to admin.
+pub fn build_promote(request_id: str, group_jid: str, jids: Vec<str>) -> zapfast_ui.wa_binary.Node {
+    participant_change_iq(request_id, group_jid, "promote", jids)
+}
+
+/// Builds the IQ that demotes participants from admin.
+pub fn build_demote(request_id: str, group_jid: str, jids: Vec<str>) -> zapfast_ui.wa_binary.Node {
+    participant_change_iq(request_id, group_jid, "demote", jids)
+}
+
+/// Builds the IQ that leaves a group.
+pub fn build_leave_group(request_id: str, group_jid: str) -> zapfast_ui.wa_binary.Node {
+    let group = zapfast_ui.wa_binary.Node {
+        tag: "group",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "id", value: group_jid.clone() }],
+        content: .None,
+    }
+    let leave = zapfast_ui.wa_binary.Node {
+        tag: "leave",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([group])),
+    }
+    iq_node(request_id, "set", GROUP_SERVER, [leave])
+}
+
+/// Builds the IQ that resets (revokes and regenerates) a group's invite code.
+pub fn build_invite_code_reset(request_id: str, group_jid: str) -> zapfast_ui.wa_binary.Node {
+    let reset = zapfast_ui.wa_binary.Node { tag: "reset", attrs: [], content: .None }
+    let invite = zapfast_ui.wa_binary.Node {
+        tag: "invite",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([reset])),
+    }
+    iq_node(request_id, "set", group_jid, [invite])
+}
+
+/// Parses the invite code from an invite response.
+///
+/// Accepts an `<invite code="..."/>`, an `<invite_code>` text child, or the
+/// `<iq>` wrapper around either.
+pub fn parse_invite_code(node: zapfast_ui.wa_binary.Node) -> Option<str> {
+    if node.tag == "invite" {
+        if attr_value(node.clone(), "code".clone()) is .Some(code) {
+            if !code.is_empty() {
+                return Option.Some(code)
+            }
+        }
+    }
+    if child_node(node.clone(), "invite".clone()) is .Some(invite) {
+        if attr_value(invite.clone(), "code".clone()) is .Some(code) {
+            if !code.is_empty() {
+                return Option.Some(code)
+            }
+        }
+        if child_node(invite, "code".clone()) is .Some(code_node) {
+            let code = node_text(code_node)
+            if !code.is_empty() {
+                return Option.Some(code)
+            }
+        }
+    }
+    if child_node(node.clone(), "invite_code".clone()) is .Some(code_node) {
+        let code = node_text(code_node)
+        if !code.is_empty() {
+            return Option.Some(code)
+        }
+    }
+    if attr_value(node.clone(), "code".clone()) is .Some(code) {
+        if !code.is_empty() {
+            return Option.Some(code)
+        }
+    }
+    Option.None
+}
+
+test "metadata query carries namespace, group target and query child" {
+    let iq = build_metadata_query("req-1".clone(), "123@g.us".clone())
+    assert iq.tag == "iq"
+    assert attr_value(iq.clone(), "xmlns".clone()) is .Some("w:g2")
+    assert attr_value(iq.clone(), "type".clone()) is .Some("get")
+    assert attr_value(iq.clone(), "to".clone()) is .Some("123@g.us")
+    assert attr_value(iq.clone(), "id".clone()) is .Some("req-1")
+    assert has_child(iq.clone(), "query".clone())
+}
+
+test "metadata response parses subject, participants, description and flags" {
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "group",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "id", value: "123@g.us" },
+                    zapfast_ui.wa_binary.Attr { key: "subject", value: "Friends" },
+                    zapfast_ui.wa_binary.Attr { key: "announce", value: "true" },
+                    zapfast_ui.wa_binary.Attr { key: "lock", value: "true" },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "participant",
+                        attrs: [
+                            zapfast_ui.wa_binary.Attr { key: "jid", value: "1@s.whatsapp.net" },
+                            zapfast_ui.wa_binary.Attr { key: "type", value: "admin" },
+                        ],
+                        content: .None,
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "participant",
+                        attrs: [
+                            zapfast_ui.wa_binary.Attr { key: "jid", value: "2@s.whatsapp.net" },
+                            zapfast_ui.wa_binary.Attr { key: "type", value: "superadmin" },
+                        ],
+                        content: .None,
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "participant",
+                        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "3@s.whatsapp.net" }],
+                        content: .None,
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "description",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                            zapfast_ui.wa_binary.Node {
+                                tag: "body",
+                                attrs: [],
+                                content: .Some(zapfast_ui.wa_binary.NodeContent.String("Hello group")),
+                            },
+                        ])),
+                    },
+                    zapfast_ui.wa_binary.Node {
+                        tag: "invite_code",
+                        attrs: [],
+                        content: .Some(zapfast_ui.wa_binary.NodeContent.String("ABC123")),
+                    },
+                    zapfast_ui.wa_binary.Node { tag: "parent", attrs: [], content: .None },
+                ])),
+            },
+        ])),
+    }
+    let parsed = parse_metadata_response(response)
+    assert parsed.is_some()
+    match parsed {
+        .Some(meta) => {
+            assert meta.jid == "123@g.us"
+            assert meta.subject == "Friends"
+            assert meta.description == "Hello group"
+            assert meta.participants.len() == 3
+            assert meta.participants[0].jid == "1@s.whatsapp.net"
+            assert meta.participants[0].admin == "admin"
+            assert meta.participants[1].admin == "superadmin"
+            assert meta.participants[2].admin == ""
+            assert meta.announce
+            assert meta.locked
+            assert meta.invite_code == "ABC123"
+            assert meta.is_parent
+            assert !meta.is_default_subgroup
+        }
+        .None => ()
+    }
+}
+
+test "metadata response reads reference child markers" {
+    let group = zapfast_ui.wa_binary.Node {
+        tag: "group",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "id", value: "456@g.us" },
+            zapfast_ui.wa_binary.Attr { key: "subject", value: "Team" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node { tag: "announcement", attrs: [], content: .None },
+            zapfast_ui.wa_binary.Node { tag: "locked", attrs: [], content: .None },
+            zapfast_ui.wa_binary.Node { tag: "default_sub_group", attrs: [], content: .None },
+        ])),
+    }
+    let parsed = parse_metadata_response(group)
+    assert parsed.is_some()
+    match parsed {
+        .Some(meta) => {
+            assert meta.announce
+            assert meta.locked
+            assert meta.is_default_subgroup
+            assert !meta.is_parent
+        }
+        .None => ()
+    }
+}
+
+test "create group builds create with participants and subject" {
+    let iq = build_create_group(
+        "req-2".clone(),
+        "Friends".clone(),
+        ["1@s.whatsapp.net".clone(), "2@s.whatsapp.net".clone()],
+    )
+    assert attr_value(iq.clone(), "xmlns".clone()) is .Some("w:g2")
+    assert attr_value(iq.clone(), "type".clone()) is .Some("set")
+    assert attr_value(iq.clone(), "id".clone()) is .Some("req-2")
+    if child_node(iq.clone(), "create".clone()) is .Some(create) {
+        assert attr_value(create.clone(), "subject".clone()) is .Some("Friends")
+        if child_node(create, "group".clone()) is .Some(group) {
+            assert attr_value(group.clone(), "subject".clone()) is .Some("Friends")
+            let participants = children_with_tag(group, "participant".clone())
+            assert participants.len() == 2
+            assert attr_value(participants[0].clone(), "jid".clone()) is .Some("1@s.whatsapp.net")
+            assert attr_value(participants[1].clone(), "jid".clone()) is .Some("2@s.whatsapp.net")
+        }
+    }
+}
+
+test "parse create group response returns jid and metadata" {
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "group",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "id", value: "789@g.us" },
+                    zapfast_ui.wa_binary.Attr { key: "subject", value: "New Group" },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                    zapfast_ui.wa_binary.Node {
+                        tag: "participant",
+                        attrs: [zapfast_ui.wa_binary.Attr { key: "jid", value: "1@s.whatsapp.net" }],
+                        content: .None,
+                    },
+                ])),
+            },
+        ])),
+    }
+    let parsed = parse_create_group_response(response)
+    assert parsed.is_some()
+    match parsed {
+        .Some(result) => {
+            assert result.0 == "789@g.us"
+            assert result.1.subject == "New Group"
+            assert result.1.participants.len() == 1
+        }
+        .None => ()
+    }
+}
+
+test "participant change IQs share the set shape" {
+    let add = build_add_participants(
+        "req-3".clone(),
+        "123@g.us".clone(),
+        ["1@s.whatsapp.net".clone()],
+    )
+    assert attr_value(add.clone(), "type".clone()) is .Some("set")
+    assert attr_value(add.clone(), "to".clone()) is .Some("123@g.us")
+    assert has_child(add.clone(), "add".clone())
+
+    let remove = build_remove_participants(
+        "req-4".clone(),
+        "123@g.us".clone(),
+        ["1@s.whatsapp.net".clone()],
+    )
+    assert has_child(remove.clone(), "remove".clone())
+
+    let promote = build_promote(
+        "req-5".clone(),
+        "123@g.us".clone(),
+        ["1@s.whatsapp.net".clone()],
+    )
+    assert has_child(promote.clone(), "promote".clone())
+
+    let demote = build_demote(
+        "req-6".clone(),
+        "123@g.us".clone(),
+        ["1@s.whatsapp.net".clone()],
+    )
+    assert has_child(demote.clone(), "demote".clone())
+}
+
+test "leave group targets the group server with group id child" {
+    let iq = build_leave_group("req-7".clone(), "123@g.us".clone())
+    assert attr_value(iq.clone(), "xmlns".clone()) is .Some("w:g2")
+    assert attr_value(iq.clone(), "type".clone()) is .Some("set")
+    assert attr_value(iq.clone(), "to".clone()) is .Some("g.us")
+    if child_node(iq.clone(), "leave".clone()) is .Some(leave) {
+        if child_node(leave, "group".clone()) is .Some(group) {
+            assert attr_value(group, "id".clone()) is .Some("123@g.us")
+        }
+    }
+}
+
+test "invite reset and invite code parsing" {
+    let iq = build_invite_code_reset("req-8".clone(), "123@g.us".clone())
+    assert attr_value(iq.clone(), "type".clone()) is .Some("set")
+    assert attr_value(iq.clone(), "to".clone()) is .Some("123@g.us")
+    if child_node(iq.clone(), "invite".clone()) is .Some(invite) {
+        assert has_child(invite, "reset".clone())
+    }
+
+    let response = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "invite",
+                attrs: [zapfast_ui.wa_binary.Attr { key: "code", value: "XYZ987" }],
+                content: .None,
+            },
+        ])),
+    }
+    let code = parse_invite_code(response)
+    assert code is .Some("XYZ987")
+    assert parse_invite_code(zapfast_ui.wa_binary.Node { tag: "iq", attrs: [], content: .None }).is_none()
+}
