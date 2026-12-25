@@ -8,14 +8,18 @@ Blood bridge process have been removed.
 
 ```sh
 cd blood && blood build -o /tmp/zapfast-ui
-ZAPFAST_BRIDGE_DIR=/tmp/zapfast-blood /tmp/zapfast-ui
+/tmp/zapfast-ui
 ```
 
 Pass `--mock` for the offline demo account:
 
 ```sh
-ZAPFAST_BRIDGE_DIR=/tmp/zapfast-blood /tmp/zapfast-ui --mock
+/tmp/zapfast-ui --mock
 ```
+
+Account keys, saved chats and downloaded media live in the platform data
+directory (`$XDG_DATA_HOME/zapfast`, `%APPDATA%\ZapFast`, or
+`~/.local/share/zapfast`). `ZAPFAST_DATA_DIR` overrides it.
 
 If the Blood cache is not writable, point `XDG_CACHE_HOME` at a temp folder
 for the `blood` commands. Some setups also need `BLOOD_CC` to a clang wrapper
@@ -23,8 +27,8 @@ that drops `-fno-gnu-inline-asm`, which `pkg/ui`'s Linux C sources need.
 
 Environment:
 
-- `ZAPFAST_BRIDGE_DIR` — folder for the event/command files, persisted chats
-  and downloaded media (default: `/tmp/zapfast-blood`).
+- `ZAPFAST_DATA_DIR` — override the data directory for the device keys,
+  event/command queue files, persisted chats and downloaded media.
 
 ## Layout
 
