@@ -1,19 +1,20 @@
 # ZapFast's Blood frontend
 
-A native [Blood](https://blood-lang.org) window that draws ZapFast and talks
-to the Blood bridge (`blood-bridge`) through `zapfast-bridge`'s NDJSON
-protocol. Both the window and the bridge are Blood: the Rust crate has been
-removed.
+A native [Blood](https://blood-lang.org) window that draws ZapFast and runs
+the WhatsApp protocol in the same binary. The Rust crate and the separate
+Blood bridge process have been removed.
 
 ## Run
 
 ```sh
-# Build the Blood bridge (serves the mock account over the NDJSON files).
-cd blood-bridge && blood build zapfast_bridge.main -o /tmp/zapfast-bridge
+cd blood && blood build -o /tmp/zapfast-ui
+ZAPFAST_BRIDGE_DIR=/tmp/zapfast-blood /tmp/zapfast-ui
+```
 
-# Build and run the Blood window (Blood 0.0.20).
-cd ../blood && blood build -o /tmp/zapfast-ui
-ZAPFAST_BRIDGE=/tmp/zapfast-bridge /tmp/zapfast-ui
+Pass `--mock` for the offline demo account:
+
+```sh
+ZAPFAST_BRIDGE_DIR=/tmp/zapfast-blood /tmp/zapfast-ui --mock
 ```
 
 If the Blood cache is not writable, point `XDG_CACHE_HOME` at a temp folder
@@ -22,11 +23,8 @@ that drops `-fno-gnu-inline-asm`, which `pkg/ui`'s Linux C sources need.
 
 Environment:
 
-- `ZAPFAST_BRIDGE` — path to the bridge binary (default: `zapfast-bridge` on
-  `PATH`).
-- `ZAPFAST_BRIDGE_ARGS` — space-separated arguments for it (e.g. `--mock`).
-- `ZAPFAST_BRIDGE_DIR` — folder with `events.ndjson` and `commands.ndjson`
-  (default: `<tmp>/zapfast-blood`).
+- `ZAPFAST_BRIDGE_DIR` — folder for the event/command files, persisted chats
+  and downloaded media (default: `/tmp/zapfast-blood`).
 
 ## Layout
 
