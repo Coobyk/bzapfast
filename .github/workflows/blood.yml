@@ -1,0 +1,78 @@
+name: Blood
+
+# Builds and tests the Blood frontend and bridge on every push to main (and
+# on the blood-frontend branch while the rewrite is in review).
+on:
+  push:
+    branches: [main, blood-frontend]
+  pull_request:
+    paths:
+      - blood/**
+      - blood-bridge/**
+      - workspace.blood
+      - .github/workflows/blood.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    name: Build and test (Blood)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: "0.0.20"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang libclang-dev cmake perl \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libasound2-dev libpipewire-0.3-dev
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # pkg/ui's C sources emit GNU inline asm; Blood passes
+      # -fno-gnu-inline-asm by default, so hand clang a wrapper that drops it
+      # and enables GNU asm instead.
+      - name: Set C compiler wrapper
+        run: |
+          cat > "$RUNNER_TEMP/bloodcc" <<'EOF'
+          #!/bin/sh
+          args=""
+          for a in "$@"; do
+            case "$a" in
+              -fno-gnu-inline-asm) ;;
+              *) args="$args $a" ;;
+            esac
+          done
+          exec /usr/bin/clang -fgnu-inline-asm $args
+          EOF
+          chmod +x "$RUNNER_TEMP/bloodcc"
+          echo "BLOOD_CC=$RUNNER_TEMP/bloodcc" >> "$GITHUB_ENV"
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build bridge
+        working-directory: blood-bridge
+        run: blood build zapfast_bridge.main -o zapfast-bridge
+
+      - name: Build UI
+        working-directory: blood
+        run: blood build -o zapfast-ui
