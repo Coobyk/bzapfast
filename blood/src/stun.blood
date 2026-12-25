@@ -330,7 +330,9 @@ pub fn classify_allocate(packet: [u8]) -> AllocateOutcome {
             if parse_xor_mapped(packet) is .Some(addr) {
                 return AllocateOutcome.Allocated { address: addr.0, port: addr.1 }
             }
-            return AllocateOutcome.Failed { code: 0 }
+            // A success without a mapped address still allocated the relay
+            // path; the transport keeps the connected relay socket.
+            return AllocateOutcome.Allocated { address: "", port: 0 }
         }
         if kind == MSG_ALLOCATE_ERROR {
             let code = parse_error_code(packet) ?? 0
@@ -358,6 +360,148 @@ pub fn binding_success(packet: [u8]) -> Option<(str, u16)> {
         }
     }
     Option.None
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp APK STUN Allocate
+// ---------------------------------------------------------------------------
+
+/// Relay token attribute.
+pub const ATTR_RELAY_TOKEN: u16 = 0x4000
+/// `wa.voip.StreamDescriptors` attribute.
+pub const ATTR_STREAM_DESCRIPTORS: u16 = 0x4024
+/// `wa.voip.SenderSubscriptions` attribute.
+pub const ATTR_SENDER_SUBSCRIPTIONS_V2: u16 = 0x4025
+
+priv fn pb_varint(mut out: Vec<u8>, value: u64) {
+    let remaining = value
+    loop {
+        let byte = (remaining & 0x7f).to_u8()
+        remaining = remaining >> 7
+        if remaining == 0 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+    }
+}
+
+priv fn pb_tag(mut out: Vec<u8>, field: u64, wire: u64) {
+    pb_varint(mut out, (field << 3) | wire)
+}
+
+priv fn pb_len_delim(mut out: Vec<u8>, field: u64, bytes: [u8]) {
+    pb_tag(mut out, field, 2)
+    pb_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+/// Protobuf zigzag encoding for signed varints.
+pub fn pb_zigzag(value: i64) -> u64 {
+    if value >= 0 {
+        value.to_u64() * 2
+    } else {
+        (-value).to_u64() * 2 - 1
+    }
+}
+
+/// `wa.voip.SenderSubscriptions` (APK STUN attr 0x4025): one audio SSRC and
+/// an optional participant id.
+pub fn apk_sender_subscriptions(ssrc: u32, pid: Option<u32>) -> Vec<u8> {
+    let ssrc_layers: Vec<u8> = []
+    pb_tag(mut ssrc_layers, 1, 0)
+    pb_varint(mut ssrc_layers, pb_zigzag(ssrc.to_i64()))
+    if pid is .Some(value) {
+        let inner: Vec<u8> = []
+        pb_tag(mut inner, 1, 0)
+        pb_varint(mut inner, pb_zigzag(value.to_i64()))
+        pb_len_delim(mut inner, 2, std.bytes.of_str("audio").view_of())
+        pb_len_delim(mut ssrc_layers, 2, inner.view_of())
+    }
+    let ext: Vec<u8> = []
+    pb_len_delim(mut ext, 1, ssrc_layers.view_of())
+    let out: Vec<u8> = []
+    pb_len_delim(mut out, 1, ext.view_of())
+    out
+}
+
+/// `wa.voip.StreamDescriptors` (APK STUN attr 0x4024): one audio/Opus
+/// stream descriptor.
+pub fn apk_stream_descriptors(ssrc: u32) -> Vec<u8> {
+    let sd: Vec<u8> = []
+    pb_len_delim(mut sd, 1, std.bytes.of_str("audio").view_of())
+    pb_len_delim(mut sd, 2, std.bytes.of_str("OPUS").view_of())
+    pb_tag(mut sd, 3, 0)
+    pb_varint(mut sd, pb_zigzag(ssrc.to_i64()))
+    pb_tag(mut sd, 4, 0)
+    pb_varint(mut sd, 0)
+    let out: Vec<u8> = []
+    pb_len_delim(mut out, 1, sd.view_of())
+    out
+}
+
+/// A STUN request from raw attributes: header, attributes, optional
+/// MESSAGE-INTEGRITY and optional FINGERPRINT.
+pub fn encode_request(
+    msg_type: u16,
+    transaction: [u8; 12],
+    attrs: [u8],
+    integrity_key: Option<Vec<u8>>,
+    include_fingerprint: bool,
+) -> Vec<u8> {
+    let body: Vec<u8> = attrs.to_vec()
+    if integrity_key is .Some(key) {
+        let message = header(
+            msg_type,
+            (body.len() + MESSAGE_INTEGRITY_ATTR_LEN).to_u16(),
+            transaction,
+        )
+        message.push_bytes(body.view_of())
+        let mac = std.crypto.hmac_sha1(key.view_of(), message.view_of())
+        push_attr(mut body, ATTR_MESSAGE_INTEGRITY, mac.to_vec())
+    }
+    if include_fingerprint {
+        let message = header(msg_type, (body.len() + 8).to_u16(), transaction)
+        message.push_bytes(body.view_of())
+        let crc = std.hash.crc32(message.view_of()) ^ FINGERPRINT_XOR
+        let fp: Vec<u8> = []
+        push_u32_be(mut fp, crc)
+        push_attr(mut body, ATTR_FINGERPRINT, fp.view_of())
+    }
+    let out = header(msg_type, body.len().to_u16(), transaction)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// WhatsApp's Android STUN Allocate: the relay token (0x4000), sender
+/// subscriptions (0x4025), stream descriptors (0x4024) and MESSAGE-INTEGRITY.
+pub fn android_allocate_request(
+    transaction: [u8; 12],
+    relay_token: [u8],
+    ssrc: u32,
+    pid: Option<u32>,
+    integrity_key: [u8],
+    include_fingerprint: bool,
+) -> Vec<u8> {
+    let attrs: Vec<u8> = []
+    push_attr(mut attrs, ATTR_RELAY_TOKEN, relay_token)
+    push_attr(
+        mut attrs,
+        ATTR_SENDER_SUBSCRIPTIONS_V2,
+        apk_sender_subscriptions(ssrc, pid).view_of(),
+    )
+    push_attr(
+        mut attrs,
+        ATTR_STREAM_DESCRIPTORS,
+        apk_stream_descriptors(ssrc).view_of(),
+    )
+    encode_request(
+        MSG_ALLOCATE_REQUEST,
+        transaction,
+        attrs.view_of(),
+        Option.Some(integrity_key.to_vec()),
+        include_fingerprint,
+    )
 }
 
 test "binding requests carry the STUN magic and transaction" {
@@ -511,4 +655,58 @@ test "ICE binding checks carry role, priority and use-candidate" {
     assert attr_value(controlled.view_of(), ATTR_ICE_CONTROLLED) is .Some
     assert attr_value(controlled.view_of(), ATTR_USE_CANDIDATE) is .None
     assert response_matches(packet.view_of(), tx)
+}
+
+test "apk stream descriptors encode the audio Opus stream" {
+    let encoded = apk_stream_descriptors(1000)
+    assert encoded.len() == 20
+    assert encoded[0] == 0x0a && encoded[1] == 0x12
+    assert encoded[2] == 0x0a && encoded[3] == 0x05
+    assert (std.bytes.to_str(encoded[4..9].to_vec().view_of()) ?? "") == "audio"
+    assert encoded[9] == 0x12 && encoded[10] == 0x04
+    assert (std.bytes.to_str(encoded[11..15].to_vec().view_of()) ?? "") == "OPUS"
+    assert encoded[15] == 0x18
+    assert encoded[16] == 0xd0 && encoded[17] == 0x0f
+    assert encoded[18] == 0x20 && encoded[19] == 0x00
+}
+
+test "apk sender subscriptions encode the ssrc and optional pid" {
+    let with_pid = apk_sender_subscriptions(1000, Option.Some(7))
+    assert with_pid.len() == 18
+    assert with_pid[0] == 0x0a && with_pid[1] == 0x10
+    assert with_pid[2] == 0x0a && with_pid[3] == 0x0e
+    assert with_pid[4] == 0x08
+    assert with_pid[5] == 0xd0 && with_pid[6] == 0x0f
+    assert with_pid[7] == 0x12 && with_pid[8] == 0x09
+    assert with_pid[9] == 0x08 && with_pid[10] == 0x0e
+    assert (std.bytes.to_str(with_pid[13..18].to_vec().view_of()) ?? "") == "audio"
+    let unpaired = apk_sender_subscriptions(1000, Option.None)
+    assert unpaired.len() == 7
+    assert unpaired[0] == 0x0a && unpaired[1] == 0x05
+    assert apk_sender_subscriptions(1000, Option.None).len() < with_pid.len()
+    assert pb_zigzag(0) == 0
+    assert pb_zigzag(-1) == 1
+    assert pb_zigzag(-2) == 3
+    assert pb_zigzag(5) == 10
+}
+
+test "android allocate requests carry the token, descriptors and integrity" {
+    let tx: [u8; 12] = [2; 12]
+    let token: [u8] = [0xaa, 0xbb, 0xcc]
+    let key: [u8] = [0x11, 0x22, 0x33, 0x44]
+    let packet = android_allocate_request(tx, token, 1000, Option.Some(7), key, true)
+    if message_type(packet.view_of()) is .Some(kind) {
+        assert kind == MSG_ALLOCATE_REQUEST
+    } else {
+        assert false
+    }
+    let stored_token = attr_value(packet.view_of(), ATTR_RELAY_TOKEN) ?? []
+    assert std.bytes.eq(stored_token, token)
+    assert attr_value(packet.view_of(), ATTR_SENDER_SUBSCRIPTIONS_V2) is .Some
+    assert attr_value(packet.view_of(), ATTR_STREAM_DESCRIPTORS) is .Some
+    assert attr_value(packet.view_of(), ATTR_MESSAGE_INTEGRITY) is .Some
+    let fp = attr_value(packet.view_of(), ATTR_FINGERPRINT) ?? []
+    assert fp.len() == 4
+    let length = std.bytes.load_u16_be(packet.view_of(), 2).to_u64()
+    assert length + HEADER_LEN == packet.len()
 }

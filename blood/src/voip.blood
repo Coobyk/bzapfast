@@ -495,7 +495,13 @@ pub struct RelayEndpoint {
 /// The relay block from a call ack.
 pub struct RelayData {
     pub hbh_key: Option<Vec<u8>> = .None
+    /// The `<hbh_key>` content as it arrived (ASCII base64), which is the
+    /// STUN MESSAGE-INTEGRITY key.
+    pub hbh_key_ascii: Option<Vec<u8>> = .None
     pub relay_key: Option<Vec<u8>> = .None
+    /// The `<key>` content before base64 decoding; the STUN MESSAGE-INTEGRITY
+    /// key material.
+    pub relay_key_ascii: Option<Vec<u8>> = .None
     pub warp_mi_tag_len: Option<u32> = .None
     pub uuid: str = ""
     pub self_pid: Option<u32> = .None
@@ -799,11 +805,330 @@ pub fn token_to_ice_ufrag(token: [u8]) -> str {
     std.enc.base64_str(token, .Standard)
 }
 
+// ---------------------------------------------------------------------------
+// <relay> block parsing
+// ---------------------------------------------------------------------------
+
+const RELAY_MAX_TOKENS: u64 = 64
+const HEX_DIGITS: [str; 16] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+]
+
+priv fn relay_node_bytes(node: zapfast_ui.wa_binary.Node) -> Option<Vec<u8>> {
+    if node.content is .Some(content) {
+        match content {
+            zapfast_ui.wa_binary.NodeContent.Bytes(bytes) => return Option.Some(bytes.clone()),
+            zapfast_ui.wa_binary.NodeContent.String(text) => {
+                return Option.Some(std.bytes.of_str(text))
+            }
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+priv fn relay_node_children(node: zapfast_ui.wa_binary.Node) -> Vec<zapfast_ui.wa_binary.Node> {
+    if node.content is .Some(content) {
+        match content {
+            zapfast_ui.wa_binary.NodeContent.Nodes(children) => return children.clone(),
+            _ => (),
+        }
+    }
+    Vec.new<zapfast_ui.wa_binary.Node>()
+}
+
+priv fn relay_node_attr(node: zapfast_ui.wa_binary.Node, key: str) -> str {
+    for item in node.attrs.clone() {
+        if item.key == key {
+            return item.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn relay_attr_decimal(node: zapfast_ui.wa_binary.Node, key: str) -> Option<u32> {
+    let text = relay_node_attr(node, key)
+    if text.is_empty() {
+        return Option.None
+    }
+    Option.Some(std.num.parse_u32(text) ?? 0)
+}
+
+priv fn relay_child_content(
+    children: Vec<zapfast_ui.wa_binary.Node>,
+    tag: str,
+) -> Option<Vec<u8>> {
+    for child in children {
+        if child.tag == tag {
+            return relay_node_bytes(child)
+        }
+    }
+    Option.None
+}
+
+priv fn parse_token_table(children: Vec<zapfast_ui.wa_binary.Node>, tag: str) -> Vec<Vec<u8>> {
+    let tokens: Vec<Vec<u8>> = []
+    for child in children {
+        if child.tag != tag {
+            continue
+        }
+        if relay_node_bytes(child.clone()) is .Some(bytes) {
+            let at: u64 = if relay_attr_decimal(child.clone(), "id") is .Some(id) {
+                id.to_u64()
+            } else {
+                tokens.len()
+            }
+            if at >= RELAY_MAX_TOKENS {
+                continue
+            }
+            while tokens.len() <= at {
+                tokens.push(Vec.new<u8>())
+            }
+            tokens[at] = bytes
+        }
+    }
+    tokens
+}
+
+priv fn hex_group(value: u16) -> str {
+    let out = ""
+    let started = false
+    let shift: u64 = 12
+    let done = false
+    while !done {
+        let nibble = (value.to_u64() >> shift) & 0xf
+        if nibble != 0 || started {
+            started = true
+            out = "${out}${HEX_DIGITS[nibble]}"
+        }
+        if shift == 0 {
+            done = true
+        } else {
+            shift -= 4
+        }
+    }
+    if out.is_empty() {
+        "0"
+    } else {
+        out
+    }
+}
+
+priv fn parse_te2_address(bytes: [u8], protocol: u8) -> Option<RelayAddress> {
+    if bytes.len() == 6 {
+        let ipv4 = "${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}"
+        let port: u16 = bytes[4].to_u16() * 256 + bytes[5].to_u16()
+        return Option.Some(RelayAddress {
+            protocol: protocol,
+            ipv4: Option.Some(ipv4),
+            ipv6: Option.None,
+            port: port,
+        })
+    }
+    if bytes.len() == 18 {
+        let ipv6 = ""
+        let i: u64 = 0
+        while i < 16 {
+            let group: u16 = bytes[i].to_u16() * 256 + bytes[i + 1].to_u16()
+            if i > 0 {
+                ipv6 = "${ipv6}:"
+            }
+            ipv6 = "${ipv6}${hex_group(group)}"
+            i += 2
+        }
+        let port: u16 = bytes[16].to_u16() * 256 + bytes[17].to_u16()
+        return Option.Some(RelayAddress {
+            protocol: protocol,
+            ipv4: Option.None,
+            ipv6: Option.Some(ipv6),
+            port: port,
+        })
+    }
+    Option.None
+}
+
+priv fn parse_relay_endpoints(children: Vec<zapfast_ui.wa_binary.Node>) -> Vec<RelayEndpoint> {
+    let endpoints: Vec<RelayEndpoint> = []
+    for child in children {
+        if child.tag != "te2" {
+            continue
+        }
+        if relay_node_bytes(child.clone()) is .None {
+            continue
+        }
+        let bytes = relay_node_bytes(child.clone()) ?? []
+        let protocol = (relay_attr_decimal(child.clone(), "protocol") ?? 0).to_u8()
+        if parse_te2_address(bytes.view_of(), protocol) is .None {
+            continue
+        }
+        let address = parse_te2_address(bytes.view_of(), protocol) ?? RelayAddress {}
+        let relay_id = relay_attr_decimal(child.clone(), "relay_id") ?? 0
+        let relay_name = relay_node_attr(child.clone(), "relay_name")
+        let token_id = relay_attr_decimal(child.clone(), "token_id") ?? 0
+        let auth_token_id = relay_attr_decimal(child.clone(), "auth_token_id") ?? 0
+        let is_fna = relay_node_attr(child.clone(), "is_fna") == "1"
+        let c2r_rtt = relay_attr_decimal(child.clone(), "c2r_rtt")
+        let found: i64 = -1
+        let i: u64 = 0
+        while i < endpoints.len() {
+            if endpoints[i].relay_id == relay_id && endpoints[i].relay_name == relay_name {
+                found = i.to_i64()
+                break
+            }
+            i += 1
+        }
+        if found >= 0 {
+            let at = found.to_u64()
+            let existing = endpoints[at].clone()
+            let addresses = existing.addresses.clone()
+            addresses.push(address.clone())
+            endpoints[at] = RelayEndpoint {
+                relay_id: existing.relay_id,
+                relay_name: existing.relay_name.clone(),
+                token_id: existing.token_id,
+                auth_token_id: existing.auth_token_id,
+                is_fna: existing.is_fna,
+                ipv4_te2: if existing.ipv4_te2 is .None && address.ipv4 is .Some {
+                    Option.Some(bytes.clone())
+                } else {
+                    existing.ipv4_te2.clone()
+                },
+                addresses: addresses,
+                c2r_rtt_ms: if c2r_rtt is .Some(value) {
+                    Option.Some(value)
+                } else {
+                    existing.c2r_rtt_ms
+                },
+            }
+        } else {
+            let first_ipv4: Option<Vec<u8>> = if address.ipv4 is .Some {
+                Option.Some(bytes.clone())
+            } else {
+                Option.None
+            }
+            endpoints.push(RelayEndpoint {
+                relay_id: relay_id,
+                relay_name: relay_name,
+                token_id: token_id,
+                auth_token_id: auth_token_id,
+                is_fna: is_fna,
+                ipv4_te2: first_ipv4,
+                addresses: [address.clone()],
+                c2r_rtt_ms: c2r_rtt,
+            })
+        }
+    }
+    endpoints
+}
+
+/// Parses a `<relay>` node into its keying material, indexed token tables
+/// and `<te2>` endpoints.
+pub fn parse_relay_data(relay_node: zapfast_ui.wa_binary.Node) -> Option<RelayData> {
+    if relay_node.tag != "relay" {
+        return Option.None
+    }
+    let children = relay_node_children(relay_node.clone())
+    let key_bytes = relay_child_content(children.clone(), "key")
+    let hbh_key_bytes = relay_child_content(children.clone(), "hbh_key")
+    let mut_warp: Option<u32> = Option.None
+    if relay_child_content(children.clone(), "warp_mi_tag_len") is .Some(bytes) {
+        let text = std.bytes.to_str(bytes.view_of()) ?? ""
+        let length = std.num.parse_u32(text.trim()) ?? 0
+        if length > 0 {
+            mut_warp = Option.Some(length)
+        }
+    }
+    let hbh_key: Option<Vec<u8>> = if hbh_key_bytes is .Some(bytes) {
+        decode_hbh_key(bytes.view_of())
+    } else {
+        Option.None
+    }
+    let relay_key: Option<Vec<u8>> = if key_bytes is .Some(bytes) {
+        Option.Some(decode_relay_key_content(bytes.view_of()))
+    } else {
+        Option.None
+    }
+    Option.Some(RelayData {
+        hbh_key: hbh_key,
+        hbh_key_ascii: hbh_key_bytes,
+        relay_key: relay_key,
+        relay_key_ascii: key_bytes,
+        warp_mi_tag_len: mut_warp,
+        uuid: relay_node_attr(relay_node.clone(), "uuid"),
+        self_pid: relay_attr_decimal(relay_node.clone(), "self_pid"),
+        peer_pid: relay_attr_decimal(relay_node.clone(), "peer_pid"),
+        relay_tokens: parse_token_table(children.clone(), "token"),
+        auth_tokens: parse_token_table(children.clone(), "auth_token"),
+        endpoints: parse_relay_endpoints(children.clone()),
+    })
+}
+
+/// Finds and parses the `<relay>` block carried by a `<call>` node, directly
+/// or inside its `<ack>`, `<offer>` or `<accept>` child.
+pub fn relay_from_call(node: zapfast_ui.wa_binary.Node) -> Option<RelayData> {
+    for child in relay_node_children(node.clone()) {
+        if child.tag == "relay" {
+            if parse_relay_data(child.clone()) is .Some(data) {
+                return Option.Some(data)
+            }
+        }
+        if child.tag == "ack" || child.tag == "offer" || child.tag == "accept" {
+            for inner in relay_node_children(child.clone()) {
+                if inner.tag == "relay" {
+                    if parse_relay_data(inner.clone()) is .Some(data) {
+                        return Option.Some(data)
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// The relay token an endpoint selects from the `<token>` table.
+pub fn endpoint_relay_token(data: RelayData, endpoint: RelayEndpoint) -> Vec<u8> {
+    let index = endpoint.token_id.to_u64()
+    if index < data.relay_tokens.len() {
+        return data.relay_tokens[index].clone()
+    }
+    []
+}
+
+/// The ICE ufrag for an endpoint: base64 of its auth token, falling back to
+/// its relay token.
+pub fn endpoint_ice_ufrag(data: RelayData, endpoint: RelayEndpoint) -> str {
+    let auth = select_auth_token(data.auth_tokens.clone(), endpoint.auth_token_id)
+    if auth.len() > 0 {
+        return token_to_ice_ufrag(auth.view_of())
+    }
+    token_to_ice_ufrag(endpoint_relay_token(data, endpoint).view_of())
+}
+
+/// The STUN MESSAGE-INTEGRITY key: the relay `<key>` in the ASCII form it
+/// arrived in, else the decoded key or the hop-by-hop key.
+pub fn relay_integrity_key(data: RelayData) -> Vec<u8> {
+    if data.relay_key_ascii is .Some(value) {
+        return value.clone()
+    }
+    if data.relay_key is .Some(value) {
+        return value.clone()
+    }
+    if data.hbh_key_ascii is .Some(value) {
+        return value.clone()
+    }
+    if data.hbh_key is .Some(value) {
+        return value.clone()
+    }
+    []
+}
+
 /// Merges an ack patch over relay data already held for a call.
 pub fn merge_relay_data(base: RelayData, patch: RelayData) -> RelayData {
     RelayData {
         hbh_key: if patch.hbh_key is .Some(value) { .Some(value.clone()) } else { base.hbh_key.clone() }
+        hbh_key_ascii: if patch.hbh_key_ascii is .Some(value) { .Some(value.clone()) } else { base.hbh_key_ascii.clone() }
         relay_key: if patch.relay_key is .Some(value) { .Some(value.clone()) } else { base.relay_key.clone() }
+        relay_key_ascii: if patch.relay_key_ascii is .Some(value) { .Some(value.clone()) } else { base.relay_key_ascii.clone() }
         warp_mi_tag_len: if patch.warp_mi_tag_len is .Some(value) { .Some(value) } else { base.warp_mi_tag_len }
         uuid: if patch.uuid.is_empty() { base.uuid.clone() } else { patch.uuid.clone() }
         self_pid: if patch.self_pid is .Some(value) { .Some(value) } else { base.self_pid }
@@ -1948,4 +2273,195 @@ test "media transport tracks a selected candidate" {
     assert m.selected is .Some
     let selected = m.selected ?? Candidate {}
     assert selected.ipv4 == .Some("1.2.3.4")
+}
+
+test "a relay block parses keying material, token tables and te2 endpoints" {
+    let node = sample_relay_node()
+    if parse_relay_data(node) is .Some(data) {
+        assert data.uuid == "relay-uuid"
+        assert data.self_pid == .Some(7)
+        assert data.peer_pid == .Some(9)
+        assert data.warp_mi_tag_len == .Some(4)
+        assert data.relay_key is .Some
+        let relay_key = data.relay_key ?? []
+        assert (std.bytes.to_str(relay_key.view_of()) ?? "") == "0123456789abcdef"
+        assert data.relay_key_ascii is .Some
+        assert data.hbh_key is .Some
+        let hbh = data.hbh_key ?? []
+        assert hbh.len() == 30
+        assert data.relay_tokens.len() == 3
+        let token0 = data.relay_tokens[0].clone()
+        assert token0.len() == 4 && token0[0] == 0xaa
+        assert data.relay_tokens[1].is_empty()
+        assert data.relay_tokens[2].len() == 1 && data.relay_tokens[2][0] == 0xbb
+        assert data.auth_tokens.len() == 2
+        assert data.auth_tokens[1].len() == 1 && data.auth_tokens[1][0] == 0xcc
+        assert data.endpoints.len() == 1
+        let endpoint = data.endpoints[0].clone()
+        assert endpoint.relay_id == 1
+        assert endpoint.relay_name == "gru1c02"
+        assert endpoint.token_id == 0
+        assert endpoint.auth_token_id == 1
+        assert endpoint.c2r_rtt_ms == .Some(7)
+        assert endpoint.addresses.len() == 2
+        assert endpoint.addresses[0].ipv4 == .Some("203.0.113.7")
+        assert endpoint.addresses[0].port == 3478
+        assert endpoint.addresses[1].ipv6 == .Some("2001:db8:0:0:0:0:0:1")
+        assert endpoint.addresses[1].port == 3478
+        assert endpoint.ipv4_te2 is .Some
+        assert endpoint_ice_ufrag(data.clone(), endpoint.clone()) == "zA=="
+        assert endpoint_relay_token(data.clone(), endpoint) == token0
+        let key = relay_integrity_key(data.clone())
+        assert (std.bytes.to_str(key.view_of()) ?? "") == "MDEyMzQ1Njc4OWFiY2RlZg=="
+    } else {
+        assert false
+    }
+}
+
+test "a relay block inside a call ack is found" {
+    let call = zapfast_ui.wa_binary.Node {
+        tag: "call",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "id", value: "call-1" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "ack",
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([sample_relay_node()])),
+            },
+        ])),
+    }
+    if relay_from_call(call.clone()) is .Some(data) {
+        assert data.endpoints.len() == 1
+        assert data.uuid == "relay-uuid"
+    } else {
+        assert false
+    }
+    let wrong = zapfast_ui.wa_binary.Node {
+        tag: "call",
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([])),
+    }
+    assert relay_from_call(wrong) is .None
+}
+
+test "malformed te2 content is skipped" {
+    let node = zapfast_ui.wa_binary.Node {
+        tag: "relay",
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "te2",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "relay_id", value: "3" },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes([1u8, 2, 3, 4, 5].to_vec())),
+            },
+        ])),
+    }
+    if parse_relay_data(node) is .Some(data) {
+        assert data.endpoints.is_empty()
+    } else {
+        assert false
+    }
+    let not_relay = zapfast_ui.wa_binary.Node { tag: "call" }
+    assert parse_relay_data(not_relay) is .None
+}
+
+/// A `<relay>` node with key, tokens and two te2 endpoints for one relay.
+priv fn sample_relay_node() -> zapfast_ui.wa_binary.Node {
+    let hbh_raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < 30 {
+        hbh_raw.push(i.to_u8())
+        i += 1
+    }
+    let hbh_b64 = std.enc.base64_str(hbh_raw.view_of(), .Standard)
+    let token0: Vec<u8> = []
+    token0.push(0xaa)
+    token0.push(0xaa)
+    token0.push(0xaa)
+    token0.push(0xaa)
+    let token2: Vec<u8> = []
+    token2.push(0xbb)
+    let auth1: Vec<u8> = []
+    auth1.push(0xcc)
+    let ipv4: Vec<u8> = []
+    ipv4.push(203)
+    ipv4.push(0)
+    ipv4.push(113)
+    ipv4.push(7)
+    ipv4.push(0x0d)
+    ipv4.push(0x96)
+    let ipv6: Vec<u8> = []
+    ipv6.push(0x20)
+    ipv6.push(0x01)
+    ipv6.push(0x0d)
+    ipv6.push(0xb8)
+    let z: u64 = 0
+    while z < 11 {
+        ipv6.push(0)
+        z += 1
+    }
+    ipv6.push(1)
+    ipv6.push(0x0d)
+    ipv6.push(0x96)
+    zapfast_ui.wa_binary.Node {
+        tag: "relay",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "uuid", value: "relay-uuid" },
+            zapfast_ui.wa_binary.Attr { key: "self_pid", value: "7" },
+            zapfast_ui.wa_binary.Attr { key: "peer_pid", value: "9" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "key",
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(
+                    std.bytes.of_str("MDEyMzQ1Njc4OWFiY2RlZg=="),
+                )),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "hbh_key",
+                content: .Some(zapfast_ui.wa_binary.NodeContent.String(hbh_b64.clone())),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "warp_mi_tag_len",
+                content: .Some(zapfast_ui.wa_binary.NodeContent.String("4")),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "token",
+                attrs: [zapfast_ui.wa_binary.Attr { key: "id", value: "0" }],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(token0)),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "token",
+                attrs: [zapfast_ui.wa_binary.Attr { key: "id", value: "2" }],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(token2)),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "auth_token",
+                attrs: [zapfast_ui.wa_binary.Attr { key: "id", value: "1" }],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(auth1)),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "te2",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "relay_id", value: "1" },
+                    zapfast_ui.wa_binary.Attr { key: "relay_name", value: "gru1c02" },
+                    zapfast_ui.wa_binary.Attr { key: "token_id", value: "0" },
+                    zapfast_ui.wa_binary.Attr { key: "auth_token_id", value: "1" },
+                    zapfast_ui.wa_binary.Attr { key: "c2r_rtt", value: "7" },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(ipv4)),
+            },
+            zapfast_ui.wa_binary.Node {
+                tag: "te2",
+                attrs: [
+                    zapfast_ui.wa_binary.Attr { key: "relay_id", value: "1" },
+                    zapfast_ui.wa_binary.Attr { key: "relay_name", value: "gru1c02" },
+                    zapfast_ui.wa_binary.Attr { key: "token_id", value: "0" },
+                    zapfast_ui.wa_binary.Attr { key: "auth_token_id", value: "1" },
+                ],
+                content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(ipv6)),
+            },
+        ])),
+    }
 }

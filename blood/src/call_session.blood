@@ -1,0 +1,259 @@
+//! One live call's media session: selects a relay endpoint from the call ack,
+//! opens its UDP socket, sends the STUN Allocate request, derives the SRTP
+//! key from the relay's hop-by-hop key, and pumps captured Opus audio in both
+//! directions over the relay.
+//!
+//! The socket is kept as its raw descriptor and borrowed per operation so
+//! the session can live across the signalling loop without holding a linear
+//! value.
+
+namespace zapfast_ui.call_session
+
+/// One live call's media session.
+pub struct Media {
+    /// Raw UDP socket descriptor; -1 when no call is active.
+    pub raw_fd: i32 = -1
+    /// SRTP keying material derived from the call's `hbh_key`.
+    pub master: zapfast_ui.srtp.MasterKey = zapfast_ui.srtp.MasterKey {}
+    pub ssrc: u32 = 0
+    pub sequence: u16 = 1
+    pub timestamp: u32 = 0
+    pub encoder: zapfast_ui.opus_encode.Encoder = zapfast_ui.opus_encode.Encoder {}
+    pub capture: Option<zapfast_ui.audio_native.Capture> = Option.None
+    pub playback: Option<zapfast_ui.audio_native.Playback> = Option.None
+    pub converter: zapfast_ui.call_audio.Converter = zapfast_ui.call_audio.Converter {}
+    pub player: zapfast_ui.call_audio.Playback = zapfast_ui.call_audio.Playback {}
+}
+
+priv fn random_transaction() -> [u8; 12] needs { std.sys.Random } {
+    let out: [u8; 12] = [0; 12]
+    let bytes: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Random.bytes(12)?)
+    } catch {
+        std.os.Errno { .. } => Option.None
+    }
+    if bytes is .Some(data) {
+        let i: u64 = 0
+        while i < 12 && i < data.len() {
+            out[i] = data[i]
+            i += 1
+        }
+    }
+    out
+}
+
+/// Sends the WhatsApp Android STUN Allocate for the chosen relay endpoint,
+/// falling back to a TURN-style allocate with the relay credentials when the
+/// relay challenges it.
+pub fn allocate_media(
+    fd: std.os.Fd,
+    data: zapfast_ui.voip.RelayData,
+    endpoint: zapfast_ui.voip.RelayEndpoint,
+    transaction: [u8; 12],
+    timeout_ms: u64,
+) -> zapfast_ui.call_media.AllocateResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let token = zapfast_ui.voip.endpoint_relay_token(data.clone(), endpoint.clone())
+    let key = zapfast_ui.voip.relay_integrity_key(data.clone())
+    let request = zapfast_ui.stun.android_allocate_request(
+        transaction,
+        token.view_of(),
+        1,
+        Option.None,
+        key.view_of(),
+        true,
+    )
+    if zapfast_ui.call_media.stun_exchange(fd, request.view_of(), timeout_ms) is .Some(response) {
+        match zapfast_ui.stun.classify_allocate(response.view_of()) {
+            .Allocated { address: address, port: port } => {
+                return zapfast_ui.call_media.AllocateResult.Allocated {
+                    address: address,
+                    port: port,
+                }
+            }
+            .Failed { code: code } => {
+                if code != 401 {
+                    return zapfast_ui.call_media.AllocateResult.Failed { code: code }
+                }
+            }
+            .Challenge { .. } => (),
+        }
+    } else {
+        return zapfast_ui.call_media.AllocateResult.NoResponse
+    }
+    let username = zapfast_ui.voip.endpoint_ice_ufrag(data.clone(), endpoint)
+    let password = std.bytes.to_str(key.view_of()) ?? ""
+    zapfast_ui.call_media.allocate_with_challenge(
+        fd,
+        username,
+        password,
+        600,
+        zapfast_ui.call_media.next_transaction(transaction),
+        timeout_ms,
+    )
+}
+
+/// Opens a call's media: picks the relay endpoint, opens its UDP socket,
+/// allocates it with STUN, installs the SRTP key and opens the local audio
+/// devices (when the platform has a backend).
+pub fn open(
+    data: zapfast_ui.voip.RelayData,
+    ssrc: u32,
+) -> Option<Media>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, zapfast_ui.audio_native.PulseSimple } {
+    let endpoint = match zapfast_ui.voip.media_relay_endpoint(data.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let ipv4 = match zapfast_ui.voip.primary_ipv4(endpoint.clone()) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let master: Option<zapfast_ui.srtp.MasterKey> = match data.hbh_key {
+        .Some(key) => zapfast_ui.call_media.srtp_master(key.view_of()),
+        .None => Option.None,
+    }
+    if master is .None {
+        return Option.None
+    }
+    let master_key = master ?? zapfast_ui.srtp.MasterKey {}
+    let opened = zapfast_ui.call_media.open_udp(ipv4.ip.clone(), ipv4.port)
+    match move opened {
+        .Some(fd) => {
+            let transaction = random_transaction()
+            let allocated = allocate_media(
+                fd,
+                data.clone(),
+                endpoint.clone(),
+                transaction,
+                10_000,
+            )
+            if allocated is .Allocated {
+                let _ = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                let capture = zapfast_ui.audio_native.capture_open(zapfast_ui.call_audio.RATE, 1)
+                let playback = zapfast_ui.audio_native.playback_open(zapfast_ui.call_audio.RATE, 1)
+                let raw_fd = std.os.into_raw(move fd)
+                return Option.Some(Media {
+                    raw_fd: raw_fd,
+                    master: master_key,
+                    ssrc: ssrc,
+                    sequence: 1,
+                    timestamp: 0,
+                    encoder: zapfast_ui.opus_encode.Encoder.new(1),
+                    capture: capture,
+                    playback: playback,
+                    converter: zapfast_ui.call_audio.Converter.new(1, zapfast_ui.call_audio.RATE),
+                    player: zapfast_ui.call_audio.Playback.new(
+                        zapfast_ui.call_audio.Layout {
+                            rate: zapfast_ui.call_audio.RATE,
+                            channels: 1,
+                        },
+                    ),
+                })
+            }
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+        .None => return Option.None,
+    }
+}
+
+/// Whether this session has a live relay socket.
+pub fn Media.is_open(media: Media) -> bool {
+    media.raw_fd >= 0
+}
+
+/// Pumps one tick: capture and send our audio, then play whatever the relay
+/// delivered. The relay socket is non-blocking, so the receive side never
+/// stalls the signalling loop.
+pub fn Media.pump(mut media: Media)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, zapfast_ui.audio_native.PulseSimple } {
+    if media.raw_fd < 0 {
+        return
+    }
+    if media.capture is .Some(capture) {
+        let block = zapfast_ui.audio_native.capture_block_bytes(zapfast_ui.call_audio.RATE, 1)
+        let buffer = std.bytes.Bytes.with_capacity(block)
+        if zapfast_ui.audio_native.capture_read(capture, mut buffer) is .Some(count) {
+            if count > 0 {
+                let frames = zapfast_ui.call_pipe.capture_frames(
+                    mut media.converter,
+                    buffer.view_of(),
+                )
+                let send_fd = std.os.from_raw(media.raw_fd)
+                for frame in frames {
+                    let packets = zapfast_ui.call_pipe.encode_engine_frame(
+                        mut media.encoder,
+                        frame.view_of(),
+                    )
+                    for packet in packets {
+                        let _ = zapfast_ui.call_media.send_audio(
+                            send_fd,
+                            media.master.clone(),
+                            media.ssrc,
+                            media.sequence,
+                            media.timestamp,
+                            packet.view_of(),
+                        )
+                        media.sequence += 1
+                        media.timestamp += 960
+                    }
+                }
+                let _ = std.os.into_raw(move send_fd)
+            }
+        }
+    }
+    let recv_fd = std.os.from_raw(media.raw_fd)
+    let guard: u64 = 0
+    while guard < 8 {
+        if zapfast_ui.call_media.recv_audio(recv_fd, media.master.clone()) is .Some(packet) {
+            let framed: Vec<Vec<u8>> = []
+            framed.push(packet.1.clone())
+            let pcm = zapfast_ui.call_pipe.decode_packets(framed)
+            if pcm.len() > 0 {
+                if media.playback is .Some(playback) {
+                    let bytes = zapfast_ui.call_pipe.playback_bytes(
+                        mut media.player,
+                        pcm.view_of(),
+                    )
+                    let _ = zapfast_ui.audio_native.playback_write(playback, bytes.view_of())
+                }
+            }
+            guard += 1
+        } else {
+            break
+        }
+    }
+    let _ = std.os.into_raw(move recv_fd)
+}
+
+/// Stops the session: closes the relay socket and the audio devices.
+pub fn Media.close(mut media: Media)
+    needs { std.sys.Net, zapfast_ui.audio_native.PulseSimple } {
+    if media.capture is .Some(capture) {
+        zapfast_ui.audio_native.capture_close(move capture)
+        media.capture = Option.None
+    }
+    if media.playback is .Some(playback) {
+        zapfast_ui.audio_native.playback_close(move playback)
+        media.playback = Option.None
+    }
+    if media.raw_fd >= 0 {
+        let fd = std.os.from_raw(media.raw_fd)
+        std.sys.Net.close_quiet(move fd)
+        media.raw_fd = -1
+    }
+}
+
+test "a closed media session has no open socket" {
+    let media = Media {}
+    assert !media.is_open()
+    assert media.raw_fd < 0
+    assert media.sequence == 1
+    assert media.encoder.channels == 1
+}

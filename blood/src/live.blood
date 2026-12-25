@@ -577,6 +577,7 @@ pub fn run() -> u8
         std.sys.TlsRoots,
         http.HostLookup,
         http.Client,
+        zapfast_ui.audio_native.PulseSimple,
     } {
     if !prepare() {
         return 1
@@ -605,6 +606,7 @@ fn connect_once(device: StoredDevice) -> u8
         std.sys.TlsRoots,
         http.HostLookup,
         http.Client,
+        zapfast_ui.audio_native.PulseSimple,
     } {
     let static_key = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
     let ephemeral = zapfast_ui.wa_handshake.KeyPair.from_private(array32(random_bytes(32)))
@@ -1460,6 +1462,42 @@ fn now_seconds() -> i64 needs { std.sys.Clock } {
     (std.time.wall_ns() / 1_000_000_000)
 }
 
+/// Merges a call ack's `<relay>` patch over the relay data already held.
+fn merge_optional_relay(
+    current: Option<zapfast_ui.voip.RelayData>,
+    patch: zapfast_ui.voip.RelayData,
+) -> Option<zapfast_ui.voip.RelayData> {
+    if current is .Some(existing) {
+        return Option.Some(zapfast_ui.voip.merge_relay_data(existing, patch.clone()))
+    }
+    Option.Some(patch.clone())
+}
+
+/// Opens the call's media session once both the call and its relay are
+/// known; leaves an already-open session alone.
+fn start_call_media(
+    media: zapfast_ui.call_session.Media,
+    relay: Option<zapfast_ui.voip.RelayData>,
+    ssrc: u32,
+) -> zapfast_ui.call_session.Media
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        zapfast_ui.audio_native.PulseSimple,
+    } {
+    if media.is_open() {
+        return media.clone()
+    }
+    if relay is .Some(data) {
+        if zapfast_ui.call_session.open(data.clone(), ssrc) is .Some(opened) {
+            return opened
+        }
+    }
+    media.clone()
+}
+
 fn serve(move c: Client, device: StoredDevice) -> u8
     needs {
         std.sys.Stdio,
@@ -1470,6 +1508,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         std.sys.Poll,
         std.sys.Random,
         http.Client,
+        zapfast_ui.audio_native.PulseSimple,
     } {
     let offset: u64 = 0
     let pair = PairCode {}
@@ -1496,6 +1535,9 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let call_chat = ""
     let call_id = ""
     let call_creator = ""
+    let call_relay: Option<zapfast_ui.voip.RelayData> = Option.None
+    let call_media = zapfast_ui.call_session.Media {}
+    let call_ssrc: u32 = 0x7a70_0001
     loop {
         if !announced {
             let _ = c.send_node(presence_available(), next_deadline(5_000))
@@ -1508,6 +1550,9 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         if c.closed {
             c.ws.abort()
             return 1
+        }
+        if call_media.is_open() {
+            call_media.pump()
         }
         let deadline = next_deadline(50)
         let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
@@ -1824,6 +1869,9 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                 call_chat = env.chat.clone()
                                 call_id = new_id.clone()
                                 call_creator = creator.clone()
+                                call_relay = Option.None
+                                call_media.close()
+                                call_media = zapfast_ui.call_session.Media {}
                             }
                         }
                     }
@@ -1837,6 +1885,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                 "v=0".clone(),
                             )
                             let _ = c.send_node(node, deadline)
+                            call_media = start_call_media(call_media, call_relay.clone(), call_ssrc)
                         }
                     }
                     if env.cmd == "decline_call" || env.cmd == "hangup_call" {
@@ -1848,6 +1897,9 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                 "ended".clone(),
                             )
                             let _ = c.send_node(node, deadline)
+                            call_media.close()
+                            call_media = zapfast_ui.call_session.Media {}
+                            call_relay = Option.None
                             call_chat = ""
                             call_id = ""
                             call_creator = ""
@@ -2173,6 +2225,31 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         }
         if c.recv_node(deadline) is .Some(node) {
             let consumed = false
+            if node.tag == "call" {
+                if zapfast_ui.call_engine.parse_call(node.clone()) is .Some(signal) {
+                    if signal.action == "offer" {
+                        call_chat = signal.from.clone()
+                        call_id = signal.call_id.clone()
+                        call_creator = signal.call_creator.clone()
+                        call_relay = Option.None
+                        call_media.close()
+                        call_media = zapfast_ui.call_session.Media {}
+                    }
+                    if signal.action == "terminate" || signal.action == "reject" {
+                        call_media.close()
+                        call_media = zapfast_ui.call_session.Media {}
+                        call_relay = Option.None
+                        call_chat = ""
+                        call_id = ""
+                        call_creator = ""
+                    }
+                }
+                if zapfast_ui.voip.relay_from_call(node.clone()) is .Some(patch) {
+                    call_relay = merge_optional_relay(call_relay.clone(), patch)
+                    call_media = start_call_media(call_media, call_relay.clone(), call_ssrc)
+                }
+                consumed = true
+            }
             if node.tag == "message" {
                 let from = node_attr(node.clone(), "from") ?? ""
                 let chat_key = zapfast_ui.wa_recv.non_ad(from.clone())
