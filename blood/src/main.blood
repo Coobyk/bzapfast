@@ -43,6 +43,10 @@ pub enum Msg {
     Tick,
 }
 
+fn lock_path() -> str needs { std.sys.Env } {
+    std.path.join(zapfast_ui.bridge.dir(), "app_lock.txt")
+}
+
 fn action_line(action: zapfast_ui.model.Action) -> str {
     match action {
         .PostStatusText { text, background } => zapfast_ui.protocol.post_status(text),
@@ -78,7 +82,7 @@ fn drain(mut s: state.State) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-fn update(mut s: state.State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+fn update(mut s: state.State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
     match move msg {
         Msg.SelectChat(chat) => {
             let line = state.select_chat(mut s, chat)
@@ -213,12 +217,28 @@ fn update(mut s: state.State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { st
         }
         Msg.LockApp => {
             if !s.lock_password.is_empty() {
+                let salt: Vec<u8> = try {
+                    std.sys.Random.bytes(16)?
+                } catch {
+                    std.os.Errno { .. } => Vec.new<u8>()
+                }
+                let verifier = zapfast_ui.app_lock.verifier_with_salt(
+                    s.lock_password.clone(),
+                    100_000,
+                    salt,
+                )
+                s.lock_verifier = verifier.clone()
+                try {
+                    std.sys.Fs.write(lock_path(), std.bytes.of_str(verifier))?
+                } catch {
+                    std.sys.IoError { .. } => ()
+                }
                 s.app_locked = true
                 s.lock_input = ""
             }
         }
         Msg.UnlockApp => {
-            if s.lock_input == s.lock_password {
+            if zapfast_ui.app_lock.verifies(s.lock_verifier.clone(), s.lock_input.clone()) {
                 s.app_locked = false
                 s.lock_input = ""
             }
@@ -331,7 +351,17 @@ pub fn main() -> u8 {
                         }
                         provide { ui.WindowHost } {
                             let r = ui.app.Runner.open()
-                            let s = state.State {}
+                            let stored_lock: Option<str> = try {
+                                Option.Some(std.sys.Fs.read_text(lock_path())?)
+                            } catch {
+                                std.sys.IoError { .. } => Option.None
+                                std.Malformed { .. } => Option.None
+                            }
+                            let verifier = stored_lock ?? ""
+                            let s = state.State {
+                                app_locked: !verifier.is_empty(),
+                                lock_verifier: verifier.clone(),
+                            }
                             while r.next(mut s, |_s, mut shell| {
                                 shell.window(0u8, "ZapFast", 1100.0, 700.0)
                                 shell.every("poll", std.time.Duration { ns: 16_000_000 }, Msg.Tick)
