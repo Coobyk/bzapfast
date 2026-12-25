@@ -3,10 +3,11 @@
 //! Blood 0.0.22 has no `std.audio` (the `pkg/audio` package is DSP and WAV
 //! only), so call audio binds to the system's C library through an
 //! `extern service`. On Linux that is PulseAudio's simple API
-//! (`libpulse-simple`): synchronous signed 16-bit little-endian streams at
-//! the call engine's 16 kHz mono clock. macOS and Windows return `None`
-//! until a CoreAudio/winmm backend is ported, so the module compiles there
-//! and a call runs without local audio rather than failing.
+//! (`libpulse-simple`); on macOS and Windows a small C shim in `native/`
+//! wraps AudioToolbox's AudioQueue and winmm's waveIn/waveOut, compiled in
+//! through the package's FFI `Link` entries. Every backend is synchronous
+//! signed 16-bit little-endian streams at the call engine's 16 kHz mono
+//! clock, and each exposes the same blocking capture/playback calls.
 //!
 //! The pure helpers below convert between the stream bytes and the call
 //! engine's float frames and size one capture block the way
@@ -56,7 +57,16 @@ pub fn sample_spec(rate: u32, channels: u16) -> SampleSpec {
 /// Whether this build has a native audio backend behind [`capture_open`] and
 /// [`playback_open`].
 pub fn supported() -> bool {
-    std.os.target() is .Linux
+    if std.os.target() is .Linux {
+        return true
+    }
+    if std.os.target() is .MacOs {
+        return true
+    }
+    if std.os.target() is .Windows {
+        return true
+    }
+    false
 }
 
 /// The PulseAudio simple C API, bound for call capture and playback.
@@ -87,6 +97,15 @@ pub shareable extern service PulseSimple {
     fn free_stream(handle: std.ffi.MutPtr<u8>) = "pa_simple_free"
 }
 
+/// The macOS/Windows audio shim (`native/audio_mac.c`, `native/audio_win.c`):
+/// one blocking 16-bit PCM stream per handle.
+pub shareable extern service NativeAudio {
+    fn open_stream(rate: u32, channels: u32, input: bool) -> std.ffi.MutPtr<u8> = "zapfast_audio_open"
+    fn read_stream(handle: std.ffi.MutPtr<u8>, mut data: [u8]) -> i32 = "zapfast_audio_read"
+    fn write_stream(handle: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "zapfast_audio_write"
+    fn close_stream(handle: std.ffi.MutPtr<u8>) = "zapfast_audio_close"
+}
+
 /// An open microphone stream at `rate`/`channels`.
 pub struct Capture {
     handle: std.ffi.MutPtr<u8>,
@@ -103,7 +122,7 @@ pub struct Playback {
 
 /// Opens the default microphone as an S16LE stream. Returns `None` when the
 /// platform has no backend or the device cannot be opened.
-pub fn capture_open(rate: u32, channels: u16) -> Option<Capture> needs { PulseSimple } {
+pub fn capture_open(rate: u32, channels: u16) -> Option<Capture> needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         let spec = sample_spec(rate, channels)
         let handle = PulseSimple.new_stream(
@@ -125,12 +144,32 @@ pub fn capture_open(rate: u32, channels: u16) -> Option<Capture> needs { PulseSi
             })
         }
     }
+    if std.os.target() is .MacOs {
+        let handle = NativeAudio.open_stream(rate, channels.to_u32(), true)
+        if !handle.is_null() {
+            return Option.Some(Capture {
+                handle: handle,
+                rate: rate,
+                channels: channels,
+            })
+        }
+    }
+    if std.os.target() is .Windows {
+        let handle = NativeAudio.open_stream(rate, channels.to_u32(), true)
+        if !handle.is_null() {
+            return Option.Some(Capture {
+                handle: handle,
+                rate: rate,
+                channels: channels,
+            })
+        }
+    }
     Option.None
 }
 
 /// Blocks until the microphone fills `buffer`. Returns the bytes read, or
 /// `None` on an error or an unsupported platform.
-pub fn capture_read(c: Capture, mut buffer: [u8]) -> Option<u64> needs { PulseSimple } {
+pub fn capture_read(c: Capture, mut buffer: [u8]) -> Option<u64> needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         let size = buffer.len()
         if size == 0 {
@@ -140,19 +179,43 @@ pub fn capture_read(c: Capture, mut buffer: [u8]) -> Option<u64> needs { PulseSi
             return Option.Some(size)
         }
     }
+    if std.os.target() is .MacOs {
+        let size = buffer.len()
+        if size == 0 {
+            return Option.Some(0)
+        }
+        if NativeAudio.read_stream(c.handle, mut buffer) >= 0 {
+            return Option.Some(size)
+        }
+    }
+    if std.os.target() is .Windows {
+        let size = buffer.len()
+        if size == 0 {
+            return Option.Some(0)
+        }
+        if NativeAudio.read_stream(c.handle, mut buffer) >= 0 {
+            return Option.Some(size)
+        }
+    }
     Option.None
 }
 
 /// Consumes a capture stream and releases the device.
-pub fn capture_close(move c: Capture) needs { PulseSimple } {
+pub fn capture_close(move c: Capture) needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         PulseSimple.free_stream(c.handle)
+    }
+    if std.os.target() is .MacOs {
+        NativeAudio.close_stream(c.handle)
+    }
+    if std.os.target() is .Windows {
+        NativeAudio.close_stream(c.handle)
     }
 }
 
 /// Opens the default speaker as an S16LE stream. Returns `None` when the
 /// platform has no backend or the device cannot be opened.
-pub fn playback_open(rate: u32, channels: u16) -> Option<Playback> needs { PulseSimple } {
+pub fn playback_open(rate: u32, channels: u16) -> Option<Playback> needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         let spec = sample_spec(rate, channels)
         let handle = PulseSimple.new_stream(
@@ -174,41 +237,91 @@ pub fn playback_open(rate: u32, channels: u16) -> Option<Playback> needs { Pulse
             })
         }
     }
+    if std.os.target() is .MacOs {
+        let handle = NativeAudio.open_stream(rate, channels.to_u32(), false)
+        if !handle.is_null() {
+            return Option.Some(Playback {
+                handle: handle,
+                rate: rate,
+                channels: channels,
+            })
+        }
+    }
+    if std.os.target() is .Windows {
+        let handle = NativeAudio.open_stream(rate, channels.to_u32(), false)
+        if !handle.is_null() {
+            return Option.Some(Playback {
+                handle: handle,
+                rate: rate,
+                channels: channels,
+            })
+        }
+    }
     Option.None
 }
 
 /// Blocks until `bytes` is queued to the speaker. Returns `false` on an
 /// error or an unsupported platform.
-pub fn playback_write(p: Playback, bytes: [u8]) -> bool needs { PulseSimple } {
+pub fn playback_write(p: Playback, bytes: [u8]) -> bool needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         if bytes.len() == 0 {
             return true
         }
         return PulseSimple.write_stream(p.handle, bytes, Option.None) == 0
     }
+    if std.os.target() is .MacOs {
+        if bytes.len() == 0 {
+            return true
+        }
+        return NativeAudio.write_stream(p.handle, bytes) >= 0
+    }
+    if std.os.target() is .Windows {
+        if bytes.len() == 0 {
+            return true
+        }
+        return NativeAudio.write_stream(p.handle, bytes) >= 0
+    }
     false
 }
 
 /// Waits for the queued playback to finish playing.
-pub fn playback_drain(p: Playback) -> bool needs { PulseSimple } {
+pub fn playback_drain(p: Playback) -> bool needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         return PulseSimple.drain_stream(p.handle, Option.None) == 0
+    }
+    if std.os.target() is .MacOs {
+        return true
+    }
+    if std.os.target() is .Windows {
+        return true
     }
     false
 }
 
 /// Drops anything queued for playback not yet played.
-pub fn playback_flush(p: Playback) -> bool needs { PulseSimple } {
+pub fn playback_flush(p: Playback) -> bool needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         return PulseSimple.flush_stream(p.handle, Option.None) == 0
+    }
+    if std.os.target() is .MacOs {
+        return true
+    }
+    if std.os.target() is .Windows {
+        return true
     }
     false
 }
 
 /// Consumes a playback stream and releases the device.
-pub fn playback_close(move p: Playback) needs { PulseSimple } {
+pub fn playback_close(move p: Playback) needs { PulseSimple, NativeAudio } {
     if std.os.target() is .Linux {
         PulseSimple.free_stream(p.handle)
+    }
+    if std.os.target() is .MacOs {
+        NativeAudio.close_stream(p.handle)
+    }
+    if std.os.target() is .Windows {
+        NativeAudio.close_stream(p.handle)
     }
 }
 
