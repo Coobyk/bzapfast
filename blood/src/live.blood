@@ -60,6 +60,29 @@ fn prepare() -> bool needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+/// Appends one line to `<data>/pair.log`, a small diagnostic trail for the
+/// pairing handshake that never records keys or payload contents.
+fn debug_log(line: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(dir(), "pair.log")
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("${now_seconds()} ${line}")
+    bytes.push_byte(10)
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if move opened is .Some(fd) {
+        let _ = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
 fn emit_event(line: str) needs { std.sys.Env, std.sys.Fs } {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(line)
@@ -496,6 +519,24 @@ fn call_is_video(node: zapfast_ui.wa_binary.Node) -> bool {
     false
 }
 
+/// The `<ref>` strings a `pair-device` IQ carries (empty when the node is
+/// not a pair-device request).
+fn pair_device_refs(node: zapfast_ui.wa_binary.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for child in children_of(node) {
+        if child.tag == "pair-device" {
+            for reference in children_of(child) {
+                if reference.tag == "ref" {
+                    if text_content(reference) is .Some(ref_string) {
+                        out.push(ref_string)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn ack_iq(request: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
     let to = node_attr(request.clone(), "from")?
     let id = node_attr(request, "id")?
@@ -509,6 +550,23 @@ fn ack_iq(request: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Nod
         attrs: attrs,
         content: .None,
     })
+}
+
+/// The keepalive frame WhatsApp Web sends every 20 seconds.
+fn ping_iq() -> zapfast_ui.wa_binary.Node needs { std.sys.Random } {
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr {
+                key: "id",
+                value: "ping-${std.enc.hex_str(random_bytes(5))}",
+            },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "urn:xmpp:ping" },
+        ],
+        content: .None,
+    }
 }
 
 fn qr_payload(device: StoredDevice, ref_string: str) -> str {
@@ -533,23 +591,15 @@ fn handle_node(
 ) -> Option<str>
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if node.tag == "success" {
+        debug_log("connected")
         return Option.Some(zapfast_ui.protocol.link_event("connected"))
+    }
+    if node.tag == "stream:error" {
+        debug_log("stream:error code=${node_attr(node.clone(), "code") ?? ""}")
     }
     let children = children_of(node.clone())
     for child in children {
-        if child.tag == "pair-device" {
-            if ack_iq(node.clone()) is .Some(ack) {
-                let _ = c.send_node(ack, deadline)
-            }
-            let refs = children_of(child.clone())
-            for reference in refs {
-                if reference.tag == "ref" {
-                    if text_content(reference) is .Some(ref_string) {
-                        return Option.Some(zapfast_ui.protocol.login_event("qr", qr_payload(device.clone(), ref_string)))
-                    }
-                }
-            }
-        } else if child.tag == "pair-success" {
+        if child.tag == "pair-success" {
             let req_id = node_attr(node.clone(), "id") ?? ""
             let jid: str = ""
             if child_by_tag(child.clone(), "device") is .Some(dev) {
@@ -568,6 +618,8 @@ fn handle_node(
             } else {
                 Option.None
             }
+            let identity_len: u64 = if identity_bytes is .Some(bytes) { bytes.len() } else { 0 }
+            debug_log("pair-success id_len=${req_id.len()} identity_len=${identity_len} jid_set=${!jid.is_empty()}")
             let signed: Option<(Vec<u8>, u32)> = if identity_bytes is .Some(bytes) {
                 zapfast_ui.wa_pair.pair_crypto(
                     array32(device.identity.clone()),
@@ -584,7 +636,8 @@ fn handle_node(
                     result.0.clone(),
                     result.1,
                 )
-                let _ = c.send_node(response, deadline)
+                let sent = c.send_node(response, next_deadline(5_000))
+                debug_log("pair-device-sign sent=${sent} key_index=${result.1}")
                 if !jid.is_empty() {
                     let updated = device.clone()
                     updated.me = jid.clone()
@@ -592,13 +645,15 @@ fn handle_node(
                 }
                 return Option.Some(zapfast_ui.protocol.login_event("linked", jid))
             }
+            debug_log("pair_crypto failed")
             let code: u32 = if identity_bytes is .Some { 401 } else { 500 }
             let text = if identity_bytes is .Some { "hmac-mismatch" } else { "internal-error" }
             let error_response = zapfast_ui.wa_pair.build_pair_error(req_id.clone(), code, text)
-            let _ = c.send_node(error_response, deadline)
+            let _ = c.send_node(error_response, next_deadline(5_000))
             return Option.Some(zapfast_ui.protocol.login_event("failed", text))
         } else if child.tag == "failure" {
             let reason = node_attr(child.clone(), "reason") ?? "pair-failure"
+            debug_log("pair failure reason=${reason}")
             return Option.Some(zapfast_ui.protocol.login_event("failed", reason))
         }
     }
@@ -1588,6 +1643,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let calls: Vec<zapfast_ui.protocol.MessageRow> = []
     let appstate_sent = false
     let announced = false
+    let last_ping: u64 = 0
     let call_chat = ""
     let call_id = ""
     let call_creator = ""
@@ -1595,6 +1651,9 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let call_media = zapfast_ui.call_session.Media {}
     let call_ssrc: u32 = 0x7a70_0001
     let call_answered = false
+    let pair_refs: Vec<str> = []
+    let pair_ref_index: u64 = 0
+    let pair_ref_deadline: u64 = 0
     loop {
         if !announced {
             let _ = c.send_node(presence_available(), next_deadline(5_000))
@@ -1611,7 +1670,24 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         if call_media.is_open() {
             call_media.pump()
         }
+        if pair_refs.len() > 0 && std.sys.Clock.now() >= pair_ref_deadline {
+            pair_ref_index += 1
+            if pair_ref_index < pair_refs.len() {
+                pair_ref_deadline = std.sys.Clock.now() + 20_000_000_000
+                emit_event(zapfast_ui.protocol.login_event(
+                    "qr",
+                    qr_payload(device_state.clone(), pair_refs[pair_ref_index].clone()),
+                ))
+                debug_log("qr rotated to ${pair_ref_index + 1} of ${pair_refs.len()}")
+            } else {
+                pair_refs = []
+            }
+        }
         let deadline = next_deadline(50)
+        if std.sys.Clock.now() >= last_ping + 20_000_000_000 {
+            last_ping = std.sys.Clock.now()
+            let _ = c.send_node(ping_iq(), next_deadline(5_000))
+        }
         let bytes = std.sys.Fs.read(commands_path()) ?? Vec.new<u8>()
         if bytes.len() > offset {
             let fresh = bytes.slice(offset, bytes.len())
@@ -2311,6 +2387,21 @@ fn serve(move c: Client, device: StoredDevice) -> u8
         }
         if c.recv_node(deadline) is .Some(node) {
             let consumed = false
+            let refs = pair_device_refs(node.clone())
+            if refs.len() > 0 {
+                if ack_iq(node.clone()) is .Some(ack) {
+                    let _ = c.send_node(ack, next_deadline(5_000))
+                }
+                pair_refs = refs
+                pair_ref_index = 0
+                pair_ref_deadline = std.sys.Clock.now() + 60_000_000_000
+                emit_event(zapfast_ui.protocol.login_event(
+                    "qr",
+                    qr_payload(device_state.clone(), pair_refs[0].clone()),
+                ))
+                debug_log("pair-device refs=${pair_refs.len()}")
+                consumed = true
+            }
             if node.tag == "call" {
                 if zapfast_ui.call_engine.parse_call(node.clone()) is .Some(signal) {
                     if signal.action == "offer" {
