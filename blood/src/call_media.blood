@@ -1,0 +1,127 @@
+//! The call media transport: SRTP key installation from a relay block, the
+//! UDP relay socket, and the SRTP-wrapped RTP audio packet path.
+
+namespace zapfast_ui.call_media
+
+/// Builds the SRTP master key from the call ack's 30-byte `hbh_key`.
+pub fn srtp_master(hbh_key: [u8]) -> Option<zapfast_ui.srtp.MasterKey> {
+    if zapfast_ui.voip.decode_hbh_key(hbh_key) is .Some(raw) {
+        if raw.len() >= 30 {
+            return Option.Some(zapfast_ui.srtp.MasterKey {
+                key: raw[0..16].to_vec(),
+                salt: raw[16..30].to_vec(),
+            })
+        }
+    }
+    Option.None
+}
+
+/// Installs a group call's epoch key into the ring.
+pub fn install_epoch(
+    ring: zapfast_ui.voip.EpochRing,
+    id: u32,
+    raw: [u8],
+) -> Option<zapfast_ui.voip.EpochRing> {
+    zapfast_ui.voip.EpochRing.install(
+        ring,
+        zapfast_ui.voip.EpochKey { id: id, raw: raw.to_vec() },
+    )
+}
+
+/// Derives the SRTP session keys for one participant from the installed epoch.
+pub fn participant_srtp(
+    ring: zapfast_ui.voip.EpochRing,
+    participant: str,
+) -> Option<zapfast_ui.srtp.MasterKey> {
+    if zapfast_ui.voip.EpochRing.keys_for(ring, participant) is .Some(keys) {
+        return Option.Some(zapfast_ui.srtp.MasterKey {
+            key: keys.cipher_key.to_vec(),
+            salt: keys.salt.to_vec(),
+        })
+    }
+    Option.None
+}
+
+/// Opens a UDP socket connected to a relay endpoint.
+pub fn open_udp(host: str, port: u16) -> Option<std.os.Fd>
+    needs { std.sys.Net } {
+    let ip: Option<std.sys.Ipv4Addr> = try {
+        Option.Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if ip is .Some(address) {
+        let sock: Option<std.os.Fd> = try {
+            let fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+            let connected: bool = try {
+                std.sys.Net.connect_fd(fd, std.sys.SocketAddr.v4(address, port))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if connected {
+                Option.Some(move fd)
+            } else {
+                std.sys.Net.close_quiet(move fd)
+                Option.None
+            }
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        match move sock {
+            .Some(fd) => return Option.Some(fd),
+            .None => (),
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+/// Sends one SRTP-protected Opus payload to the connected relay.
+pub fn send_audio(
+    fd: std.os.Fd,
+    master: zapfast_ui.srtp.MasterKey,
+    ssrc: u32,
+    sequence: u16,
+    timestamp: u32,
+    payload: [u8],
+) -> bool needs { std.sys.Net } {
+    if zapfast_ui.call_engine.protect_audio(master, ssrc, sequence, timestamp, payload) is .Some(packet) {
+        return try {
+            let _ = std.sys.Net.send(fd, packet.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    false
+}
+
+/// Receives and unprotects one SRTP audio payload from the relay.
+pub fn recv_audio(
+    fd: std.os.Fd,
+    master: zapfast_ui.srtp.MasterKey,
+) -> Option<(zapfast_ui.rtp.RtpPacket, Vec<u8>)> needs { std.sys.Net } {
+    let buffer = std.bytes.Bytes.with_capacity(2048)
+    let count: Option<u64> = try {
+        Option.Some(std.sys.Net.recv_upto(fd, mut buffer, 2048)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if count is .Some(n) && n > 0 {
+        return zapfast_ui.call_engine.unprotect_audio(master, buffer.view_of())
+    }
+    Option.None
+}
+
+test "relay hbh keys become an SRTP master key" {
+    let raw = std.enc.base64_str([0u8; 30], .Standard)
+    let bytes = std.bytes.of_str(raw)
+    if srtp_master(bytes.view_of()) is .Some(master) {
+        assert master.key.len() == 16
+        assert master.salt.len() == 14
+    } else {
+        assert false
+    }
+}
+
