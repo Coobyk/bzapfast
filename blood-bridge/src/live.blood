@@ -850,6 +850,89 @@ fn save_media(id: str, bytes: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs } 
     if written { path.clone() } else { "".clone() }
 }
 
+fn send_payload(
+    mut c: Client,
+    device: zapfast_ui.wa_live.Device,
+    state: zapfast_ui.wa_live.SessionSet,
+    devices: Vec<DeviceList>,
+    chat: str,
+    message_id: str,
+    stamp: i64,
+    kind: str,
+    raw: Vec<u8>,
+    deadline: u64,
+    pending: Vec<PendingSend>,
+) -> (zapfast_ui.wa_live.SessionSet, Vec<PendingSend>, bool)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let padded = zapfast_ui.wa_live.pad16(raw.view_of())
+    let known = get_devices(devices, chat.clone())
+    let mut_pending = pending.clone()
+    let parts: Vec<(str, str, Vec<u8>)> = []
+    let next_state = state.clone()
+    for jid in known.clone() {
+        if zapfast_ui.wa_live.encrypt_session(
+            device.clone(),
+            next_state.clone(),
+            jid.clone(),
+            padded.view_of(),
+        ) is .Some(sent) {
+            next_state = sent.0
+            parts.push((jid.clone(), sent.1, sent.2))
+        }
+    }
+    if parts.len() > 0 {
+        let stanza = if parts.len() == 1 {
+            zapfast_ui.wa_live.message_stanza(
+                chat.clone(),
+                message_id.clone(),
+                stamp,
+                parts[0].1.clone(),
+                parts[0].2.view_of(),
+            )
+        } else {
+            zapfast_ui.wa_live.participants_stanza(
+                chat.clone(),
+                message_id.clone(),
+                stamp,
+                parts.clone(),
+            )
+        }
+        let _ = c.send_node(stanza, deadline)
+        return (next_state.clone(), mut_pending.clone(), true)
+    }
+    if zapfast_ui.wa_live.encrypt_session(
+        device.clone(),
+        next_state.clone(),
+        chat.clone(),
+        padded.view_of(),
+    ) is .Some(sent) {
+        let stanza = zapfast_ui.wa_live.message_stanza(
+            chat.clone(),
+            message_id.clone(),
+            stamp,
+            sent.1,
+            sent.2.view_of(),
+        )
+        let _ = c.send_node(stanza, deadline)
+        return (sent.0.clone(), mut_pending.clone(), true)
+    }
+    let request_id = "prekey-${message_id}"
+    if c.send_node(
+        zapfast_ui.wa_live.prekey_request(request_id.clone(), chat.clone()),
+        deadline,
+    ) {
+        mut_pending.push(PendingSend {
+            id: request_id,
+            chat: chat.clone(),
+            text: "",
+            message_id: message_id.clone(),
+            kind: kind.clone(),
+            raw: raw.clone(),
+        })
+    }
+    (next_state.clone(), mut_pending.clone(), false)
+}
+
 fn presence_available() -> zapfast_ui.wa_binary.Node {
     zapfast_ui.wa_binary.Node {
         tag: "presence",
@@ -930,6 +1013,17 @@ fn build_skdm_message(group_id: str, state: zapfast_ui.wa_sender_key.SenderKeySt
     let message: Vec<u8> = []
     zapfast_ui.wa_proto.write_bytes_field(mut message, 15, inner.view_of())
     message
+}
+
+fn split_jids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+    }
+    out
 }
 
 fn is_group_jid(jid: str) -> bool {
@@ -1487,6 +1581,196 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                         save_archive(chats.clone(), threads.clone())
                         emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
                     }
+                    if env.cmd == "group_metadata" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-meta-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_metadata_query(
+                                    request_id,
+                                    env.chat.clone(),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "group_add" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-add-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_add_participants(
+                                    request_id,
+                                    env.chat.clone(),
+                                    split_jids(env.text.clone()),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "group_remove" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-rm-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_remove_participants(
+                                    request_id,
+                                    env.chat.clone(),
+                                    split_jids(env.text.clone()),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "group_promote" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-promote-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_promote(
+                                    request_id,
+                                    env.chat.clone(),
+                                    split_jids(env.text.clone()),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "group_demote" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-demote-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_demote(
+                                    request_id,
+                                    env.chat.clone(),
+                                    split_jids(env.text.clone()),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "group_leave" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-leave-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_leave_group(
+                                    request_id,
+                                    env.chat.clone(),
+                                ),
+                                deadline,
+                            )
+                            let kept: Vec<zapfast_ui.protocol.ChatRow> = []
+                            for row in chats.clone() {
+                                if row.id != env.chat {
+                                    kept.push(row.clone())
+                                }
+                            }
+                            chats.clear()
+                            for row in kept {
+                                chats.push(row.clone())
+                            }
+                            save_archive(chats.clone(), threads.clone())
+                            emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                        }
+                    }
+                    if env.cmd == "group_invite_reset" {
+                        if !env.chat.is_empty() {
+                            let request_id = "group-invite-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_invite_code_reset(
+                                    request_id,
+                                    env.chat.clone(),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "group_create" {
+                        let subject = env.text.trim()
+                        if !subject.is_empty() {
+                            let request_id = "group-create-${std.enc.hex_str(random_bytes(6))}"
+                            let _ = c.send_node(
+                                zapfast_ui.wa_group.build_create_group(
+                                    request_id,
+                                    subject.clone(),
+                                    split_jids(env.status.clone()),
+                                ),
+                                deadline,
+                            )
+                        }
+                    }
+                    if env.cmd == "react" {
+                        let target = env.text.trim()
+                        if !target.is_empty() && !env.chat.is_empty() {
+                            let message_id = std.enc.hex_str(random_bytes(8))
+                            let stamp = now_seconds()
+                            let bytes = zapfast_ui.wa_actions.reaction_message(
+                                target.clone(),
+                                env.status.clone(),
+                                false,
+                            )
+                            let result = send_payload(
+                                mut c,
+                                wa_device(device_state.clone()),
+                                live_state.clone(),
+                                device_lists.clone(),
+                                env.chat.clone(),
+                                message_id,
+                                stamp,
+                                "action",
+                                bytes,
+                                deadline,
+                                pending.clone(),
+                            )
+                            live_state = result.0
+                            pending = result.1
+                        }
+                    }
+                    if env.cmd == "edit_message" {
+                        let target = env.text.trim()
+                        if !target.is_empty() && !env.chat.is_empty() {
+                            let message_id = std.enc.hex_str(random_bytes(8))
+                            let stamp = now_seconds()
+                            let bytes = zapfast_ui.wa_actions.edit_message(
+                                target.clone(),
+                                env.status.clone(),
+                            )
+                            let result = send_payload(
+                                mut c,
+                                wa_device(device_state.clone()),
+                                live_state.clone(),
+                                device_lists.clone(),
+                                env.chat.clone(),
+                                message_id,
+                                stamp,
+                                "action",
+                                bytes,
+                                deadline,
+                                pending.clone(),
+                            )
+                            live_state = result.0
+                            pending = result.1
+                        }
+                    }
+                    if env.cmd == "revoke_message" {
+                        let target = env.text.trim()
+                        if !target.is_empty() && !env.chat.is_empty() {
+                            let message_id = std.enc.hex_str(random_bytes(8))
+                            let stamp = now_seconds()
+                            let bytes = zapfast_ui.wa_actions.revoke_message(target.clone(), false)
+                            let result = send_payload(
+                                mut c,
+                                wa_device(device_state.clone()),
+                                live_state.clone(),
+                                device_lists.clone(),
+                                env.chat.clone(),
+                                message_id,
+                                stamp,
+                                "action",
+                                bytes,
+                                deadline,
+                                pending.clone(),
+                            )
+                            live_state = result.0
+                            pending = result.1
+                        }
+                    }
                     if env.cmd == "send_media" {
                         let path = env.text.trim()
                         if !path.is_empty() && !env.chat.is_empty() {
@@ -1945,6 +2229,29 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                 }
                 consumed = true
             }
+            if node.tag == "iq" {
+                if zapfast_ui.wa_group.parse_metadata_response(node.clone()) is .Some(meta) {
+                    if !meta.subject.is_empty() {
+                        let i: u64 = 0
+                        while i < chats.len() {
+                            if chats[i].id == meta.jid {
+                                chats[i].name = meta.subject.clone()
+                            }
+                            i += 1
+                        }
+                    }
+                    let member_jids: Vec<str> = []
+                    for p in meta.participants.clone() {
+                        member_jids.push(p.jid.clone())
+                    }
+                    if member_jids.len() > 0 {
+                        set_group_members(mut groups, meta.jid.clone(), member_jids)
+                    }
+                    save_archive(chats.clone(), threads.clone())
+                    emit_event(zapfast_ui.protocol.chats_event(chats.clone()))
+                    consumed = true
+                }
+            }
             if node.tag == "iq" && (node_attr(node.clone(), "xmlns") ?? "") == "w:m" {
                 let conn_id = node_attr(node.clone(), "id") ?? ""
                 let at: i64 = -1
@@ -2141,7 +2448,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                                 )
                             }
                             let _ = c.send_node(stanza, deadline)
-                            if item.kind != "skdm" {
+                            if item.kind == "text" || item.kind == "media" {
                                 record_message(
                                     mut chats,
                                     mut threads,
