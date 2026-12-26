@@ -1,0 +1,51 @@
+# Changelog
+
+Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
+are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
+
+## Unreleased
+
+### Packaging
+
+- The release workflow now generates `SHA256SUMS` for the installers and ships
+  `verify-release.sh` alongside them.
+
+## 0.0.14 - 2026-12-26
+
+### Added
+
+- A **Copy diagnostics** button on the login screen when pairing fails: one
+  click copies the pairing log to the clipboard, headed with the app version.
+- `pair.log` starts with a `# bzapfast <version> pair.log` header so a shared
+  log names the build that wrote it.
+
+## 0.0.13 - 2026-12-26
+
+### Fixed
+
+- Device linking: acknowledge WhatsApp's `companion_reg_refresh` notification,
+  rotate the ADV secret and re-render the QR. Without this the server never
+  sent `pair-success` and the phone showed "Couldn't link device".
+- Complete the post-connection steps like WhatsApp Web: upload the signed
+  prekey and one-time prekeys, leave passive mode (`<active/>`), and decrypt
+  incoming prekey messages built on a one-time prekey.
+- Keep the self-signed device identity and LID from `pair-success`; omit the
+  account signature key from the pairing ACK, use the companion device-signature
+  prefix, and answer pairing errors with an `<error>` child.
+- Presence and keepalive pings are sent only after the server accepts the
+  connection (`<success>`).
+
+## 0.0.12 - 2026-12-26
+
+### Added
+
+- The login screen shows why pairing failed (`Couldn't link: <reason>`).
+
+## 0.0.11 - 2026-12-26
+
+### Fixed
+
+- QR payload and login payload match whatsapp-rust / WhatsApp Web: the
+  `https://wa.me/settings/linked_devices#` deep link, the OtherWebClient (9)
+  client type, `<ib><unified_session/></ib>` telemetry after connecting, and
+  `lidDbMigrated` in the login payload.
