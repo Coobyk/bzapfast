@@ -622,6 +622,34 @@ fn ack_iq(request: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Nod
     })
 }
 
+/// Whether an IQ is a server-initiated ping this client owes a pong: no type
+/// or `type="get"`, with the `urn:xmpp:ping` namespace or a `<ping/>` child.
+/// A `type="result"`/`"error"` ping is the answer to our own ping and must not
+/// be ponged.
+fn is_ping_request(node: zapfast_ui.wa_binary.Node) -> bool {
+    let kind = node_attr(node.clone(), "type") ?? ""
+    if !kind.is_empty() && kind != "get" {
+        return false
+    }
+    if (node_attr(node.clone(), "xmlns") ?? "") == "urn:xmpp:ping" {
+        return true
+    }
+    child_by_tag(node, "ping") is .Some(_)
+}
+
+/// The `<iq to="…" type="result" [id="…"]/>` answering a server ping.
+fn pong_iq(request: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
+    let to = node_attr(request.clone(), "from")?
+    let attrs: Vec<zapfast_ui.wa_binary.Attr> = [
+        zapfast_ui.wa_binary.Attr { key: "to", value: to },
+        zapfast_ui.wa_binary.Attr { key: "type", value: "result" },
+    ]
+    if node_attr(request, "id") is .Some(id) {
+        attrs.push(zapfast_ui.wa_binary.Attr { key: "id", value: id })
+    }
+    Option.Some(zapfast_ui.wa_binary.Node { tag: "iq", attrs: attrs, content: .None })
+}
+
 /// The keepalive frame WhatsApp Web sends every 20 seconds.
 fn ping_iq() -> zapfast_ui.wa_binary.Node needs { std.sys.Random } {
     zapfast_ui.wa_binary.Node {
@@ -809,6 +837,12 @@ fn handle_node(
     deadline: u64,
 ) -> Option<str>
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if node.tag == "iq" && is_ping_request(node.clone()) {
+        if pong_iq(node.clone()) is .Some(pong) {
+            let _ = c.send_node(pong, deadline)
+        }
+        return Option.None
+    }
     if node.tag == "success" {
         debug_log("connected")
         let _ = c.send_node(unified_session_node(), next_deadline(5_000))
@@ -1940,7 +1974,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
             }
         }
         let deadline = next_deadline(50)
-        if connected && std.sys.Clock.now() >= last_ping + 20_000_000_000 {
+        if std.sys.Clock.now() >= last_ping + 20_000_000_000 {
             last_ping = std.sys.Clock.now()
             let _ = c.send_node(ping_iq(), next_deadline(5_000))
         }
@@ -3548,4 +3582,77 @@ test "diagnostics text carries the version header and the pairing log" {
     let empty = diagnostics_text("")
     assert empty.starts_with("${head}\n")
     assert empty.ends_with("(no pairing log yet)\n")
+}
+
+test "a server ping IQ is answered with a pong" {
+    let ping = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "from", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "urn:xmpp:ping" },
+        ],
+        content: .None,
+    }
+    assert is_ping_request(ping.clone())
+    let pong = pong_iq(ping.clone()) ?? zapfast_ui.wa_binary.Node {
+        tag: "",
+        attrs: [],
+        content: .None,
+    }
+    assert pong.tag == "iq"
+    assert node_attr(pong.clone(), "type") == Option.Some("result")
+    assert node_attr(pong.clone(), "to") == Option.Some("s.whatsapp.net")
+    assert node_attr(pong.clone(), "id") is .None
+
+    let typed = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "from", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: "ping-1" },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "urn:xmpp:ping" },
+        ],
+        content: .None,
+    }
+    let typed_pong = pong_iq(typed.clone()) ?? zapfast_ui.wa_binary.Node {
+        tag: "",
+        attrs: [],
+        content: .None,
+    }
+    assert node_attr(typed_pong, "id") == Option.Some("ping-1")
+
+    let child_ping = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "from", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node { tag: "ping", attrs: [], content: .None },
+        ])),
+    }
+    assert is_ping_request(child_ping)
+
+    let result = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "from", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "result" },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "urn:xmpp:ping" },
+        ],
+        content: .None,
+    }
+    assert !is_ping_request(result)
+
+    let other = zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "from", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "get" },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "encrypt" },
+        ],
+        content: .None,
+    }
+    assert !is_ping_request(other)
 }
