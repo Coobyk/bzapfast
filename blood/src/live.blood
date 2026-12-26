@@ -12,8 +12,12 @@ namespace zapfast_ui.live
 
 pub const URL: str = "wss://web.whatsapp.com/ws/chat"
 
-/// The Web client type suffix of a QR payload (Chrome).
-const QR_CLIENT_TYPE: str = "1"
+/// The Web client type suffix of a QR payload (whatsapp-rust's
+/// `CompanionWebClientType::OtherWebClient`, since the device props
+/// announce the UNKNOWN platform).
+const QR_CLIENT_TYPE: str = "9"
+/// The deep link the phone camera and the in-app scanner open WhatsApp with.
+const QR_DEEP_LINK_PREFIX: str = "https://wa.me/settings/linked_devices#"
 
 const APP_VERSION_PRIMARY: u32 = 2
 const APP_VERSION_SECONDARY: u32 = 3000
@@ -267,6 +271,7 @@ fn client_payload(device: StoredDevice) -> Vec<u8> {
             username: .Some(login_user(device.me.clone())),
             device: .Some(login_device(device.me.clone())),
             lc: .Some(device.lc),
+            lid_db_migrated: .Some(false),
             registration: .None,
         }
         return zapfast_ui.wa_register.encode_client_payload(login)
@@ -569,13 +574,34 @@ fn ping_iq() -> zapfast_ui.wa_binary.Node needs { std.sys.Random } {
     }
 }
 
+/// The `<ib><unified_session id="…"/></ib>` telemetry stanza WhatsApp Web
+/// sends after connecting and after pairing; the id is `(now + 3 days) mod
+/// 7 days` in milliseconds.
+fn unified_session_node() -> zapfast_ui.wa_binary.Node needs { std.sys.Clock } {
+    let day_ms: i64 = 86_400_000
+    let week_ms: i64 = day_ms * 7
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let id = ((now_ms + day_ms * 3) % week_ms).to_u64()
+    zapfast_ui.wa_binary.Node {
+        tag: "ib",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node {
+                tag: "unified_session",
+                attrs: [zapfast_ui.wa_binary.Attr { key: "id", value: "${id}" }],
+                content: .None,
+            },
+        ])),
+    }
+}
+
 fn qr_payload(device: StoredDevice, ref_string: str) -> str {
     let identity = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.identity.clone()))
     let noise = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
     let adv = std.enc.base64_str(device.adv.clone(), .Standard)
     let id_b64 = std.enc.base64_str(identity.public.to_vec(), .Standard)
     let noise_b64 = std.enc.base64_str(noise.public.to_vec(), .Standard)
-    "${ref_string},${noise_b64},${id_b64},${adv},${QR_CLIENT_TYPE}"
+    "${QR_DEEP_LINK_PREFIX}${ref_string},${noise_b64},${id_b64},${adv},${QR_CLIENT_TYPE}"
 }
 
 fn next_deadline(ms: u64) -> u64 needs { std.sys.Clock } {
@@ -592,6 +618,7 @@ fn handle_node(
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if node.tag == "success" {
         debug_log("connected")
+        let _ = c.send_node(unified_session_node(), next_deadline(5_000))
         return Option.Some(zapfast_ui.protocol.link_event("connected"))
     }
     if node.tag == "stream:error" {
@@ -638,6 +665,7 @@ fn handle_node(
                 )
                 let sent = c.send_node(response, next_deadline(5_000))
                 debug_log("pair-device-sign sent=${sent} key_index=${result.1}")
+                let _ = c.send_node(unified_session_node(), next_deadline(5_000))
                 if !jid.is_empty() {
                     let updated = device.clone()
                     updated.me = jid.clone()
@@ -3113,4 +3141,17 @@ test "a linked device builds the login payload from its JID" {
     assert login_user("4917000000000:23@s.whatsapp.net") == 4917000000000u64
     assert login_device("4917000000000:23@s.whatsapp.net") == 23u32
     assert login_device("4917000000000@s.whatsapp.net") == 0u32
+}
+
+test "the QR payload is the wa.me deep link with the other-web client type" {
+    let device = StoredDevice {
+        identity: [1u8; 32].to_vec(),
+        noise: [2u8; 32].to_vec(),
+        adv: [3u8; 32].to_vec(),
+    }
+    let payload = qr_payload(device, "2@ref")
+    assert payload.starts_with("https://wa.me/settings/linked_devices#2@ref,")
+    assert payload.ends_with(",9")
+    let fields = payload.split(",")
+    assert fields.len() == 5
 }
