@@ -5,6 +5,12 @@ are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
 ## Unreleased
 
+### Fixed
+
+- Answer the server's `urn:xmpp:ping` IQ with a pong, and keep the client
+  keepalive running from connection start, so the pairing socket is no longer
+  closed after about 43 seconds.
+
 ### Packaging
 
 - The release workflow now generates `SHA256SUMS` for the installers and ships
