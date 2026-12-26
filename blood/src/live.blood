@@ -23,6 +23,9 @@ const APP_VERSION_PRIMARY: u32 = 2
 const APP_VERSION_SECONDARY: u32 = 3000
 const APP_VERSION_TERTIARY: u32 = 1054751086
 
+/// One-time prekeys uploaded per batch (WhatsApp Web's default wanted count).
+const PREKEY_UPLOAD_COUNT: u64 = 812
+
 /// The account's persisted device state: long-term keys and registration.
 @derive(std.Json)
 struct StoredDevice {
@@ -35,6 +38,15 @@ struct StoredDevice {
     pub signed_prekey_signature: Vec<u8> = []
     pub me: str = ""
     pub lc: u32 = 0
+    /// One-time prekey private keys, 32 bytes each; the prekey id of the entry
+    /// at index `i` is `i + 1`.
+    pub prekeys: Vec<u8> = []
+    /// Whether the server accepted our prekey bundle on this device.
+    pub server_has_prekeys: bool = false
+    /// The self-signed `ADVSignedDeviceIdentity` from `pair-success`.
+    pub signed_identity: Vec<u8> = []
+    /// Our LID as the server reported it (`<device lid>` or `<success lid>`).
+    pub lid: str = ""
 }
 
 fn dir() -> str needs { std.sys.Env } {
@@ -184,7 +196,21 @@ fn new_device() -> StoredDevice needs { std.sys.Random } {
         signed_prekey_signature: signature.to_vec(),
         me: "",
         lc: 1,
+        prekeys: fresh_prekeys(),
+        server_has_prekeys: false,
+        signed_identity: [],
+        lid: "",
     }
+}
+
+fn fresh_prekeys() -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < PREKEY_UPLOAD_COUNT {
+        out.push_bytes(random_bytes(32))
+        i += 1
+    }
+    out
 }
 
 fn load_device() -> StoredDevice needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
@@ -206,6 +232,11 @@ fn load_device() -> StoredDevice needs { std.sys.Env, std.sys.Fs, std.sys.Random
                 && device.noise.len() == 32
                 && device.adv.len() == 32
                 && device.signed_prekey.len() == 32 {
+                if device.prekeys.len() < 32 {
+                    device.prekeys = fresh_prekeys()
+                    device.server_has_prekeys = false
+                    save_device(device.clone())
+                }
                 return device
             }
         }
@@ -595,6 +626,134 @@ fn unified_session_node() -> zapfast_ui.wa_binary.Node needs { std.sys.Clock } {
     }
 }
 
+fn three_bytes_be(value: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(((value >> 16) & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+    out
+}
+
+fn four_bytes_be(value: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(((value >> 24) & 0xff).to_u8())
+    out.push(((value >> 16) & 0xff).to_u8())
+    out.push(((value >> 8) & 0xff).to_u8())
+    out.push((value & 0xff).to_u8())
+    out
+}
+
+fn bytes_node(tag: str, bytes: Vec<u8>) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: tag.clone(),
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Bytes(bytes.clone())),
+    }
+}
+
+fn one_byte(value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(value)
+    out
+}
+
+/// The `<iq xmlns="encrypt">` that publishes our signed prekey and a batch of
+/// one-time prekeys, so peers (the phone's key share first) can open a
+/// session with this device.
+fn prekey_upload_iq(device: StoredDevice, request_id: str) -> zapfast_ui.wa_binary.Node {
+    let keys: Vec<zapfast_ui.wa_binary.Node> = []
+    let index: u64 = 0
+    while (index + 1) * 32 <= device.prekeys.len() {
+        let private = array32(device.prekeys.slice(index * 32, (index + 1) * 32))
+        let public = std.crypto.x25519_public(private)
+        keys.push(zapfast_ui.wa_binary.Node {
+            tag: "key",
+            attrs: [],
+            content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+                bytes_node("id", three_bytes_be((index + 1).to_u32())),
+                bytes_node("value", public.to_vec()),
+            ])),
+        })
+        index += 1
+    }
+    let identity_public = std.crypto.x25519_public(array32(device.identity.clone()))
+    let signed_public = std.crypto.x25519_public(array32(device.signed_prekey.clone()))
+    let list = zapfast_ui.wa_binary.Node {
+        tag: "list",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes(keys)),
+    }
+    let signed = zapfast_ui.wa_binary.Node {
+        tag: "skey",
+        attrs: [],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            bytes_node("id", three_bytes_be(device.signed_prekey_id)),
+            bytes_node("value", signed_public.to_vec()),
+            bytes_node("signature", device.signed_prekey_signature.clone()),
+        ])),
+    }
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "encrypt" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "set" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            bytes_node("registration", four_bytes_be(device.registration_id)),
+            bytes_node("type", one_byte(5)),
+            bytes_node("identity", identity_public.to_vec()),
+            list,
+            signed,
+        ])),
+    }
+}
+
+/// The `<iq xmlns="passive"><active/></iq>` that leaves passive mode so the
+/// server drains offline stanzas to this connection.
+fn active_iq(request_id: str) -> zapfast_ui.wa_binary.Node {
+    zapfast_ui.wa_binary.Node {
+        tag: "iq",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "id", value: request_id.clone() },
+            zapfast_ui.wa_binary.Attr { key: "xmlns", value: "passive" },
+            zapfast_ui.wa_binary.Attr { key: "type", value: "set" },
+            zapfast_ui.wa_binary.Attr { key: "to", value: "s.whatsapp.net" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node { tag: "active", attrs: [], content: .None },
+        ])),
+    }
+}
+
+/// The `<ack class="notification" id="…" to="…" type="…"/>` that confirms a
+/// `<notification>` stanza.
+fn ack_notification(request: zapfast_ui.wa_binary.Node) -> Option<zapfast_ui.wa_binary.Node> {
+    let to = node_attr(request.clone(), "from")?
+    let id = node_attr(request.clone(), "id")?
+    let attrs: Vec<zapfast_ui.wa_binary.Attr> = [
+        zapfast_ui.wa_binary.Attr { key: "class", value: "notification" },
+        zapfast_ui.wa_binary.Attr { key: "id", value: id },
+        zapfast_ui.wa_binary.Attr { key: "to", value: to },
+    ]
+    if node_attr(request, "type") is .Some(kind) {
+        attrs.push(zapfast_ui.wa_binary.Attr { key: "type", value: kind })
+    }
+    Option.Some(zapfast_ui.wa_binary.Node { tag: "ack", attrs: attrs, content: .None })
+}
+
+/// Whether a `companion_reg_refresh` notification carries one of the two child
+/// tags WhatsApp Web's parser accepts.
+fn reg_refresh_child(node: zapfast_ui.wa_binary.Node) -> bool {
+    for child in children_of(node) {
+        if child.tag == "companion_reg_refresh" || child.tag == "pair-device-rotate-qr" {
+            return true
+        }
+    }
+    false
+}
+
 fn qr_payload(device: StoredDevice, ref_string: str) -> str {
     let identity = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.identity.clone()))
     let noise = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
@@ -629,9 +788,13 @@ fn handle_node(
         if child.tag == "pair-success" {
             let req_id = node_attr(node.clone(), "id") ?? ""
             let jid: str = ""
+            let lid: str = ""
             if child_by_tag(child.clone(), "device") is .Some(dev) {
-                if node_attr(dev, "jid") is .Some(value) {
+                if node_attr(dev.clone(), "jid") is .Some(value) {
                     jid = value
+                }
+                if node_attr(dev, "lid") is .Some(value) {
+                    lid = value
                 }
             }
             let identity_bytes: Option<Vec<u8>> = if child_by_tag(child.clone(), "device-identity") is .Some(identity) {
@@ -660,7 +823,7 @@ fn handle_node(
             if signed is .Some(result) {
                 let response = zapfast_ui.wa_pair.build_pair_success_response(
                     req_id.clone(),
-                    result.0.clone(),
+                    zapfast_ui.wa_pair.without_account_key(result.0.clone()),
                     result.1,
                 )
                 let sent = c.send_node(response, next_deadline(5_000))
@@ -669,6 +832,11 @@ fn handle_node(
                 if !jid.is_empty() {
                     let updated = device.clone()
                     updated.me = jid.clone()
+                    if !lid.is_empty() {
+                        updated.lid = lid.clone()
+                    }
+                    updated.signed_identity = result.0.clone()
+                    updated.server_has_prekeys = false
                     save_device(updated)
                 }
                 return Option.Some(zapfast_ui.protocol.login_event("linked", jid))
@@ -1290,6 +1458,7 @@ fn wa_device(device: StoredDevice) -> zapfast_ui.wa_live.Device {
         signed_prekey_private: array32(device.signed_prekey.clone()),
         registration_id: device.registration_id,
         jid: device.me.clone(),
+        prekeys: device.prekeys.clone(),
     }
 }
 
@@ -1672,6 +1841,8 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let appstate_sent = false
     let announced = false
     let connected = false
+    let keys_uploaded = false
+    let active_sent = false
     let last_ping: u64 = 0
     let call_chat = ""
     let call_id = ""
@@ -1684,6 +1855,28 @@ fn serve(move c: Client, device: StoredDevice) -> u8
     let pair_ref_index: u64 = 0
     let pair_ref_deadline: u64 = 0
     loop {
+        if connected && !keys_uploaded {
+            keys_uploaded = true
+            if !device_state.server_has_prekeys {
+                if c.send_node(
+                    prekey_upload_iq(
+                        device_state.clone(),
+                        "prekeys-${std.enc.hex_str(random_bytes(5))}",
+                    ),
+                    next_deadline(5_000),
+                ) {
+                    device_state.server_has_prekeys = true
+                    save_device(device_state.clone())
+                }
+            }
+        }
+        if connected && !active_sent {
+            active_sent = true
+            let _ = c.send_node(
+                active_iq("active-${std.enc.hex_str(random_bytes(5))}"),
+                next_deadline(5_000),
+            )
+        }
         if !announced && connected {
             let _ = c.send_node(presence_available(), next_deadline(5_000))
             announced = true
@@ -2419,6 +2612,24 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                 connected = true
             }
             let consumed = false
+            if node.tag == "notification"
+                && (node_attr(node.clone(), "type") ?? "") == "companion_reg_refresh" {
+                if ack_notification(node.clone()) is .Some(ack) {
+                    let _ = c.send_node(ack, next_deadline(5_000))
+                }
+                if reg_refresh_child(node.clone()) {
+                    device_state.adv = random_bytes(32)
+                    save_device(device_state.clone())
+                    if pair_refs.len() > 0 && pair_ref_index < pair_refs.len() {
+                        emit_event(zapfast_ui.protocol.login_event(
+                            "qr",
+                            qr_payload(device_state.clone(), pair_refs[pair_ref_index].clone()),
+                        ))
+                    }
+                    debug_log("companion reg refresh: rotated the adv secret")
+                }
+                consumed = true
+            }
             let refs = pair_device_refs(node.clone())
             if refs.len() > 0 {
                 if ack_iq(node.clone()) is .Some(ack) {
@@ -3158,4 +3369,139 @@ test "the QR payload is the wa.me deep link with the other-web client type" {
     assert payload.ends_with(",9")
     let fields = payload.split(",")
     assert fields.len() == 5
+}
+
+test "the prekey upload publishes the signed prekey and the one-time prekeys" {
+    let prekeys: Vec<u8> = []
+    let i: u64 = 0
+    while i < 4 {
+        let key: Vec<u8> = []
+        let j: u64 = 0
+        while j < 32 {
+            key.push((i * 32 + j).to_u8())
+            j += 1
+        }
+        prekeys.push_bytes(key)
+        i += 1
+    }
+    let device = StoredDevice {
+        identity: [1u8; 32].to_vec(),
+        noise: [2u8; 32].to_vec(),
+        adv: [3u8; 32].to_vec(),
+        registration_id: 0x01020304,
+        signed_prekey_id: 1,
+        signed_prekey: [4u8; 32].to_vec(),
+        signed_prekey_signature: [5u8; 64].to_vec(),
+        prekeys: prekeys,
+    }
+    let iq = prekey_upload_iq(device, "prekeys-1")
+    assert iq.tag == "iq"
+    assert node_attr(iq.clone(), "xmlns") == Option.Some("encrypt")
+    assert node_attr(iq.clone(), "type") == Option.Some("set")
+    assert node_attr(iq.clone(), "to") == Option.Some("s.whatsapp.net")
+    assert node_attr(iq.clone(), "id") == Option.Some("prekeys-1")
+    let children = children_of(iq.clone())
+    assert children.len() == 5
+    assert children[0].tag == "registration"
+    let registration = bytes_content(children[0].clone()) ?? []
+    assert registration.len() == 4
+    assert registration[0] == 1 && registration[1] == 2 && registration[2] == 3 && registration[3] == 4
+    assert children[1].tag == "type"
+    let kind = bytes_content(children[1].clone()) ?? []
+    assert kind.len() == 1 && kind[0] == 5
+    assert children[2].tag == "identity"
+    assert (bytes_content(children[2].clone()) ?? []).len() == 32
+    assert children[3].tag == "list"
+    let keys = children_of(children[3].clone())
+    assert keys.len() == 4
+    let first = children_of(keys[0].clone())
+    assert first.len() == 2
+    assert first[0].tag == "id"
+    let first_id = bytes_content(first[0].clone()) ?? []
+    assert first_id.len() == 3 && first_id[0] == 0 && first_id[1] == 0 && first_id[2] == 1
+    assert first[1].tag == "value"
+    assert (bytes_content(first[1].clone()) ?? []).len() == 32
+    let last = children_of(keys[3].clone())
+    let last_id = bytes_content(last[0].clone()) ?? []
+    assert last_id[2] == 4
+    assert children[4].tag == "skey"
+    let skey = children_of(children[4].clone())
+    assert skey.len() == 3
+    assert skey[0].tag == "id"
+    let skey_id = bytes_content(skey[0].clone()) ?? []
+    assert skey_id.len() == 3 && skey_id[2] == 1
+    assert skey[1].tag == "value"
+    assert (bytes_content(skey[1].clone()) ?? []).len() == 32
+    assert skey[2].tag == "signature"
+    assert (bytes_content(skey[2].clone()) ?? []).len() == 64
+}
+
+test "the active IQ leaves passive mode" {
+    let iq = active_iq("active-1")
+    assert iq.tag == "iq"
+    assert node_attr(iq.clone(), "xmlns") == Option.Some("passive")
+    assert node_attr(iq.clone(), "type") == Option.Some("set")
+    assert node_attr(iq.clone(), "to") == Option.Some("s.whatsapp.net")
+    assert node_attr(iq.clone(), "id") == Option.Some("active-1")
+    let children = children_of(iq.clone())
+    assert children.len() == 1
+    assert children[0].tag == "active"
+}
+
+test "a companion registration refresh is acked with its type" {
+    let refresh = zapfast_ui.wa_binary.Node {
+        tag: "notification",
+        attrs: [
+            zapfast_ui.wa_binary.Attr { key: "type", value: "companion_reg_refresh" },
+            zapfast_ui.wa_binary.Attr { key: "from", value: "s.whatsapp.net" },
+            zapfast_ui.wa_binary.Attr { key: "id", value: "reg-refresh-1" },
+        ],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node { tag: "companion_reg_refresh", attrs: [], content: .None },
+        ])),
+    }
+    let ack = ack_notification(refresh.clone()) ?? zapfast_ui.wa_binary.Node {
+        tag: "",
+        attrs: [],
+        content: .None,
+    }
+    assert ack.tag == "ack"
+    assert node_attr(ack.clone(), "class") == Option.Some("notification")
+    assert node_attr(ack.clone(), "id") == Option.Some("reg-refresh-1")
+    assert node_attr(ack.clone(), "to") == Option.Some("s.whatsapp.net")
+    assert node_attr(ack.clone(), "type") == Option.Some("companion_reg_refresh")
+    assert reg_refresh_child(refresh)
+    let rotate = zapfast_ui.wa_binary.Node {
+        tag: "notification",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "type", value: "companion_reg_refresh" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node { tag: "pair-device-rotate-qr", attrs: [], content: .None },
+        ])),
+    }
+    assert reg_refresh_child(rotate)
+    let other = zapfast_ui.wa_binary.Node {
+        tag: "notification",
+        attrs: [zapfast_ui.wa_binary.Attr { key: "type", value: "companion_reg_refresh" }],
+        content: .Some(zapfast_ui.wa_binary.NodeContent.Nodes([
+            zapfast_ui.wa_binary.Node { tag: "something-else", attrs: [], content: .None },
+        ])),
+    }
+    assert !reg_refresh_child(other)
+}
+
+test "a device saved before prekeys existed still decodes" {
+    let json = "{\"identity\":[1],\"noise\":[2],\"adv\":[3],\"registration_id\":5,\"signed_prekey_id\":1,\"signed_prekey\":[4],\"signed_prekey_signature\":[5],\"me\":\"\",\"lc\":1}"
+    let decoded: Option<StoredDevice> = try {
+        Option.Some(std.json.decode<StoredDevice>(json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if decoded is .Some(device) {
+        assert device.prekeys.len() == 0
+        assert !device.server_has_prekeys
+        assert device.signed_identity.len() == 0
+        assert device.lid.is_empty()
+    } else {
+        assert false
+    }
 }
