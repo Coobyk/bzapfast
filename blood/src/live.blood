@@ -21,7 +21,7 @@ const QR_DEEP_LINK_PREFIX: str = "https://wa.me/settings/linked_devices#"
 
 const APP_VERSION_PRIMARY: u32 = 2
 const APP_VERSION_SECONDARY: u32 = 3000
-const APP_VERSION_TERTIARY: u32 = 1054751086
+const APP_VERSION_TERTIARY: u32 = 1060900549
 
 /// One-time prekeys uploaded per batch (WhatsApp Web's default wanted count).
 const PREKEY_UPLOAD_COUNT: u64 = 812
@@ -293,12 +293,7 @@ fn load_device() -> StoredDevice needs { std.sys.Env, std.sys.Fs, std.sys.Random
     fresh
 }
 
-fn client_payload(device: StoredDevice) -> Vec<u8> {
-    let version = zapfast_ui.wa_register.AppVersion {
-        primary: APP_VERSION_PRIMARY,
-        secondary: APP_VERSION_SECONDARY,
-        tertiary: APP_VERSION_TERTIARY,
-    }
+fn client_payload(device: StoredDevice, version: zapfast_ui.wa_register.AppVersion) -> Vec<u8> {
     let agent = zapfast_ui.wa_register.UserAgent {
         platform: .Web,
         app_version: version.clone(),
@@ -1021,6 +1016,89 @@ pub fn run() -> u8
     }
 }
 
+/// The build revision inside WhatsApp Web's service worker (`client_revision`).
+fn parse_web_revision(text: str) -> Option<u32> {
+    let key = "client_revision"
+    let found: Option<u64> = try {
+        .Some(text.find(key)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if found is .Some(at) {
+        let rest = text[at + key.len()..text.len()]
+        let i: u64 = 0
+        while i < rest.len() && (rest.byte(i) < 48 || rest.byte(i) > 57) {
+            i += 1
+        }
+        if i < rest.len() {
+            let end = i
+            while end < rest.len() && rest.byte(end) >= 48 && rest.byte(end) <= 57 {
+                end += 1
+            }
+            let parsed: Option<u32> = try {
+                .Some(std.num.parse_u32(rest[i..end])?)
+            } catch {
+                _ => .None
+            }
+            if parsed is .Some(revision) {
+                return .Some(revision)
+            }
+        }
+    }
+    .None
+}
+
+/// Asks WhatsApp Web for its current build so device linking is not refused
+/// for advertising an outdated version.
+fn fetch_web_version() -> Option<zapfast_ui.wa_register.AppVersion>
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+        http.Client,
+    } {
+    let options = http.RequestOptions {
+        headers: [
+            ("sec-fetch-site".clone(), "none".clone()),
+            ("connection".clone(), "close".clone()),
+            (
+                "user-agent".clone(),
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".clone(),
+            ),
+        ],
+    }
+    let response: Option<http.ClientResponse> = try {
+        Option.Some(http.Client.get("https://web.whatsapp.com/sw.js".clone(), options)?)
+    } catch {
+        _ => Option.None
+    }
+    if response is .Some(reply) {
+        if reply.status == 200 {
+            let text: Option<str> = try {
+                Option.Some(reply.text()?)
+            } catch {
+                _ => Option.None
+            }
+            if text is .Some(body) {
+                if parse_web_revision(body) is .Some(revision) {
+                    debug_log("web version 2.3000.${revision}")
+                    return .Some(zapfast_ui.wa_register.AppVersion {
+                        primary: 2,
+                        secondary: 3000,
+                        tertiary: revision,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
 fn connect_once(device: StoredDevice) -> u8
     needs {
         std.sys.Stdio,
@@ -1038,7 +1116,12 @@ fn connect_once(device: StoredDevice) -> u8
     } {
     let static_key = zapfast_ui.wa_handshake.KeyPair.from_private(array32(device.noise.clone()))
     let ephemeral = zapfast_ui.wa_handshake.KeyPair.from_private(array32(random_bytes(32)))
-    let payload = client_payload(device.clone())
+    let version = fetch_web_version() ?? zapfast_ui.wa_register.AppVersion {
+        primary: APP_VERSION_PRIMARY,
+        secondary: APP_VERSION_SECONDARY,
+        tertiary: APP_VERSION_TERTIARY,
+    }
+    let payload = client_payload(device.clone(), version.clone())
     let handshake = zapfast_ui.wa_handshake.XxHandshake.new(
         static_key,
         ephemeral,
@@ -3480,8 +3563,13 @@ test "a linked device builds the login payload from its JID" {
         me: "4917000000000:23@s.whatsapp.net",
         lc: 7,
     }
+    let version = zapfast_ui.wa_register.AppVersion {
+        primary: APP_VERSION_PRIMARY,
+        secondary: APP_VERSION_SECONDARY,
+        tertiary: APP_VERSION_TERTIARY,
+    }
     let decoded = zapfast_ui.wa_register.decode_client_payload(
-        client_payload(device).view_of(),
+        client_payload(device, version).view_of(),
     )
     if decoded is .Some(payload) {
         assert payload.username == Option.Some(4917000000000u64)
@@ -3735,4 +3823,12 @@ test "an encrypt IQ outside our pending sends is left for the pairing handler" {
     ]
     assert pending_index(pending.clone(), "prekey-1".clone()) == 0
     assert pending_index(pending, "pair-success-42".clone()) < 0
+}
+
+test "the web revision nests inside the service worker text" {
+    let body = "self.addEventListener(\"install\",e=>{});const a={\"client_revision\":1060900549,\"x\":1};"
+    assert parse_web_revision(body) == Option.Some(1060900549)
+    let quoted = "client_revision\\\":12345"
+    assert parse_web_revision(quoted) == Option.Some(12345)
+    assert parse_web_revision("no revision here".clone()) is .None
 }

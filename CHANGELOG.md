@@ -3,6 +3,16 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.26 - 2026-12-27
+
+### Fixed
+
+- Device linking announces the current WhatsApp Web build revision, read from
+  `web.whatsapp.com/sw.js` on connect (with the compiled-in stamp as a
+  fallback). WhatsApp silently refuses to link a device that advertises an
+  outdated web build, which showed as "Couldn't link device" with no
+  `pair-success` ever arriving.
+
 ## 0.0.25 - 2026-12-27
 
 ### Fixed
