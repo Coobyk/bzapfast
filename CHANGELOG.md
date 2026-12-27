@@ -3,6 +3,14 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.18 - 2026-12-27
+
+### Fixed
+
+- The keepalive ping is sent in the `w:p` namespace like WhatsApp Web. Using
+  `urn:xmpp:ping` made the server answer with `stream:error 500/503` on the
+  first keepalive and close the pairing socket, so the phone could not link.
+
 ## 0.0.17 - 2026-12-27
 
 ### Added
