@@ -3,6 +3,14 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.19 - 2026-12-27
+
+### Added
+
+- Diagnostics: a stanza that fails to decode or decrypt is logged (`recv
+  unmarshal failed` / `recv decrypt failed`), and `stream:error` lines list
+  their child element names.
+
 ## 0.0.18 - 2026-12-27
 
 ### Fixed
