@@ -3,6 +3,16 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.25 - 2026-12-27
+
+### Fixed
+
+- QR pairing never answered the server's `pair-success`: the generic
+  `encrypt` IQ handler consumed every such IQ, including the pairing reply
+  that is not one of our own pending requests, so the server dropped the
+  stream with `stream:error 500/503` and the phone said it could not link
+  the device.
+
 ## 0.0.24 - 2026-12-27
 
 ### Changed
