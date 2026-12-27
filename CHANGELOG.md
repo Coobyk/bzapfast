@@ -5,11 +5,18 @@ are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
 ## Unreleased
 
+### Changed
+
+- Moved to the Blood 0.0.24 toolchain (`workspace.blood`, `package.lock`, CI).
+
 ### Fixed
 
 - Answer the server's `urn:xmpp:ping` IQ with a pong, and keep the client
   keepalive running from connection start, so the pairing socket is no longer
   closed after about 43 seconds.
+- The login QR is painted as a triangle mesh (`View.tris`): Blood 0.0.24 caps a
+  canvas at 128 triangles and the QR's module runs need more, so only its top
+  band was drawn.
 
 ### Packaging
 
