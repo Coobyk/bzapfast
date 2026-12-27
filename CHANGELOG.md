@@ -3,6 +3,13 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.34 - 2026-12-28
+
+### Changed
+
+- A left navigation rail (Chats, Calls, Updates, Communities, Settings) and
+  a chat header with the chat's avatar initial, closer to ZapFast's layout.
+
 ## 0.0.33 - 2026-12-28
 
 ### Changed
