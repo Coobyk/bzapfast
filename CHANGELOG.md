@@ -3,6 +3,18 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.31 - 2026-12-27
+
+### Added
+
+- An in-app file picker: the composer's "Attach a file" button browses folders
+  instead of typing a path.
+
+### Changed
+
+- Empty conversation and chat-list hints; the composer is hidden with no chat
+  selected.
+
 ## 0.0.30 - 2026-12-27
 
 ### Changed
