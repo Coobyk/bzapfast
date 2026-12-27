@@ -3,6 +3,14 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.30 - 2026-12-27
+
+### Changed
+
+- Redesigned the frontend on pkg/ui: a title bar with nav pills, a chat
+  sidebar with search and rows, message bubbles in the conversation, a
+  composer card, card-styled settings sections, and a login card.
+
 ## 0.0.29 - 2026-12-27
 
 ### Changed
