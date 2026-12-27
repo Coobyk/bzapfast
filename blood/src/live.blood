@@ -82,14 +82,21 @@ fn prepare() -> bool needs { std.sys.Env, std.sys.Fs } {
 fn debug_log(line: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = std.path.join(dir(), "pair.log")
     let bytes = std.bytes.Bytes.new()
-    if read_pair_log().is_empty() {
+    let existing = read_pair_log()
+    let reset = existing.is_empty() || existing.len() > 250_000
+    if reset {
         bytes.push_str(zapfast_ui.bridge.diagnostics_header())
         bytes.push_byte(10)
+        if existing.len() > 250_000 {
+            bytes.push_str("# (earlier lines dropped)")
+            bytes.push_byte(10)
+        }
     }
     bytes.push_str("${now_seconds()} ${line}")
     bytes.push_byte(10)
+    let how = if reset { std.sys.OpenHow.Truncate } else { std.sys.OpenHow.Append }
     let opened: Option<std.os.Fd> = try {
-        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
+        Option.Some(std.sys.Fs.open(path, how)?)
     } catch {
         std.sys.IoError { .. } => Option.None
     }
@@ -117,10 +124,12 @@ pub fn read_pair_log() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// The clipboard text the login screen's "Copy diagnostics" button copies:
-/// the versioned header, then the pairing trail.
-pub fn diagnostics_text(log: str) -> str {
+/// the versioned header, one context line, then the pairing trail.
+pub fn diagnostics_text(log: str, context: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(zapfast_ui.bridge.diagnostics_header())
+    out.push_byte(10)
+    out.push_str("# ${context}")
     out.push_byte(10)
     if log.trim().is_empty() {
         out.push_str("(no pairing log yet)\n")
@@ -1001,6 +1010,7 @@ fn connect_once(device: StoredDevice) -> u8
         hello,
         .Some(zapfast_ui.wa_handshake.WA_CONN_HEADER.to_vec()),
     ) ?? []
+    debug_log("connecting")
     if dial() is .Some(ws) {
         let client = Client.new(ws)
         let started = next_deadline(20_000)
@@ -1014,13 +1024,19 @@ fn connect_once(device: StoredDevice) -> u8
                         if next_hs.finish() is .Some(result) {
                             client.write = result.write
                             client.read = result.read
+                            debug_log("handshake ok")
                             return serve(client, device)
+                        } else {
+                            debug_log("handshake finish failed")
                         }
                     }
                 }
             }
         }
+        debug_log("handshake failed")
         client.ws.abort()
+    } else {
+        debug_log("dial failed")
     }
     1
 }
@@ -1959,6 +1975,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
             appstate_sent = true
         }
         if c.closed {
+            debug_log("socket closed")
             c.ws.abort()
             return 1
         }
@@ -2681,6 +2698,10 @@ fn serve(move c: Client, device: StoredDevice) -> u8
             }
         }
         if c.recv_node(deadline) is .Some(node) {
+            let trace_type = node_attr(node.clone(), "type") ?? ""
+            let trace_xmlns = node_attr(node.clone(), "xmlns") ?? ""
+            let trace_code = node_attr(node.clone(), "code") ?? ""
+            debug_log("recv ${node.tag} type=${trace_type} xmlns=${trace_xmlns} code=${trace_code}")
             if node.tag == "success" {
                 connected = true
             }
@@ -2689,6 +2710,9 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                 && (node_attr(node.clone(), "type") ?? "") == "companion_reg_refresh" {
                 if ack_notification(node.clone()) is .Some(ack) {
                     let _ = c.send_node(ack, next_deadline(5_000))
+                }
+                if !reg_refresh_child(node.clone()) {
+                    debug_log("companion reg refresh without a known child")
                 }
                 if reg_refresh_child(node.clone()) {
                     device_state.adv = random_bytes(32)
@@ -2705,8 +2729,10 @@ fn serve(move c: Client, device: StoredDevice) -> u8
             }
             let refs = pair_device_refs(node.clone())
             if refs.len() > 0 {
-                if ack_iq(node.clone()) is .Some(ack) {
-                    let _ = c.send_node(ack, next_deadline(5_000))
+                let acked = if ack_iq(node.clone()) is .Some(ack) {
+                    c.send_node(ack, next_deadline(5_000))
+                } else {
+                    false
                 }
                 pair_refs = refs
                 pair_ref_index = 0
@@ -2715,7 +2741,7 @@ fn serve(move c: Client, device: StoredDevice) -> u8
                     "qr",
                     qr_payload(device_state.clone(), pair_refs[0].clone()),
                 ))
-                debug_log("pair-device refs=${pair_refs.len()}")
+                debug_log("pair-device refs=${pair_refs.len()} acked=${acked} qr=1 of ${pair_refs.len()}")
                 consumed = true
             }
             if node.tag == "call" {
@@ -3581,10 +3607,11 @@ test "a device saved before prekeys existed still decodes" {
 
 test "diagnostics text carries the version header and the pairing log" {
     let head = zapfast_ui.bridge.diagnostics_header()
-    let text = diagnostics_text("${head}\n12 connected\n")
+    let text = diagnostics_text("${head}\n12 connected\n", "login=qr link=starting")
     assert text.starts_with("${head}\n")
+    assert text.contains("# login=qr link=starting\n")
     assert text.ends_with("12 connected\n")
-    let empty = diagnostics_text("")
+    let empty = diagnostics_text("", "login=starting link=starting")
     assert empty.starts_with("${head}\n")
     assert empty.ends_with("(no pairing log yet)\n")
 }

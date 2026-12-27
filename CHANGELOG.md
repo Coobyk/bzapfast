@@ -3,6 +3,20 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.16 - 2026-12-27
+
+### Fixed
+
+- The login QR draws with crisp edges: the mesh triangles use the sharp-edge
+  coverage rule, so module and triangle edges no longer show seams.
+
+### Added
+
+- **Copy diagnostics** is always on the login screen (QR and pairing states
+  included), and the copied text names the current login/link state.
+- The pairing log records connection milestones: dial, handshake, every
+  received stanza, acks and socket closes.
+
 ## 0.0.15 - 2026-12-27
 
 ### Changed
