@@ -3,6 +3,15 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.24 - 2026-12-27
+
+### Changed
+
+- The BloodUI frontend now shapes text with the bundled Geist font instead
+  of BloodUI's tiny embedded monospace face.
+- The login QR code is rendered one bitmap pixel per device pixel, so it is
+  no longer blurry when scaled up.
+
 ## 0.0.23 - 2026-12-27
 
 ### Changed

@@ -398,3 +398,10 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
+
+## Geist font
+
+The BloodUI frontend embeds Geist Regular, Medium and SemiBold from
+`vercel/geist-font` v1.10.0 (<https://github.com/vercel/geist-font>),
+distributed under the SIL Open Font License, version 1.1. The license text
+is in `assets/fonts/Geist-OFL.txt`.

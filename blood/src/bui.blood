@@ -49,8 +49,26 @@ fn set_field(mut app: bloodui.App, id: str, text: str) {
 // Small builders
 // ---------------------------------------------------------------------------
 
+fn text_font() -> bloodui.Font {
+    bloodui.Font { family: "Geist".clone(), weight: .Normal, style: .Normal }
+}
+
+fn text_font_bold() -> bloodui.Font {
+    bloodui.Font { family: "Geist".clone(), weight: .Semibold, style: .Normal }
+}
+
 fn txt(content: str, color: u32, size: f32) -> bloodui.TextElement {
-    bloodui.text(content.clone()).font_size(bloodui.px(size)).text_color(bloodui.rgb(color))
+    bloodui.text(content.clone())
+        .font(text_font())
+        .font_size(bloodui.px(size))
+        .text_color(bloodui.rgb(color))
+}
+
+fn txt_bold(content: str, color: u32, size: f32) -> bloodui.TextElement {
+    bloodui.text(content.clone())
+        .font(text_font_bold())
+        .font_size(bloodui.px(size))
+        .text_color(bloodui.rgb(color))
 }
 
 fn button(label: str, ev: str, bg: u32) -> bloodui.Div {
@@ -108,18 +126,60 @@ fn page_shell(title: str, content: bloodui.Div) -> bloodui.Div {
         .child(content.clone().flex_1())
 }
 
+fn decode_b64(raw: str) -> Vec<u8> {
+    let flat = std.bytes.Bytes.new()
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            flat.push_str(trimmed)
+        }
+    }
+    let text = std.text.from_utf8_lossy(flat.view_of())
+    std.enc.base64_decode_vec(text, std.enc.Base64.Standard) ?? Vec.new<u8>()
+}
+
+/// Loads the embedded Geist faces into BloodUI's text system; text is shaped
+/// and sized with them before the host draws it.
+fn load_host_fonts(mut window: bloodui.Window) needs { std.sys.Fs, std.sys.Env } {
+    let ts = bloodui.TextSystem.new()
+    let loaded: u64 = 0
+    let regular: Option<u64> = try {
+        .Some(ts.load_font_bytes("Geist", .Normal, .Normal, decode_b64(zapfast_ui.geist.REGULAR_B64))?)
+    } catch {
+        _ => .None
+    }
+    if regular is .Some(_) { loaded += 1 }
+    let medium: Option<u64> = try {
+        .Some(ts.load_font_bytes("Geist", .Medium, .Normal, decode_b64(zapfast_ui.geist.MEDIUM_B64))?)
+    } catch {
+        _ => .None
+    }
+    if medium is .Some(_) { loaded += 1 }
+    let semibold: Option<u64> = try {
+        .Some(ts.load_font_bytes("Geist", .Semibold, .Normal, decode_b64(zapfast_ui.geist.SEMIBOLD_B64))?)
+    } catch {
+        _ => .None
+    }
+    if semibold is .Some(_) { loaded += 1 }
+    if loaded == 0 {
+        let _ = ts.load_system_fonts()
+    }
+    window.set_text_system(move ts)
+}
+
 // ---------------------------------------------------------------------------
 // Login and lock
 // ---------------------------------------------------------------------------
 
 /// The login screen: QR code, copy diagnostics, phone pairing.
-fn login_view(s: zapfast_ui.state.State) -> bloodui.Div {
+fn login_view(s: zapfast_ui.state.State, scale: f32) -> bloodui.Div {
     let root = col_root().items_center().justify_center()
         .child(txt("ZapFast", COL_TEXT, 28.0))
     if s.login_status == "qr" && !s.login_code.is_empty() {
+        let (side, _) = qr_layout(s.login_code.clone(), scale)
         let body = root
             .child(txt("Scan this QR code: WhatsApp > Linked Devices", COL_MUTED, 14.0))
-            .child(bloodui.Img.new("qr".clone(), bloodui.size(bloodui.px(240.0), bloodui.px(240.0))))
+            .child(bloodui.Img.new("qr".clone(), bloodui.size(bloodui.px(side), bloodui.px(side))))
             .child(txt(s.login_code.clone(), COL_MUTED, 10.0))
             .child(button("Copy diagnostics", "ev|diagnostics", COL_BTN))
         let shown = if s.diagnostics_copied {
@@ -857,12 +917,12 @@ fn communities_view(s: zapfast_ui.state.State) -> bloodui.Div {
 // The window's root view
 // ---------------------------------------------------------------------------
 
-pub fn view(s: zapfast_ui.state.State) -> bloodui.Div {
+pub fn view(s: zapfast_ui.state.State, scale: f32) -> bloodui.Div {
     if s.app_locked {
         return lock_view(s)
     }
     if s.link_status != "connected" {
-        return login_view(s)
+        return login_view(s, scale)
     }
     if s.page == "calls" {
         return page_shell("Calls", calls_view(s.clone()))
@@ -1486,34 +1546,59 @@ fn apply_click(mut s: zapfast_ui.state.State, mut app: bloodui.App, id: str) nee
 // QR upload and the frame loop
 // ---------------------------------------------------------------------------
 
-fn qr_bitmap(payload: str) -> Option<bloodui.DecodedBitmap> {
+/// The QR code's logical side and its pixels per module at the given window
+/// scale, so one bitmap pixel lands on one device pixel.
+fn qr_layout(payload: str, scale: f32) -> (f32, u32) {
+    let grid: Option<zapfast_ui.ui_qr.Grid> = zapfast_ui.ui_qr.encode(payload)
+    if grid is .Some(g) {
+        if g.width > 0 {
+            let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+            let per = std.num.max(1.0, std.f32.round((240.0 * s) / g.width.to_f32()))
+            let side = g.width.to_f32() * per
+            return (side / s, per.to_u32())
+        }
+    }
+    (240.0, 4u32)
+}
+
+fn qr_bitmap(payload: str, per_module: u32) -> Option<bloodui.DecodedBitmap> {
     let grid: Option<zapfast_ui.ui_qr.Grid> = zapfast_ui.ui_qr.encode(payload)
     let grid = match grid {
         .Some(grid) => grid,
         .None => return .None,
     }
-    let width = grid.width
-    if width == 0 {
+    let cells = grid.width
+    if cells == 0 {
         return .None
     }
-    let pixels = std.bytes.Bytes.new()
+    let per = std.num.max(per_module, 1u32).to_u64()
+    let side = cells * per
+    let pixels = std.bytes.Bytes.with_capacity(side * side * 4)
     let y: u64 = 0
-    while y < width {
-        let x: u64 = 0
-        while x < width {
-            let dark = grid.dark[y * width + x]
-            let c: u8 = if dark { 0u8 } else { 255u8 }
-            pixels.push_byte(c)
-            pixels.push_byte(c)
-            pixels.push_byte(c)
-            pixels.push_byte(255u8)
-            x += 1
+    while y < cells {
+        let row: u64 = 0
+        while row < per {
+            let x: u64 = 0
+            while x < cells {
+                let dark = grid.dark[y * cells + x]
+                let c: u8 = if dark { 0u8 } else { 255u8 }
+                let px_i: u64 = 0
+                while px_i < per {
+                    pixels.push_byte(c)
+                    pixels.push_byte(c)
+                    pixels.push_byte(c)
+                    pixels.push_byte(255u8)
+                    px_i += 1
+                }
+                x += 1
+            }
+            row += 1
         }
         y += 1
     }
     .Some(bloodui.DecodedBitmap {
-        width: width.to_u32(),
-        height: width.to_u32(),
+        width: side.to_u32(),
+        height: side.to_u32(),
         pixels: pixels.into_vec(),
     })
 }
@@ -1541,12 +1626,17 @@ fn run_window(mut s: zapfast_ui.state.State) needs { std.sys.Env, std.sys.Fs, st
             return
         }
     }
+    load_host_fonts(mut native.window)
     let last_qr = ""
+    let last_qr_scale: f32 = 0.0
     let running = true
     while running {
         drain(mut s)
-        if s.login_status == "qr" && s.login_code != last_qr && !s.login_code.is_empty() {
-            if qr_bitmap(s.login_code.clone()) is .Some(bitmap) {
+        let scale = native.window.scale_factor()
+        if s.login_status == "qr" && !s.login_code.is_empty()
+            && (s.login_code != last_qr || scale != last_qr_scale) {
+            let (_, per) = qr_layout(s.login_code.clone(), scale)
+            if qr_bitmap(s.login_code.clone(), per) is .Some(bitmap) {
                 let uploaded: Option<bloodui.SpriteAsset> = try {
                     .Some(native.upload_bitmap(bitmap)?)
                 } catch {
@@ -1557,6 +1647,7 @@ fn run_window(mut s: zapfast_ui.state.State) needs { std.sys.Env, std.sys.Fs, st
                 }
             }
             last_qr = s.login_code.clone()
+            last_qr_scale = scale
         }
         if !s.clipboard_text.is_empty() {
             let text = s.clipboard_text.clone()
@@ -1566,7 +1657,7 @@ fn run_window(mut s: zapfast_ui.state.State) needs { std.sys.Env, std.sys.Fs, st
         if zapfast_ui.ui_updates_screen.pending_view(s.updates_screen.clone()) is .Some(msg) {
             updates_apply(mut s, msg)
         }
-        let root = view(s.clone())
+        let root = view(s.clone(), scale)
         let frame: Option<bloodui.PaintFrame> = try {
             .Some(native.window.render(root)?)
         } catch {
@@ -1694,20 +1785,20 @@ pub fn main() -> u8 {
 // ---------------------------------------------------------------------------
 
 test "the views build for every page without trapping" {
-    let _ = view(zapfast_ui.state.State {})
-    let _ = view(zapfast_ui.state.State { app_locked: true })
+    let _ = view(zapfast_ui.state.State {}, 1.0)
+    let _ = view(zapfast_ui.state.State { app_locked: true }, 1.0)
     let chat = zapfast_ui.state.State {
         link_status: "connected".clone(),
         chats: [zapfast_ui.state.Chat { id: "a", name: "Alice", preview: "hola", unread: 1 }],
         active: "a",
         messages: [zapfast_ui.state.Message { id: "m1", text: "hello" }],
     }
-    let _ = view(chat)
-    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "settings".clone() })
-    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "calls".clone() })
-    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "updates".clone() })
-    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "communities".clone() })
-    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "info".clone() })
+    let _ = view(chat, 1.0)
+    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "settings".clone() }, 1.0)
+    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "calls".clone() }, 1.0)
+    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "updates".clone() }, 1.0)
+    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "communities".clone() }, 1.0)
+    let _ = view(zapfast_ui.state.State { link_status: "connected".clone(), page: "info".clone() }, 1.0)
 }
 
 test "the login and chat views lay out and paint in a window" {
@@ -1728,7 +1819,7 @@ test "the login and chat views lay out and paint in a window" {
     }
     if opened is .Some(id) {
         let login: Option<bloodui.PaintFrame> = try {
-            .Some(cx.render_window(id, view(zapfast_ui.state.State {}))?)
+            .Some(cx.render_window(id, view(zapfast_ui.state.State {}, 1.0))?)
         } catch {
             _ => .None
         }
@@ -1740,7 +1831,7 @@ test "the login and chat views lay out and paint in a window" {
             messages: [zapfast_ui.state.Message { id: "m1", text: "hello" }],
         }
         let chat: Option<bloodui.PaintFrame> = try {
-            .Some(cx.render_window(id, view(chat_state))?)
+            .Some(cx.render_window(id, view(chat_state, 1.0))?)
         } catch {
             _ => .None
         }
@@ -1768,7 +1859,7 @@ test "clicks change the page, focus a field and toggle settings" {
 }
 
 test "the QR bitmap is square and has both dark and light modules" {
-    let bitmap = qr_bitmap("https://wa.me/settings/linked_devices#2@ref,noise").clone()
+    let bitmap = qr_bitmap("https://wa.me/settings/linked_devices#2@ref,noise", 4).clone()
     if bitmap is .Some(image) {
         assert image.width == image.height
         assert image.width > 20
@@ -1800,4 +1891,34 @@ test "the bar splitter and number parser do not trap" {
     assert split_at_bar("nobar".clone()) is .None
     assert parse_u64("42".clone()) is .Some(42)
     assert parse_u64("nope".clone()) is .None
+}
+
+test "the embedded Geist font loads and shapes text" {
+    let ts = bloodui.TextSystem.new()
+    let loaded: Option<u64> = try {
+        .Some(ts.load_font_bytes("Geist", .Normal, .Normal, decode_b64(zapfast_ui.geist.REGULAR_B64))?)
+    } catch {
+        _ => .None
+    }
+    assert loaded is .Some(_)
+    let runs: Vec<bloodui.FontRun> = [bloodui.FontRun { len: 5, font: text_font(), underline: false }]
+    let line = ts.shape_line("Hello".clone(), bloodui.px(14.0), runs)
+    assert line.width.value > 10.0
+    assert line.runs.len() == 1
+    assert line.runs[0].glyphs.len() == 5
+}
+
+test "the QR bitmap follows the module count and scale" {
+    let payload = "https://wa.me/settings/linked_devices#2@ref,noise,identity,adv,9"
+    let grid = zapfast_ui.ui_qr.encode(payload.clone()) ?? zapfast_ui.ui_qr.Grid {}
+    let (side, per) = qr_layout(payload.clone(), 1.0)
+    assert per >= 1
+    assert side > 60.0
+    let bitmap = qr_bitmap(payload.clone(), per)
+    if bitmap is .Some(image) {
+        assert image.width.to_u64() == grid.width * per.to_u64()
+        assert image.height == image.width
+    } else {
+        assert false
+    }
 }
