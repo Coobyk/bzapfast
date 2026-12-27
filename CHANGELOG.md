@@ -3,6 +3,13 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.35 - 2026-12-28
+
+### Fixed
+
+- A linked account now opens straight into the app instead of the "Connecting
+  to WhatsApp" linking screen, and reconnecting no longer drops back to it.
+
 ## 0.0.34 - 2026-12-28
 
 ### Changed
