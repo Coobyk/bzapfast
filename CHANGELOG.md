@@ -3,6 +3,12 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.20 - 2026-12-27
+
+### Added
+
+- The login screen shows the running version (`bzapfast 0.0.20`) at the bottom.
+
 ## 0.0.19 - 2026-12-27
 
 ### Added
