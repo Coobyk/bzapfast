@@ -3,6 +3,18 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.33 - 2026-12-28
+
+### Changed
+
+- The chat list uses the ported chat row (unread badge, time, pin/archive
+  markers).
+
+### Added
+
+- Pairing log lines for history sync bundles and failed message decryption,
+  to track down why the chat list can stay empty after linking.
+
 ## 0.0.32 - 2026-12-27
 
 ### Added
