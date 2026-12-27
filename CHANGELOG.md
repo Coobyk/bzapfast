@@ -3,6 +3,13 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.22 - 2026-12-27
+
+### Changed
+
+- The device props and QR client type now announce Chrome (platform CHROME,
+  QR type `1`) like stock WhatsApp Web clients, instead of UNKNOWN/`9`.
+
 ## 0.0.21 - 2026-12-27
 
 ### Added
