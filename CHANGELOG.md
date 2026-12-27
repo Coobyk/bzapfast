@@ -3,6 +3,16 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.27 - 2026-12-27
+
+### Fixed
+
+- Device props are back to the default `UNKNOWN` platform and QR client type
+  `9`. With the Chrome profile the server switches QR linking to a passkey
+  prompt (`passkey_prologue_request`) instead of sending `pair-success`, which
+  bzapfast does not speak, so the link always failed. The default profile
+  makes the server send `pair-success` directly, which 0.0.25 now answers.
+
 ## 0.0.26 - 2026-12-27
 
 ### Fixed
