@@ -3,6 +3,13 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.17 - 2026-12-27
+
+### Added
+
+- The pairing log records the dial result and the dial error text, and each
+  received stanza's `from`.
+
 ## 0.0.16 - 2026-12-27
 
 ### Fixed
