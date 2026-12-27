@@ -3,6 +3,13 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.21 - 2026-12-27
+
+### Added
+
+- Diagnostics: log when a serve loop ends and when a connect attempt returns,
+  to explain reconnects that arrive without a `socket closed` line.
+
 ## 0.0.20 - 2026-12-27
 
 ### Added
