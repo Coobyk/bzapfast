@@ -3,6 +3,14 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.29 - 2026-12-27
+
+### Changed
+
+- Removed BloodUI. The frontend is back on the `pkg/ui` retained widget
+  toolkit (`main.blood` / `view.blood`), with the BloodUI files and the
+  embedded Geist font dropped.
+
 ## 0.0.28 - 2026-12-27
 
 ### Fixed

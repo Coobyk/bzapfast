@@ -1,0 +1,410 @@
+//! ZapFast's Blood frontend: a native window over the Rust bridge process.
+
+namespace zapfast_ui
+
+@derive(Eq)
+pub enum Msg {
+    SelectChat(str),
+    SearchChanged(str),
+    ArchivedToggled(bool),
+    ClockToggled(bool),
+    OpenPage(str),
+    ComposerChanged(str),
+    Send,
+    PhoneChanged(str),
+    Connect,
+    CopyDiagnostics,
+    AttachChanged(str),
+    SendMedia,
+    ReactLast,
+    RevokeLast,
+    GroupInfo,
+    GroupLeave,
+    StatusChanged(str),
+    BlockJidChanged(str),
+    PushNameChanged(str),
+    SetStatus,
+    BlockCurrent,
+    UnblockCurrent,
+    SetPushName,
+    GroupSubjectChanged(str),
+    GroupMembersChanged(str),
+    CreateGroup,
+    CallsPage(zapfast_ui.ui_calls_screen.Msg),
+    UpdatesPage(zapfast_ui.ui_updates_screen.Msg),
+    CommunitiesPage(zapfast_ui.ui_communities_screen.Msg),
+    SettingsPage(zapfast_ui.ui_settings_screen.Msg),
+    LoadAvatar,
+    LockPasswordChanged(str),
+    LockInputChanged(str),
+    LockApp,
+    UnlockApp,
+    NewLabelChanged(str),
+    CreateLabel,
+    Tick,
+}
+
+fn lock_path() -> str needs { std.sys.Env } {
+    std.path.join(zapfast_ui.bridge.dir(), "app_lock.txt")
+}
+
+fn action_line(action: zapfast_ui.model.Action) -> str {
+    match action {
+        .PostStatusText { text, background } => zapfast_ui.protocol.post_status(text),
+        .MarkStatusViewed { id, sender } => zapfast_ui.protocol.status_viewed(sender, id),
+        .OpenChat(chat) => zapfast_ui.protocol.open_chat(chat),
+        .StartCall(chat) => zapfast_ui.protocol.start_call(chat),
+        .StartVideoCall(chat) => zapfast_ui.protocol.start_video_call(chat),
+        .AnswerCall => zapfast_ui.protocol.call_cmd("answer_call"),
+        .DeclineCall => zapfast_ui.protocol.call_cmd("decline_call"),
+        .HangupCall => zapfast_ui.protocol.call_cmd("hangup_call"),
+        _ => "".clone(),
+    }
+}
+
+fn flush(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = bridge.send(line)
+}
+
+fn drain(mut s: state.State) needs { std.sys.Env, std.sys.Fs } {
+    let all = bridge.read_events()
+    if all is .Some(bytes) {
+        if bytes.len() > s.events_offset {
+            let fresh = bytes.slice(s.events_offset, bytes.len())
+            s.events_offset = bytes.len()
+            state.receive(mut s, fresh.view_of())
+        }
+    }
+    if s.active != s.opened_for && !s.active.is_empty() {
+        let chat = s.active.clone()
+        s.opened_for = chat
+        let line = state.select_chat(mut s, s.opened_for.clone())
+        flush(line)
+    }
+}
+
+fn update(mut s: state.State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    match move msg {
+        Msg.SelectChat(chat) => {
+            let line = state.select_chat(mut s, chat)
+            flush(line)
+        }
+        Msg.SearchChanged(text) => {
+            s.search = text
+        }
+        Msg.ArchivedToggled(on) => {
+            s.show_archived = on
+        }
+        Msg.ClockToggled(on) => {
+            s.twelve_hour = on
+        }
+        Msg.OpenPage(page) => {
+            s.page = page
+        }
+        Msg.ComposerChanged(text) => {
+            s.composer = text
+        }
+        Msg.Send => {
+            let command = state.take_composer_command(mut s)
+            if command is .Some(line) {
+                flush(line)
+            }
+        }
+        Msg.PhoneChanged(value) => {
+            s.phone = value
+        }
+        Msg.Connect => {
+            let digits = s.phone.trim()
+            if digits.len() >= 7 {
+                flush(zapfast_ui.protocol.pair_phone(digits.clone()))
+            }
+        }
+        Msg.CopyDiagnostics => {
+            let context = if s.login_status == "failed" {
+                "login=failed link=${s.link_status} reason=${s.login_code}"
+            } else {
+                "login=${s.login_status} link=${s.link_status}"
+            }
+            s.clipboard_text = zapfast_ui.live.diagnostics_text(
+                zapfast_ui.live.read_pair_log(),
+                context,
+            )
+            s.diagnostics_copied = true
+        }
+        Msg.AttachChanged(value) => {
+            s.attach = value
+        }
+        Msg.SendMedia => {
+            let path = s.attach.trim()
+            if !path.is_empty() && !s.active.is_empty() {
+                flush(zapfast_ui.protocol.send_media(s.active.clone(), path.clone()))
+                s.attach = ""
+            }
+        }
+        Msg.ReactLast => {
+            if !s.active.is_empty() {
+                let target = ""
+                let i: u64 = 0
+                while i < s.messages.len() {
+                    if !s.messages[i].from_me {
+                        target = s.messages[i].id.clone()
+                    }
+                    i += 1
+                }
+                if !target.is_empty() {
+                    flush(zapfast_ui.protocol.react(s.active.clone(), target.clone(), "👍".clone()))
+                }
+            }
+        }
+        Msg.GroupInfo => {
+            if !s.active.is_empty() {
+                flush(zapfast_ui.protocol.group_metadata(s.active.clone()))
+            }
+        }
+        Msg.GroupLeave => {
+            if !s.active.is_empty() {
+                flush(zapfast_ui.protocol.group_leave(s.active.clone()))
+            }
+        }
+        Msg.StatusChanged(value) => {
+            s.status_input = value
+        }
+        Msg.BlockJidChanged(value) => {
+            s.block_jid = value
+        }
+        Msg.PushNameChanged(value) => {
+            s.push_name_input = value
+        }
+        Msg.SetStatus => {
+            if !s.status_input.trim().is_empty() {
+                flush(zapfast_ui.protocol.set_status(s.status_input.trim().clone()))
+            }
+        }
+        Msg.BlockCurrent => {
+            if !s.block_jid.trim().is_empty() {
+                flush(zapfast_ui.protocol.block_jid(s.block_jid.trim().clone()))
+            }
+        }
+        Msg.UnblockCurrent => {
+            if !s.block_jid.trim().is_empty() {
+                flush(zapfast_ui.protocol.unblock_jid(s.block_jid.trim().clone()))
+            }
+        }
+        Msg.SetPushName => {
+            if !s.push_name_input.trim().is_empty() {
+                flush(zapfast_ui.protocol.set_push_name(s.push_name_input.trim().clone()))
+            }
+        }
+        Msg.GroupSubjectChanged(value) => {
+            s.group_subject = value
+        }
+        Msg.GroupMembersChanged(value) => {
+            s.group_members = value
+        }
+        Msg.CallsPage(msg) => {
+            let action = zapfast_ui.ui_calls_screen.apply(mut s.calls_screen, msg)
+            if action is .Some(act) {
+                let line = action_line(act.clone())
+                if !line.is_empty() {
+                    flush(line)
+                }
+            }
+        }
+        Msg.UpdatesPage(msg) => {
+            let action = zapfast_ui.ui_updates_screen.apply(mut s.updates_screen, msg)
+            if action is .Some(act) {
+                let line = action_line(act.clone())
+                if !line.is_empty() {
+                    flush(line)
+                }
+            }
+        }
+        Msg.CommunitiesPage(msg) => {
+            let _ = zapfast_ui.ui_communities_screen.apply(mut s.communities_screen, msg)
+        }
+        Msg.LockPasswordChanged(value) => {
+            s.lock_password = value
+        }
+        Msg.LockInputChanged(value) => {
+            s.lock_input = value
+        }
+        Msg.LockApp => {
+            if !s.lock_password.is_empty() {
+                let salt: Vec<u8> = try {
+                    std.sys.Random.bytes(16)?
+                } catch {
+                    std.os.Errno { .. } => Vec.new<u8>()
+                }
+                let verifier = zapfast_ui.app_lock.verifier_with_salt(
+                    s.lock_password.clone(),
+                    100_000,
+                    salt,
+                )
+                s.lock_verifier = verifier.clone()
+                try {
+                    std.sys.Fs.write(lock_path(), std.bytes.of_str(verifier))?
+                } catch {
+                    std.sys.IoError { .. } => ()
+                }
+                s.app_locked = true
+                s.lock_input = ""
+            }
+        }
+        Msg.UnlockApp => {
+            if zapfast_ui.app_lock.verifies(s.lock_verifier.clone(), s.lock_input.clone()) {
+                s.app_locked = false
+                s.lock_input = ""
+            }
+        }
+        Msg.NewLabelChanged(value) => {
+            s.new_label = value
+        }
+        Msg.CreateLabel => {
+            let name = s.new_label.trim()
+            if !name.is_empty() {
+                s.labels.push(zapfast_ui.state.Label {
+                    id: "${s.labels.len() + 1}",
+                    name: name.clone(),
+                })
+                s.new_label = ""
+            }
+        }
+        Msg.LoadAvatar => {
+            if !s.active.is_empty() {
+                flush(zapfast_ui.protocol.profile_picture(s.active.clone()))
+            }
+        }
+        Msg.SettingsPage(msg) => {
+            let _ = zapfast_ui.ui_settings_screen.apply(mut s.settings_screen, msg)
+        }
+        Msg.CreateGroup => {
+            if !s.group_subject.trim().is_empty() {
+                flush(zapfast_ui.protocol.create_group(
+                    s.group_subject.trim().clone(),
+                    s.group_members.trim().clone(),
+                ))
+            }
+        }
+        Msg.RevokeLast => {
+            if !s.active.is_empty() {
+                let target = ""
+                let i: u64 = 0
+                while i < s.messages.len() {
+                    if s.messages[i].from_me {
+                        target = s.messages[i].id.clone()
+                    }
+                    i += 1
+                }
+                if !target.is_empty() {
+                    flush(zapfast_ui.protocol.revoke(s.active.clone(), target.clone()))
+                }
+            }
+        }
+        Msg.Tick => {
+            drain(mut s)
+        }
+    }
+}
+
+fn backend_has_arg(want: str) -> bool needs { std.sys.Env } {
+    for arg in std.os.args() {
+        if arg == want {
+            return true
+        }
+    }
+    let env_args: Option<str> = try {
+        Option.Some(std.os.env("ZAPFAST_BRIDGE_ARGS")?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if env_args is .Some(value) {
+        for part in value.split(" ") {
+            if part == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn backend_run(mock: bool)
+    needs {
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+        http.Client,
+        zapfast_ui.audio_native.PulseSimple,
+        zapfast_ui.audio_native.NativeAudio,
+    } {
+    if mock {
+        let _ = zapfast_ui.bridge_main.run_mock()
+    } else {
+        let _ = zapfast_ui.live.run()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { http.DnsLookup } {
+                provide { http.Client.Live } {
+                    if !bridge.prepare() {
+                        std.sys.Stdio.eprintln("zapfast-ui: could not create the bridge folder")
+                        return 1
+                    }
+                    provide { std.sys.Env.Snapshot } {
+                    let mock = backend_has_arg("--mock")
+                    provide { zapfast_ui.audio_native.PulseSimple } {
+                    provide { zapfast_ui.audio_native.NativeAudio } {
+                    scope {
+                        let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                            backend_run(mock)
+                        }
+                        provide { ui.WindowHost } {
+                            let r = ui.app.Runner.open()
+                            let stored_lock: Option<str> = try {
+                                Option.Some(std.sys.Fs.read_text(lock_path())?)
+                            } catch {
+                                std.sys.IoError { .. } => Option.None
+                                std.Malformed { .. } => Option.None
+                            }
+                            let verifier = stored_lock ?? ""
+                            let s = state.State {
+                                app_locked: !verifier.is_empty(),
+                                lock_verifier: verifier.clone(),
+                            }
+                            while r.next(mut s, |_s, mut shell| {
+                                shell.window(0u8, "ZapFast", 1100.0, 700.0)
+                                shell.every("poll", std.time.Duration { ns: 16_000_000 }, Msg.Tick)
+                            }, |_id, s, mut v| {
+                                view.draw(s, mut v)
+                            }, |mut s, move msg, mut cmds| {
+                                update(mut s, move msg, mut cmds)
+                            }) {
+                                if !s.clipboard_text.is_empty() {
+                                    let text = s.clipboard_text.clone()
+                                    s.clipboard_text = ""
+                                    let host = r.window_handle(0u8)
+                                    let bytes = std.bytes.of_str(text)
+                                    let _ = ui.WindowHost.clipboard_write(host, bytes.view_of())
+                                }
+                            }
+                        }
+                        let _ = bridge.send(zapfast_ui.protocol.shutdown())
+                        std.tasks.Task.join_ok<()>(move task)
+                    }
+                    }
+                    }
+                    }
+                    0
+                }
+            }
+        }
+    }
+}
