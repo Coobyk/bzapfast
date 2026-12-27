@@ -3,6 +3,15 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.23 - 2026-12-27
+
+### Changed
+
+- The Blood frontend now draws with BloodUI instead of the old `pkg/ui`
+  retained widget toolkit: login (with a QR bitmap), chats, settings, calls,
+  updates and communities all run on the new renderer, with field editing,
+  click dispatch and clipboard diagnostics wired.
+
 ## 0.0.22 - 2026-12-27
 
 ### Changed
