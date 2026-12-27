@@ -3,6 +3,13 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.32 - 2026-12-27
+
+### Added
+
+- A Copy diagnostics button on the Settings page, so the pairing log can be
+  copied after logging in.
+
 ## 0.0.31 - 2026-12-27
 
 ### Added
