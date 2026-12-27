@@ -3,6 +3,14 @@
 Notable changes to bzapfast (the Blood rewrite of ZapFast). Earlier releases
 are listed on the [releases page](https://github.com/Coobyk/bzapfast/releases).
 
+## 0.0.28 - 2026-12-27
+
+### Fixed
+
+- The signed prekey signature now covers libsignal's 33-byte serialized key
+  (`0x05` + the public key) instead of just 32 bytes, so WhatsApp accepts the
+  device during linking. Existing device files are re-signed on load.
+
 ## 0.0.27 - 2026-12-27
 
 ### Fixed

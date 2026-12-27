@@ -212,6 +212,32 @@ fn save_device(device: StoredDevice) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+fn sign_prekey(device: StoredDevice) -> Vec<u8> needs { std.sys.Random } {
+    let identity = array32(device.identity.clone())
+    let public = std.crypto.x25519_public(array32(device.signed_prekey.clone()))
+    let signed_pub: Vec<u8> = [5u8].to_vec()
+    signed_pub.push_bytes(public.to_vec())
+    let signature = zapfast_ui.xeddsa.sign(identity, signed_pub, random_bytes(64)) ?? [0u8; 64]
+    signature.to_vec()
+}
+
+/// Whether the stored signed-prekey signature verifies over the libsignal
+/// 33-byte serialized key (`0x05` then the public key).
+fn prekey_signature_valid(device: StoredDevice) -> bool {
+    if device.signed_prekey_signature.len() != 64 {
+        return false
+    }
+    let identity = array32(device.identity.clone())
+    let public = std.crypto.x25519_public(array32(device.signed_prekey.clone()))
+    let signed_pub: Vec<u8> = [5u8].to_vec()
+    signed_pub.push_bytes(public.to_vec())
+    zapfast_ui.xeddsa.verify(
+        std.crypto.x25519_public(identity),
+        signed_pub.view_of(),
+        device.signed_prekey_signature.clone(),
+    )
+}
+
 fn new_device() -> StoredDevice needs { std.sys.Random } {
     let identity = random_bytes(32)
     let noise = random_bytes(32)
@@ -222,21 +248,14 @@ fn new_device() -> StoredDevice needs { std.sys.Random } {
         + reg[1].to_u32() * 65_536
         + reg[2].to_u32() * 256
         + reg[3].to_u32()
-    let identity_key = array32(identity.clone())
-    let prekey_public = std.crypto.x25519_public(array32(prekey.clone()))
-    let signature = zapfast_ui.xeddsa.sign(
-        identity_key,
-        prekey_public.to_vec(),
-        random_bytes(64),
-    ) ?? [0u8; 64]
-    StoredDevice {
+    let device = StoredDevice {
         identity: identity,
         noise: noise,
         adv: adv,
         registration_id: registration_id,
         signed_prekey_id: 1,
         signed_prekey: prekey,
-        signed_prekey_signature: signature.to_vec(),
+        signed_prekey_signature: [],
         me: "",
         lc: 1,
         prekeys: fresh_prekeys(),
@@ -244,6 +263,8 @@ fn new_device() -> StoredDevice needs { std.sys.Random } {
         signed_identity: [],
         lid: "",
     }
+    device.signed_prekey_signature = sign_prekey(device.clone())
+    device
 }
 
 fn fresh_prekeys() -> Vec<u8> needs { std.sys.Random } {
@@ -278,6 +299,10 @@ fn load_device() -> StoredDevice needs { std.sys.Env, std.sys.Fs, std.sys.Random
                 if device.prekeys.len() < 32 {
                     device.prekeys = fresh_prekeys()
                     device.server_has_prekeys = false
+                    save_device(device.clone())
+                }
+                if !prekey_signature_valid(device.clone()) {
+                    device.signed_prekey_signature = sign_prekey(device.clone())
                     save_device(device.clone())
                 }
                 return device
@@ -3831,4 +3856,20 @@ test "the web revision nests inside the service worker text" {
     let quoted = "client_revision\\\":12345"
     assert parse_web_revision(quoted) == Option.Some(12345)
     assert parse_web_revision("no revision here".clone()) is .None
+}
+
+test "a fresh device signs its signed prekey the way libsignal does" {
+    provide { std.sys.Host } {
+    let device = new_device()
+    let public = std.crypto.x25519_public(array32(device.signed_prekey.clone()))
+    let signed_pub: Vec<u8> = [5u8].to_vec()
+    signed_pub.push_bytes(public.to_vec())
+    let identity = array32(device.identity.clone())
+    assert zapfast_ui.xeddsa.verify(
+        std.crypto.x25519_public(identity),
+        signed_pub.view_of(),
+        device.signed_prekey_signature.clone(),
+    )
+    assert device.signed_prekey_signature.len() == 64
+    }
 }
